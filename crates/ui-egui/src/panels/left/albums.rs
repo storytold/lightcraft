@@ -24,7 +24,8 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
     flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
-    let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
+    // a folder of albums is a source too: the photos of the albums inside it
+    let selected = meta.iter().find(|(_, m)| app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
     let mut request = None;
@@ -38,15 +39,10 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
                 }
             }
             SideEvent::Activate(key) => {
+                // a folder of albums is a source like an album: its row shows the photos of the
+                // albums inside it, each once (folding is the triangle's alone)
                 let Some(m) = meta.get(key) else { continue };
-                if m.album.folder {
-                    // a folder is no source, so its row folds it too; the triangle is the same click, aimed
-                    if let Some(open_id) = m.open_id {
-                        set_tree_open(ui, open_id, !m.open);
-                    }
-                } else {
-                    let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
-                }
+                let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
             }
             SideEvent::Menu { key, at } => {
                 if meta.contains_key(key) {
