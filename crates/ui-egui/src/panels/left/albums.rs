@@ -350,7 +350,10 @@ fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
         }
         for (fid, name) in &folders {
             if entry(&format!("move-{fid}"), name).enabled(a.parent.map(|p| p.0) != Some(*fid)).show(ui) {
-                let _ = app.run("album.move", json!({"id": a.id.0, "parent": fid}));
+                // refused for a smart album that would then include itself: say so
+                if let Err(e) = app.run("album.move", json!({"id": a.id.0, "parent": fid})) {
+                    app.toast(ui.ctx(), e);
+                }
             }
         }
     });
