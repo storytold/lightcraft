@@ -10,6 +10,7 @@ mod album_order;
 mod album_remove;
 mod albums_local;
 mod autosync_wb;
+mod backup;
 mod batch_sidebar;
 mod bursts;
 mod color;
