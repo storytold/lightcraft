@@ -30,6 +30,7 @@ mod log_writer;
 pub mod model;
 pub mod opened_folder;
 pub mod query;
+pub mod restore;
 pub mod rules;
 pub mod safe_file;
 pub mod segments;
@@ -1848,6 +1849,8 @@ mod tests_looping_albums;
 mod tests_opened_folder;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+mod tests_restore;
 #[cfg(test)]
 mod tests_rule_order;
 #[cfg(test)]

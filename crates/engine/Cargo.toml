@@ -80,4 +80,5 @@ craft-jxl = { workspace = true }
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 craft-tiff = { workspace = true }
+# The CRC of a hand-made log record (the restore tests).
 crc32fast = { workspace = true }

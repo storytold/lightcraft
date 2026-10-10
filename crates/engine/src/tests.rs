@@ -60,6 +60,7 @@ mod print;
 mod process;
 mod recheck;
 mod relocate;
+mod restore;
 mod saved_locations;
 mod segment;
 mod settings_files;

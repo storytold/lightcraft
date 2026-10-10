@@ -798,6 +798,19 @@ fn refuse_segments_folder(store: &mut dyn Store) -> Result<()> {
     Ok(())
 }
 
+/// Whether this version reads the `catalog.snap` in `bytes`, going by its header: a LightCraft
+/// catalog, of a format that isn't newer than [`VERSION`]. The error says what it is instead.
+pub(crate) fn readable(bytes: &[u8]) -> std::result::Result<(), String> {
+    let h: SnapHeader = serde_json::from_slice(bytes).map_err(|e| format!("{SNAPSHOT}: {e}"))?;
+    if h.format != FORMAT {
+        return Err(format!("{SNAPSHOT} is not a LightCraft catalog (format {:?})", h.format));
+    }
+    if h.version > VERSION {
+        return Err(format!("{SNAPSHOT} is catalog format v{}, written by a newer LightCraft than this one (v{VERSION})", h.version));
+    }
+    Ok(())
+}
+
 /// Refuse a snapshot whose layout this version doesn't read, before anything reads it into the
 /// catalog or writes to it: a top-level key outside [`SNAP_KEYS`]. Without this guard such a
 /// library loads as a catalog without what that key holds and the upgrade rewrite would save
@@ -814,6 +827,20 @@ fn refuse_unknown_layout(bytes: &[u8]) -> Result<()> {
     let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
     if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
         return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
+    }
+    Ok(())
+}
+
+/// Whether this version reads the `catalog.log` in `bytes`: no record in it holds a change this
+/// version doesn't know (what a newer LightCraft wrote; damage is another matter, and is dealt
+/// with when the log is opened).
+pub(crate) fn log_readable(bytes: &[u8]) -> std::result::Result<(), String> {
+    for line in bytes.split(|b| *b == b'\n') {
+        if let Ok(line) = std::str::from_utf8(line)
+            && let Line::Newer(seq) = decode_line(line.trim_end_matches('\r'))
+        {
+            return Err(format!("{LOG} record {seq} holds a change this version doesn't know (a newer LightCraft wrote it)"));
+        }
     }
     Ok(())
 }
