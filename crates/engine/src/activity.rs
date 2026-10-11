@@ -318,6 +318,12 @@ impl Activity {
         if entry.try_cancel() { Ok(()) } else { Err(format!("{} can't be cancelled", entry.label)) }
     }
 
+    /// The task that adopted `flag` as its cancel flag ([`Cancel::Flag`]), if it is in the list:
+    /// to tell a job's own row from others of its kind.
+    pub fn id_of(&self, flag: &Arc<AtomicBool>) -> Option<u64> {
+        lock(&self.inner.tasks).iter().find(|e| e.cancel.as_ref().is_some_and(|f| Arc::ptr_eq(f, flag))).map(|e| e.id)
+    }
+
     /// Ask every cancellable task to stop, and empty the line (what waits would start as soon as they stopped);
     /// returns how many were asked or taken out.
     pub fn cancel_all(&self) -> usize {
