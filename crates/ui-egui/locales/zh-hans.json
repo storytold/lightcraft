@@ -2097,6 +2097,7 @@
   "Days": "天数",
   "Older backups of this library are removed after a new one is made. Its newest three are always kept.": "创建新备份后，会移除此图库较旧的备份。最新的三个备份始终保留。",
   "Removing old backups": "正在移除旧备份",
+  "What restores replaced (Replaced in the library folder) goes by the same rule.": "恢复时被替换的内容（图库文件夹中的 Replaced）适用同样的规则。",
   "Lightroom Catalog Import": "Lightroom 目录导入",
   "These photos are only in memory. Open a library on disk and import the catalog again to save them.": "这些照片仅保存在内存中。请打开磁盘上的图库并再次导入目录以保存照片。",
   "Show in Library": "在图库中显示",

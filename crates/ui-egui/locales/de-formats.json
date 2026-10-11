@@ -282,6 +282,8 @@
   "Older backups that could not be removed: {}": "Ältere Sicherungen, die nicht entfernt werden konnten: {}",
   "Restored the library. What it held before is in {}": "Bibliothek wiederhergestellt. Der vorherige Stand liegt in {}",
   "The library was not restored: {}": "Die Bibliothek wurde nicht wiederhergestellt: {}",
+  "Folders of what restores replaced, removed: {}": "Entfernte Ordner mit dem, was Wiederherstellungen ersetzt haben: {}",
+  "Folders of what restores replaced that could not be removed: {}": "Ordner mit dem, was Wiederherstellungen ersetzt haben, die nicht entfernt werden konnten: {}",
   "{count} more warnings.": "{count} weitere Warnungen.",
   "{in_trash} catalog photos are in this library's Recently Deleted and stay there; restore them from Recently Deleted to see them.": "{in_trash} Katalogfotos liegen in dieser Bibliothek unter „Zuletzt gelöscht“ und bleiben dort; stelle sie dort wieder her, um sie zu sehen.",
   "{skipped} catalog images were not imported because their records in the catalog are incomplete.": "{skipped} Katalogbilder wurden nicht importiert, weil ihre Einträge im Katalog unvollständig sind.",
