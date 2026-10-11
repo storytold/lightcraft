@@ -2131,6 +2131,7 @@
   "Older backups of this library are removed after a new one is made. Its newest three are always kept.": "Starsze kopie zapasowe tej biblioteki są usuwane po utworzeniu nowej. Trzy najnowsze są zawsze zachowywane.",
   "Removing old backups": "Usuwanie starych kopii zapasowych",
   "What restores replaced (Replaced in the library folder) goes by the same rule.": "To, co zastąpiły przywrócenia (Replaced w folderze biblioteki), podlega tej samej zasadzie.",
+  "Choose a Folder": "Wybierz folder",
   "Fill Location": "Uzupełnij lokalizację",
   "Fill Location from GPS": "Uzupełnij lokalizację z GPS",
   "Fill empty City, State and Country from GPS (offline GeoNames place names)": "Uzupełnij puste pola Miasto, Region i Kraj na podstawie GPS (nazwy miejsc GeoNames, offline)",

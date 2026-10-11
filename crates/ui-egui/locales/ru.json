@@ -2473,6 +2473,7 @@
   "Older backups of this library are removed after a new one is made. Its newest three are always kept.": "Более старые резервные копии этой библиотеки удаляются после создания новой. Три самые новые сохраняются всегда.",
   "Removing old backups": "Удаление старых резервных копий",
   "What restores replaced (Replaced in the library folder) goes by the same rule.": "К тому, что было заменено при восстановлениях (Replaced в папке библиотеки), применяется то же правило.",
+  "Choose a Folder": "Выберите папку",
   "Lightroom Catalog Import": "Импорт каталога Lightroom",
   "Destination library": "Библиотека назначения",
   "Show in Library": "Показать в библиотеке",
