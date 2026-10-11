@@ -283,13 +283,19 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
     }
 }
 
-/// The spatial planes the per-pixel stage needs for `img` (white-balanced, before exposure),
-/// reusing whatever `planes` already holds for it. Missing planes are computed side by side (each
-/// one alone scales poorly: the guided filters work on small subsampled grids). On Apple ProRAW a
-/// windowed render reads Highlights / Shadows' neighbourhood from the whole frame
-/// ([`Plan::frame_context`]).
-pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mut Planes) -> Prepared {
-    let (s, frame, px_per_long, mattes) = (&*plan.settings, &plan.frame, plan.px_per_long, plan.mattes.as_deref());
+/// The spatial planes and mask alphas the per-pixel stage needs for `img` (white-balanced, before
+/// exposure), reusing whatever `planes` and `alphas` already hold for it. Missing planes are
+/// computed side by side (each one alone scales poorly: the guided filters work on small
+/// subsampled grids). On Apple ProRAW a windowed render reads Highlights / Shadows' neighbourhood
+/// from the whole frame ([`Plan::frame_context`]).
+pub(crate) fn prepare(
+    img: Arc<Rgb32f>,
+    plan: &Plan<'_>,
+    q: Quality,
+    planes: &mut Planes,
+    alphas: (&mut masks::AlphaCache, masks::AlphaKeys),
+) -> Prepared {
+    let (s, frame, px_per_long, mattes) = (&*plan.settings, &plan.frame, plan.px_per_long, plan.mattes.as_ref());
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let sigmas = plane_sigmas(s, px_per_long, plan.native_long as f64, q, plan.lr_tone);
     let base_key = sigmas.base_key(s);
@@ -363,7 +369,8 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         None => (None, 1.0),
     };
     let ev = s.light.exposure as f32;
-    let masks = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes));
+    let (cache, keys) = alphas;
+    let masks = timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, keys, cache));
     Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long }
 }
 
