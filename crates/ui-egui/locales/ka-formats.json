@@ -258,6 +258,7 @@
   "The library was not restored: {}": "ბიბლიოთეკა ვერ აღდგა: {}",
   "Folders of what restores replaced, removed: {}": "წაშლილი საქაღალდეები იმით, რაც აღდგენებმა ჩაანაცვლა: {}",
   "Folders of what restores replaced that could not be removed: {}": "საქაღალდეები იმით, რაც აღდგენებმა ჩაანაცვლა და ვერ წაიშალა: {}",
+  "Not available right now: {}": "ამჟამად მიუწვდომელია: {}",
   "· {n} photo{}": "· ფოტო: {n}{:.0}",
   "· {trashed} in Recently Deleted": "· ახლახან წაშლილებში: {trashed}",
   "“{parent}” has a “{name}” already. Merge the two?": "„{parent}“-ში „{name}“ უკვე არსებობს. გაერთიანდეს ორივე?",

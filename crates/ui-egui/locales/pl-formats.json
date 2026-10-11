@@ -261,6 +261,7 @@
   "The library was not restored: {}": "Nie przywrócono biblioteki: {}",
   "Folders of what restores replaced, removed: {}": "Usunięte foldery z tym, co zastąpiły przywrócenia: {}",
   "Folders of what restores replaced that could not be removed: {}": "Foldery z tym, co zastąpiły przywrócenia, których nie udało się usunąć: {}",
+  "Not available right now: {}": "Obecnie niedostępne: {}",
   "· {trashed} in Recently Deleted": "· w Ostatnio usuniętych: {trashed}",
   " in {g} group{}": " w grupach: {g}{:.0}",
   " · kept, not applied: {}": " · zachowane, niezastosowane: {}",
