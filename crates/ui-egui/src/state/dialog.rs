@@ -191,6 +191,12 @@ pub enum Dialog {
         /// The page on show (0-based; clamped when rendered).
         #[serde(default)]
         page: usize,
+    /// File ▸ Restore Library from Backup…: the backups in `dir` to choose from (as
+    /// `library.backups` lists them, without their file lists), and the one chosen.
+    RestoreBackup {
+        dir: String,
+        backups: Vec<serde_json::Value>,
+        selected: Option<usize>,
     },
     /// Photo ▸ Assisted Culling: reject photos below this focus score (0 = none), pick the best
     /// of each burst (and stack each burst, best on top, with `stack_groups`); shots at most
