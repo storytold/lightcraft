@@ -109,7 +109,9 @@ impl LightcraftApp {
         crate::lens_db::tick(self);
         updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);
+        self.backup_schedule(ctx);
         self.backup_status(ctx);
+        panels::notices::quit_after_backup(self);
         self.save_status(ctx);
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);

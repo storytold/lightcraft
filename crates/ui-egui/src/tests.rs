@@ -19,6 +19,7 @@ mod album_remove;
 mod alt_preview;
 mod appearance;
 mod backup_folder;
+mod backup_schedule;
 mod before_after;
 mod browse_active;
 mod bursts;
