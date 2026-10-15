@@ -505,19 +505,21 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usiz
         job.kde_mount.store(counted.iter().any(|p| is_kde_session_mount(p)), Relaxed);
         job.n.store(counted.len(), Relaxed);
     }
+    // (which files the library expects is no develop state: a slider drag doesn't check them all again)
+    let still = crate::still_right(&app.session.catalog, job.rev, crate::READS_NO_DEVELOP);
     let running = job.running.load(Relaxed);
-    if running && job.rev != rev && !job.owed {
+    if running && !still && !job.owed {
         // the recount waits for the running count (a timed refresh, not waited for), but settling
         // must wait for it from now on
         super::local::fs_running_counter(ui.ctx()).fetch_add(1, AcqRel);
         job.owed = true;
         ui.data_mut(|d| d.insert_temp(id, job.clone()));
     }
-    let fresh = now - job.at < 5.0 && job.rev == rev;
+    let fresh = now - job.at < 5.0 && still;
     if !fresh && !running {
         // the same scope as the Missing Photos view: library photos only, never Local browse records
         let paths = lightcraft_engine::cmd::missing::candidates(&app.session.catalog);
-        let pending = (job.rev != rev).then(|| super::local::fs_running_counter(ui.ctx()));
+        let pending = (!still).then(|| super::local::fs_running_counter(ui.ctx()));
         if let Some(p) = &pending
             && !job.owed
         {
