@@ -49,6 +49,18 @@ pub const DEFAULT_NAME: &str = "LightCraft Library";
 /// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
 pub const DATA_FOLDERS: &[&str] = &["thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+/// A backup is refused where a library is wanted: it is restored, not worked in.
+fn refuse_backup(dir: &Path) -> Result<()> {
+    if lightcraft_catalog::backup::is_backup(dir) {
+        return Err(EngineError::Other(format!(
+            "{} is a backup, not a library to work in. Restore it (`library.restore`): into the library it is of, or into a folder of its own with `to`. \
+             (A folder that is to be worked in after all is a library once its {} is removed.)",
+            dir.display(),
+            lightcraft_catalog::backup::MARKER
+        )));
+    }
+    Ok(())
+}
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// (`catalog.snap`, `catalog.log`, `catalog.lock`) means the folder that holds it. Any other
@@ -806,6 +818,7 @@ impl Session {
             return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
         }
         let dir = resolve_dir(&dir)?;
+        refuse_backup(&dir)?;
         if !dir.exists() {
             return Ok(dir);
         }
@@ -843,16 +856,10 @@ impl Session {
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
             return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
         }
-        // a backup is not worked in where it is (and not written to: no lock file, no log)
-        if lightcraft_catalog::backup::is_backup(&dir) {
-            return Err(EngineError::Other(format!(
-                "{} is a backup, not a library to work in. Restore it (`library.restore`): into the library it is of, or into a folder of its own with `to`. \
-                 (A folder that is to be worked in after all is a library once its {} is removed.)",
-                dir.display(),
-                lightcraft_catalog::backup::MARKER
-            )));
-        }
         let dir = resolve_dir(&dir)?;
+        // a backup is not worked in where it is (and not written to: no lock file, no log); also
+        // not when it is named by one of its files
+        refuse_backup(&dir)?;
         let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
         // the folder `dir` names now: both stores write only while it still does (issue #3240)
         let folder = catalog.folder().clone();
