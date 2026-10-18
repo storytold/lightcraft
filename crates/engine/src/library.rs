@@ -192,7 +192,7 @@ pub struct Library {
     pub settings_warnings: Vec<String>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
-    blocked: Vec<&'static str>,
+    pub(crate) blocked: Vec<&'static str>,
     /// The folder the library was opened from (`None`: its stores were given, not opened here). The
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
     /// (issue #3240).
