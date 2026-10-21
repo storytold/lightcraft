@@ -49,6 +49,7 @@ pub enum SettingsGroup {
     /// an infrared photo leaves that photo's red/blue swap and picked gains alone (issue #2158).
     ChannelMixer,
     Calibration,
+    Negative,
 }
 
 impl SettingsGroup {
@@ -74,6 +75,7 @@ impl SettingsGroup {
         SettingsGroup::LensBlur,
         SettingsGroup::ChannelMixer,
         SettingsGroup::Calibration,
+        SettingsGroup::Negative,
     ];
 
     /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
@@ -110,6 +112,7 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => "Lens Blur",
             SettingsGroup::ChannelMixer => "Channel Mixer",
             SettingsGroup::Calibration => "Calibration",
+            SettingsGroup::Negative => "Convert Negative",
         }
     }
 
@@ -137,6 +140,7 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => &["lens_blur"],
             SettingsGroup::ChannelMixer => &["channel_mixer"],
             SettingsGroup::Calibration => &["calibration"],
+            SettingsGroup::Negative => &["negative"],
         }
     }
 }
