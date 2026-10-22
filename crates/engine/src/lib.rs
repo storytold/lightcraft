@@ -95,6 +95,7 @@ pub mod sync;
 mod sync_same;
 pub mod text;
 pub mod tracklog;
+pub mod trash;
 mod view;
 pub mod walk;
 

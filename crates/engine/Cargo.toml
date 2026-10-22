@@ -59,6 +59,8 @@ lightcraft-fetch = { workspace = true }
 jiff = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
+# local time for the Trash's DeletionDate (native only)
+chrono = { workspace = true, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
@@ -80,3 +82,14 @@ craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 craft-tiff = { workspace = true }
 crc32fast = { workspace = true }
+
+# the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# the Finder's Trash (photo.trashFiles): NSFileManager says where the file went, so undo can put it back,
+# and whether a folder's disk has a Trash (NSPathUtilities: the Trash directory search); objc2 for the
+# autorelease pool those calls need on a worker thread
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSFileManager", "NSURL", "NSString", "NSError", "NSPathUtilities"] }
