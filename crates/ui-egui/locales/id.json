@@ -2520,5 +2520,6 @@
   "1 year": "1 tahun",
   "Days": "Hari",
   "Older backups of this library are removed after a new one is made. Its newest three are always kept.": "Cadangan pustaka ini yang lebih lama dihapus setelah cadangan baru dibuat. Tiga yang terbaru selalu disimpan.",
-  "Removing old backups": "Menghapus cadangan lama"
+  "Removing old backups": "Menghapus cadangan lama",
+  "What restores replaced (Replaced in the library folder) goes by the same rule.": "Apa yang digantikan oleh pemulihan (Replaced di folder pustaka) mengikuti aturan yang sama."
 }

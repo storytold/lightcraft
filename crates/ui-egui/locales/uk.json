@@ -2262,8 +2262,6 @@
   "Days": "Днів",
   "Older backups of this library are removed after a new one is made. Its newest three are always kept.": "Старіші резервні копії цієї бібліотеки видаляються після створення нової. Три найновіші зберігаються завжди.",
   "Removing old backups": "Видалення старих резервних копій",
-  "There are no backups in this folder.": "У цій теці немає резервних копій.",
-  "The library becomes what it was when the backup was made. What it holds now is kept in Replaced in the library folder.": "Бібліотека стане такою, якою була під час створення резервної копії. Її теперішній вміст збережеться в теці Replaced у теці бібліотеки.",
   "What restores replaced (Replaced in the library folder) goes by the same rule.": "До того, що було замінено під час відновлень (Replaced у теці бібліотеки), застосовується те саме правило.",
   "Lightroom Catalog Import": "Імпорт каталогу Lightroom",
   "Destination library": "Бібліотека призначення",

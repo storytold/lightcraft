@@ -340,5 +340,7 @@
   "Restored the library. What it held before is in {}": "Pustaka dipulihkan. Isinya sebelumnya ada di {}",
   "The library was not restored: {}": "Pustaka tidak dipulihkan: {}",
   "Older backups removed: {}": "Cadangan lama dihapus: {}",
-  "Older backups that could not be removed: {}": "Cadangan lama yang tidak dapat dihapus: {}"
+  "Older backups that could not be removed: {}": "Cadangan lama yang tidak dapat dihapus: {}",
+  "Folders of what restores replaced, removed: {}": "Folder berisi hasil yang digantikan pemulihan, dihapus: {}",
+  "Folders of what restores replaced that could not be removed: {}": "Folder berisi hasil yang digantikan pemulihan yang tidak dapat dihapus: {}"
 }
