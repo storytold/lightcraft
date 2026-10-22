@@ -359,7 +359,4 @@ pub(crate) fn deserialize_current<'de, D: Deserializer<'de>>(d: D) -> Result<Arc
     DevelopSettings::deserialize(d).map(|s| share(Arc::new(s), true))
 }
 
-/// [`deserialize`] for settings a photo may not have (its import look).
-pub(crate) fn deserialize_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<DevelopSettings>>, D::Error> {
-    Ok(Option::<DevelopSettings>::deserialize(d)?.map(|s| share(Arc::new(s), false)))
-}
+

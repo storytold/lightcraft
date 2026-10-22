@@ -167,8 +167,12 @@ fn back_up(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => s.backup_dir.clone().unwrap_or_else(|| library.join(BACKUPS)),
         Some(dir) => folder(C, "dir", dir)?,
     };
-    // everything changed so far is in the log before it is read
+    // everything changed so far is in the log before it is read: persisted, and the log's
+    // thread waited for, since the backup reads the files themselves, not through the store
     s.persist()?;
+    if let Some(lib) = s.library.as_mut() {
+        lib.flush_journal().map_err(|e| crate::EngineError::Other(e.to_string()))?;
+    }
     let name = free_name(&dest, &(s.clock)());
     let job = Arc::new(BackupJob { library, dest, ..Default::default() });
     s.backup = Some(job.clone());

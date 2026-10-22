@@ -380,6 +380,10 @@ impl Library {
     pub(crate) fn journal_mut(&mut self) -> &mut Journal {
         &mut self.journal
     }
+    /// Wait until every record handed to the log's thread is written and synced.
+    pub(crate) fn flush_journal(&mut self) -> lightcraft_catalog::Result<()> {
+        self.journal.flush()
+    }
     pub fn thumbs_dir(&self) -> PathBuf {
         self.dir.join("thumbs")
     }
