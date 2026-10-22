@@ -347,5 +347,7 @@
   "Backed up the library to {}": "Biblioteket säkerhetskopierades till {}",
   "The library was not backed up: {}": "Biblioteket säkerhetskopierades inte: {}",
   "Restored the library. What it held before is in {}": "Biblioteket återställdes. Det som fanns i det tidigare finns i {}",
-  "The library was not restored: {}": "Biblioteket återställdes inte: {}"
+  "The library was not restored: {}": "Biblioteket återställdes inte: {}",
+  "Older backups removed: {}": "Äldre säkerhetskopior borttagna: {}",
+  "Older backups that could not be removed: {}": "Äldre säkerhetskopior som inte kunde tas bort: {}"
 }
