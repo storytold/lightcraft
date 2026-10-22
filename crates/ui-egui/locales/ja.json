@@ -2266,8 +2266,6 @@
   "Removing old backups": "古いバックアップを削除中",
   "What restores replaced (Replaced in the library folder) goes by the same rule.": "復元で置き換えられた内容（ライブラリフォルダ内の Replaced）にも同じルールが適用されます。",
   "Choose a Folder": "フォルダを選択",
-  "There are no backups in this folder.": "このフォルダにバックアップはありません。",
-  "The library becomes what it was when the backup was made. What it holds now is kept in Replaced in the library folder.": "ライブラリはバックアップ作成時の状態に戻ります。現在の内容は、ライブラリフォルダー内の Replaced に保存されます。",
   "a restore of this library is under way": "このライブラリを復元中です",
   "a backup of this library is running": "このライブラリをバックアップ中です",
   "a restore of this library stopped part-way; open the library again": "このライブラリの復元が途中で止まりました。ライブラリを開き直してください",
