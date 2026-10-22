@@ -333,5 +333,7 @@
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Ryhmä {n}/{m}: täsmää {mode}, sisällä: {count}. Siirrä nuolinäppäimillä",
   ", rating {} of 5": ", luokitus: {} / 5",
   "Backed up the library to {}": "Kirjasto varmuuskopioitu kohteeseen {}",
-  "The library was not backed up: {}": "Kirjastoa ei varmuuskopioitu: {}"
+  "The library was not backed up: {}": "Kirjastoa ei varmuuskopioitu: {}",
+  "Restored the library. What it held before is in {}": "Kirjasto palautettu. Sen aiempi sisältö on kohteessa {}",
+  "The library was not restored: {}": "Kirjastoa ei palautettu: {}"
 }

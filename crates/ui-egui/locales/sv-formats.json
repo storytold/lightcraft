@@ -345,5 +345,7 @@
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupp {n} av {m}: matcha {mode}, antal i gruppen: {count}. Flytta med piltangenterna",
   ", rating {} of 5": ", betyg: {} av 5",
   "Backed up the library to {}": "Biblioteket säkerhetskopierades till {}",
-  "The library was not backed up: {}": "Biblioteket säkerhetskopierades inte: {}"
+  "The library was not backed up: {}": "Biblioteket säkerhetskopierades inte: {}",
+  "Restored the library. What it held before is in {}": "Biblioteket återställdes. Det som fanns i det tidigare finns i {}",
+  "The library was not restored: {}": "Biblioteket återställdes inte: {}"
 }
