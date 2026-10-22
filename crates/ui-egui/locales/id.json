@@ -2483,5 +2483,10 @@
   "Export time (HHMM)": "Waktu ekspor (HHMM)",
   "Insert variable": "Sisipkan variabel",
   "Insert…": "Sisipkan…",
-  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})",
+  "Back Up Library": "Cadangkan pustaka",
+  "Backing up the library": "Mencadangkan pustaka",
+  "Backup Status": "Status cadangan",
+  "Check Backup": "Periksa cadangan",
+  "Backup Preferences": "Preferensi pencadangan"
 }
