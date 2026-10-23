@@ -1,7 +1,7 @@
 //! Crash-safe catalog persistence: an append-only op log plus periodic snapshots.
 //!
 //! Files (in a [`Store`]):
-//! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"catalog":{…}}`, the
+//! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"defaults":{…},"catalog":{…}}`, the
 //!   state after op `N` in catalog format `V` ([`VERSION`]); replaced atomically (temp + fsync +
 //!   rename).
 //! - `catalog.log` — JSON lines, one per op applied after the snapshot:
@@ -81,6 +81,11 @@
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
 //!   (Except where the upgrade can't be written or its files can't be kept: see the next rule.)
 //!   [`LoadReport::upgraded_from`] says when the upgrade happened at open.
+//! - **A snapshot states what its records' missing develop settings read as** (`"defaults"`, see
+//!   [`crate::stored`]): the defaults of the build that wrote it, which cover the log beside it.
+//!   Written from this build on; an older snapshot states none, and is read over this build's. A
+//!   build whose defaults differ reads the library over the library's own, and rewrites it with
+//!   its own before anything is appended ([`LoadReport::other_defaults`]).
 //! - **An upgrade keeps what it replaces**: older builds can't read the upgraded library, so the
 //!   files it was are first kept beside it as `catalog.snap.v<format>-<seq>` and
 //!   `catalog.log.v<format>-<seq>` (`seq`: the last change they hold), byte for byte
@@ -193,6 +198,10 @@ pub struct LoadReport {
     /// store that doesn't (the browser's) has no copy of the library as it was, whatever else it
     /// set aside (a damaged log).
     pub kept_files: bool,
+    /// The library stated other defaults for develop settings than this build has (it was written
+    /// by a build with other ones): its records were read over its own defaults, and it was
+    /// rewritten with this build's.
+    pub other_defaults: bool,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -449,12 +458,11 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
 }
 
 /// Write `catalog.snap` for the state after op `seq`, streaming the JSON into the store (no
-/// whole-file string). The bytes are exactly
-/// `{"format":"lightcraft-catalog","version":1,"seq":N,"catalog":<serde_json of the catalog>}\n`,
-/// as before streaming. Each distinct segmentation grid of the photos' settings holders (see
-/// `Photo::settings_holders`) is written once (`Catalog.grids`), with the masks referring to it
-/// by index, so an unchanged mask does not repeat with every history step (issue #2154). Fills
-/// in the serialise / write+sync times and the size.
+/// whole-file string). The bytes are exactly [`snapshot_head`] (`seq`), the catalog's JSON
+/// (`serde_json`) and `}\n`, as before streaming. Each distinct segmentation grid of the photos'
+/// settings holders (see `Photo::settings_holders`) is written once (`Catalog.grids`), with the
+/// masks referring to it by index, so an unchanged mask does not repeat with every history step
+/// (issue #2154). Fills in the serialise / write+sync times and the size.
 fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io::Result<SnapshotTiming> {
     write_snapshot_owned(store, seq, catalog.clone())
 }
@@ -472,7 +480,7 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
         // serde_json emits many tiny writes: buffer them in a concrete writer (inlined), so only
         // 1 MiB chunks go through the store's `dyn Write`
         let mut b = std::io::BufWriter::with_capacity(1 << 20, w);
-        write!(b, "{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":{seq},\"catalog\":")?;
+        write!(b, "{}", snapshot_head(seq))?;
         // The shared grids, in first-appearance order. The pool is a serialization detail:
         // `snapshot` itself is never modified (log records, presets and XMP stay inline).
         let mut pool: Vec<String> = Vec::new();
@@ -513,17 +521,26 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
 /// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
 const MAX_SEQ: u64 = u64::MAX / 2;
 
+/// How `catalog.snap` starts for the state after op `seq`, up to the catalog itself: what it is,
+/// and what a record's missing develop settings read as ([`crate::stored`]).
+fn snapshot_head(seq: u64) -> String {
+    format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":{seq},\"defaults\":{},\"catalog\":", crate::stored::base().0)
+}
+
 /// Just the identification of `catalog.snap` (read before the catalog itself).
 #[derive(serde::Deserialize)]
 struct SnapHeader {
     format: String,
     version: u32,
+    /// What a record's missing develop settings read as.
+    #[serde(default)]
+    defaults: Option<serde_json::Value>,
 }
 
 /// The top-level keys a `catalog.snap` of this format may have. Anything else means the library is
 /// laid out in a way this version doesn't read (#3962): ignoring the key would load part of it and
 /// the upgrade-on-open rewrite would then save that part over the whole.
-const SNAP_KEYS: [&str; 4] = ["format", "version", "seq", "catalog"];
+const SNAP_KEYS: [&str; 5] = ["format", "version", "seq", "defaults", "catalog"];
 /// A folder next to `catalog.snap` that this format never writes (a segment-file layout keeps the
 /// photos there). Its presence means the snapshot alone isn't the library (#3962).
 const SEGMENTS: &str = "segments";
@@ -575,6 +592,10 @@ struct SnapFile {
 struct OnePass {
     version: u32,
     file: SnapFile,
+    /// The snapshot's stated defaults, where they are not this build's: what its records (and
+    /// the log beside it) are read over, and what the caller keeps reading over while it replays
+    /// the log ([`crate::stored::reading_over`]).
+    other_defaults: Option<std::sync::Arc<serde_json::Value>>,
 }
 
 impl<'de> serde::Deserialize<'de> for OnePass {
@@ -597,21 +618,37 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         // (the messages are never shown: any error here sends `read_snapshot` to the checks)
         let stop = || A::Error::custom("not this build's snapshot layout");
         let (mut format, mut version, mut seq, mut catalog) = (None::<String>, None::<u32>, None::<u64>, None::<Catalog>);
+        let (mut defaults, mut reading) = (None::<serde_json::Value>, None::<crate::stored::ReadingOver>);
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "format" if format.is_none() => format = Some(map.next_value()?),
                 "version" if version.is_none() => version = Some(map.next_value()?),
                 "seq" if seq.is_none() => seq = Some(map.next_value()?),
+                // what the catalog's missing settings read as, before the catalog: while it is
+                // read, records are read over the snapshot's defaults where they are not this
+                // build's (`reading` lives to the end of this pass)
+                "defaults" if defaults.is_none() && catalog.is_none() => {
+                    defaults = Some(map.next_value()?);
+                    if let Some(theirs) = defaults.as_ref().filter(|theirs| !crate::stored::reads_the_same(theirs)) {
+                        reading = Some(crate::stored::reading_over(Some(std::sync::Arc::new(theirs.clone()))));
+                    }
+                }
                 // the catalog only once the stamp says this version can read it
                 "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(|v| v <= VERSION) => {
                     catalog = Some(map.next_value()?)
                 }
-                // an unknown or repeated key, or the catalog before a readable stamp
+                // an unknown or repeated key, the catalog before a readable stamp, or
+                // defaults after the catalog (too late to read it over them in this pass)
                 _ => return Err(stop()),
             }
         }
+        let _ = &reading;
         match (version, seq, catalog) {
-            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass { version, file: SnapFile { seq, catalog } }),
+            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass {
+                version,
+                file: SnapFile { seq, catalog },
+                other_defaults: defaults.filter(|theirs| !crate::stored::reads_the_same(&theirs)).map(std::sync::Arc::new),
+            }),
             _ => Err(stop()),
         }
     }
@@ -622,11 +659,11 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
 /// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself. One parse
 /// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
 /// the bytes it needs, as before. Nothing is written either way.
-fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)> {
+fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>)> {
     if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
         // format, version and keys were checked during the pass; the folder is all that's left
         refuse_segments_folder(store)?;
-        return Ok((one.file, one.version));
+        return Ok((one.file, one.version, one.other_defaults));
     }
     // the header first: a newer snapshot may not parse as this version's catalog
     let h: SnapHeader = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
@@ -638,8 +675,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
     refuse_unknown_layout(store, Some(bytes))?;
+    // the catalog is read over the snapshot's own defaults where they are not this build's
+    let other_defaults = h.defaults.filter(|theirs| !crate::stored::reads_the_same(theirs)).map(std::sync::Arc::new);
+    let reading = crate::stored::reading_over(other_defaults.clone());
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
-    Ok((s, h.version))
+    drop(reading);
+    Ok((s, h.version, other_defaults))
 }
 
 impl Journal {
@@ -666,10 +707,20 @@ impl Journal {
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
         report.kept_files = store.keeps_replaced_formats();
+        // (dropped once the snapshot and the log are read: their records are read over the
+        // library's own defaults where those are not this build's)
+        let mut reading = None;
         let (mut catalog, snapshot_seq, snapshot_version) = match &snap {
             Some(bytes) => {
-                // stamp, then layout (#3962), then catalog: refused untouched at any of them
-                let (s, version) = read_snapshot(store.as_mut(), bytes)?;
+                // stamp, then layout (#3962), then catalog: refused untouched at any of them;
+                // the catalog is read over the snapshot's own defaults where they are not this
+                // build's, and the log below is read over them too (`reading`)
+                let (s, version, other_defaults) = read_snapshot(store.as_mut(), bytes)?;
+                if let Some(theirs) = other_defaults {
+                    log::info!("catalog: the library was written with other develop defaults; reading it over its own");
+                    report.other_defaults = true;
+                    reading = Some(crate::stored::reading_over(Some(theirs)));
+                }
                 // a seq this high can't come from real use; the next record's seq would wrap
                 if s.seq > MAX_SEQ {
                     return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: seq {} is out of range", s.seq)));
@@ -777,6 +828,7 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
+        drop(reading);
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
@@ -784,6 +836,8 @@ impl Journal {
         if older.is_some() {
             catalog.pin_legacy_denoise(resolve)?;
         }
+        // (what this open has written the library anew with: this build's format and defaults)
+        let mut rewritten = false;
         if let Some(at) = damaged_at {
             let name = format!("{LOG}.damaged-{}", j.seq);
             j.store.write_atomic(&name, &log).map_err(io)?;
@@ -797,6 +851,7 @@ impl Journal {
                 }
                 None => j.snapshot(&catalog)?,
             }
+            rewritten = true;
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -812,25 +867,32 @@ impl Journal {
         }
         if report.created {
             // tiny: written directly, not counted as a compaction
-            let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+            let empty = format!("{}{}}}\n", snapshot_head(0), catalog.to_snapshot());
             if let Err(e) = j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
                 log::warn!("catalog: can't write the new library's snapshot: {e}");
                 // Until its first snapshot is durable, even a new library is log-only.
                 j.behind = Some(0);
             }
-        } else if let (Some(from), None) = (older, &report.damaged) {
+        } else if let (Some(from), false) = (older, rewritten) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Appends are not refused meanwhile: refusing them would leave a library
             // whose files can't be copied (little room left) unable to save anything. What is
             // appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
+                rewritten = true;
                 report.upgraded_from = Some(from);
                 report.kept = kept;
             } else {
                 j.behind = Some(from);
                 j.behind_at = (j.seq, j.log_bytes);
             }
+        }
+        if report.other_defaults && !rewritten {
+            // The same format, other defaults: the library must state this build's before
+            // anything is appended. Nothing is kept for that: any build reads a library over
+            // the defaults it states.
+            j.snapshot(&catalog)?;
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
