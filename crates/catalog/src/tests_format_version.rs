@@ -178,21 +178,23 @@ fn unknown_top_level_key_is_refused_untouched() {
     }
 }
 
-/// A `segments` folder next to an otherwise ordinary snapshot in a format before the snapshot in
-/// segments: the snapshot isn't the whole library, so it is refused untouched (#3962). Also with
-/// no snapshot at all, where a new empty one would otherwise be written beside the folder. Before
-/// the fix the open succeeded.
+/// A `segments` folder beside a one-file snapshot: the snapshot holds its photos itself, so the
+/// library opens (and is upgraded) and the folder is left alone — it is not this snapshot's
+/// (#3962, as qualified by the segmented format: the folder is only refused where the snapshot
+/// that would list it is missing, below). Before the segmented format the open succeeded too;
+/// what changed is that the folder is no longer refused.
 #[test]
-fn segments_folder_is_refused_untouched() {
-    let (base, log, _) = legacy_parts();
-    for version in [VERSION - 1] {
+fn segments_folder_beside_a_one_file_snapshot_is_left_alone() {
+    let (base, log, full) = legacy_parts();
+    for version in READABLE {
         let m = MemStore::new();
         m.set(SNAPSHOT, snap_at(version, &base, ""));
         m.set(LOG, log.clone().into_bytes());
         m.set("segments/0001.seg", b"photos live here".to_vec());
-        assert_refused_untouched(&m);
-        let e = Journal::open(Box::new(m)).err().unwrap().to_string();
-        assert!(e.contains("\"segments\" folder") && e.contains("layout isn't one this version reads"), "v{version}: {e}");
+        let (_, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(loaded.to_snapshot(), full.to_snapshot(), "v{version}");
+        assert_eq!(r.upgraded_from, (version != VERSION).then_some(version), "v{version}");
+        assert_eq!(m.get("segments/0001.seg"), Some(b"photos live here".to_vec()), "v{version}: left alone");
     }
     // no snapshot, with and without a log: refused for the folder, and no catalog.snap or
     // catalog.log appears beside it
@@ -210,27 +212,49 @@ fn segments_folder_is_refused_untouched() {
     }
 }
 
-/// A store that can't tell whether a `segments` folder is there fails the open with that error,
-/// before anything is written: guessing "no folder" would let the upgrade or a new snapshot save
-/// over a library it couldn't see (#3962). With a snapshot and without one.
+/// A store that can't list the folder beside a missing snapshot fails the open with that error,
+/// before anything is written: guessing "no segments" would let a new library save over photos
+/// it couldn't see. (With a snapshot the folder is not asked after: it is left alone.)
 #[test]
 fn a_folder_check_that_fails_stops_the_open_untouched() {
-    let (base, log, _) = legacy_parts();
-    for snap in [Some(snap_at(VERSION - 1, &base, "")), None] {
-        let t = crate::tests_torn_append::Torn::default();
-        if let Some(snap) = &snap {
-            t.files.set(SNAPSHOT, snap.clone());
-        }
-        t.files.set(LOG, log.clone().into_bytes());
-        t.folder_fails.store(true, std::sync::atomic::Ordering::SeqCst);
-        let before = t.files.files.lock().unwrap().clone();
-        let e = Journal::open(Box::new(t.clone())).err().expect("the open fails");
-        assert!(matches!(&e, CatalogError::Io(m) if m.contains("folder listing refused")), "snapshot {}: {e:?}", snap.is_some());
-        assert_eq!(*t.files.files.lock().unwrap(), before, "nothing written, nothing renamed");
-        // the same store once it can answer: the library opens
-        t.folder_fails.store(false, std::sync::atomic::Ordering::SeqCst);
-        Journal::open(Box::new(t)).unwrap();
+    struct ListRefusing {
+        files: MemStore,
     }
+    impl Store for ListRefusing {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.files.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.files.write_atomic(name, data)
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.files.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.files.truncate(name, len)
+        }
+        fn list(&mut self) -> std::io::Result<Vec<String>> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "folder listing refused"))
+        }
+        fn segmented(&self) -> bool {
+            self.files.segmented()
+        }
+        fn describe(&self) -> String {
+            "listless".into()
+        }
+    }
+    let (_, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(LOG, log.into_bytes());
+    files.set("segments/1-0.json", b"photos live here".to_vec());
+    let before = files.files.lock().unwrap().clone();
+    let e = Journal::open(Box::new(ListRefusing { files: files.clone() })).err().expect("the open fails");
+    assert!(matches!(&e, CatalogError::Io(m) if m.contains("folder listing refused")), "{e:?}");
+    assert_eq!(*files.files.lock().unwrap(), before, "nothing written, nothing renamed");
+    // the same files on a store that can list: refused for the missing snapshot, untouched
+    let e = Journal::open(Box::new(files.clone())).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Corrupt(m) if m.contains(SNAPSHOT) && m.contains("segment")), "{e:?}");
+    assert_eq!(*files.files.lock().unwrap(), before, "nothing written, nothing renamed");
 }
 
 /// A snapshot whose top level isn't an object is corrupt, not newer and not a catalog, and keeps
@@ -277,11 +301,12 @@ fn snapshot_checks_keep_their_order_off_the_one_pass_read() {
     assert!(matches!(r.err(), Some(CatalogError::Corrupt(e)) if e.contains("duplicate field")));
 }
 
-/// The same refusal through the native store, where the folder is a real directory: the snapshot
-/// and log keep their bytes and no file is added (#3962). Before the fix the open succeeded.
+/// The same through the native store, where the folder is a real directory: a one-file snapshot
+/// beside a `segments` folder opens and is upgraded (its photos are in the snapshot), and the
+/// folder's own files are left alone (#3962 as qualified by the segmented format).
 #[test]
-fn segments_folder_on_disk_is_refused_untouched() {
-    let (base, log, _) = legacy_parts();
+fn segments_folder_on_disk_beside_a_one_file_snapshot_is_left_alone() {
+    let (base, log, full) = legacy_parts();
     for version in [VERSION - 1] {
         let dir = std::env::temp_dir().join(format!("lc-layout-{version}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -290,12 +315,12 @@ fn segments_folder_on_disk_is_refused_untouched() {
         let snap = snap_at(version, &base, "");
         std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
         std::fs::write(dir.join(LOG), log.as_bytes()).unwrap();
-        let before = names(&dir);
-        let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
-        assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
-        assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap);
-        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), log.as_bytes());
-        assert_eq!(names(&dir), before, "no file added or renamed");
+        let (_, loaded, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!(loaded.to_snapshot(), full.to_snapshot(), "v{version}");
+        assert_eq!(r.upgraded_from, Some(version), "v{version}");
+        assert_eq!(std::fs::read(dir.join("segments").join("0001.seg")).unwrap(), b"photos live here", "v{version}: left alone");
+        let head: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(SNAPSHOT)).unwrap()).unwrap();
+        assert_eq!(head["version"].as_u64(), Some(u64::from(VERSION)), "v{version}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -349,8 +374,9 @@ fn segments_entries_on_disk() {
         std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
         let before = names(&dir);
         assert!(FsStore::open(&dir).unwrap().has_folder("segments").unwrap());
+        // (the upgrade's segments cannot be written through the link: refused, untouched)
         let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
-        assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
+        assert!(matches!(&e, CatalogError::Io(m) if m.contains("not a folder")), "{e:?}");
         assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap);
         assert_eq!(names(&dir), before, "no file added or renamed");
         assert_eq!(names(&elsewhere), Vec::<std::ffi::OsString>::new(), "nothing written through the link");

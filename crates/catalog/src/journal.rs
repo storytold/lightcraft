@@ -182,10 +182,6 @@ pub const VERSION: u32 = newest(FORMATS);
 /// The first format whose records leave out what equals this build's defaults ([`crate::stored`]).
 const COMPACT_RECORDS: u32 = 17;
 
-/// The first format whose snapshot lists segment files that hold the photos ([`crate::segments`]):
-/// a `segments` folder beside `catalog.snap` is expected from here on, and refused before it.
-const SEGMENTED_SNAPSHOT: u32 = 18;
-
 const fn newest(formats: &[Format]) -> u32 {
     match formats.split_last() {
         Some((f, _)) if f.here => f.version,
@@ -386,7 +382,7 @@ pub struct Journal {
     /// where there are no segments).
     inline_photos: bool,
     /// The snapshot read when the library was opened listed segments (see
-    /// [`Journal::keep_replaced`]).
+    /// [`Journal::remove_unlisted_segments`]).
     opened_with_segments: bool,
     log_records: u64,
     log_bytes: u64,
@@ -766,40 +762,42 @@ struct SnapHeader {
 /// laid out in a way this version doesn't read (#3962): ignoring the key would load part of it and
 /// the upgrade-on-open rewrite would then save that part over the whole.
 const SNAP_KEYS: [&str; 7] = ["format", "version", "seq", "defaults", "catalog", "segments", "photos"];
-/// A folder next to `catalog.snap` that this format never writes (a segment-file layout keeps the
-/// photos there). Its presence means the snapshot alone isn't the library (#3962).
-const SEGMENTS: &str = "segments";
+/// A folder next to `catalog.snap` that holds a segmented library's photos
+/// ([`crate::segments::SEGMENT_DIR`]). Beside a snapshot it is left alone (see
+/// [`refuse_unknown_layout`]); with no snapshot it is refused unless the log holds every change
+/// (see [`Journal::open_with_legacy_denoise`]).
+const SEGMENTS: &str = crate::segments::SEGMENT_DIR;
 
 /// The reason every unknown-layout refusal ends with (#3962).
 const LAYOUT: &str = "this library's layout isn't one this version reads";
 
-/// Refuse a library whose layout this version doesn't read, before anything reads it into the
-/// catalog or writes to it: a top-level key in `catalog.snap` outside [`SNAP_KEYS`] (`snap`), or a
-/// [`SEGMENTS`] folder next to it in a format before [`SEGMENTED_SNAPSHOT`]'s — also when there is
-/// no `catalog.snap` (`snap` is `None`, `version` 0), where a new empty one would otherwise be
-/// written beside the folder. Without this guard such a library loads as an empty catalog and the
-/// first snapshot overwrites it (#3962). A store that can't tell whether the folder is there fails
-/// the open with its error: guessing "no" would let it write.
-fn refuse_unknown_layout(store: &mut dyn Store, snap: Option<&[u8]>, version: u32) -> Result<()> {
-    if let Some(bytes) = snap {
-        // (values are skipped, not built; only reached when the one-pass read in `read_snapshot`
-        // didn't finish, to give the same answer the checks give in order)
-        type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
-        let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
-        if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
-            return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
-        }
-    }
-    if version >= SEGMENTED_SNAPSHOT {
-        return Ok(());
-    }
-    refuse_segments_folder(store)
-}
-
-/// The [`SEGMENTS`] half of [`refuse_unknown_layout`].
+/// Refuse a `segments` folder where the snapshot that would list its files is not there: the
+/// folder's photos would be abandoned by a new, empty library written beside them (#3962). A
+/// store that can't tell whether the folder is there fails with its error: guessing "no" would
+/// let the open go on to write.
 fn refuse_segments_folder(store: &mut dyn Store) -> Result<()> {
     if store.has_folder(SEGMENTS).map_err(io)? {
         return Err(newer(format!("the library has a {SEGMENTS:?} folder next to {SNAPSHOT}: {LAYOUT}")));
+    }
+    Ok(())
+}
+
+/// Refuse a snapshot whose layout this version doesn't read, before anything reads it into the
+/// catalog or writes to it: a top-level key outside [`SNAP_KEYS`]. Without this guard such a
+/// library loads as a catalog without what that key holds and the upgrade rewrite would save
+/// over it (#3962). A `segments` folder beside the snapshot is not refused here: from format 18
+/// it is the layout, and before it the snapshot holds its photos itself, so the folder is not
+/// this snapshot's to be refused for (its files are left alone; see
+/// [`Journal::remove_unlisted_segments`], which never touches them for a library opened from a
+/// one-file snapshot). Segment files with no snapshot at all are refused in
+/// [`Journal::open_with_legacy_denoise`] instead.
+fn refuse_unknown_layout(bytes: &[u8]) -> Result<()> {
+    // (values are skipped, not built; only reached when the one-pass read in `read_snapshot`
+    // didn't finish, to give the same answer the checks give in order)
+    type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+    if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
+        return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
     }
     Ok(())
 }
@@ -922,16 +920,13 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
 
 /// Read `catalog.snap` and check it, in order: the stamp ([`SnapHeader`]: a snapshot of another
 /// format is corrupt, a newer version is refused), then the layout ([`refuse_unknown_layout`]: an
-/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself. One parse
-/// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
-/// the bytes it needs, as before. Nothing is written either way.
-fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>, Option<serde_json::Value>)> {
+/// unknown top-level key is refused), then the catalog itself. One parse when the file is laid out
+/// as this build writes it ([`OnePass`]); otherwise each check parses the bytes it needs, as
+/// before. Nothing is written either way.
+fn read_snapshot(bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>, Option<serde_json::Value>)> {
     if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
-        // format, version and keys were checked during the pass; the folder is all that's left
-        // (expected from the segmented format on, refused before it)
-        if one.version < SEGMENTED_SNAPSHOT {
-            refuse_segments_folder(store)?;
-        }
+        // format, version and keys were checked during the pass (a `segments` folder beside the
+        // snapshot is not refused: see `refuse_unknown_layout`)
         return Ok((one.file, one.version, one.other_defaults, one.stated_defaults));
     }
     // the header first: a newer snapshot may not parse as this version's catalog
@@ -943,7 +938,7 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
-    refuse_unknown_layout(store, Some(bytes), h.version)?;
+    refuse_unknown_layout(bytes)?;
     // the catalog is read over the snapshot's own defaults where they are not this build's
     let stated_defaults = h.defaults.clone();
     let other_defaults = h.defaults.filter(|theirs| !crate::stored::reads_the_same(theirs)).map(std::sync::Arc::new);
@@ -951,6 +946,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
     drop(reading);
     Ok((s, h.version, other_defaults, stated_defaults))
+}
+
+/// Whether `log` starts with the catalog's first change: then it holds the whole catalog.
+fn log_from_the_start(log: Option<&[u8]>) -> bool {
+    let first = log.unwrap_or_default().split(|b| *b == b'\n').find(|l| !l.iter().all(u8::is_ascii_whitespace));
+    first.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| decode_record(l.trim_end_matches('\r'))).is_some_and(|(seq, _)| seq == 1)
 }
 
 impl Journal {
@@ -979,6 +980,19 @@ impl Journal {
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
         report.kept_files = store.keeps_replaced_formats();
+        // Segment files without the snapshot that lists them (a folder copied or synced in part,
+        // a `catalog.snap` that was removed): they hold the photos, and opening this as a new
+        // library would abandon them. Not so when the log holds every change from the first: a
+        // library that never had a snapshot, whose first one got as far as writing segments.
+        if snap.is_none()
+            && store.segmented()
+            && !log_from_the_start(log.as_deref())
+            && let n @ 1.. = segments::files(store.as_mut()).map_err(io)?
+        {
+            return Err(CatalogError::Corrupt(format!(
+                "{SNAPSHOT} is missing, but {n} segment file(s) of a catalog are here ({SEGMENT_PREFIX}…{SEGMENT_SUFFIX})"
+            )));
+        }
         let head_bytes = snap.as_ref().map_or(0, |b| b.len() as u64);
         let mut listed = Vec::new();
         let mut stated = None;
@@ -992,7 +1006,7 @@ impl Journal {
                 // stamp, then layout (#3962), then catalog: refused untouched at any of them;
                 // the catalog is read over the snapshot's own defaults where they are not this
                 // build's, and the log below is read over them too (`reading`)
-                let (s, version, other_defaults, stated_defaults) = read_snapshot(store.as_mut(), bytes)?;
+                let (s, version, other_defaults, stated_defaults) = read_snapshot(bytes)?;
                 states_defaults = stated_defaults.is_some();
                 if stated_defaults.as_ref().is_some_and(|theirs| !crate::stored::states_every_setting(theirs)) {
                     report.defaults_added = true;
@@ -1011,8 +1025,13 @@ impl Journal {
                 (s.catalog, s.seq, Some(version))
             }
             None => {
-                // no snapshot: refused all the same, or a fresh one would be written beside the segments
-                refuse_unknown_layout(store.as_mut(), None, 0)?;
+                // no snapshot: a `segments` folder beside it is refused all the same, or a fresh
+                // one would be written beside the segments — unless the log holds every change
+                // from the first (a library whose first snapshot got as far as writing segments
+                // and no further; the segmented case is refused above with its segment count)
+                if !log_from_the_start(log.as_deref()) {
+                    refuse_segments_folder(store.as_mut())?;
+                }
                 (Catalog::new(), 0, None)
             }
         };
@@ -1788,6 +1807,27 @@ impl Journal {
     /// The segments `catalog.snap` lists.
     pub fn segments(&self) -> &[Segment] {
         &self.segments
+    }
+
+    /// Remove the segment files the snapshot doesn't list: what a crash left between writing
+    /// segments and committing the snapshot, or between the commit and removing the old ones.
+    ///
+    /// Only for a caller that has the library to itself (it holds the library's lock): to anyone
+    /// else, the segments another program is writing for its next snapshot look the same. And
+    /// only when the library was opened from a snapshot that lists segments: files beside a
+    /// one-file `catalog.snap` (an older one put back over a newer folder) may be all there is of
+    /// the newer catalog, and are left alone for as long as this journal is open.
+    ///
+    /// What "the snapshot lists" is read from `catalog.snap` as it is on disk, together with what
+    /// this journal takes it to list (the two differ after a snapshot whose outcome it never
+    /// learned); if the file can't be read, nothing is removed.
+    pub fn remove_unlisted_segments(&mut self) {
+        if self.pending.is_some() || !self.store.segmented() || !self.opened_with_segments || self.segments.is_empty() {
+            return;
+        }
+        let Some(mut listed) = listed_on_disk(self.store.as_mut()) else { return };
+        listed.extend(self.segments.iter().cloned());
+        segments::discard_unlisted(self.store.as_mut(), &listed);
     }
 
     pub fn seq(&self) -> u64 {

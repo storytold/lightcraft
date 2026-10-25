@@ -128,7 +128,7 @@ it only takes room.
 Only a library in one file (formats up to 10) is kept this way. One already in segments would need its segments kept
 too; no upgrade from such a format exists yet, and a backup is the way back from a future one.
 
-## Segments (format 11)
+## Segments (format 18)
 
 A library in a folder on disk keeps its photos in segment files (`crates/catalog/src/segments.rs`), and opening it
 reads them on several threads.
@@ -140,21 +140,25 @@ reads them on several threads.
 - **What a compaction writes.** Every segment, each under a name no snapshot lists and each fsynced, then
   `catalog.snap` is replaced atomically, which is the commit, then the files it no longer lists are removed. A crash
   at any point leaves a snapshot with all its segments. (Rewriting only the segments whose photos changed is a later
-  change.) A crash can leave segment files nothing lists; they are never read, never written over, and nothing
-  removes them yet.
+  change.) A crash can leave segment files nothing lists. They are never read and never written over, and they are
+  removed when the library is next opened by a program that holds its lock (to a second program, the segments the
+  first is writing for its next snapshot look the same). Only segment files are ever removed: not other files in the
+  folder, and not the files of a one-file `catalog.snap` put back over a newer folder, which may be all there is of
+  the newer catalog (they go when the library, by then in segments, is next opened).
 - **Checks on open.** Each segment's size, CRC-32, photo count and range of ids, and the total number of photos, must
   be what `catalog.snap` states. A damaged or missing segment fails the open with an error naming the file, and
-  nothing is modified.
+  nothing is modified. Segment files without a `catalog.snap` are refused, not opened as a new library, unless the
+  log holds every change from the first (a library whose first snapshot never finished).
 - **Upgrade.** A one-file library (formats up to 10) is split when first opened: the segments are written, read back
   and compared with the photos that were loaded, and only then does the new `catalog.snap` replace the old one. If
-  they don't read back the same, the one file stays: a format 10 library opens from it as before (and the next open,
+  they don't read back the same, the one file stays: a format 17 library opens from it as before (and the next open,
   a later compaction and quitting try again, keeping the files first (once, until changes are saved in the old format), see "Going back to an older
   version"),
   an older one is not opened.
 - **Stores without segments.** The browser build keeps the photos in `catalog.snap` itself (its storage holds a fixed
   set of files). Either layout is read wherever it is found; a desktop library folder is not a browser library.
 
-## Measurements: segments (format 11)
+## Measurements: segments (format 18)
 
 `cargo run --release -p lightcraft-catalog --example persist_bench -- <scratch dir> 300000`, one run of each on an
 Apple M1 Max (internal SSD) on 2026-10-25, with other builds running on the machine (a load average of 20 to 50), so read
