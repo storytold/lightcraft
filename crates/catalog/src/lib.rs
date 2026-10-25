@@ -1407,6 +1407,60 @@ impl Catalog {
 
     // ---- persistence
 
+    /// The photos by id (what the journal saves in segments).
+    pub(crate) fn photo_map(&self) -> &BTreeMap<PhotoId, Arc<Photo>> {
+        &self.photos
+    }
+
+    /// Everything but the photos: what `catalog.snap` holds of a catalog whose photos are in
+    /// segments.
+    pub(crate) fn without_photos(&self) -> Catalog {
+        // every field by name: a new one doesn't compile until it is saved here too
+        let Catalog {
+            photos: _,
+            albums,
+            next_photo,
+            next_album,
+            stacks,
+            next_stack,
+            label_names,
+            browsed,
+            keyword_list,
+            folder_records,
+            grids: _,
+            revision,
+            changes: _,
+            index: _,
+            plans: _,
+        } = self;
+        Catalog {
+            photos: BTreeMap::new(),
+            albums: albums.clone(),
+            next_photo: *next_photo,
+            next_album: *next_album,
+            stacks: stacks.clone(),
+            next_stack: *next_stack,
+            label_names: label_names.clone(),
+            browsed: browsed.clone(),
+            keyword_list: keyword_list.clone(),
+            folder_records: folder_records.clone(),
+            // (the shared refinements of the photos' masks: the photos are not here, and a
+            // segment holds its masks' grids itself)
+            grids: Vec::new(),
+            revision: *revision,
+            // (what the latest ops touched is this session's to remember: not saved)
+            changes: Changes::default(),
+            // (lookups worked out from the rest: not saved)
+            index: index::Indexes::default(),
+            plans: PlansMemo::default(),
+        }
+    }
+
+    /// Give a catalog read without its photos the photos read from its segments.
+    pub(crate) fn set_photos(&mut self, photos: BTreeMap<PhotoId, Arc<Photo>>) {
+        self.photos = photos;
+    }
+
     /// Full snapshot as JSON.
     pub fn to_snapshot(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()

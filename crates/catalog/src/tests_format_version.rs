@@ -167,7 +167,7 @@ const READABLE: [u32; 2] = [VERSION, VERSION - 1];
 fn unknown_top_level_key_is_refused_untouched() {
     let (base, log, _) = legacy_parts();
     for version in READABLE {
-        for (key, extra) in [("segments", r#""segments":["0001.seg","0002.seg"],"#), ("photoIndex", r#""photoIndex":{"count":2},"#)] {
+        for (key, extra) in [("segmentFiles", r#""segmentFiles":["0001.seg","0002.seg"],"#), ("photoIndex", r#""photoIndex":{"count":2},"#)] {
             let m = MemStore::new();
             m.set(SNAPSHOT, snap_at(version, &base, extra));
             m.set(LOG, log.clone().into_bytes());
@@ -178,13 +178,14 @@ fn unknown_top_level_key_is_refused_untouched() {
     }
 }
 
-/// A `segments` folder next to an otherwise ordinary snapshot: the snapshot isn't the whole
-/// library, so it is refused untouched (#3962). Also with no snapshot at all, where a new empty
-/// one would otherwise be written beside the folder. Before the fix the open succeeded.
+/// A `segments` folder next to an otherwise ordinary snapshot in a format before the snapshot in
+/// segments: the snapshot isn't the whole library, so it is refused untouched (#3962). Also with
+/// no snapshot at all, where a new empty one would otherwise be written beside the folder. Before
+/// the fix the open succeeded.
 #[test]
 fn segments_folder_is_refused_untouched() {
     let (base, log, _) = legacy_parts();
-    for version in READABLE {
+    for version in [VERSION - 1] {
         let m = MemStore::new();
         m.set(SNAPSHOT, snap_at(version, &base, ""));
         m.set(LOG, log.clone().into_bytes());
@@ -265,8 +266,8 @@ fn snapshot_checks_keep_their_order_off_the_one_pass_read() {
     let (r, _) = open(format!("{{\"catalog\":{cat},\"seq\":2,\"version\":{VERSION},\"format\":\"lightcraft-catalog\"}}"));
     assert_eq!(r.unwrap().1.to_snapshot(), full.to_snapshot());
     // an unknown key after a catalog that doesn't parse: refused for the key, not corrupt
-    let (r, m) = open(format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{{\"photos\":7}},\"segments\":[]}}"));
-    assert!(matches!(r.err(), Some(CatalogError::Newer(e)) if e.contains("\"segments\"")));
+    let (r, m) = open(format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{{\"photos\":7}},\"segmentFiles\":[]}}"));
+    assert!(matches!(r.err(), Some(CatalogError::Newer(e)) if e.contains("\"segmentFiles\"")));
     assert_refused_untouched(&m);
     // a newer stamp after the catalog: refused for the version
     let (r, _) = open(format!("{{\"format\":\"lightcraft-catalog\",\"catalog\":{cat},\"seq\":2,\"version\":{}}}", VERSION + 1));
@@ -281,7 +282,7 @@ fn snapshot_checks_keep_their_order_off_the_one_pass_read() {
 #[test]
 fn segments_folder_on_disk_is_refused_untouched() {
     let (base, log, _) = legacy_parts();
-    for version in READABLE {
+    for version in [VERSION - 1] {
         let dir = std::env::temp_dir().join(format!("lc-layout-{version}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("segments")).unwrap();
@@ -344,7 +345,7 @@ fn segments_entries_on_disk() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("segments")).unwrap();
-        let snap = snap_at(VERSION, &base, "");
+        let snap = snap_at(VERSION - 1, &base, "");
         std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
         let before = names(&dir);
         assert!(FsStore::open(&dir).unwrap().has_folder("segments").unwrap());
@@ -581,10 +582,10 @@ fn op_variants_are_versioned() {
     }
     // (formats 9 to 15 added no op: they added fields; v16 added `Op::SetLensChecked`)
     let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
-    /// v17: compact records (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur;
+    /// v18: the snapshot in segments (v17: compact records; v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur;
     /// v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
     /// `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
+    const NEWEST_FIELDS: u32 = 18;
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
     // the newest format in this build that adds an op is the newest op's, and says so
     let adds_an_op = crate::journal::newest_op_format(FORMATS).expect("a format adds an op");
@@ -635,16 +636,32 @@ fn a_format_number_means_one_format() {
 /// here (a fixture is what that build wrote, so none is made up).
 const WITHOUT_FIXTURE: [u32; 7] = [10, 11, 12, 13, 14, 15, 16];
 
-/// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
-fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
+/// The library a format's fixture holds (`fixtures/v<N>-…`, written by the build of format `N`):
+/// its files, by their names in the library.
+fn fixture(version: u32) -> Option<Vec<(&'static str, &'static str)>> {
     match version {
-        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
-        7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
-        8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
-        9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
-        17 => Some((include_str!("fixtures/v17-catalog.snap.json"), include_str!("fixtures/v17-catalog.log.jsonl"))),
+        6 => Some(vec![(SNAPSHOT, include_str!("fixtures/v6-catalog.snap.json")), (LOG, include_str!("fixtures/v6-catalog.log.jsonl"))]),
+        7 => Some(vec![(SNAPSHOT, include_str!("fixtures/v7-catalog.snap.json")), (LOG, include_str!("fixtures/v7-catalog.log.jsonl"))]),
+        8 => Some(vec![(SNAPSHOT, include_str!("fixtures/v8-catalog.snap.json")), (LOG, include_str!("fixtures/v8-catalog.log.jsonl"))]),
+        9 => Some(vec![(SNAPSHOT, include_str!("fixtures/v9-catalog.snap.json")), (LOG, include_str!("fixtures/v9-catalog.log.jsonl"))]),
+        17 => Some(vec![(SNAPSHOT, include_str!("fixtures/v17-catalog.snap.json")), (LOG, include_str!("fixtures/v17-catalog.log.jsonl"))]),
+        // (in segments, which is what format 18 adds)
+        18 => Some(vec![
+            (SNAPSHOT, include_str!("fixtures/v18-catalog.snap.json")),
+            (LOG, include_str!("fixtures/v18-catalog.log.jsonl")),
+            ("segments/7-3.json", include_str!("fixtures/v18-segments-7-3.json")),
+        ]),
         _ => None,
     }
+}
+
+/// A fixture's files in a store.
+fn store_of(files: &[(&'static str, &'static str)]) -> MemStore {
+    let m = MemStore::new();
+    for (name, content) in files {
+        m.set(name, content.as_bytes().to_vec());
+    }
+    m
 }
 
 /// Given a library written by the build of each format from 6 on (its fixture), when this build
@@ -655,7 +672,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
 fn every_format_has_a_fixture_that_opens_as_it_was() {
     for f in FORMATS.iter().filter(|f| f.version >= 6) {
         let expected = crate::tests_stored::fixture_library(f.version);
-        let Some((snap, log)) = fixture(f.version) else {
+        let Some(files) = fixture(f.version) else {
             assert!(
                 !f.here || WITHOUT_FIXTURE.contains(&f.version),
                 "format {} has no fixture (tests_stored::write_this_formats_fixture writes it)",
@@ -664,10 +681,9 @@ fn every_format_has_a_fixture_that_opens_as_it_was() {
             continue;
         };
         assert!(f.here, "format {} has a fixture: it is in this build", f.version);
+        let snap = files.iter().find(|(name, _)| *name == SNAPSHOT).map(|(_, snap)| *snap).expect("a snapshot");
         assert!(snap.starts_with(&format!("{{\"format\":\"lightcraft-catalog\",\"version\":{},", f.version)), "v{}", f.version);
-        let m = MemStore::new();
-        m.set(SNAPSHOT, snap.as_bytes().to_vec());
-        m.set(LOG, log.as_bytes().to_vec());
+        let m = store_of(&files);
         let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
         loaded.revision = expected.revision;
         assert_eq!(loaded, expected, "v{}", f.version);
@@ -677,6 +693,9 @@ fn every_format_has_a_fixture_that_opens_as_it_was() {
     for version in WITHOUT_FIXTURE {
         assert!(fixture(version).is_none(), "format {version} is listed as having no fixture");
     }
+    // the format that put the photos in segments has a fixture that is in segments
+    let v18 = fixture(18).unwrap();
+    assert!(v18.iter().any(|(name, _)| name.starts_with(crate::journal::SEGMENT_PREFIX)) && v18[0].1.contains("\"photos\":{}"));
 }
 
 // ---- an upgrade keeps what it replaces
@@ -713,11 +732,9 @@ impl Store for Refusing {
 
 /// A format 6 library (the fixture) in a store.
 fn v6_library() -> (MemStore, Vec<u8>, Vec<u8>) {
-    let (snap, log) = fixture(6).unwrap();
-    let m = MemStore::new();
-    m.set(SNAPSHOT, snap.as_bytes().to_vec());
-    m.set(LOG, log.as_bytes().to_vec());
-    (m, snap.as_bytes().to_vec(), log.as_bytes().to_vec())
+    let m = store_of(&fixture(6).unwrap());
+    let (snap, log) = (m.get(SNAPSHOT).unwrap(), m.get(LOG).unwrap());
+    (m, snap, log)
 }
 
 /// Given a library in an older format, when it is opened (which rewrites it in this build's
@@ -795,16 +812,17 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     let dir = std::env::temp_dir().join(format!("lc-keep-fails-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("catalog.log.v6-8.tmp")).unwrap();
-    let (snap, log) = fixture(6).unwrap();
-    std::fs::write(dir.join(SNAPSHOT), snap).unwrap();
-    std::fs::write(dir.join(LOG), log).unwrap();
+    let files = fixture(6).unwrap();
+    for (name, content) in &files {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
 
     let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
     assert!(matches!(&e, CatalogError::Io(why) if why.contains("older format (v6)") && why.contains("can't be kept")), "{e}");
     let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
-    assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
+    assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), files.iter().find(|(n, _)| *n == SNAPSHOT).unwrap().1.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
