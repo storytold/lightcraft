@@ -81,6 +81,19 @@ runs each test binary, or the `-p` packages' binaries, itself (`test::run_binary
 uses too); `--keep-going` runs every binary and names each that failed instead of stopping at the
 first.
 
+Nothing these runs wait on is unbounded (`xtask/src/deadline.rs`, #3060). Stable libtest has no
+per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 30; `0`
+for none): timed from its start when xtask runs it (`test::run_binary`), and from cargo's `Running` /
+`Doc-tests` line for it when `cargo test` runs it (the full `ci`'s test and HEIF steps; the build
+before isn't bounded). The output streams through and is read for libtest's lines; on timeout the
+binary and every process it started are killed (frozen, then SIGKILL, by walking the process tree:
+the child stays in xtask's process group so Ctrl-C still reaches it; `taskkill /T` on Windows), and
+the run reports `timed out after N min: <binary>` with the tests still running (libtest's "has been
+running for over 60 seconds" warnings, or the test a single-threaded run started) and those that
+never reported a result (`--list`). Under nextest, `.config/nextest.toml`'s `slow-timeout` kills a test
+after 30 minutes instead. The wait for the CI slot gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes
+(default 120, several full runs; `0` for no limit) with an error naming the run that holds it.
+
 `ci` also probes the machine: OS, CPUs, RAM, the GPU adapters of each backend (from the ignored
 `gpu_probe` test of `lightcraft-gpu`, run after the workspace tests so it reuses their build; xtask
 has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
@@ -95,6 +108,7 @@ the `lightcraft-gpu` tests once per backend with a hardware adapter (`LIGHTCRAFT
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-10-26 | minor | Quality gates: each test binary's run (`LIGHTCRAFT_TEST_BINARY_TIMEOUT`) and the wait for the CI slot (`LIGHTCRAFT_CI_LOCK_WAIT`) have a time limit |
 | 2026-10-26 | minor | Quality gates: `cargo xtask test` runs the tests with `ci`'s caps and slot, and can keep going past a failing binary |
 | 2026-10-23 | minor | Quality gates: one integration-test binary per crate, doctests apart, nextest on request, one WASM check |
 | 2026-10-11 | minor | Quality gates: the CI machine probe, visible skips (`testkit`) and `target/ci/report.json` |

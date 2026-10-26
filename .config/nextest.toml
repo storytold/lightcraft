@@ -1,0 +1,4 @@
+[profile.default]
+# A test still running after 30 minutes is killed (`cargo xtask` gives each test binary under
+# `cargo test` the same limit, LIGHTCRAFT_TEST_BINARY_TIMEOUT, #3060).
+slow-timeout = { period = "60s", terminate-after = 30 }
