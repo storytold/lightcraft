@@ -11380,6 +11380,7 @@ version = "0.23.0"
 dependencies = [
  "brotli",
  "flate2",
+ "lightcraft-sysmem",
  "serde_json",
  "sha2 0.11.3",
 ]
