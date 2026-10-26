@@ -1,7 +1,7 @@
 use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
-use super::{Command, Path, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard};
+use super::{Command, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps};
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
@@ -63,7 +63,7 @@ pub(crate) fn total_ram_gb() -> Option<u64> {
 pub(crate) const TEST_TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 
 /// `args` followed by [`TEST_TARGETS`].
-fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
+pub(crate) fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
     args.iter().copied().chain(TEST_TARGETS).collect()
 }
 
@@ -76,7 +76,7 @@ fn nextest_requested() -> bool {
 /// are cached per process: libtest runs a binary's tests in one process and generates each scene
 /// once, while nextest's process per test regenerates them (measured: the ui-egui tests take about
 /// 30 min under nextest, under 5 min under cargo test).
-fn nextest() -> bool {
+pub(crate) fn nextest() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
         if !nextest_requested() {
@@ -110,26 +110,6 @@ fn doctests() -> (Command, String) {
     let mut c = cargo();
     c.args(["test", "--no-fail-fast", "--workspace", "--doc"]);
     (c, "cargo test --no-fail-fast --workspace --doc".to_owned())
-}
-
-/// `ci --quick`'s tests: build every workspace test target, then run only the test binaries of
-/// `packages`. Building with `-p` instead would resolve features per selection: different
-/// artifacts from `ci`'s workspace build, so it would recompile ~130 crates. Doc tests are left to
-/// the full `ci`.
-fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, skip_log: &Path) -> Result<(), String> {
-    let binaries: Vec<_> = shard::test_binaries()?.into_iter().filter(|b| packages.contains(&b.package)).collect();
-    if binaries.is_empty() {
-        println!("no test binaries in {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
-        return Ok(());
-    }
-    let mut failed = Vec::new();
-    for binary in &binaries {
-        let file = Path::new(&binary.exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if run(shard::test_command(root, binary, skip_log), &format!("{}: {file}", binary.package)).is_err() {
-            failed.push(format!("{} ({file})", binary.package));
-        }
-    }
-    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
 /// The test that prints the messages each language lacks (shown in English); it always passes.
@@ -197,6 +177,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "note: --shard runs the tests under cargo test (a shard owns module paths, not nextest partitions): LIGHTCRAFT_NEXTEST=1 is ignored"
         );
     }
+    use_ci_caps();
     let root = root();
     let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     // held until ci returns: one run at a time per machine (ci_lock.rs)
@@ -284,7 +265,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         (
             "test",
             Box::new(|| match &plan {
-                Some(p) if !p.workspace_wide => test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
+                Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
                 // shard 1 also runs the doctests, as the probe and the translation gaps below
                 _ => match shard {
                     Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
@@ -462,5 +443,19 @@ mod ci_jobs_tests {
         assert_eq!(ci_jobs(Some(500), 8), 1, "at least one");
         assert_eq!(ci_jobs(None, 32), 4, "unknown RAM keeps the old default");
         assert_eq!(ci_jobs(None, 2), 2);
+    }
+
+    #[test]
+    fn caps_cover_build_and_test_threads_and_yield_to_explicit_settings() {
+        let caps = crate::ci_caps();
+        let keys: Vec<&str> = caps.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"]);
+        for (key, value) in caps.iter().filter(|(k, _)| k.ends_with("TEST_THREADS")) {
+            let n: usize = value.parse().unwrap();
+            assert!((1..=4).contains(&n), "{key}={value}");
+        }
+        let set = crate::caps_to_set(caps, |key| key == "RUST_TEST_THREADS");
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS"]);
+        assert!(crate::caps_to_set(caps, |_| true).is_empty());
     }
 }
