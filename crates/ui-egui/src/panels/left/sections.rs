@@ -457,6 +457,33 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// Height of the My Photos title.
 const TITLE_HEIGHT: f32 = 44.0;
 
+/// The Missing Photos count's check: how many it found, whether it runs, when it started and the catalog revision it
+/// counted (moved on while nothing it reads changes).
+#[derive(Clone, Default)]
+struct MissingJob {
+    /// The count shown: set on this thread from what a count found.
+    n: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether a file counted in `n` is on a temporary KDE mount: set with `n`, from the same files.
+    kde_mount: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the last count found gone, and the catalog revision it listed the files at;
+    /// taken by the next frame.
+    found: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<String>)>>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    at: f64,
+    rev: u64,
+    /// A catalog change arrived while a count was running: its recount is pending work
+    /// already, held until the recount stores its result.
+    owed: bool,
+}
+
+const MISSING_JOB: &str = "missing-count";
+
+/// Tests: the catalog revision the Missing Photos count is right at.
+#[cfg(test)]
+pub(crate) fn missing_counted_at(ctx: &egui::Context) -> Option<u64> {
+    ctx.data(|d| d.get_temp::<MissingJob>(egui::Id::unique(MISSING_JOB))).map(|j| j.rev)
+}
+
 /// How many library photos have no file (Local browse records are not checked; see
 /// `Photo::library_file`). Checking stats every file, which on a network share takes
 /// seconds, so it runs on a worker thread: the count shown is the last finished one, refreshed
@@ -475,24 +502,9 @@ const TITLE_HEIGHT: f32 = 44.0;
 /// Missing Photos row that its recount then takes away, moving every row below it twice. Whether
 /// any of them is on a temporary KDE mount is read from those same files, set with the count.
 pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
-    #[derive(Clone, Default)]
-    struct Job {
-        /// The count shown: set on this thread from what a count found.
-        n: std::sync::Arc<AtomicUsize>,
-        /// Whether a file counted in `n` is on a temporary KDE mount: set with `n`, from the same files.
-        kde_mount: std::sync::Arc<AtomicBool>,
-        /// What the last count found gone, and the catalog revision it listed the files at;
-        /// taken by the next frame.
-        found: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<String>)>>>,
-        running: std::sync::Arc<AtomicBool>,
-        at: f64,
-        rev: u64,
-        /// A catalog change arrived while a count was running: its recount is pending work
-        /// already, held until the recount stores its result.
-        owed: bool,
-    }
-    let id = egui::Id::unique("missing-count");
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    type Job = MissingJob;
+    let id = egui::Id::unique(MISSING_JOB);
     let now = ui.input(|i| i.time);
     let rev = app.session.catalog.revision;
     let mut job: Job = ui.data(|d| d.get_temp(id)).unwrap_or(Job { rev: u64::MAX, at: f64::MIN, ..Default::default() });
@@ -507,6 +519,11 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usiz
     }
     // (which files the library expects is no develop state: a slider drag doesn't check them all again)
     let still = crate::still_right(&app.session.catalog, job.rev, crate::READS_NO_DEVELOP);
+    if still && job.rev != rev {
+        // kept: what it was counted at moves on, so the change record it asks stays short (as for the other caches)
+        job.rev = rev;
+        ui.data_mut(|d| d.insert_temp(id, job.clone()));
+    }
     let running = job.running.load(Relaxed);
     if running && !still && !job.owed {
         // the recount waits for the running count (a timed refresh, not waited for), but settling
