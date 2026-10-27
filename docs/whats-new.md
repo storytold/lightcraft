@@ -26,6 +26,13 @@
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
   (issue #5622). Spots already saved without a source look as they did.
 
+### Paste Selected Settings pastes the crop and Remove
+- Copy Edit Settings still leaves Crop, Remove, Masking and Red Eye out by default, as Lightroom does, so a plain
+  Paste doesn't change them. Ticking one of them in Paste Selected Settings (⇧⌘V) now pastes it from the copied photo;
+  before, a group the copy had left out was silently skipped.
+- A crop pasted, pasted from the previous photo or synced onto a photo of another shape keeps its aspect ratio, angle,
+  relative size and centre instead of being stretched; on a photo of the same shape it is pasted as it is.
+
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
