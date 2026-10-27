@@ -100,9 +100,8 @@ capped at 32 MiB (uncompressed and on disk); one past that with its history-step
 saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched.
 `Interop/lightroom-index.json` records imported identities. When `Interop` is a link or a file
-rather than a folder, neither the archive nor the index is written there (the archive is skipped
-with a warning; the index write reports an error after the photos are imported), so nothing lands
-outside the library. Source catalogs and originals are never overwritten.
+rather than a folder, the import is refused before anything changes, so nothing lands outside the
+library (the index write checks the folder again). Source catalogs and originals are never overwritten.
 
 Native import reads referenced database pages on demand (at most 64 KiB per page), rather than
 loading the whole `.lrcat`. Database files are capped at 16 GiB and 16,777,216 pages; the WAL
