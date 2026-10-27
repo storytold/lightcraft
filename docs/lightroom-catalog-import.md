@@ -98,7 +98,9 @@ Classic 13 and later store compressed are decoded into it; one that can't be dec
 them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
 capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
 saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
-retained. Oldest managed archives are retired; legacy `.json` archives remain untouched.
+retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
+archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
+removed), the report still names the archive and a separate warning names what was left behind.
 `Interop/lightroom-index.json` records imported identities. Unlike the archive it is required, and
 it is written after the photos are imported, so the importer checks its folder first: when
 `Interop` is a link or a file rather than a folder, or a folder in which a file can't be created
