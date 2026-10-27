@@ -43,10 +43,28 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
 }
 
+/// Whether applying `op` (from [`Session::read_sidecar_op_with_warnings`]) would change its photo.
+fn changes_photo(s: &Session, op: &Op) -> bool {
+    let differs = |id: &lightcraft_catalog::PhotoId, f: &dyn Fn(&lightcraft_catalog::Photo) -> bool| s.catalog.photo(*id).is_some_and(|p| f(p));
+    match op {
+        Op::Batch { ops } => ops.iter().any(|o| changes_photo(s, o)),
+        Op::SetRating { id, rating } => differs(id, &|p| p.rating != *rating),
+        Op::SetFlag { id, flag } => differs(id, &|p| p.flag != *flag),
+        Op::SetLabel { id, label } => differs(id, &|p| p.label != *label),
+        Op::SetMeta { id, meta } => differs(id, &|p| p.meta != **meta),
+        Op::SetCaptured { id, captured } => differs(id, &|p| p.captured != *captured),
+        Op::SetDevelop { id, settings, .. } => differs(id, &|p| *p.develop != **settings),
+        // the history step only comes with a changed `SetDevelop`
+        Op::PushHistory { .. } => false,
+        // an op this doesn't know yet counts as a change, so nothing a sidecar says is skipped
+        _ => true,
+    }
+}
+
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let items = read_plan(s, p)?;
     let files = read_files(read_probe(s).as_ref(), &items, &AtomicBool::new(false), &|_| {});
-    read_apply(s, files)
+    read_apply(s, p, files)
 }
 
 /// A photo whose metadata `photo.readMetadataFromFile` reads: the photo as it was when the read was planned, and where to
@@ -118,9 +136,14 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 /// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
 /// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
 /// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
-pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
+///
+/// `p` is the command's parameters. `onlyChanged` is for a caller that re-reads sidecars other apps may have touched: a
+/// photo whose sidecar says what the catalog already has gets no op, so no undo step and no log record.
+pub fn read_apply(s: &mut Session, p: &Value, files: Vec<ReadFiles>) -> Result<Value> {
+    let only_changed = p.get("onlyChanged").and_then(Value::as_bool).unwrap_or(false);
     let mut ops = Vec::new();
     let mut read = Vec::new();
+    let mut unchanged = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
     let lookups = s.sidecar_lookups(&files.iter().map(|f| f.id).collect::<Vec<_>>());
@@ -147,6 +170,10 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
         };
         match result {
             Ok(Some((op, from, mut photo_warnings))) => {
+                if only_changed && !changes_photo(s, &op) {
+                    unchanged.push(json!({"id": id.0, "from": from.display().to_string()}));
+                    continue;
+                }
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
                 warnings.append(&mut photo_warnings);
@@ -163,6 +190,9 @@ pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
         s.skip_auto_write = true;
     }
     let mut result = json!({"read": read, "failed": failed});
+    if only_changed {
+        result["unchanged"] = json!(unchanged);
+    }
     if !warnings.is_empty() {
         result["warnings"] = serde_json::to_value(warnings).unwrap_or_default();
     }
@@ -226,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Read Metadata from File",
                 ["Photo", "Metadata"],
                 None,
-                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; the app reads the files in the background and answers {background: true, count} at once (`wait: true` reads in place), leaving a photo edited meanwhile in `failed` → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                "{ids?, onlyChanged?: bool} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; `onlyChanged: true` skips photos whose sidecar changes nothing (no undo step or log record for them) and lists them in `unchanged`; the app reads the files in the background and answers {background: true, count} at once (`wait: true` reads in place), leaving a photo edited meanwhile in `failed` → {read, failed, unchanged?: [{id, from}], warnings?: [{path, code, profile?, mode?, fields?}]}",
                 has_selection,
                 read
             )
