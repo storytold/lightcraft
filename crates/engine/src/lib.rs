@@ -94,6 +94,7 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub mod threads;
 pub mod tracklog;
 mod view;
 pub mod walk;

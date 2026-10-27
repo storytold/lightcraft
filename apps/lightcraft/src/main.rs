@@ -503,6 +503,8 @@ fn main() -> eframe::Result {
     }
     // First, so every start-up record is kept for the log file (`logging`).
     let logger = logging::install();
+    // before anything uses rayon, so its threads show as `lc-rayon-N` in a thread dump (#3071)
+    lightcraft_engine::threads::name_global_pool();
     alloc_release::install();
     let nightly = launch_profile::current().is_nightly();
     // Nightly has no control server: an inherited port variable or flag must not open a socket the
