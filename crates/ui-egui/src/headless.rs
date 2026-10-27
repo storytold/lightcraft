@@ -482,6 +482,7 @@ impl Headless {
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in
     /// a row, or `timeout` passes. Returns whether it settled. While something is pending, frames
     /// are paced by [`Self::wait_for_work`].
+    #[must_use = "`false` means it timed out with work still pending; tests use `settled`"]
     pub fn settle(&mut self, timeout: Duration) -> bool {
         #[cfg(test)]
         let timeout = coverage_timeout(timeout, coverage_run());
