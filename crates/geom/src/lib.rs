@@ -11,7 +11,7 @@ mod geo;
 mod homography;
 mod real;
 
-pub use crop::{CropGeometry, crop_fit_angle, max_inscribed_scale};
+pub use crop::{CropGeometry, RefitShape, crop_fit_angle, max_inscribed_scale};
 pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, crop_box, drag_crop};
 pub use geo::LatLon;
 pub use homography::Homography;
