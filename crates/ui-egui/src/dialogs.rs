@@ -1903,12 +1903,7 @@ fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d
     // another place in the same pass, which egui reports as the same widget id used twice)
     ui.add(
         egui::Label::new(
-            egui::RichText::new(crate::i18n::tr_format!(
-                "Paste into {n} photo{} — only settings that were copied are pasted",
-                if n == 1 { "" } else { "s" },
-                n = n
-            ))
-            .color(t.text_dim),
+            egui::RichText::new(crate::i18n::tr_format!("Paste into {n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim),
         )
         .selectable(false),
     );
