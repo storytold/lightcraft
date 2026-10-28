@@ -541,7 +541,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-VIEW-EDIT | Edit Panel | P0 | ✅ | `cmd:panel.edit` | |
 | MENU-VIEW-FULLSCREENPREVIEW | Full Screen Preview | P1 | ✅ | `cmd:view.fullScreenPreview` | |
 | MENU-VIEW-LIGHTSOUT | Lights Out | P2 | ✅ | `cmd:view.lightsOut` | everything but the photo veiled; panels stay put |
-| MENU-VIEW-ENTERFULLSCREEN | Enter Full Screen | P1 | ✅ | `cmd:view.enterFullScreen`, `apps/lightcraft/src/appkit_defaults.rs` | on macOS the menu bar has one row, LightCraft's, which reads Exit Full Screen while the window is full screen; AppKit's own row is switched off (`NSFullScreenMenuItemEverywhere`) |
+| MENU-VIEW-ENTERFULLSCREEN | Enter Full Screen | P1 | ✅ | `cmd:view.enterFullScreen`, `apps/lightcraft/src/appkit_defaults.rs` | on macOS the menu bar has one row, LightCraft's, which reads Exit Full Screen while the window is full screen; AppKit's own row is switched off (`NSFullScreenMenuItemEverywhere`; not by a `--memory` session, which writes nothing) |
 | MENU-VIEW-PHOTOSPANEL | Show/Hide photos panel | P0 | ✅ | `cmd:view.leftPanel` | |
 | MENU-VIEW-FILMSTRIP | Show/Hide filmstrip | P0 | ✅ | `cmd:view.filmstrip` | |
 | MENU-VIEW-MAP | View ▸ Map submenu [Classic] | P2 | 🟡 | `cmd:map.fit`, `cmd:map.zoomIn`, `cmd:map.zoomOut`, `cmd:map.showPins`, `cmd:map.lockMarkers`, `cmd:map.locationFilter`, `cmd:map.location.new`, `cmd:map.showLocations`, `cmd:map.loadTrackLog`, `cmd:map.settings` | the Map view's commands gathered under Window ▸ Map (Lightroom Classic's Map module menus), greyed outside the Map view; not in View: that menu is at its 40-row limit |
