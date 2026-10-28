@@ -46,6 +46,7 @@ Hours are Opus 5.5 agent wall-clock hours (see [target-app-parity.md](target-app
 | 28 | **Small Classic shortcuts and keys**: Tab (hide the side panels; Tab moves the keyboard focus here) and F5. Rating `[` `]`, flag cycling (`` ` ``), `\` (Filter Bar), ⌘L (Enable Filters), ⌘⌥⇧C / ⌘⌥⇧V (Copy / Paste Metadata), F1 help, F6 / F7 / F8 (filmstrip, left panel, right panel) and ⇧Tab (all panels) are bound; the grid-cycle key is shown beside both grid rows in View (#2500) | [ui-parity](ui-parity.md#shortcuts) | Classic muscle memory | 2–4 | [ui-parity](ui-parity.md) |
 | 30 | **Multi-select metadata editing in the UI**: `photo.setMeta` already iterates all selected photos, so the engine applies changes to every target. The Info panel's Show Metadata For choice (Target Photo / Selected Photos) shows the values the selected photos share and marks each field where they differ as Mixed; the All Metadata dialog still shows one photo's values with no "mixed" indication | standard in Lightroom Classic's multi-select Info panel | anyone editing metadata on a batch (copyright, keywords, custom fields) | 1–3 | [ui-parity](ui-parity.md) |
 | 31 | **Sidebar multi-selection** (LR-BEHAV-MULTISELECT): `album.delete` / `album.move` take `ids`, `keyword.delete` / `keyword.move` take `keywords`, and `library.removeFolder` / `folder.label` take `paths`, each as one undo step, but the sidebar has no Cmd/Shift-click rows to choose several albums, keywords or library folders, so only the automation interface reaches the batch forms | LR-BEHAV-MULTISELECT 🟡 (engine only) | anyone tidying many albums, keywords or folders at once in the sidebar | 2–4 | [parity-checklist](parity-checklist.md) |
+| 32 | **MIDI control surfaces** (LRC-HW-MIDI): a TOML map binds faders, knobs and buttons to sliders and commands (Windows, macOS); missing: Linux (ALSA is C), a map editor and MIDI learn, pickup for absolute faders, LED feedback, the map reloaded when the file changes | [midi.md](midi.md); [hardware-parity](hardware-parity.md) | people who edit with a control surface; not in Lightroom itself | 8–15 | [midi](midi.md) |
 
 Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform work they need around them,
 **~340–600 h** to beta (incl. 40–80 h for the ~92 open core-path user issues) (see [target-app-parity.md](target-app-parity.md#stage)).
@@ -53,9 +54,9 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 ## Gaps by kind
 
 - **Feature:** 5, 8, 11, 12, 13, 15, 16, 18, 19, 29
-- **UI / UX:** 4, 23, 24, 28, 30, 31
+- **UI / UX:** 4, 23, 24, 28, 30, 31, 32
 - **File format:** 2, 6, 7, 10, 13, 20, 25 (raw ones in [raw-parity.md](raw-parity.md))
-- **Hardware:** 14, 17, 22, 27
+- **Hardware:** 14, 17, 22, 27, 30
 - **Localization:** 21
 - **Quality / fidelity:** 1, 3
 - **Stability and platforms:** 9, 26, 27
@@ -116,6 +117,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 | 2026-10-24 | minor | The built-in denoiser filters with block-matching collaborative filtering instead of non-local means (+0.25 to +0.6 dB on a public raw with added noise) and runs that filter on the graphics card where there is one (6 to 10 times faster per photo on an RTX 4080 SUPER, the same picture); gap 11 still stands (no X-Trans, no trained weights) |
 | 2026-10-23 | minor | AI Denoise runs out of the box with a built-in pure-Rust denoiser; gap 11 no longer says nobody gets denoise without installing a model |
 | 2026-10-13 | minor | Gap 20: Canon CRW decoded (clean-room derivation; EOS and G1/G6 verified pixel-exact; G5 preview) — removed from the long-tail list; hours 40–80 → 35–75 after merging main (MRW) |
+| 2026-10-28 | minor | Gap 32 added: MIDI control surfaces (Windows, macOS) drive Develop sliders and commands from a TOML map, one undo step per turn (`docs/midi.md`); missing: Linux, a map editor and MIDI learn, pickup, LED feedback |
 | 2026-10-24 | minor | Gap 28: ⌘⌥⇧C / ⌘⌥⇧V (Ctrl+Alt+Shift+C / V on Windows and Linux) copy and paste metadata; no key leaves the entry; hours unchanged |
 | 2026-10-24 | minor | Gap 30 shrinks: the Info panel's Show Metadata For (Target Photo / Selected Photos, `view.infoSelectedPhotos`) shows the selected photos' shared values and marks fields that differ as Mixed; the All Metadata dialog remains; 1–3 h (was 4–8) |
 | 2026-10-24 | patch | Typed GPS input now validates the complete coordinate expression, rejecting unknown text, wrong-axis or conflicting hemispheres, and invalid DMS minutes/seconds before changing metadata; ranked gaps, estimates and readiness counts unchanged |

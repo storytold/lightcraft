@@ -128,6 +128,8 @@ Ranked toward beta; detail in [docs/roadmap.md](docs/roadmap.md), gaps in [docs/
   them the maintainer's D60 shots); as-shot white balance, black level, rotation and capture time
   from the CIFF records; the PowerShot G5's anomalous coding stays preview-only. With the
   camera-coverage sweep and MRW merged, 557 models verified; Canon bucket 95% → 98%.
+- 2026-10-28: MIDI control surfaces (Windows, macOS): a TOML map binds faders, knobs and buttons to Develop
+  sliders and commands, one undo step per turn (`docs/midi.md`, gap 31). Headline numbers unchanged.
 - 2026-10-14: Camera-coverage sweep verifies 30 more models on 40 CC0 files, with file and sensor
   hashes pinned (`docs/raw/coverage.py`: 515 → 545 verified). Eleven candidates excluded after rechecking
   identity, provenance and camera-image agreement. Phone and drone DNG tone differences remain tracked in #1277.
