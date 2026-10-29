@@ -380,6 +380,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     chosen: false,
                 };
                 match tile(app, ui, &spec) {
+                    Hit::Open => hit = Some((Hit::Open, (*f).clone())),
                     Hit::Confirm => hit = Some((Hit::Confirm, (*f).clone())),
                     Hit::ConfirmAbove => hit = Some((Hit::ConfirmAbove, (*f).clone())),
                     Hit::Dismiss => hit = Some((Hit::Dismiss, (*f).clone())),
@@ -492,7 +493,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let salt = if more { "more-face" } else { "person-face" };
     let host = |label: String| super::detail::host::Target::new(label);
     let tip = if more {
-        format!("Looks like {name} (similarity {:.2}). Click to confirm.", f.score)
+        format!("Looks like {name} (similarity {:.2}). Click to confirm, right-click to open the photo.", f.score)
     } else if cover {
         format!("{name}'s picture in People — click to open this photo, right-click to change it")
     } else {
@@ -579,7 +580,15 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         p.line_segment([pos2(ac.x, ac.y - 5.0), pos2(ac.x + 4.0, ac.y - 1.0)], arrow);
     }
     if more {
-        if x_resp.as_ref().is_some_and(|x| x.clicked()) {
+        // a right click offers to open the photo before deciding
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Face"), |ui| {
+            if menu_action(ui, "more-face-menu:open", "Open Photo", true) {
+                hit = Hit::Open;
+            }
+        });
+        if hit == Hit::Open {
+            // the menu's choice wins
+        } else if x_resp.as_ref().is_some_and(|x| x.clicked()) {
             hit = Hit::Dismiss;
         } else if above_resp.as_ref().is_some_and(|x| x.clicked()) {
             hit = Hit::ConfirmAbove;
