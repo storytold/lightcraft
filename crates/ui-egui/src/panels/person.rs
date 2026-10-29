@@ -40,6 +40,8 @@ pub struct PersonPage {
     pub pending: usize,
     /// The face chosen as their picture in People (photo, region index), if one is.
     pub cover: Option<(u64, usize)>,
+    /// How many faces are set aside as "not them" (never offered in "More" again).
+    pub dismissed: usize,
 }
 
 fn face_of(v: &Value) -> Option<Face> {
@@ -64,6 +66,7 @@ pub fn parse(v: &Value) -> PersonPage {
         ready: v["ready"] == true,
         pending: v["pendingPhotos"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
         cover: v["cover"]["photo"].as_u64().zip(v["cover"]["index"].as_u64().and_then(|i| usize::try_from(i).ok())),
+        dismissed: v["dismissed"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
     }
 }
 
@@ -186,11 +189,32 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.label(RichText::new(count).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
+            let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+            if page.dismissed > 0 {
+                let label = format!("{} ({})", crate::i18n::tr("Bring Back Set-Aside Faces"), page.dismissed);
+                let back = Button::new(label)
+                    .id_salt("person:restoreDismissed")
+                    .tooltip(crate::i18n::tr("The faces you set aside with × are offered again"))
+                    .show(ui);
+                let clicked = back.clicked();
+                if real_pass {
+                    register_response("person:restoreDismissed", back.response.rect, &back.response);
+                }
+                if real_pass && clicked {
+                    match app.run("faces.dismiss", json!({"name": shown_name, "restore": true})) {
+                        Ok(_) => {
+                            // they are offered again: the page is asked for anew
+                            app.ui.dismissed_faces.clear();
+                            app.caches.person_page = None;
+                        }
+                        Err(e) => app.toast(ui.ctx(), e),
+                    }
+                }
+            }
             let photos =
                 Button::new(crate::i18n::tr("Show photos")).id_salt("person:photos").tooltip(crate::i18n::tr("Their photos in the grid")).show(ui);
             let clicked = photos.clicked();
             let response = photos.response;
-            let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             if real_pass {
                 register_response("person:photos", response.rect, &response);
             }
@@ -270,7 +294,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
-            None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
+            None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × if it is not them."),
         };
         ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
         if !recognising {
@@ -331,7 +355,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, f.score),
             Hit::Dismiss => {
+                // hidden at once; kept as "not them" for good (#3249), so a later page leaves it out too
                 app.ui.dismissed_faces.insert((f.photo, f.index));
+                match app.run("faces.dismiss", json!({"name": shown_name, "photo": f.photo, "index": f.index})) {
+                    Ok(v) => {
+                        if let Some((n, _, _, _, page)) = app.caches.person_page.as_mut()
+                            && *n == name
+                        {
+                            let dismissed = v["dismissed"].as_u64().map_or(page.dismissed, |n| usize::try_from(n).unwrap_or(0));
+                            *page = Arc::new(PersonPage { dismissed, ..(**page).clone() });
+                            // the page as patched is current (the face is already hidden): not asked for again
+                            app.caches.person_page_gen = app.session.people_gen;
+                        }
+                    }
+                    Err(e) => app.toast(ui.ctx(), e),
+                }
             }
             Hit::MakeCover | Hit::AutoCover => {
                 let params = if what == Hit::MakeCover {
@@ -386,7 +424,7 @@ struct TileSpec<'a> {
 }
 
 /// One face tile. A confirmed one opens its photo when clicked; a "More" one is confirmed when clicked, and has a × that
-/// hides it.
+/// sets it aside as not them.
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let TileSpec { r, f, ppp, more, name, above_count, cover, chosen } = *spec;
     let t = Tokens::get(ui.ctx());
@@ -406,8 +444,10 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     // the × is added after the tile, so it wins where they overlap
     let x_rect = Rect::from_min_size(pos2(r.right() - 24.0, r.top() + 4.0), vec2(20.0, 20.0));
-    let x_resp =
-        more.then(|| super::detail::host::target(ui, ("more-face-x", f.photo, f.index), x_rect, host(crate::i18n::tr("Hide this face").to_string())));
+    let x_resp = more.then(|| {
+        let tip = format!("Not {name}: no longer offered for them (the button at the top brings these faces back)");
+        super::detail::host::target(ui, ("more-face-x", f.photo, f.index), x_rect, host(crate::i18n::tr("Hide this face").to_string()).tooltip(tip))
+    });
     let above_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(24.0, 20.0));
     let above_resp = more.then(|| {
         let tip =
@@ -424,6 +464,12 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         && let Some(above) = above_resp.as_ref()
     {
         register_response(format!("more-face-above:{}:{}", f.photo, f.index), above_rect, above);
+    }
+    if more
+        && real
+        && let Some(x) = x_resp.as_ref()
+    {
+        register_response(format!("more-face-x:{}:{}", f.photo, f.index), x_rect, x);
     }
     let hovered = resp.hovered() || x_resp.as_ref().is_some_and(|x| x.hovered()) || above_resp.as_ref().is_some_and(|x| x.hovered());
     let p = ui.painter();
