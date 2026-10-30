@@ -320,6 +320,8 @@ pub struct Session {
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
     /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    /// The sidecars followed for changes by other apps ([`sidecar::watch`]).
+    pub(crate) sidecar_watch: sidecar::watch::SidecarWatch,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -564,6 +566,7 @@ impl Session {
             skip_auto_write: false,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
+            sidecar_watch: Default::default(),
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1078,7 +1081,10 @@ impl Session {
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
-        rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        let repair_targets: Vec<std::path::PathBuf> = entry.retry_sidecars.iter().map(|r| r.to.clone()).collect();
+        let repaired = rename::retry_sidecars(fs, &mut entry.retry_sidecars);
+        self.note_repaired_sidecars(&repair_targets);
+        repaired.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
         if let Some(f) = on_disk {
@@ -1104,6 +1110,11 @@ impl Session {
         }
         match self.apply_catalog(op.clone()) {
             Ok(inv) => {
+                // the sidecars that moved with their photos (or with their folder) are LightCraft's own work
+                self.note_own_sidecars_of(moves.iter().map(|m| m.1.as_str()));
+                if let Some(f) = on_disk {
+                    self.note_own_sidecars_under(&f.to);
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),

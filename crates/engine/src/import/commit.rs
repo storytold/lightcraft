@@ -426,6 +426,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }
+    // the sidecars the import read, and those a Move or Copy placed beside the photos: not another app's change
+    s.note_own_sidecars_of_photos(&report.imported);
     Ok(report)
 }
 
