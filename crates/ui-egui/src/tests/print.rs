@@ -34,10 +34,11 @@ fn click(h: &mut Headless, id: &str) {
     h.settled(T, "after ui.clickWidget");
 }
 
+#[track_caller]
 fn drag(h: &mut Headless, id: &str, dx: f32, dy: f32) {
     let r = h.request("ui.dragWidget", json!({"id": id, "dx": dx, "dy": dy, "steps": 8}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settled(T, "after ui.dragWidget");
+    h.settled(T, &format!("after dragging {id}"));
 }
 
 /// Scrolls the settings pane until `id` shows (its middle is inside its clipped hit area), as a person scrolls to a
@@ -63,10 +64,11 @@ fn reveal(h: &mut Headless, id: &str) {
     panic!("{id} never scrolled into view");
 }
 
+#[track_caller]
 fn cmd(h: &mut Headless, id: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": id, "params": params}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settled(T, "after engine.execute");
+    h.settled(T, &format!("after {id}"));
     r["result"].clone()
 }
 
