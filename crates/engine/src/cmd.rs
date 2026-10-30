@@ -47,7 +47,7 @@ pub mod reload;
 pub mod similar;
 mod slideshow;
 mod sync;
-mod xmp;
+pub(crate) mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;

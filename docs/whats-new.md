@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Pick up sidecars other apps change
+- Settings ▸ Import ▸ XMP sidecars has a new option, *Re-read sidecars changed by other apps*. With it on, an XMP sidecar
+  that another app or a sync tool changes while LightCraft is open is read again once the file is complete, a few
+  seconds later: the thumbnail and the Develop panel follow, as one undo step, and a quiet note says how many photos
+  were updated. The sidecar is not written back. A photo whose own sidecar write is still waiting is skipped.
+- It is off by default. `library.sidecarScan` does one pass on request (issue #3175).
+
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
   (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole
