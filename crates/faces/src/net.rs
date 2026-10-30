@@ -158,8 +158,9 @@ impl Lane {
         self.device.as_ref().filter(|_| !self.has_failed())
     }
 
-    /// The device failed: stop using it, and drop it from the net, with `why`, when it is the net's (once, however
-    /// many calls report the failure).
+    /// The device failed: stop using it, and take it off the net, with `why`, while the net still uses this very
+    /// device (once, however many calls report the failure). A failure is not the user choosing the CPU, so a check
+    /// that is running meanwhile, or a device published since this lane started, is left alone.
     fn fail(&self, net: &Net, why: &str) {
         let first = !self.failed.swap(true, Ordering::SeqCst);
         if let (true, true, Some(device)) = (first, self.published, self.device.as_ref()) {
