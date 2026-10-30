@@ -4,6 +4,7 @@ use crate::{Selection, Session, command_specs};
 
 #[cfg(feature = "denoise")]
 mod aidefringe;
+mod album_counts;
 mod album_loops;
 mod album_missing;
 mod album_order;
