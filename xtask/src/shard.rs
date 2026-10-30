@@ -13,7 +13,7 @@
 //!
 //! lean: copied in texturecraft's xtask; move both to craft-libs if a third app shards its gate.
 
-use super::test::{self, Binary, Caps};
+use super::test::{self, Binary};
 use super::{Command, Path, root, run};
 use std::collections::BTreeMap;
 
@@ -130,9 +130,10 @@ fn test_binaries() -> Result<Vec<Binary>, String> {
 }
 
 /// The command that runs a test binary as `cargo test` would ([`test::binary_command`]): from its
-/// package directory, with the package variables the tests read, and the skip log.
+/// package directory, with the package variables the tests read, and the skip log; under `ci
+/// --shard`, with the caps `ci`'s own cargo runs get (`shard-map` takes none).
 fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
-    test::binary_command(root, binary, Some(skip_log), Caps::QuickCi)
+    test::binary_command(root, binary, Some(skip_log))
 }
 
 /// The tests (not benchmarks) a test binary would run with `args`.
