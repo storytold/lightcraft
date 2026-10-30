@@ -1686,8 +1686,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             _ => Flag::None,
         };
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
+        // A capture time the catalog can't hold would fail the whole batch at `SetCaptured`, and an
+        // impossible date (2026-02-30) would roll over to another day in date grouping.
         let capture_time = text(&src.image, "captureTime");
-        if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+        if lightcraft_catalog::dates::normalize_iso(capture_time).is_some() {
             p.captured = Some(capture_time.into());
         } else if !capture_time.is_empty() {
             warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
