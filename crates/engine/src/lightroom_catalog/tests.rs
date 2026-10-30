@@ -1062,6 +1062,19 @@ fn a_duplicate_image_id_costs_only_the_duplicate() {
     }
 }
 
+/// An impossible date (2026-02-30) is not a capture time either: stored, it would roll over to
+/// another day in date grouping.
+#[test]
+fn an_impossible_capture_date_is_left_out() {
+    let mut data = sample();
+    data.photos[1].image.insert("captureTime".into(), json!("2026-02-30T10:00:00"));
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap();
+    let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    assert_eq!(s.catalog.photo(id).unwrap().captured, None);
+    assert_eq!(r["warnings"], json!(["image 1 capture time \"2026-02-30T10:00:00\" is not a date and was left out"]));
+}
+
 /// Two collections with one id used to stage two albums with one id, failing the import: the first
 /// is kept, and the photos listed under the id go to it.
 #[test]
