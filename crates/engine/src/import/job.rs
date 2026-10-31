@@ -394,7 +394,7 @@ impl ImportJob {
             if let Some(existing) = self.by_hash.get(h) {
                 return PreparedItem::Duplicate { path: f, existing: *existing, reason: "content", hash, file: None };
             }
-            self.by_hash.insert(h.clone(), Some(id));
+            index_hash(&mut self.by_hash, h, Some(id));
         }
         // a file that was only browsed (Local) joins the library when it is imported for real
         self.by_path.insert(f, (id, false, hash));
@@ -499,14 +499,14 @@ impl ImportJob {
             // same bytes as a library photo: skipped below, once its capture time is known (and,
             // when the import makes a record of it, once it is read as a file import reads it)
             let duplicate_of =
-                info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
+                info.content_hash.as_ref().filter(|_| !opts.local && !anyway).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
                 && let Some(id) = changed.remove(&path)
             {
                 if let Some(h) = &info.content_hash {
-                    self.by_hash.insert(h.clone(), Some(id));
+                    index_hash(&mut self.by_hash, h, Some(id));
                 }
                 self.by_path.insert(path, (id, false, info.content_hash.clone()));
                 self.done.fetch_add(1, Relaxed);
