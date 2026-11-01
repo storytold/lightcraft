@@ -1,8 +1,8 @@
+use super::colour::previewless_tone;
 use super::proxy::{align_profile_geometry, resample_correspondence, sample_correspondence, sample_cr3_correspondence};
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, TONE_REPAIR_ELASTICITY, limit_elasticity};
-use super::colour::previewless_tone;
 use super::*;
-use lightcraft_raw::profile::{HsvTableApply, ProfileLookHueSat};
+use lightcraft_raw::profile::{HsvTableApply, ProfileLookHueSat, ToneCurveEval};
 
 fn steep_toe_scene() -> (Rgb32f, Rgb32f) {
     let mut sensor = Rgb32f::new(96, 64);
