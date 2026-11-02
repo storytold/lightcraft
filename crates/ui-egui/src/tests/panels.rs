@@ -1642,7 +1642,7 @@ fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
     h.app.run("folder.label", json!({"path": dir, "label": "red"})).unwrap();
     let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.min}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set leftWidth");
     assert_eq!(h.app.ui.left_width, crate::state::LEFT_WIDTH.min, "the panel at its narrowest");
     (h, dir)
 }
@@ -1708,7 +1708,7 @@ fn a_count_never_covers_the_name_of_a_deep_row() {
     for width in (200..=330).step_by(2) {
         let r = h.request("ui.set", json!({"leftWidth": width}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.set leftWidth");
         // and the deepest row's color dot and count still come after its name
         let (label, count) = (widget(&h, &format!("label:libfolder:{deep}")), widget(&h, &format!("count:libfolder:{deep}")));
         let mark = widget(&h, &format!("labelMark:libfolder:{deep}"));
@@ -1755,7 +1755,7 @@ fn a_count_that_gives_way_is_whole_after_a_sideways_flick() {
     for dx in [-10.0, -20.0, -30.0, -40.0, -60.0, -90.0, 20.0, 40.0, 90.0] {
         for width in [210, 230, 250, 290] {
             h.request("ui.set", json!({"leftWidth": width}), T);
-            h.settle(SETTLE);
+            h.settled(SETTLE, "after ui.set leftWidth");
             h.request("ui.scroll", json!({"dx": dx}), T);
             h.step();
             assert_counts_whole(&h, &format!("a flick of {dx} at {width} pt"));
@@ -1774,7 +1774,7 @@ fn a_count_that_gives_way_is_whole_when_the_panel_grows_in_one_frame() {
                 let r = h.request("ui.set", json!({"leftWidth": width}), T);
                 assert_eq!(r["ok"], true, "{r}");
                 if width == from {
-                    h.settle(SETTLE);
+                    h.settled(SETTLE, "after ui.set leftWidth");
                 } else {
                     h.step();
                 }
