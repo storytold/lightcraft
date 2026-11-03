@@ -68,7 +68,7 @@ pub use scan::{
 use scan::{library_files, library_hashes};
 pub use types::{
     BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, Moved, OnDeleted, Organize, Skipped,
+    Kept, Moved, OnDeleted, Organize, Origin, Origins, SameContent, Skipped,
 };
 
 mod listed_folders;

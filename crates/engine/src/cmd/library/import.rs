@@ -98,7 +98,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         backup,
         local: bool_or(p, "local", false),
         // (only the Lightroom import makes records of duplicates)
-        read_duplicates: false,
+        same_content: crate::import::SameContent::Skip,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
     };
     // (here, not only when the import starts: the dialog creates a new album after this check)

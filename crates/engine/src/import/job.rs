@@ -1,6 +1,6 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
-use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
+use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted, SameContent};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// Import files/folders. See the module docs.
@@ -454,13 +454,15 @@ impl ImportJob {
         // names asked of the disk, which on a network share made a folder of thousands of photos wait
         // a round trip per name, one name after another.
         let asked: Vec<&str> = todo.iter().zip(&probed).filter(|(_, p)| p.is_ok()).map(|(f, _)| f.as_str()).collect();
-        // (a file whose content the library has is skipped below as a duplicate: it asks the disk
-        // nothing, unless the import makes a record of it from its file and sidecar, #2589)
-        let skipped = !opts.local && !opts.read_duplicates;
+        // What the job makes of a file decides what is read of it: a file it makes a record of is
+        // read in full, its XMP sidecar included; a duplicate by content it skips (`SameContent`)
+        // asks the disk nothing here (#2954), and has its sidecar read below only for the capture
+        // time its file lacks.
+        let skips_duplicates = !opts.local && opts.same_content == SameContent::Skip;
         let known: std::collections::HashSet<&str> = todo
             .iter()
             .zip(&probed)
-            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
+            .filter(|(_, p)| skips_duplicates && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
         let mut found =
@@ -494,8 +496,8 @@ impl ImportJob {
                     break;
                 }
             }
-            // same bytes as a library photo: skipped below, once its capture time is known (and,
-            // when the import makes a record of it, once it is read as a file import reads it)
+            // same bytes as a library photo: a duplicate below, once its capture time is known (and,
+            // when the job makes a record of it, once it is read as any such file is)
             let duplicate_of =
                 info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
@@ -515,7 +517,7 @@ impl ImportJob {
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let raw = info.kind == MediaKind::Raw;
             let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
-            let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
+            let skip_sidecar = duplicate_of.is_some() && skips_duplicates && info.captured.is_some();
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
             let frame = self.region_frame;
             info.reframe_regions(frame);
