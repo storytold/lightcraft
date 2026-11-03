@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
 ### Lightroom catalog imports clear stale edits
 
 - When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
