@@ -76,7 +76,8 @@ commands:
                   balanced over N shards (default: the map's count); --check: every test runs in some shard
   test [-p PKG]... [--keep-going] [--doc] [-- ARGS]
                   the workspace's tests (or PKG's) with ci's caps (build jobs by free RAM, at most 4 test
-                  threads, line-table debuginfo; a CARGO_BUILD_JOBS or RUST_TEST_THREADS you set wins)
+                  threads, line-table debuginfo; a CARGO_BUILD_JOBS or RUST_TEST_THREADS you set wins,
+                  but RUST_TEST_THREADS=4 can't be told from .cargo/config.toml's default)
                   in ci's machine-wide slot, instead of `cargo test`:
                   builds every test target once, then runs each test binary with ARGS (a filter,
                   --exact, --skip, --nocapture); stops at the first failing binary unless --keep-going
