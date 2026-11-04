@@ -23,8 +23,6 @@ use crate::{EngineError, Result, Session};
 
 mod plan;
 use plan::FRAME_BYTES;
-#[cfg(test)]
-pub(crate) use plan::MIN_PLANNED_EDGE;
 pub use plan::PhotoSize;
 pub(crate) use plan::{fill_unknown, holds, plan_memory, plan_preview};
 
@@ -337,6 +335,7 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::stitch_with(frames, &fit, &p, &check).map_err(err)?;
+                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
                 let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale);
                 (
                     r.image,
@@ -389,6 +388,7 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::stitch_with(merged, &fit, &p, &check).map_err(err)?;
+                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale);
                 info["bracket"] = json!(b);
                 info["responseCurve"] = json!(response_curve);
@@ -462,9 +462,7 @@ fn pano_info(
     areas: &[(f64, f64)],
 ) -> Value {
     let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
-    // how many times their pixels the photos the panorama used have
-    let (photos, frames) = r.used.iter().filter_map(|&i| areas.get(i)).fold((0.0, 0.0), |(p, f), &(a, b)| (p + a, f + b));
-    let shrunk = if frames > 0.0 { (photos / frames).max(1.0) } else { 1.0 };
+    let shrunk = shrunk(r, areas);
     // the resolution of the photos themselves, and (smaller frames) memory held it to the frames'
     let (native, fit_mp) = if shrunk > 1.0 {
         (r.native_megapixels * shrunk, fit.max_megapixels.min(r.native_megapixels))
@@ -519,6 +517,37 @@ fn pano_source_info(
     let frames = sources.len().div_ceil(bracket);
     let total_pairs = frames.saturating_mul(frames.saturating_sub(1)) / 2;
     json!({"used": used, "omitted": omitted, "pairs": pairs, "pairsTruncated": pairs.len() < total_pairs})
+}
+
+/// How many times their frames' pixels the photos the panorama used have (`areas`: each stitched
+/// frame's photo pixels and its own, [`photo_areas`]; 1 when the photos weren't made smaller).
+fn shrunk(r: &lightcraft_merge::PanoResult, areas: &[(f64, f64)]) -> f64 {
+    let (photos, frames) = r.used.iter().filter_map(|&i| areas.get(i)).fold((0.0, 0.0), |(p, f), &(a, b)| (p + a, f + b));
+    if frames > 0.0 { (photos / frames).max(1.0) } else { 1.0 }
+}
+
+/// A panorama stitched from frames the plan made smaller must still reach its floor (megapixels,
+/// [`panorama_floor`] of `floor`'s `max_megapixels`, [`floor_options`], and its own size at its
+/// photos' resolution): the plan keeps enough of their pixels for it ([`plan_memory`]), but their
+/// overlap is known only once they are stitched, and a stitch makes no more pixels than its frames
+/// give. Refused when it doesn't (never on a guessed memory).
+fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &[(f64, f64)], memory: Memory) -> std::result::Result<(), String> {
+    let (canvas, shrink) = (r.native_megapixels, shrunk(r, areas));
+    let floor = panorama_floor(floor.max_megapixels, canvas * shrink * 1e6);
+    if !memory.known || !below_floor(canvas, shrink, floor) {
+        return Ok(());
+    }
+    Err(format!(
+        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; merge fewer or smaller photos, ask for a smaller panorama, or close other apps",
+        (floor * 10.0).round() / 10.0
+    ))
+}
+
+/// Whether a panorama of `canvas` megapixels, stitched from frames `shrink` times smaller than its
+/// photos, falls under its `floor`, or under its own resolution (`canvas × shrink`) when that is
+/// less (the stitch's own rounding aside). Never when its photos weren't made smaller.
+pub(crate) fn below_floor(canvas: f64, shrink: f64, floor: f64) -> bool {
+    shrink > 1.0 && canvas < floor.min(canvas * shrink) * 0.98
 }
 
 /// Why a panorama of `megapixels` came out smaller than its photos' resolution (`native`), if it
