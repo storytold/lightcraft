@@ -212,7 +212,25 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
-    let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
+    parse_sidecar_where(xmp, target, frame, |_| true)
+}
+
+/// [`parse_sidecar_with`], with only the develop properties `develop` takes (by name: `crs:` ones as
+/// `crs:Clarity2012`, `crs:RetouchAreas`, LightCraft's own settings as `lc:settings`). The
+/// metadata (rating, label, titles, keywords…) is read whole.
+pub(crate) fn parse_sidecar_where(
+    xmp: &str,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+    develop: impl Fn(&str) -> bool,
+) -> std::result::Result<SidecarData, String> {
+    let mut d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
+    let takes = |k: &String| !k.starts_with("crs:") || develop(k.split('/').next().unwrap_or(k));
+    d.properties.retain(|k, _| takes(k));
+    d.values.retain(|k, _| takes(k));
+    if !develop("lc:settings") {
+        d.lc_settings = None;
+    }
     let hint = d.region_frame_hint();
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
     let m = &d.metadata;

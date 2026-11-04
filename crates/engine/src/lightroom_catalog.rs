@@ -1052,7 +1052,8 @@ fn catalog_masks(partial: &mut Value, orientation: Orientation) {
 }
 
 /// The catalog's XMP masks in LightCraft's frame, as [`catalog_masks`] puts the develop row's: they
-/// are on the same stored image, and they stay when the row has no masks of its own. The packet's
+/// are on the same stored image (the XMP gives masks only to a photo without develop text the
+/// import can read; the text's own replace them otherwise). The packet's
 /// radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
 /// photo's size, so they are fitted to the stored image to be turned (a quarter turn swaps the
 /// radii) and handed back in the default aspect, for that re-fit to undo.
@@ -1370,9 +1371,16 @@ struct XmpShape {
     offline: bool,
 }
 
-fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
+fn merge_catalog_xmp(
+    p: &mut Photo,
+    xmp: &str,
+    frame: lightcraft_meta::RegionFrame,
+    shape: XmpShape,
+    now: &str,
+    develop: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let XmpShape { orientation, stored_aspect, offline } = shape;
-    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    let mut sc = crate::sidecar::parse_sidecar_where(xmp, crate::crs::Target::for_photo(p), frame, develop)?;
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)
@@ -1601,6 +1609,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+        // The catalog's XMP can be older than its develop text, and the text leaves settings at
+        // zero out: the text, read, is the photo's develop settings, so the XMP gives only what the
+        // text can't carry (spot removal), with its metadata. A setting the text leaves out stays
+        // what the record has: the camera's defaults for a record the job made (above).
+        let text_read = matches!(settings, Some(Ok(_)));
+        let from_xmp = |crs: &str| !text_read || !crate::preset_import::lua_settings_carry(crs);
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -1610,7 +1624,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
-            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
+            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now, from_xmp) {
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
         }
