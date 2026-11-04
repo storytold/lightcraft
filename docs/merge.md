@@ -177,8 +177,8 @@ RGB space.
   their pixels). A merge whose memory can't hold the floor is refused with the memory it needs and the merge's budget (that share of the
   RAM: closing other apps doesn't raise it), and, when a smaller `maxMegapixels` would fit, the largest that does
   (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it). Photos that don't fit at full
-  size are decoded smaller, as large as fits beside a panorama as large as they are, and never under 1024 px on the
-  long side (the preview's frames): the result says `limit: "memory"`, and `nativeMegapixels` is still the photos' own
+  size are decoded smaller, as large as fits and still leaves the panorama as large as memory allows (frames above
+  about 1/25 of the memory in pixels leave less room for projecting it), and never under 1024 px on the long side (the preview's frames): the result says `limit: "memory"`, and `nativeMegapixels` is still the photos' own
   resolution. One that doesn't fit even then is refused. An HDR panorama holds all its brackets' photos before merging
   them, one bracket at a time; with the bracket left to EXIF, every size it could be is planned for.
 - The browser build has no file access for merges yet.
