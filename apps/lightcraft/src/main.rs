@@ -504,7 +504,8 @@ fn main() -> eframe::Result {
     // First, so every start-up record is kept for the log file (`logging`).
     let logger = logging::install();
     // before anything uses rayon, so its threads show as `lc-rayon-N` in a thread dump (#3071)
-    lightcraft_engine::threads::name_global_pool();
+    // (a failure is reported once the log file is open, below, before anything uses rayon)
+    let pool = lightcraft_engine::threads::name_global_pool();
     alloc_release::install();
     let nightly = launch_profile::current().is_nightly();
     // Nightly has no control server: an inherited port variable or flag must not open a socket the
@@ -562,6 +563,12 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     if !in_memory {
         appkit_defaults::install();
+    }
+    // A pool that can't start its threads leaves rayon unusable (every later use panics): stop
+    // here, with the start-up error message, before any rayon work runs.
+    if let Err(e) = pool {
+        startup_failed(&e.to_string(), log_file.as_deref());
+        std::process::exit(1);
     }
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
