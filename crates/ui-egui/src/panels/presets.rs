@@ -28,6 +28,10 @@ mod preset_options_external_20261119;
 
 /// Long edge of preset thumbnails (px).
 const THUMB_EDGE: usize = 128;
+/// Height of the bar under the list while presets are selected (points).
+const SELECTION_BAR_H: f32 = 34.0;
+/// How many presets selected bring up the bar.
+const MIN_FOR_BAR: usize = 2;
 
 /// The preset amount slider may replace only the undo step it created.
 #[derive(Clone)]
@@ -191,6 +195,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             crate::panels::dialogs::prompt(app, "New Preset Group", "Group name", "", "preset.createGroup", json!({}), "name");
                         }
                     }
+                    let select_all = MenuItem::new(crate::i18n::tr("Select All")).id_salt("preset-options-select-all").show(ui);
+                    if !measuring {
+                        if crate::widgets::on_live_layer(&select_all.response) {
+                            crate::widgets::register_response("presetMenu:selectAll", select_all.response.rect, &select_all.response);
+                        }
+                        if select_all.ran {
+                            app.ui.preset_selection = app.session.presets.iter().map(|p| p.id.clone()).collect();
+                        }
+                    }
                 });
             // after the menu, which takes the Escape it handles itself: one left untaken closes it (next pass)
             if open && crate::shortcuts::opener_menu_escape(ui.ctx(), more_id, menu_layer) {
@@ -245,16 +258,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let thumbs = app.ui.preset_thumbs && active.is_some();
         let row_h = if thumbs { 54.0 } else { 26.0 };
         let groups = grouped(ui.ctx(), &app.session.presets);
-        let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        let (selected_total, selected_user) = selection_counts(&app.session.presets, &app.ui.preset_selection);
+        // the bar goes under the list, in room kept here: above it, its coming and going would move
+        // the rows under the pointer, and the next ⌘/Ctrl+click would land on another preset
+        let bar_room = if selected_total >= MIN_FOR_BAR { SELECTION_BAR_H + 1.0 } else { 0.0 };
+        let list_height = (ui.available_height() - bar_room).max(0.0);
+        let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).max_height(list_height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // Only the rows in view are laid out, drawn and given thumbnails: a Lightroom collection
             // imported whole is 10 000+ presets, and building every row each frame took seconds.
             let visible = ui.clip_rect().expand(row_h);
             for grp in groups.iter() {
                 let (g, builtin, favorites) = (grp.name.clone(), grp.builtin, grp.favorites);
-                // the Favorites section opens and closes apart from a user group named "Favorites"
-                let open_id = egui::Id::unique(("preset-group", favorites, &g));
-                let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
+                let open_id = group_open_id(favorites, &g);
+                let open = group_open(ui.ctx(), grp);
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), 32.0));
                 let shown = sdk::group_row(ui, r, favorites, &g, crate::i18n::builtin_label(&g, builtin), open, grp.pinned);
                 let resp = shown.response;
@@ -305,9 +322,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     } else {
                         None
                     };
-                    let resp =
-                        sdk::PresetRow { favorites, preset: &pid, label: &name, selected: is_last, favorite: fav, thumbnails: thumbs, texture }
-                            .show_at(ui, r);
+                    let selected = app.ui.preset_selection.contains(&pid);
+                    let resp = sdk::PresetRow {
+                        favorites,
+                        preset: &pid,
+                        label: &name,
+                        selected: is_last,
+                        in_selection: selected,
+                        favorite: fav,
+                        thumbnails: thumbs,
+                        texture,
+                    }
+                    .show_at(ui, r);
                     // Keep the actual SDK hit owner and egui's exact clipped interaction rect.
                     if !measuring {
                         crate::widgets::register_response(
@@ -317,6 +343,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         );
                         if is_last {
                             crate::widgets::register_response("presetApplied", r, &resp);
+                        }
+                        if selected {
+                            crate::widgets::register_response(format!("presetSelected:{pid}"), r, &resp);
                         }
                     }
                     if resp.hovered() && !measuring && look.is_none() {
@@ -335,11 +364,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
                     let carrying = app.ui.dragging_keyword.is_some() || app.ui.dragging_photos.is_some() || crate::widgets::carrying(ui.ctx());
-                    if !measuring
-                        && !carrying
-                        && craft::ui::contract::clicked(&resp)
-                        && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok()
-                    {
+                    let clicked = !measuring && !carrying && craft::ui::contract::clicked(&resp);
+                    let modifiers = ui.input(|i| i.modifiers);
+                    let selects = modifiers.command || modifiers.shift;
+                    // while a selection is on show, a plain click ends it and applies nothing: a
+                    // slip after selecting a hundred presets shouldn't change the photo
+                    let ends_selection = !app.ui.preset_selection.is_empty();
+                    if clicked && selects {
+                        click_select(app, ui.ctx(), &groups, favorites, &pid, modifiers.shift);
+                    } else if clicked {
+                        app.ui.preset_selection.clear();
+                        app.ui.preset_anchor = Some(pid.clone());
+                    }
+                    if clicked && !selects && !ends_selection && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok() {
                         AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
                         ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
                         ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(egui::Id::unique("last-preset-hover")));
@@ -348,9 +385,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let (builtin, group) = (pr.builtin, pr.group.clone());
                     if !measuring {
                         sdk::context_menu(ui, &resp, &name, |ui| {
+                            // a right-click inside a selection acts on all of it
+                            if selected && selected_total > 1 {
+                                bulk_menu(app, ui, &groups, selected_total, selected_user);
+                                return;
+                            }
                             if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran {
                                 let _ = app.run("preset.favorite", json!({"id": pid}));
                             }
+                            Menu::submenu_row(ui, crate::i18n::tr("Copy to Group"), |ui, _| {
+                                group_targets(app, ui, &groups, "preset.copy", std::slice::from_ref(&pid), "Copy Preset to New Group");
+                            });
                             if builtin {
                                 return;
                             }
@@ -403,6 +448,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             ui.add_space(30.0);
         });
+        if !measuring {
+            selection_bar(app, ui);
+        }
         let last_hover_id = egui::Id::unique("last-preset-hover");
         let pointer_in_scroll = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| scroll.inner_rect.contains(pos));
         if !measuring && pointer_in_scroll {
@@ -423,6 +471,146 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
 }
 
+/// The key of a group's open state. The Favorites section opens and closes apart from a user group
+/// named "Favorites".
+fn group_open_id(favorites: bool, name: &str) -> egui::Id {
+    egui::Id::unique(("preset-group", favorites, name))
+}
+
+fn group_open(ctx: &egui::Context, group: &Group) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(group_open_id(group.favorites, &group.name))).unwrap_or(true)
+}
+
+/// How many presets are selected, and how many of them are user presets (a selection may name
+/// presets that are gone). O(presets) only while something is selected.
+fn selection_counts(presets: &PresetList, selection: &std::collections::BTreeSet<String>) -> (usize, usize) {
+    if selection.is_empty() {
+        return (0, 0);
+    }
+    let chosen = presets.iter().filter(|p| selection.contains(&p.id));
+    chosen.fold((0, 0), |(total, user), p| (total + 1, user + usize::from(!p.builtin)))
+}
+
+/// A row clicked with ⌘/Ctrl or Shift: toggle it, or with Shift extend from the last row clicked
+/// (with or without a modifier) across the open groups. A preset listed twice (Favorites and its group) extends within the
+/// section clicked, so a range in the groups doesn't start up in Favorites.
+fn click_select(app: &mut LightcraftApp, ctx: &egui::Context, groups: &[Group], favorites: bool, pid: &str, extend: bool) {
+    if extend && let Some(anchor) = app.ui.preset_anchor.clone() {
+        let rows = open_rows(ctx, &app.session.presets, groups, favorites);
+        if let Some(range) = ids_between(&rows, &anchor, pid) {
+            app.ui.preset_selection.extend(range.iter().cloned());
+            return;
+        }
+    }
+    if !app.ui.preset_selection.remove(pid) {
+        app.ui.preset_selection.insert(pid.to_string());
+    }
+    app.ui.preset_anchor = Some(pid.to_string());
+}
+
+/// The ids of the rows on show, in panel order: the Favorites section, or the other groups.
+fn open_rows(ctx: &egui::Context, presets: &PresetList, groups: &[Group], favorites: bool) -> Vec<String> {
+    let open = groups.iter().filter(|g| g.favorites == favorites && group_open(ctx, g));
+    open.flat_map(|g| g.items.iter()).filter_map(|&i| presets.get(i).map(|p| p.id.clone())).collect()
+}
+
+/// The rows from `a` to `b`, whichever comes first; `None` when either isn't on show.
+fn ids_between<'a>(rows: &'a [String], a: &str, b: &str) -> Option<&'a [String]> {
+    let i = rows.iter().position(|x| x == a)?;
+    let j = rows.iter().position(|x| x == b)?;
+    rows.get(i.min(j)..=i.max(j))
+}
+
+/// The bar shown while presets are selected: how many, what can be done with them, and a way out.
+/// A plain click on a preset also ends the selection. One preset selected has its own menu.
+fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let (total, user) = selection_counts(&app.session.presets, &app.ui.preset_selection);
+    if total == 0 {
+        app.ui.preset_selection.clear();
+    }
+    if total < MIN_FOR_BAR {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let groups = grouped(ui.ctx(), &app.session.presets);
+    divider(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), SELECTION_BAR_H), Sense::hover());
+    let text = crate::i18n::tr_format!("{n} selected", n = total);
+    ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, text, t.font(13.0), t.text_label);
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    if icon_button(&mut row, "presetSelectionClear", Icon::Close, vec2(24.0, 24.0), false, true, crate::i18n::tr("Deselect All")).clicked() {
+        app.ui.preset_selection.clear();
+        app.ui.preset_anchor = None;
+    }
+    let actions = crate::widgets::text_button(&mut row, "presetSelectionActions", "Actions", false);
+    crate::widgets::register_response("presetSelectionActions", actions.response.rect, &actions.response);
+    Menu::new(crate::i18n::tr("Actions").to_owned())
+        .id_salt("preset-selection-actions")
+        .opened_by(&actions.response, craft::ui::contract::Trigger::Click)
+        .show(&mut row, |ui, _| bulk_menu(app, ui, &groups, total, user));
+}
+
+/// A menu row the control channel and tests click, registered once laid out on the live menu.
+fn menu_row(ui: &mut egui::Ui, id: String, item: MenuItem) -> bool {
+    let measuring = craft::ui::runtime::measure::active(ui.ctx()) || ui.is_sizing_pass();
+    let row = item.show(ui);
+    if !measuring && crate::widgets::on_live_layer(&row.response) {
+        crate::widgets::register_response(id, row.response.rect, &row.response);
+    }
+    !measuring && row.ran
+}
+
+/// What can be done with the selection: built-in presets can be copied, not moved or deleted.
+fn bulk_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], total: usize, user: usize) {
+    let ids: Vec<String> = app.ui.preset_selection.iter().cloned().collect();
+    let copy = Menu::submenu_row(ui, crate::i18n::tr("Copy to Group"), |ui, _| {
+        group_targets(app, ui, groups, "preset.copy", &ids, "Copy Presets to New Group");
+    });
+    crate::widgets::register_response("presetBulk:copy", copy.response.rect, &copy.response);
+    if user > 0 {
+        let moved = Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
+            group_targets(app, ui, groups, "preset.moveMany", &ids, "Move Presets to New Group");
+        });
+        crate::widgets::register_response("presetBulk:move", moved.response.rect, &moved.response);
+    }
+    Divider::horizontal().show(ui);
+    let delete = MenuItem::new(crate::i18n::tr("Delete…")).id_salt("preset-bulk-delete").enabled(user > 0);
+    if menu_row(ui, "presetBulk:delete".into(), delete) {
+        app.ui.dialog = Some(crate::state::Dialog::DeletePresets { ids, builtin: total.saturating_sub(user) });
+    }
+}
+
+/// The user groups as the targets of `command` (`{ids, group}`), and a new one.
+fn group_targets(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], command: &str, ids: &[String], new_title: &str) {
+    for g in groups.iter().filter(|x| x.user) {
+        let item = MenuItem::new(g.name.clone()).id_salt(("preset-target", command, &g.name));
+        if menu_row(ui, format!("presetTarget:{command}:{}", g.name), item) {
+            let message = match app.run(command, json!({"ids": ids, "group": g.name})) {
+                Ok(done) => outcome(command, &g.name, &done),
+                Err(e) => e,
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if MenuItem::new(crate::i18n::tr("New Group…")).id_salt(("preset-target-new", command)).show(ui).ran {
+        crate::panels::dialogs::prompt(app, new_title, "Group name", "", command, json!({"ids": ids}), "group");
+    }
+}
+
+/// What a bulk copy or move into `group` did, for the toast.
+fn outcome(command: &str, group: &str, done: &serde_json::Value) -> String {
+    if command == "preset.copy" {
+        let n = done["ids"].as_array().map_or(0, Vec::len);
+        let skipped = done["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            return crate::i18n::tr_format!("Copied {n} to “{group}”, {skipped} already there", n = n, group = group, skipped = skipped);
+        }
+        return crate::i18n::tr_format!("Copied {n} to “{group}”", n = n, group = group);
+    }
+    let n = done["moved"].as_u64().unwrap_or(0);
+    crate::i18n::tr_format!("Moved {n} to “{group}”", n = n, group = group)
+}
+
 /// A group header's menu.
 fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuring: bool) {
     // the rows the control channel and tests click, once laid out on the live menu
@@ -434,6 +622,10 @@ fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuri
         !measuring && row.ran
     };
     let empty = group.items.is_empty();
+    if item(ui, "selectAll", "Select All in Group", !empty) {
+        let ids: Vec<String> = group.items.iter().filter_map(|&i| app.session.presets.get(i).map(|p| p.id.clone())).collect();
+        app.ui.preset_selection.extend(ids);
+    }
     if item(ui, "export", "Export Group…", !empty) {
         let _ = app.run("file.exportPresets", json!({"group": group.name}));
     }
@@ -476,7 +668,7 @@ struct Group {
     /// Holds a stock preset: a stock group (shown in the UI language), even when user presets
     /// share its name; a group of user presets keeps its name.
     builtin: bool,
-    /// Holds a user preset or was made by name (a Move to Group target).
+    /// Holds a user preset or was made by name (a Move and Copy to Group target).
     user: bool,
     /// The Favorites section on top (issue #1999): the starred presets, each also in its own group.
     favorites: bool,

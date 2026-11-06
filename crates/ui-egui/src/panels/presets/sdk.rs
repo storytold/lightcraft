@@ -18,6 +18,8 @@ pub(super) struct PresetRow<'a> {
     pub preset: &'a str,
     pub label: &'a str,
     pub selected: bool,
+    /// One of the presets picked with ⌘/Ctrl or Shift, shown as the app's mark (the applied one is `selected`).
+    pub in_selection: bool,
     pub favorite: bool,
     pub thumbnails: bool,
     pub texture: Option<(egui::TextureId, [usize; 2])>,
@@ -29,6 +31,7 @@ impl PresetRow<'_> {
         let mut row = ListRow::new(self.label.to_owned())
             .id_salt(("preset-apply-row", self.favorites, self.preset))
             .selected(self.selected)
+            .state(craft::ui::contract::RowState { emphasized: self.in_selection, ..Default::default() })
             .depth(1)
             .ink(RowInk::Muted);
         if self.favorite {
