@@ -477,7 +477,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
-        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {
+        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number|null} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing or null: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB. Any other value is refused", always, |s, p| {
             // missing or null: the report only; anything else must be 0 or a number in range (issue #3706)
             if let Some(v) = p.get("mb").filter(|v| !v.is_null()) {
                 let refused = || bad("app.memoryBudget", "`mb` must be 0 for the automatic budget (which can be below 64 MB), a number of megabytes from 64 to 1048576, or null");
