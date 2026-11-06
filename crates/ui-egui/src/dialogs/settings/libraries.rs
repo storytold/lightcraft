@@ -107,6 +107,9 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // copies opened in an external editor, and the read failures reported for them, are the library's too
     app.ui.external_edits.clear();
     app.ui.external_failed.clear();
+    // presets selected in the library being left
+    app.ui.preset_selection.clear();
+    app.ui.preset_anchor = None;
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
     // a pin's Create Album… draft holds photo IDs of the library being left
