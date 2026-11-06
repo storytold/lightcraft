@@ -181,6 +181,8 @@
   to Group, Move to Group and Delete then act on the whole selection, from the bar under the list or a right-click
   inside the selection (issues #1630, #3553). Built-in presets can be copied, and stay where they are. While presets
   are selected, a plain click ends the selection and applies nothing.
+- ⋯ → Double-Click to Apply (off by default) keeps a stray click from changing the photo: a click selects a preset and
+  a double-click applies it. Resting the pointer on a preset still previews it.
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
