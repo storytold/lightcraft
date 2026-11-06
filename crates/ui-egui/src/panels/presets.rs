@@ -165,6 +165,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             app.ui.preset_thumbs = !app.ui.preset_thumbs;
                         }
                     }
+                    let double = MenuItem::new(crate::i18n::tr("Double-Click to Apply"))
+                        .id_salt("preset-options-double-click")
+                        .check(app.ui.preset_double_click)
+                        .keep_open(true)
+                        .show(ui);
+                    if !measuring {
+                        if crate::widgets::on_live_layer(&double.response) {
+                            crate::widgets::register_response("presetMenu:doubleClick", double.response.rect, &double.response);
+                        }
+                        if double.ran {
+                            app.ui.preset_double_click = !app.ui.preset_double_click;
+                        }
+                    }
                     Divider::horizontal().show(ui);
                     let import = MenuItem::new(crate::i18n::tr("Import Presets…")).id_salt("preset-options-import").show(ui);
                     if !measuring {
@@ -262,7 +275,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.forget_gone_presets();
         let (selected_total, selected_user) = selection_counts(&app.session.presets, &app.ui.preset_selection);
         // the bar goes under the list, in room kept here: above it, its coming and going would move
-        // the rows under the pointer, and the next ⌘/Ctrl+click would land on another preset
+        // the rows between the two clicks of a double-click, onto another preset
         let bar_room = if selected_total >= MIN_FOR_BAR { SELECTION_BAR_H + 1.0 } else { 0.0 };
         let list_height = (ui.available_height() - bar_room).max(0.0);
         let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).max_height(list_height).show(ui, |ui| {
@@ -369,6 +382,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let clicked = !measuring && !carrying && craft::ui::contract::clicked(&resp);
                     let modifiers = ui.input(|i| i.modifiers);
                     let selects = modifiers.command || modifiers.shift;
+                    let double_click = app.ui.preset_double_click;
                     // while a selection is on show, a plain click ends it and applies nothing: a
                     // slip after selecting a hundred presets shouldn't change the photo
                     let ends_selection = !app.ui.preset_selection.is_empty();
@@ -376,9 +390,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         click_select(app, ui.ctx(), &groups, favorites, &pid, modifiers.shift);
                     } else if clicked {
                         app.ui.preset_selection.clear();
+                        if double_click {
+                            app.ui.preset_selection.insert(pid.clone());
+                        }
                         app.ui.preset_anchor = Some(pid.clone());
                     }
-                    if clicked && !selects && !ends_selection && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok() {
+                    let applies =
+                        !selects && if double_click { !measuring && !carrying && resp.double_clicked() } else { clicked && !ends_selection };
+                    if applies && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok() {
                         AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
                         ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
                         ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(egui::Id::unique("last-preset-hover")));
