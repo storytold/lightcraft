@@ -67,13 +67,13 @@ impl MergeKind {
             && *bracket >= 2
             && (!photos.is_multiple_of(*bracket) || photos / *bracket < 2)
         {
-            return Err(format!("{photos} photos don't form brackets of {bracket} for at least two positions"));
+            return Err(uneven_brackets(photos, Some(*bracket)));
         }
         // a bracket left to EXIF is one of the sizes that divide the photos into at least two positions
         if let MergeKind::HdrPanorama { bracket: 0 | 1, .. } = self
             && !(2..=photos / 2).any(|b| photos.is_multiple_of(b))
         {
-            return Err(format!("{photos} photos don't form brackets of two or more for at least two positions"));
+            return Err(uneven_brackets(photos, None));
         }
         Ok(())
     }
@@ -308,25 +308,13 @@ impl MergeJob {
             }
             let Err(e) = holds(&self.kind, &sizes, room, load.edge, threads) else { return Ok(()) };
             let path = self.sources.get(i).map_or("a photo", |s| s.1.as_str());
-            let sensor = if now.samples > u64::from(now.width) * u64::from(now.height) {
-                format!(", {:.0} MP of raw samples", now.samples as f64 / 1e6)
+            // the cause the user can act on, apart: a file that changed since it was imported
+            let changed = if changed_since_import(was, now) {
+                ". It looks changed since it was imported: synchronize its folder, then merge again"
             } else {
-                String::new()
+                ""
             };
-            let changed = if !changed_since_import(was, now) {
-                String::new()
-            } else {
-                "; if it changed since it was imported, synchronize its folder and merge again".to_owned()
-            };
-            Err(format!(
-                "{path} needs more memory than the merge was planned with (planned as {}×{}, {:.0} MB; its file is {}×{}, {:.0} MB{sensor}): {e}{changed}",
-                was.width,
-                was.height,
-                mb(was.bytes as f64).ceil(),
-                now.width,
-                now.height,
-                mb(now.bytes as f64).ceil()
-            ))
+            Err(format!("{path} needs more memory to decode than expected: {e}{changed}"))
         };
         // the photos' own pixels beside each frame's, when the plan made them smaller
         let reduced = self.preview.is_none() && load.edge.is_some() && planned.len() == self.sources.len();
@@ -383,7 +371,7 @@ impl MergeJob {
                 let b =
                     if *bracket >= 2 { *bracket } else { detect_bracket(&frames).ok_or("could not detect the bracket size from EXIF; set it")? };
                 if !frames.len().is_multiple_of(b) || frames.len() / b < 2 {
-                    return Err(format!("{} photos don't form brackets of {b} for at least two positions", frames.len()));
+                    return Err(uneven_brackets(frames.len(), Some(b)));
                 }
                 let groups = frames.len() / b;
                 let mut it = frames.into_iter();
@@ -559,7 +547,8 @@ fn shrunk(r: &lightcraft_merge::PanoResult, areas: &[(f64, f64)]) -> f64 {
 /// [`panorama_floor`] of `floor`'s `max_megapixels`, [`floor_options`], and its own size at its
 /// photos' resolution): the plan keeps enough of their pixels for it ([`plan_memory`]), but their
 /// overlap is known only once they are stitched, and a stitch makes no more pixels than its frames
-/// give. Refused when it doesn't (never on a guessed memory).
+/// give. Refused when it doesn't (never on a guessed memory), naming the panorama's size as the
+/// `maxMegapixels` that would have kept it, when one would ([`pano_remedy`]).
 fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &[(f64, f64)], memory: Memory) -> std::result::Result<(), String> {
     let (canvas, shrink) = (r.native_megapixels, shrunk(r, areas));
     let floor = panorama_floor(floor.max_megapixels, canvas * shrink * 1e6);
@@ -567,8 +556,9 @@ fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &
         return Ok(());
     }
     Err(format!(
-        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; merge fewer or smaller photos, ask for a smaller panorama, or close other apps",
-        round_megapixels(floor)
+        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory budget, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; {}",
+        round_megapixels(floor),
+        pano_remedy(floor, canvas)
     ))
 }
 
@@ -735,6 +725,20 @@ fn check_decoded(
 /// 0.1 MP: the stitch never scales photos up, so a floor above them couldn't be made.
 pub(crate) fn panorama_floor(asked: f64, own_px: f64) -> f64 {
     MIN_PANORAMA_MEGAPIXELS.min(asked).max(MIN_MEGAPIXELS).min(own_px / 1e6)
+}
+
+/// The refusal of an HDR panorama of `photos` that don't split into two or more brackets of
+/// `bracket` photos (`None`: left to EXIF, of any one size of two or more), in countable terms.
+fn uneven_brackets(photos: usize, bracket: Option<usize>) -> String {
+    match bracket {
+        Some(b) => format!(
+            "{photos} photos can't be split into brackets of {b}: an HDR panorama needs two or more brackets of the same size, so a multiple of {b} photos, at least {}",
+            b.saturating_mul(2)
+        ),
+        None => format!(
+            "{photos} photos can't be split into two or more brackets of the same size, two photos or more each: an HDR panorama needs 4, 6, 8, 9, 10 or another such number of photos"
+        ),
+    }
 }
 
 /// The refusal of a `maxMegapixels` of `v`, below [`MIN_MEGAPIXELS`] (the stitch would raise it).
