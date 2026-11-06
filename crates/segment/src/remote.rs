@@ -180,7 +180,8 @@ fn serve_client(stream: &mut TcpStream, dir: &Path, device: candle_core::Device)
             predict(m, enc, request.operation)
         })();
         eprintln!(
-            "SAM3 Metal request elapsed={:.3}s image={}x{} detail={} success={}",
+            "SAM3 {} request elapsed={:.3}s image={}x{} detail={} success={}",
+            gpu_name(&device).unwrap_or("CPU"),
             started.elapsed().as_secs_f64(),
             request.width,
             request.height,
@@ -219,15 +220,24 @@ where
     }
 }
 
-pub fn serve(address: SocketAddr, dir: &Path, device: candle_core::Device) -> Result<(), String> {
-    if !address.ip().is_loopback() || !device.is_metal() {
-        return Err("SAM worker requires a loopback address and a Metal device".into());
+/// The GPU backend of `device`, `None` on the CPU.
+fn gpu_name(device: &candle_core::Device) -> Option<&'static str> {
+    match device {
+        d if d.is_metal() => Some("Metal"),
+        d if d.is_cuda() => Some("CUDA"),
+        _ => None,
     }
+}
+
+pub fn serve(address: SocketAddr, dir: &Path, device: candle_core::Device) -> Result<(), String> {
+    let Some(gpu) = gpu_name(&device).filter(|_| address.ip().is_loopback()) else {
+        return Err("SAM worker requires a loopback address and a GPU device".into());
+    };
     if !crate::is_model_dir(dir) {
         return Err("SAM model files are missing".into());
     }
     let listener = TcpListener::bind(address).map_err(|e| e.to_string())?;
-    eprintln!("SAM3 worker listening on {address}; device=Metal; idle unload=600s");
+    eprintln!("SAM3 worker listening on {address}; device={gpu}; idle unload=600s");
     serve_connections(listener.incoming(), |stream| serve_client(stream, dir, device.clone()), std::thread::sleep);
     Ok(())
 }
@@ -320,5 +330,12 @@ mod tests {
         );
 
         assert_eq!(handled, [1, 2]);
+    }
+
+    #[test]
+    fn worker_refuses_the_cpu() {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let error = serve(address, Path::new("."), candle_core::Device::Cpu).unwrap_err();
+        assert!(error.contains("GPU device"), "{error}");
     }
 }
