@@ -42,6 +42,7 @@ mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod mask_effects;
+mod mask_export;
 mod mask_geometry;
 mod merge;
 mod move_to_share;
