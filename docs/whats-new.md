@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Smart album dialogs stay responsive during an import
+- With the New Smart Album, Edit Smart Album or Create Smart Album dialog open while photos are imported or synchronized
+  into a large library, the window no longer stalls on every change the library makes. How many photos match is
+  counted in the background: the dialog shows "Counting…" until the first count is made, keeps showing the last count
+  with an "updating…" mark under it while the library changes, and shows the new count once it is made.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
