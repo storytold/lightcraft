@@ -412,7 +412,7 @@ impl Headless {
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
             || self.app.merge.busy()
-            || self.app.caches.count_running()
+            || self.app.caches.count_running(&self.view.ctx)
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
