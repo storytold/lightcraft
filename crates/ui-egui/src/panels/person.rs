@@ -342,7 +342,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         if real_pass && rename.clicked() {
             super::people::open_rename(app, &shown_name);
         }
-        // straight to the faces that look like them, below hundreds of their own
+        // straight to the faces that look like them, below hundreds of their own; with none yet, More says why
         let jump = ui.button(crate::i18n::tr("Go to Suggestions")).on_hover_text(crate::i18n::tr("The faces that look like them, below theirs"));
         crate::widgets::register(ui, "person:jumpMore", jump.rect);
         if jump.clicked() {
@@ -390,6 +390,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     });
     ui.add_space(6.0);
     if page.total == 0 {
+        // nowhere to jump to: not kept for another page
+        app.ui.person_jump_more = false;
         super::empty_message(
             ui,
             ui.available_rect_before_wrap(),
@@ -620,7 +622,13 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let t = Tokens::get(ui.ctx());
     let salt = if more { "more-face" } else { "person-face" };
     let host = |label: String| super::detail::host::Target::new(label);
-    let tip = if more {
+    let tip = if more && low {
+        // a face moved down says why, or the order would look broken
+        format!(
+            "Looks like {name} (similarity {:.2}), but more like a face set aside for them, so it comes after the others. Click to confirm, right-click to open the photo.",
+            f.score
+        )
+    } else if more {
         format!("Looks like {name} (similarity {:.2}). Click to confirm, right-click to open the photo.", f.score)
     } else if cover {
         format!("{name}'s picture in People — click to open this photo, right-click to change it")
