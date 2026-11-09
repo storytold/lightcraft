@@ -247,7 +247,9 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         ui,
         ("unnamed-face", f.photo, f.index),
         r,
-        super::detail::host::Target::new(crate::i18n::tr("Unnamed face")).selected(selected),
+        super::detail::host::Target::new(crate::i18n::tr("Unnamed face"))
+            .tooltip(crate::i18n::tr("Click to select (Shift-click for a range), then type a name; double-click or right-click to open the photo"))
+            .selected(selected),
     );
     let real = super::detail::host::live(ui);
     if real {
