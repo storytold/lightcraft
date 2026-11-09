@@ -178,8 +178,9 @@ pub(crate) fn test_command(root: &Path, binary: &TestBinary, skip_log: &Path) ->
     let mut c = Command::new(&binary.exe);
     c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package).env(ci_report::SKIP_LOG_ENV, skip_log);
     if std::env::var_os("RUST_TEST_THREADS").is_none() {
-        // as the cargo runs of ci (`cargo()`): more threads make the frame-budget tests flaky
-        c.env("RUST_TEST_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(4).to_string());
+        // as the cargo runs of ci (`cargo()`): from the RAM CI may use (a cgroup or job limit
+        // included), at most 4
+        c.env("RUST_TEST_THREADS", super::ci::machine_ci_sizing().1.to_string());
     }
     c
 }
