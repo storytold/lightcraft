@@ -1842,6 +1842,43 @@ impl Session {
         applied.map(|_| ())
     }
 
+    /// Remove records whose original files have already been erased from disk (`photo.deletePermanently`
+    /// with `undo: false`): journaled like any change, so reopening the library keeps them gone, but
+    /// not an undo step, because Undo must not bring back a record whose original no longer exists.
+    /// Undo steps that name one of the removed photos are dropped too (and the redo stack cleared,
+    /// as any commit does): undoing one of them would fail on the missing photo.
+    pub(crate) fn commit_irreversible(&mut self, op: Op) -> Result<()> {
+        let fwd = op.clone();
+        let applied = self.apply_through(op, Catalog::apply_new, true, None);
+        let changed = match &applied {
+            Ok(_) => fwd.clone(),
+            Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining.as_ref().clone(),
+            Err(_) => return applied.map(|_| ()),
+        };
+        // A batch only partly taken out changed the catalog all the same.
+        self.remember_committed_develop(&changed);
+        let gone = changed_photos(&changed);
+        self.pending_log.push(fwd);
+        let undo = std::mem::take(&mut self.undo);
+        let mut kept = Vec::with_capacity(undo.len());
+        let mut groups = Vec::new();
+        for mut entry in undo {
+            if changed_photos(&entry.op).is_disjoint(&gone) {
+                kept.push(entry);
+            } else {
+                self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
+                if let Some(step) = entry.trash {
+                    groups.extend(step.into_recovery_groups());
+                }
+            }
+        }
+        self.undo = kept;
+        self.retain_trash_restores(groups);
+        let redo = std::mem::take(&mut self.redo);
+        self.discard_redo(redo);
+        applied.map(|_| ())
+    }
+
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they
     /// differ from its latest version; at most [`AUTO_VERSIONS`] auto versions, oldest dropped).
     /// Saved with the library but not an undo step.

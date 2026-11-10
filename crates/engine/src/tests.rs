@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Selection, Session, command_specs};
+use crate::{Selection, Session, changed_photos, command_specs};
 
 #[cfg(feature = "denoise")]
 mod aidefringe;
@@ -626,6 +626,34 @@ fn permanently_deleting_explicit_targets_keeps_the_surviving_selection() {
     assert!(s.execute("photo.deletePermanently", &json!({"ids": [999_999]})).is_err());
     assert_eq!(s.selection, before, "a refused deletion doesn't change selection");
     assert_eq!(s.catalog.to_snapshot(), snapshot);
+}
+
+#[test]
+fn permanently_deleting_without_undo_leaves_no_undo_step_and_drops_history_about_the_photo() {
+    let mut s = demo();
+    let visible = s.visible_cloned();
+    let (gone, kept) = (visible[0], visible[1]);
+    let kept_rating = s.catalog.photo(kept).unwrap().rating;
+    s.execute("library.select", &json!({"ids": [kept]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [kept], "rating": 3})).unwrap();
+    s.execute("library.select", &json!({"ids": [gone]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [gone], "rating": 4})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [gone]})).unwrap();
+    assert_eq!(s.undo.len(), 3);
+
+    // The removal of records whose originals were just erased from disk (`undo: false`) is
+    // journaled but is no undo step, so Undo cannot bring back a record whose original is gone.
+    let r = s.execute("photo.deletePermanently", &json!({"ids": [gone], "undo": false})).unwrap();
+    assert_eq!(r["deleted"], 1);
+    assert!(s.catalog.photo(gone).is_none());
+    // The steps that named the gone photo went with it; the kept photo's step is still here.
+    assert_eq!(s.undo.len(), 1);
+    assert!(changed_photos(&s.undo[0].op).contains(&kept));
+    assert!(s.redo.is_empty(), "a commit clears Redo");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(kept).unwrap().rating, kept_rating, "the other photo can still be undone");
+    assert!(s.catalog.photo(gone).is_none(), "Undo never brings back a record whose original is gone");
+    assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing is left to undo about the deleted photo");
 }
 
 /// `lensBlur.brushStroke` adds a stroke to the Focus or the Blur brush (clamped, undoable); hostile

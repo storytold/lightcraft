@@ -1,0 +1,245 @@
+//! Delete from Disk (`photo.deleteFromDisk`): erasing the selected original files from disk
+//! after one confirmation, and taking their catalog records out without an undo step.
+//!
+//! Scenarios:
+//! - Asking never deletes anything: the command answers `confirmationRequired` and opens a
+//!   confirmation naming the files. An automation client answers it through the dialog channel:
+//!   `ui.dialog.cancel` declines and leaves every file and record; `ui.dialog.confirm` erases
+//!   the original files and removes their catalog records.
+//! - A confirmed deletion is final: it leaves no undo step, and older undo steps that name the
+//!   deleted photo are dropped, so Undo cannot bring back a record whose original is gone. Undo
+//!   steps about other photos stay usable.
+//! - Photos in Recently Deleted can still have their originals deleted from disk; demo scenes
+//!   have no original and are skipped.
+//! - A file that cannot be removed keeps its photo in the library.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::state::Dialog;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// A scratch folder that goes away with the test, however it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("lc-ui-disk-delete-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn file(&self, rel: &str) -> String {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"original").unwrap();
+        p.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ask(h: &mut Headless, method: &str, params: Value) -> Value {
+    let r = h.request(method, params.clone(), T);
+    assert_eq!(r["ok"], true, "{method} {params}: {r}");
+    h.settle(SETTLE);
+    r
+}
+
+fn run(h: &mut Headless, command: &str, params: Value) -> Value {
+    ask(h, "engine.execute", json!({"command": command, "params": params}))["result"].clone()
+}
+
+fn invoke(h: &mut Headless, id: &str) -> Value {
+    ask(h, "ui.menu.invoke", json!({"id": id}))
+}
+
+fn in_library(h: &Headless, id: u64) -> bool {
+    h.app.session.catalog.photo(PhotoId(id)).is_some()
+}
+
+fn exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+fn toast(h: &Headless) -> String {
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+/// The app showing a library of the files `files` (made in `dir`) followed by demo scenes
+/// (no original), with the first photo selected.
+fn app(dir: &Scratch, files: &[&str]) -> (Headless, Vec<u64>, Vec<String>) {
+    app_with(dir, files, 0)
+}
+
+fn app_with(dir: &Scratch, files: &[&str], demos: u32) -> (Headless, Vec<u64>, Vec<String>) {
+    let mut session = lightcraft_engine::Session::new();
+    let mut ids = Vec::new();
+    let mut paths = Vec::new();
+    for rel in files {
+        let path = dir.file(rel);
+        let id = session.catalog.alloc_photo_id();
+        let name = Path::new(&path).file_name().unwrap().to_string_lossy().to_string();
+        let photo = Photo::new(id, Source::File { path: path.clone() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        ids.push(id.0);
+        paths.push(path);
+    }
+    for scene in 1..=demos {
+        let id = session.catalog.alloc_photo_id();
+        let photo = Photo::new(id, Source::Demo { scene }, "demo", "Demo", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        ids.push(id.0);
+    }
+    let png = |img: &lightcraft_raster::Rgba8| {
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
+    };
+    let services = Services {
+        png: Some(Box::new(png)),
+        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
+        write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
+        ..Default::default()
+    };
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    ask(&mut h, "ui.set", json!({"view": "photoGrid"}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    (h, ids, paths)
+}
+
+#[test]
+fn asks_first_and_automation_confirms_or_declines_through_the_dialog() {
+    let dir = Scratch::new("confirm");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deleteFromDisk"), Some("Shift+Delete"));
+
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"], json!({"confirmationRequired": true, "count": 1, "skippedNoOriginal": 0}));
+    let Some(Dialog::ConfirmDeleteFromDisk { ids: asked_ids, paths: asked_paths, .. }) = &h.app.ui.dialog else {
+        panic!("no disk deletion confirmation: {:?}", h.app.ui.dialog);
+    };
+    assert_eq!(asked_ids, &ids[..1]);
+    assert_eq!(asked_paths, &vec![paths[0].clone()]);
+    assert!(in_library(&h, ids[0]) && exists(&paths[0]), "asking deletes nothing");
+
+    if let Some(p) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
+        let r =
+            h.request("ui.screenshot", json!({"path": Path::new(&p).join("delete-from-disk-confirm.png").to_string_lossy(), "headless": true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    // Automation declines with ui.dialog.cancel: every file and record stays.
+    ask(&mut h, "ui.dialog.cancel", json!({}));
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(in_library(&h, ids[0]) && exists(&paths[0]), "Cancel leaves the file and its record");
+
+    // Asking again and confirming with ui.dialog.confirm erases the file and its record.
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    let confirmed = ask(&mut h, "ui.dialog.confirm", json!({}));
+    assert_eq!(confirmed["result"], json!({"deletedFromDisk": 1}));
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(!exists(&paths[0]) && !in_library(&h, ids[0]), "confirm erases the original and removes its record");
+    assert!(exists(&paths[1]) && in_library(&h, ids[1]), "unselected photos are untouched");
+
+    // The dialog's own button does the same and says what it did.
+    run(&mut h, "library.select", json!({"ids": [ids[1]]}));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    let clicked = ask(&mut h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    assert!(!exists(&paths[1]) && !in_library(&h, ids[1]));
+    assert!(toast(&h).contains("Permanently deleted"), "it says what it did: {:?}", toast(&h));
+}
+
+#[test]
+fn undo_cannot_bring_back_a_photo_whose_original_was_deleted_from_disk() {
+    let dir = Scratch::new("undo");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
+    // A history step about the other photo stays usable; steps about the deleted photo go.
+    run(&mut h, "photo.rate", json!({"ids": [ids[1]], "rating": 3}));
+    run(&mut h, "photo.rate", json!({"ids": [ids[0]], "rating": 4}));
+    run(&mut h, "photo.delete", json!({"ids": [ids[0]]}));
+    assert_eq!(h.app.session.undo.len(), 3);
+
+    run(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
+
+    // No undo step of its own and none left naming the gone photo: Undo cannot bring the record back.
+    assert_eq!(h.app.session.undo.len(), 1, "only the step about the other photo is left");
+    assert!(h.app.session.redo.is_empty(), "the redo stack is cleared as a commit's is");
+    // Undo works for the photo that is still in the library and leaves the gone one gone.
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.catalog.photo(PhotoId(ids[1])).unwrap().rating, 0);
+    assert!(!in_library(&h, ids[0]), "Undo never brings back a record whose original is gone");
+    assert!(h.app.run("edit.undo", json!({})).is_err(), "there is nothing left to undo about the deleted photo");
+    assert!(!in_library(&h, ids[0]));
+}
+
+#[test]
+fn recently_deleted_photo_can_delete_its_original_from_disk() {
+    let dir = Scratch::new("recently-deleted");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg"]);
+    run(&mut h, "photo.delete", json!({"ids": [ids[0]]}));
+    run(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    assert!(h.app.session.catalog.photo(PhotoId(ids[0])).unwrap().deleted);
+    assert!(crate::menus::ui_enabled(&h.app, "photo.deleteFromDisk"));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    assert!(exists(&paths[0]), "choosing the menu item only opens a confirmation");
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert!(!exists(&paths[0]), "the original on disk is gone");
+    assert!(!in_library(&h, ids[0]), "its catalog record is gone too");
+}
+
+#[test]
+fn mixed_selection_skips_demo_scenes_and_deletes_real_files_only() {
+    let dir = Scratch::new("mixed");
+    let (mut h, ids, paths) = app_with(&dir, &["a.jpg"], 1);
+    run(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    // Both in Recently Deleted: the real photo (1) and the demo scene (2).
+    run(&mut h, "photo.delete", json!({"ids": ids}));
+    run(&mut h, "library.select", json!({"ids": ids}));
+    assert!(crate::menus::ui_enabled(&h.app, "photo.deleteFromDisk"));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"], json!({"confirmationRequired": true, "count": 1, "skippedNoOriginal": 1}));
+    assert!(exists(&paths[0]));
+    let Some(Dialog::ConfirmDeleteFromDisk { ids: asked_ids, .. }) = &h.app.ui.dialog else {
+        panic!("no confirmation for the single real original");
+    };
+    assert_eq!(asked_ids, &vec![ids[0]]);
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
+    assert!(in_library(&h, ids[1]), "demo scenes have no disk original and remain untouched");
+}
+
+#[test]
+fn failed_file_removal_keeps_photo_in_catalog() {
+    let dir = Scratch::new("failed");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    // The original disappears before confirmation: there is nothing left to erase, so the
+    // photo stays in the library with an explanation instead of a dangling record.
+    std::fs::remove_file(&paths[0]).unwrap();
+    let confirmed = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirmed["ok"], false, "the failed removal is reported: {confirmed}");
+    assert!(confirmed["error"].as_str().unwrap_or_default().contains("remain in the library"), "{confirmed}");
+    assert!(in_library(&h, ids[0]), "a photo whose file could not be removed stays in the library");
+}

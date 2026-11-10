@@ -193,6 +193,7 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
     match dlg {
         Dialog::ConfirmDelete { .. }
         | Dialog::EmptyRecentlyDeleted { .. }
+        | Dialog::ConfirmDeleteFromDisk { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::DeleteProfileGroup { .. }

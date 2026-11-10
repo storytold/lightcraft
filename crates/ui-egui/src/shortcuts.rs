@@ -1298,7 +1298,7 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
 /// Whether a key's command that fails says why in a toast: an export that can't start, the panel
 /// commands a locked workspace refuses, and a folder branch with nothing to expand or collapse.
 fn says_refusal(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+    matches!(id, "app.export" | "app.exportPrevious" | "photo.deleteFromDisk" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
         || FOLDER_BRANCH_COMMANDS.contains(&id)
         || id.starts_with("panel.")
 }

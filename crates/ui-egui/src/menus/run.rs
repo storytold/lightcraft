@@ -626,6 +626,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         // the frames are read in the background
         return Some(r);
     }
+    if id == "photo.deleteFromDisk" {
+        return Some(super::files::request_delete_from_disk(app));
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);

@@ -332,6 +332,27 @@ the catalog and the original paths before repeating a request. A new session can
 session's restore queue. Use the system Trash to put back missing originals and XMP sidecars while
 they are still available. Permanent erasure cannot be undone.
 
+### Deleting originals from disk
+
+`photo.deleteFromDisk` (a UI command, desktop app only; Shift+Delete, also in the Photo menu
+and the photo context menu) never deletes a file by itself. It answers
+`{"confirmationRequired": true, "count": N, "skippedNoOriginal": M}` and opens a confirmation
+naming the original files it would erase; demo scenes, which have no original, are skipped and
+counted in `skippedNoOriginal`. Answer that dialog through the dialog channel:
+
+- `ui.dialog.confirm` erases those original files and removes their catalog records, answering
+  `{"deletedFromDisk": N}` (the dialog's own button also shows a toast). A photo whose file could
+  not be erased stays in the library; the reply is then an error naming the files that failed.
+- `ui.dialog.cancel` declines and leaves every file and record as it was.
+
+The selection, original paths and library are frozen when the question opens and checked again
+on confirm: if any of them changed meanwhile, nothing is deleted. Only the selected original
+files are erased; XMP sidecars and neighboring files are kept. A confirmed deletion is final:
+the record removal is `photo.deletePermanently` with `"undo": false`, which adds no undo step
+and drops undo and redo steps naming those photos, so `edit.undo` cannot bring back a record
+whose original is gone. `photo.deletePermanently` with `"undo": false` is also available
+directly to automation, and removes catalog records only (it touches no files).
+
 ### When the library can't be saved
 
 With a persistent library, every command that changes something is written to the catalog journal (fsynced) before
