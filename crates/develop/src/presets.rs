@@ -959,6 +959,24 @@ mod tests {
         }
     }
 
+    /// A preset that turns Convert Negative on interpolates its sliders from their defaults, though
+    /// the stored JSON of default settings leaves the negative out.
+    #[test]
+    fn apply_on_scales_a_negative_from_its_defaults() {
+        let current = DevelopSettings::default();
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"exposure": 3.0}}),
+            favorite: false,
+            builtin: false,
+        };
+        let out = p.apply_on(&current, &DevelopSettings::default(), 0.25);
+        assert!((out.negative.exposure - 0.75).abs() < 1e-9, "{}", out.negative.exposure);
+        assert!(p.apply_on(&current, &DevelopSettings::default(), 0.0).negative.is_default());
+    }
+
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never
     /// restores the original's.
     #[test]
