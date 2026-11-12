@@ -110,12 +110,17 @@ const CROP_ANGLE: &str = "crop.angle";
 /// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source: how the
 /// pickers (white balance, Channel Mixer Neutral) sample a point.
 fn sample_point(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64) -> [f32; 3] {
+    sample_point_with(src, d, x, y, |px| px)
+}
+
+/// [`sample_point`] with `convert` applied to each pixel before the mean (a negative's positive).
+fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
     let o = src.oriented(d.orientation);
     let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
     let mut acc = [0.0f32; 3];
     for dy in -2..=2 {
         for dx in -2..=2 {
-            let c = o.get_clamped(cx + dx, cy + dy);
+            let c = convert(o.get_clamped(cx + dx, cy + dy));
             for i in 0..3 {
                 acc[i] += c[i] / 25.0;
             }
@@ -780,7 +785,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
             let info = s.source_info(id);
             let d = s.develop_of(id).unwrap_or_default();
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point(&lightcraft_pipeline::negative::positive(&src, &d), &d, x, y));
+            let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
             edit(s, "develop.wbPick", "White Balance", |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);
