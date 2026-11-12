@@ -75,6 +75,17 @@ impl DevelopSettings {
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);
         }
+        // (Convert Negative is omitted while it is off at its defaults, and its picks and
+        // measurement while unset: state them, so a copy from a photo that isn't a negative switches
+        // the conversion off, and one without picks clears the photo's own)
+        if let (Some(o), Ok(mut n)) = (v.as_object_mut(), serde_json::to_value(&self.negative)) {
+            if let Some(n) = n.as_object_mut() {
+                for k in ["base", "gray", "measured"] {
+                    n.entry(k).or_insert(Value::Null);
+                }
+            }
+            o.insert("negative".into(), n);
+        }
         v
     }
 
@@ -250,6 +261,9 @@ impl DevelopSettings {
             Section::Profile => {
                 self.profile = Profile::default();
             }
+            // the preset, the mode, the picks and the measurement are not controls: the whole
+            // conversion goes back to off
+            Section::Negative => self.negative = Negative::default(),
             _ => {}
         }
     }
