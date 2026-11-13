@@ -313,7 +313,6 @@ fn auto_sync_white_balance_follows_a_conversion_switched_off() {
     assert_eq!(wb(&s), alone);
 }
 
-/// Switching the conversion on hands the other frames the active photo's measurement, though it
 /// didn't change; an active photo without one leaves them their own.
 #[test]
 fn auto_sync_switching_on_carries_the_active_measurement() {
@@ -1085,4 +1084,18 @@ mod auto_wb_follows {
         assert_eq!(s.develop_of(b).unwrap().wb, b_before);
         assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
     }
+}
+
+/// A straightened crop is measured as the render shows it, not as the box of the unturned scan.
+#[test]
+fn the_measurement_follows_a_straightened_crop() {
+    let mut s = Session::with_demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 0.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let flat = negative(&s).measured.unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 12.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let turned = negative(&s).measured.unwrap();
+    assert_ne!(flat, turned, "the turned crop covers other pixels");
+    assert!(turned.base.iter().chain(&turned.black).chain(&turned.white).chain(&turned.balance).all(|v| v.is_finite()));
 }
