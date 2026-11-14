@@ -464,6 +464,9 @@ fn xmp_warning_text(warning: &ImportWarning) -> String {
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
         }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+        }
     }
 }
 
@@ -492,7 +495,8 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
                 }
                 _ => "upright:unsupported".to_owned(),
             },
-            ImportWarningCode::UnmappedXmp => {
+            // the two unmapped buckets hold disjoint fields, so they share one set-shaped key
+            ImportWarningCode::UnmappedXmp | ImportWarningCode::SkippedXmpMetadata => {
                 let mut fields = w.fields.clone();
                 fields.sort_unstable();
                 format!("xmp:{}", fields.join("\u{1f}"))
@@ -553,6 +557,9 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
         }
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+        }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
         }
     }
 }
