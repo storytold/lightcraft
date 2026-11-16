@@ -153,8 +153,9 @@ pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(Strin
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
+
     if app.ui.toast.as_ref().is_some_and(|(_, until, _, _)| now > *until) {
-        app.ui.toast = None;
+=======        app.ui.toast = None;
     }
     if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.kept_wb_toast = None;
@@ -167,6 +168,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label, _)| *label);
     let Some(canvas) = app.canvas_rect else { return };
+
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
     let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
@@ -197,7 +199,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
-        return;
+=======        return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
 }
