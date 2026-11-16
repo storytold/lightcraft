@@ -644,11 +644,37 @@ pub(crate) fn xmp_warning_text(warning: &ImportWarning) -> String {
             }
         },
         ImportWarningCode::UnmappedXmp => {
-            crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+            crate::i18n::tr_format!(
+                "XMP adjustments were not imported for {path}: {fields}.",
+                path = path,
+                fields = field_list(&warning.fields, MAX_WARNING_FIELDS),
+            )
         }
         ImportWarningCode::SkippedXmpMetadata => {
-            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+            crate::i18n::tr_format!(
+                "Non-rendering XMP metadata was skipped for {path}: {fields}.",
+                path = path,
+                fields = field_list(&warning.fields, MAX_WARNING_FIELDS),
+            )
         }
+    }
+}
+
+/// The per-photo message with every field listed: the expanded report shows what the toast's
+/// cap holds back (#3050).
+pub(crate) fn xmp_warning_detail_text(warning: &ImportWarning) -> String {
+    match warning.code {
+        ImportWarningCode::UnmappedXmp => crate::i18n::tr_format!(
+            "XMP adjustments were not imported for {path}: {fields}.",
+            path = warning.path,
+            fields = field_list(&warning.fields, usize::MAX),
+        ),
+        ImportWarningCode::SkippedXmpMetadata => crate::i18n::tr_format!(
+            "Non-rendering XMP metadata was skipped for {path}: {fields}.",
+            path = warning.path,
+            fields = field_list(&warning.fields, usize::MAX),
+        ),
+        _ => xmp_warning_text(warning),
     }
 }
 
@@ -735,15 +761,15 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
         .collect()
 }
 
-/// The field names one warning line lists: in the grouping key's canonical order, capped with
+/// The field names one line lists: in the grouping key's canonical order, capped at `cap` with
 /// "+N more" (#3050).
-fn field_list(fields: &[String]) -> String {
+fn field_list(fields: &[String], cap: usize) -> String {
     let mut fields = fields.to_vec();
     fields.sort_unstable();
-    let mut list = fields.iter().take(MAX_WARNING_FIELDS).map(String::as_str).collect::<Vec<_>>().join(", ");
-    if fields.len() > MAX_WARNING_FIELDS {
+    let mut list = fields.iter().take(cap).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if fields.len() > cap {
         list.push_str(", ");
-        list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - MAX_WARNING_FIELDS));
+        list.push_str(&crate::i18n::tr_format!("+{n} more", n = fields.len() - cap));
     }
     list
 }
@@ -778,10 +804,10 @@ pub(crate) fn warning_line(w: &ImportWarning, n: usize) -> String {
             }
         }
         ImportWarningCode::UnmappedXmp => {
-            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields, MAX_WARNING_FIELDS),)
         }
         ImportWarningCode::SkippedXmpMetadata => {
-            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields, MAX_WARNING_FIELDS),)
         }
     }
 }
