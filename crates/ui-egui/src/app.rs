@@ -765,7 +765,7 @@ impl LightcraftApp {
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
         {
-            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color));
+            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color, None));
         }
         r
     }
@@ -897,8 +897,8 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let until = self.tick_now() + TOAST_SECONDS;
-                self.ui.toast = Some((message, until, None));
+                let now = self.tick_now();
+                self.ui.toast = Some((message, now + TOAST_SECONDS, None, None));
             }
         }
         // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell. Virtual copies,
@@ -925,6 +925,8 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_measurements(id, r);
+
+=======
         match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
@@ -1183,12 +1185,12 @@ impl LightcraftApp {
                 );
                 // a toast still up whose message must not be lost (a synchronize's, with what it left out) takes it in
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.as_mut()) {
-                    (Some((text, until, _)), Some((shown, rest))) if text == shown && *until > t => {
+                    (Some((text, until, _, _)), Some((shown, rest))) if text == shown && *until > t => {
                         *text = format!("{rest}\n\n{notice}");
                         *until = until.max(t + 12.0);
                         shown.clone_from(text);
                     }
-                    _ => self.ui.toast = Some((notice, t + 6.0, None)),
+                    _ => self.ui.toast = Some((notice, t + 6.0, None, None)),
                 }
             }
             (None, true) => {
@@ -1299,8 +1301,24 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
+    pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.ui.toast = Some((text.into(), until, None));
+        self.ui.toast = Some((text.into(), until, None, None));
+    }
+
+    /// A warning toast that carries the structured warnings behind it: pressing it opens their
+    /// details dialog instead of only clearing it (#3050).
+    pub fn toast_with_details(
+        &mut self,
+        ctx: &egui::Context,
+        text: impl Into<String>,
+        secs: f64,
+        details: Vec<lightcraft_engine::import::ImportWarning>,
+    ) {
+        self.toast_for(ctx, text, secs);
+        if let Some(toast) = self.ui.toast.as_mut() {
+            toast.3 = Some(details);
+        }
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -1485,13 +1503,14 @@ impl LightcraftApp {
 
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
+    pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         self.toast_error_now(text);
     }
 
     /// [`Self::toast_error`] for a caller without an egui context (a native menu command).
     pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
-        self.ui.toast = Some((text.into(), until, None));
+        self.ui.toast = Some((text.into(), until, None, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

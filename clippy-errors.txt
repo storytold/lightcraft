@@ -1,0 +1,14 @@
+﻿  --> Cargo.toml:19:1
+  --> Cargo.toml:64:1
+   --> Cargo.toml:115:1
+  --> Cargo.toml:10:1
+error: unnecessary closure used with `bool::then`
+   --> crates\merge\src\pano\camera.rs:129:17
+error: unnecessary closure used with `bool::then`
+   --> crates\merge\src\pano\camera.rs:130:17
+error: could not compile `lightcraft-merge` (lib) due to 2 previous errors
+error: items after a test module
+   --> crates\denoise-core\src\known.rs:83:1
+error: could not compile `lightcraft-denoise-core` (lib test) due to 1 previous error
+error: could not compile `lightcraft-merge` (lib test) due to 2 previous errors
+  --> crates\color\Cargo.toml:14:1

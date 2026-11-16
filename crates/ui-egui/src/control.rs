@@ -923,7 +923,18 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "ui.dialog.confirm" => confirm_dialog(app, ctx),
-        "ui.dialog.cancel" => cancel_dialog(app, ctx),
+        "ui.dialog.cancel" => {
+            if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+                app.renderer.forget_imports();
+                app.review_listed = None;
+            }
+            // the report's own toast goes with it: the pair is one notification (#3050)
+            if matches!(app.ui.dialog, Some(crate::state::Dialog::ImportWarnings { .. })) {
+                app.ui.toast = None;
+            }
+            app.ui.dialog = None;
+            ok(Value::Null)
+        }
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {

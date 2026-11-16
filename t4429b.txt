@@ -1,0 +1,36 @@
+warning: unused workspace dependency `craft-crw`
+  --> Cargo.toml:27:1
+   |
+27 | craft-crw = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+   | ^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `craft-crw`
+warning: unused workspace dependency `moxcms`
+   --> Cargo.toml:133:1
+    |
+133 | moxcms = { version = "0.9", default-features = false, features = ["lut"] }
+    | ^^^^^^
+    |
+help: consider removing the workspace dependency `moxcms`
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:10:1
+   |
+10 | repository = "https://github.com/storytold/lightcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 3 warnings
+warning: patch `egui_demo_lib v0.37.0 (https://github.com/storytold/egui.git?rev=f911a070a7083bfb9b470d4aa9fd3497fc48a0ca#f911a070)` was not used in the crate graph
+warning: patch `egui_inspection v0.37.0 (https://github.com/storytold/egui.git?rev=f911a070a7083bfb9b470d4aa9fd3497fc48a0ca#f911a070)` was not used in the crate graph
+warning: patch `egui_system_font_provider v0.37.0 (https://github.com/storytold/egui.git?rev=f911a070a7083bfb9b470d4aa9fd3497fc48a0ca#f911a070)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+warning: lightcraft-engine@0.24.0: no craft-fonts embedded: Chinese and Japanese text will render as empty boxes. Clone https://github.com/storytold/craft-fonts next to this repo and rebuild with CRAFT_FONTS_DIR=../craft-fonts
+   Compiling lightcraft-ui-egui v0.24.0 (C:\Repos\lc-lintfix\crates\ui-egui)
+    Finished `test` profile [optimized + debuginfo] target(s) in 6m 20s
+     Running unittests src\lib.rs (C:\Repos\lc-lintfix\target\debug\build\lightcraft-ui-egui/c9c9ce0c41c4e6b3\out\lightcraft_ui_egui-c9c9ce0c41c4e6b3.exe)
+error: test failed, to rerun pass `-p lightcraft-ui-egui --lib`
