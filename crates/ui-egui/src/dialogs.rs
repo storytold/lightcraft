@@ -263,6 +263,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
+        Dialog::ImportWarnings { .. } => 620.0,
         Dialog::Print => 1100.0,
         Dialog::FaceModel { .. } => 460.0,
         Dialog::LightroomCatalog { .. } => 440.0,
@@ -585,6 +586,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let mut confirm = false;
     let mut close = false;
     let mut content_w = 0.0f32;
+
     let mut content_h = 0.0f32;
     let mut dialog = FrameworkDialog::new(crate::i18n::tr(&title).to_owned())
         .id(id)
@@ -645,7 +647,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 .partition(|event| matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)));
             input.events = rest;
             keys
-        })
+=======        })
     } else {
         Vec::new()
     };
@@ -850,6 +852,10 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         app.renderer.forget_imports();
         app.review_listed = None;
     }
+    // the report's own toast goes with it: the pair is one notification (#3050)
+    if close && matches!(dlg, Dialog::ImportWarnings { .. }) {
+        app.ui.toast = None;
+    }
     app.ui.dialog = if close { None } else { Some(dlg) };
 }
 
@@ -919,6 +925,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Album",
         Dialog::AllMetadata { .. } => "All Metadata",
+        Dialog::ImportWarnings { .. } => "Import warnings",
         Dialog::SystemInfo { .. } => "System Info",
         Dialog::ReportBug { .. } => "Report a Bug",
         Dialog::DenoiseModel { .. } => "AI Denoise Model",
@@ -1096,6 +1103,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         | Dialog::Settings { .. }
         | Dialog::SystemInfo { .. }
         | Dialog::AllMetadata { .. }
+        | Dialog::ImportWarnings { .. }
         | Dialog::WhatsNew
         | Dialog::ManageEffects { .. }
         | Dialog::ViewOptions
@@ -1731,6 +1739,27 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
     id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
         .and_then(|album| album.smart.as_deref())
         .filter(|filter| filter.only_none)
+}
+
+/// The body of the import-warnings dialog: the groups the toast shows, each openable to every
+/// photo's line with its path — what the toast's cap holds back (#3050).
+fn import_warnings_body(ui: &mut egui::Ui, t: &Tokens, warnings: &[lightcraft_engine::import::ImportWarning]) {
+    if warnings.is_empty() {
+        ui.label(egui::RichText::new(crate::i18n::tr("No import warnings")).color(t.text_dim));
+        return;
+    }
+    let (order, by_key) = crate::import::task::group_warnings(warnings);
+    egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
+        for key in &order {
+            let members = &by_key[key];
+            let header = crate::import::task::warning_line(members[0], members.len());
+            egui::CollapsingHeader::new(header).id_salt(key).default_open(true).show(ui, |ui| {
+                for w in members {
+                    ui.add(egui::Label::new(crate::import::task::xmp_warning_text(w)).wrap());
+                }
+            });
+        }
+    });
 }
 
 /// The body of the SmartRules dialog.
@@ -2604,8 +2633,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
         Dialog::ReportBug { opts, rows, logs } => crate::bug_report::dialog_body(ui, t, opts, rows, logs),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
-        Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
-        Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
+        Dialog::ImportWarnings { warnings } => import_warnings_body(ui, t, warnings),
+        Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),        Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
         Dialog::CaptureTime { .. } => capture_time_body(app, ui, t, dlg),
         Dialog::LabelNames { .. } => {
             *close |= label_names_body(app, ui, t, dlg);

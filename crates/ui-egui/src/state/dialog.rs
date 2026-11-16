@@ -130,6 +130,11 @@ pub enum Dialog {
         details: Vec<String>,
         first: Option<u64>,
     },
+    /// The full report behind an import's warning toast: the same groups, each openable to
+    /// every photo's line. Pressing the toast opens it; closing it clears the toast (#3050).
+    ImportWarnings {
+        warnings: Vec<lightcraft_engine::import::ImportWarning>,
+    },
     /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
     /// result (the preview registered smaller copies and can leave out other photos).
     MergeResult {

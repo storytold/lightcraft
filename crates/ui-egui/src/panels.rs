@@ -134,7 +134,7 @@ pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(Strin
     fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
         t.as_ref().map(|(text, until)| (text.as_str(), *until))
     }
-    let lines = [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), line(&ui.kept_wb_toast), line(&ui.metadata_failed_toast)];
+    let lines = [ui.toast.as_ref().map(|(text, until, _, _)| (text.as_str(), *until)), line(&ui.kept_wb_toast), line(&ui.metadata_failed_toast)];
     let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
     // (the fade belongs to what stays longest)
     let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
@@ -144,15 +144,16 @@ pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(Strin
 /// The HUD toast at the bottom centre of the canvas.
 ///
 /// With nothing open it is painted on the foreground and is the top of what it covers: a press on it dismisses
-/// it and reaches nothing underneath (grid, loupe, crop, brush). Its ✕ is a Tab stop: Return or Space dismiss it
-/// (#3050). A dialog, prompt, blocking library window or popup is a foreground area, and egui draws a bare
+/// it and reaches nothing underneath (grid, loupe, crop, brush), and a warning toast opens its full report
+/// instead of only clearing itself (#3050). Its ✕ is a Tab stop: Return or Space dismiss it (#3050). A dialog,
+/// prompt, blocking library window or popup is a foreground area, and egui draws a bare
 /// foreground painter layer after every ordered area of the order, so the toast would cover them (the export
 /// dialog's folder row). While one is open the toast is a non-interactive middle-order area kept topmost there:
 /// above the dialog's dim backdrop and the activity stack, below every dialog and popup. (With Lights Out on, a
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
-    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _, _)| now > *until) {
         app.ui.toast = None;
     }
     if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
@@ -164,7 +165,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some((text, until)) = shown_toast(&app.ui, now) else { return };
     let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1), app.ui.metadata_failed_toast.as_ref().map(|t| t.1)]
         .map(|e| e.map_or(0, f64::to_bits));
-    let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
+    let label = app.ui.toast.as_ref().and_then(|(_, _, label, _)| *label);
     let Some(canvas) = app.canvas_rect else { return };
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
@@ -185,7 +186,15 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     toast_live_region(ctx, ends, text, rect);
     if !under && toast_dismissed(ctx, rect) {
-        app.ui.toast = None;
+        // A warning toast opens its full report instead of only clearing it; closing the dialog
+        // clears the toast too (#3050). A dialog already on screen keeps its own input.
+        match app.ui.toast.as_ref().and_then(|(_, _, _, details)| details.clone()) {
+            Some(warnings) if !warnings.is_empty() && app.ui.dialog.is_none() => {
+                app.ui.dialog = Some(crate::state::Dialog::ImportWarnings { warnings });
+            }
+            Some(_) => {}
+            None => app.ui.toast = None,
+        }
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
         return;
