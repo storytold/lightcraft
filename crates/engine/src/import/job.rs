@@ -526,7 +526,7 @@ impl ImportJob {
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
+                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with_as_shot(x, target, frame, info.as_shot_wb) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -544,7 +544,7 @@ impl ImportJob {
                 None
             } else {
                 found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(f.as_ref())).and_then(|x| {
-                    match crate::sidecar::parse_sidecar_with(&x, target, frame) {
+                    match crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_wb) {
                         Ok(sc) => Some(sc),
                         Err(e) => {
                             log::warn!("import {path}: XMP: {e}");
