@@ -1356,7 +1356,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     ..Default::default()
                 };
                 // the same bytes turn upright the same way
-                crate::import::FileFacts { meta, orientation: m.file_orientation, ..Default::default() }
+                crate::import::FileFacts { meta, upright_by: m.file_orientation, ..Default::default() }
             });
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
