@@ -228,6 +228,8 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
     let FileFacts { meta, captured, orientation, sidecar } = file;
     p.meta = meta;
+    // how the file turns upright, as the import's probe read it: a sidecar save writes face boxes by it
+    p.meta.file_orientation = orientation;
     p.captured = captured;
     apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
