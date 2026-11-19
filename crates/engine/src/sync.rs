@@ -819,7 +819,7 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_wb) else { return false };
+    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_physical) else { return false };
     let sc = sc.with_file_orientation(path).resolve_label(labels);
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
