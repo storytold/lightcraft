@@ -941,7 +941,7 @@ fn sidecar_has_news(
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_wb) else { return false };
+    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_physical) else { return false };
     let mut sc = sc.with_file_orientation(path);
     // A held crop cannot be compared with the catalog's oriented crop. Report it as news so
     // synchronizing can say why the crop was left unverified.

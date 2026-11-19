@@ -1721,7 +1721,7 @@ fn parse_packet(
     orig: &str,
     region_frame: lightcraft_meta::RegionFrame,
 ) -> std::result::Result<SidecarData, String> {
-    let mut sc = parse_sidecar_with_as_shot(packet, crate::crs::Target::for_photo(photo), region_frame, photo.as_shot_wb).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut sc = parse_sidecar_with_as_shot(packet, crate::crs::Target::for_photo(photo), region_frame, photo.as_shot_physical).map_err(|e| format!("{}: {e}", from.display()))?;
     // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
     // keeps the develop settings in its embedded XMP (a sidecar's are always read).
     if photo.kind != MediaKind::Raw && from == Path::new(orig) {
@@ -3023,7 +3023,8 @@ mod tests {
     fn a_custom_wb_without_a_packet_anchor_comes_from_the_photo() {
         let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
                  crs:WhiteBalance="Custom" crs:Temperature="3578" crs:Tint="-5"/>"#;
-        let sc = super::parse_sidecar_with_as_shot(x, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, Some((3650.0, -2.0))).unwrap();
+        let sc = super::parse_sidecar_with_as_shot(x, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, Some((3650.0, -2.0)))
+            .unwrap();
         let Some(DevelopPatch::Partial(p)) = sc.develop else { panic!("expected a partial patch") };
         assert_eq!(p["wb"]["mode"], "custom");
     }

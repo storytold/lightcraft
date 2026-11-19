@@ -1925,6 +1925,7 @@ fn content_duplicate(
     p.file_size = duplicate.file_size;
     p.duration = duplicate.duration;
     p.as_shot_wb = duplicate.as_shot_wb;
+    p.as_shot_physical = duplicate.as_shot_physical;
     p.content_hash = duplicate.content_hash.clone();
     p.embedded_lens = duplicate.embedded_lens.clone();
     // what the file's own probe says when it was read: the other photo may predate the flag
