@@ -1544,7 +1544,7 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
-        let sc = parse_sidecar_with_as_shot(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame, p.as_shot_wb)
+        let sc = parse_sidecar_with_as_shot(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame, p.as_shot_physical)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
@@ -2157,7 +2157,8 @@ mod tests {
     fn a_custom_wb_without_a_packet_anchor_comes_from_the_photo() {
         let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
                  crs:WhiteBalance="Custom" crs:Temperature="3578" crs:Tint="-5"/>"#;
-        let sc = super::parse_sidecar_with_as_shot(x, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, Some((3650.0, -2.0))).unwrap();
+        let sc = super::parse_sidecar_with_as_shot(x, crate::crs::Target::RawRelative, lightcraft_meta::RegionFrame::Detect, Some((3650.0, -2.0)))
+            .unwrap();
         let Some(DevelopPatch::Partial(p)) = sc.develop else { panic!("expected a partial patch") };
         assert_eq!(p["wb"]["mode"], "custom");
     }

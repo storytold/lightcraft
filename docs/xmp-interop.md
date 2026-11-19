@@ -205,7 +205,8 @@ object that gets merged like a preset, so everything else keeps its current or d
 Light sliders, the process-version 2012+ ones (`Exposure2012` …) and the older ones (`Exposure`, `Contrast`, `FillLight`,
 `HighlightRecovery`, `Shadows`, `Brightness`, `Clarity`), and newer versions store both on every photo; it renders with
 the set of the photo's process version and ignores the other. So do we: under `crs:ProcessVersion` 6.6 and later the
-2012 fields are read, below it the older ones, approximated with today's sliders; a packet without a process version
+2012 fields are read, below it the older ones, approximated with today's sliders; fields with no version suffix
+(`Vibrance`, `Saturation`, `Texture`, `Dehaze`, ...) are read on every packet; a packet without a process version
 (such as a preset) is older when it has no `…2012` fields. Beyond that, `crs:ProcessVersion` numbers the other
 application's renderer and is not mapped: the photo keeps LightCraft's own process, the latest for a newly imported photo
 ([process-versions.md](process-versions.md)).
@@ -268,7 +269,7 @@ References are resolved again whenever profiles are imported or deleted, so a pa
 either order. The look's embedded `Parameters` are not read.
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
-process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
+AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
 own settings). Local adjustments and spot removal are read as described below.
 
 **Reported, not applied:** the legacy leftovers (`Defringe`, `Smoothness`, the process-version 2010 channel curves

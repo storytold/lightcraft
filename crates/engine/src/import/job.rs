@@ -526,7 +526,7 @@ impl ImportJob {
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with_as_shot(x, target, frame, info.as_shot_wb) {
+                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with_as_shot(x, target, frame, info.as_shot_physical) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -544,7 +544,7 @@ impl ImportJob {
                 None
             } else {
                 found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(f.as_ref())).and_then(|x| {
-                    match crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_wb) {
+                    match crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_physical) {
                         Ok(sc) => Some(sc),
                         Err(e) => {
                             log::warn!("import {path}: XMP: {e}");
@@ -714,6 +714,7 @@ impl Session {
         p.kind = c.kind;
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
+            p.as_shot_physical = info.as_shot_physical;
             p.embedded_lens = info.embedded_lens.map(Box::new);
             p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
