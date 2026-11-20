@@ -10,7 +10,9 @@
 //! frames and canvas). Just before each photo is decoded its header is read
 //! again and the plan checked with it ([`holds`]).
 
-use super::{MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, merge_budget, panorama_floor};
+use super::{
+    MIN_SMALLER_MEGAPIXELS, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, merge_budget, panorama_floor, size_limit,
+};
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
 pub(crate) const FRAME_BYTES: f64 = 12.0;
@@ -264,13 +266,14 @@ fn pano_of(kind: &MergeKind) -> Option<&lightcraft_merge::PanoOptions> {
 /// stitch, when the overlap is known).
 const PANORAMA_SHARE: f64 = 0.5;
 
-/// The panorama's floor (megapixels, [`panorama_floor`]) when its stitch gets `photos` pixels at
+/// The panorama's floor (megapixels, [`panorama_floor`], at most `least`:
+/// [`super::MergeJob::least`], [`super::floor_options`]) when its stitch gets `photos` pixels at
 /// the photos' own size, which stand for the panorama's own size until the stitch lays out its
 /// canvas ([`super::check_floor`]); `None` for an HDR. An estimate: photos that overlap make a
 /// smaller canvas, and a lower floor, so the plan sizes its frames by it ([`plan_memory`]) but
 /// refuses no merge for it: before the photos are decoded only their decode and merges are.
-fn floor_of(kind: &MergeKind, photos: Option<f64>) -> Option<f64> {
-    pano_of(kind).map(|pano| panorama_floor(pano.max_megapixels, photos.unwrap_or(0.0)))
+fn floor_of(kind: &MergeKind, photos: Option<f64>, least: f64) -> Option<f64> {
+    pano_of(kind).map(|pano| panorama_floor(pano.max_megapixels.min(least), photos.unwrap_or(0.0)))
 }
 
 /// Whether a panorama's merge with its peak at `bytes` and a stitch of `stitch` pixels fits in
@@ -294,20 +297,20 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
 /// its canvas). `Ok(Some(edge))`: they don't, and a panorama's (or HDR panorama's) photos are
 /// decoded at most `edge` px on their long side: as large as fits and still leaves the panorama as
 /// large as memory allows (the result says `limit: "memory"`) while it reaches its floor as the
-/// plan estimates it ([`floor_of`]), else as large as their decode and merges fit. An HDR keeps its
-/// photos' resolution or is refused. Refused when not even [`MIN_PLANNED_EDGE`] fits the decode and
-/// merges, naming the memory needed and allowed.
+/// plan estimates it ([`floor_of`], at most `least`: [`super::MergeJob::least`]), else as large as
+/// their decode and merges fit. An HDR keeps its photos' resolution or is refused. Refused when not
+/// even [`MIN_PLANNED_EDGE`] fits the decode and merges, naming the memory needed and allowed.
 ///
 /// Photos that decode at full size aren't made smaller for a larger panorama: smaller frames make
 /// a smaller canvas, and when overlap puts the real canvas under 40 MP its floor is the canvas's own
 /// size, which any smaller frames fall under ([`super::reaches_floor`]); at full size the stitch
 /// decides as it did before merges were planned.
-pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> Result<Option<usize>, String> {
+pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64, least: f64) -> Result<Option<usize>, String> {
     let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= room;
     if peak_fits(None) {
         return Ok(None);
     }
-    let (Some(pano), Some(floor)) = (pano_of(kind), floor_of(kind, need(kind, sizes, None).1)) else {
+    let (Some(pano), Some(floor)) = (pano_of(kind), floor_of(kind, need(kind, sizes, None).1, least)) else {
         // an HDR is its photos' resolution: not made smaller than them
         let how = format!("with its {} photos at full size,", sizes.len());
         return Err(not_enough(what(kind, false), &how, need(kind, sizes, None).0, room));
@@ -392,6 +395,45 @@ pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], room: f64, edge: Opti
         (None, _) => format!("with its {} photos at full size,", sizes.len()),
     };
     Err(not_enough(what(kind, threads.is_some()), &how, n.0, room))
+}
+
+/// What the full-size merge of a panorama is expected to make ([`forecast`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Forecast {
+    /// The panorama's size (megapixels).
+    pub(crate) megapixels: f64,
+    /// Its size at the photos' own resolution (megapixels), as `native` was given.
+    pub(crate) native: f64,
+    /// Why it is smaller than that, as the merge's result will say it (`memory`, `asked`, `size`;
+    /// [`size_limit`]), when it is.
+    pub(crate) limit: Option<&'static str>,
+}
+
+/// What the full-size merge of a panorama (or HDR panorama) of photos of `sizes` makes in `room`
+/// bytes when it may be made smaller to fit, down to [`MIN_SMALLER_MEGAPIXELS`]: planned as
+/// [`plan_memory`] plans it, sized as [`super::fit_in_memory`] sizes it after the decode and
+/// checked against its floor as the stitch checks it ([`super::check_floor`]), its own resolution
+/// (`native`, megapixels: its canvas at the photos' resolution, known only once its photos are
+/// stitched) taken from a preview's stitch. Before a merge starts, so the user is told when it
+/// comes out smaller than the photos' resolution for memory, and agrees to that or doesn't merge
+/// ([`super::MergeJob::fit_memory`]). An estimate: the overlap of full-size frames may differ a
+/// little from the preview's. `Ok(None)` for an HDR (it keeps its photos' resolution); refused as
+/// the merge would be.
+pub(crate) fn forecast(kind: &MergeKind, sizes: &[PhotoSize], room: f64, native: f64) -> Result<Option<Forecast>, String> {
+    let Some(pano) = pano_of(kind) else { return Ok(None) };
+    let least = MIN_SMALLER_MEGAPIXELS;
+    let edge = plan_memory(kind, sizes, room, least)?;
+    let photos = need(kind, sizes, None).1.unwrap_or(0.0);
+    let stitched = need(kind, sizes, edge).1.unwrap_or(0.0);
+    // the stitch holds its floor to the panorama's own size, its canvas at the photos' resolution
+    let floor = panorama_floor(pano.max_megapixels.min(least), native * 1e6);
+    let fit = fit_with_floor(pano, stitched, floor, room)?;
+    // frames the plan made smaller make a panorama of their own resolution at the most, and that is
+    // memory's doing too (as the merge's result says it)
+    let own = if edge.is_some() && photos > 0.0 { native * (stitched / photos).min(1.0) } else { native };
+    let megapixels = fit.max_megapixels.min(own);
+    let fit_mp = if edge.is_some() { fit.max_megapixels.min(own) } else { fit.max_megapixels };
+    Ok(Some(Forecast { megapixels, native, limit: size_limit(pano.max_megapixels, fit_mp, native, megapixels) }))
 }
 
 /// "not enough memory for this `what`: `how` it needs about N MB, but the merge's budget is M MB

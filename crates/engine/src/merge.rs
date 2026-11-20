@@ -26,7 +26,7 @@ use plan::FRAME_BYTES;
 #[cfg(test)]
 pub(crate) use plan::MIN_PLANNED_EDGE;
 pub use plan::PhotoSize;
-pub(crate) use plan::{fill_unknown, holds, plan_memory, plan_preview};
+pub(crate) use plan::{fill_unknown, forecast, holds, plan_memory, plan_preview};
 
 /// Why `merge.hdrBatch` found nothing to merge.
 pub const NO_BRACKET_SETS: &str =
@@ -125,6 +125,11 @@ pub struct MergeJob {
     pub sizes: Vec<Option<PhotoSize>>,
     /// The memory the merge may use; `None`: [`merge_memory`] of this computer (tests set it).
     pub(crate) memory: Option<Memory>,
+    /// The user agreed, before the merge started, to a panorama made smaller than
+    /// [`MIN_PANORAMA_MEGAPIXELS`] to fit its memory, down to [`MIN_SMALLER_MEGAPIXELS`]: the Merge
+    /// dialog's notice, which a preview's `forecast` ([`forecast`]) fills, or `fitMemory: true`.
+    /// Without it such a merge is refused, so no panorama comes out under that unasked.
+    pub fit_memory: bool,
 }
 
 /// The memory a merge may use (bytes), and whether it is known: a computer whose memory can't be
@@ -255,7 +260,7 @@ impl MergeJob {
                 Load { edge: Some(edge), parallel, orient }
             }
             None => {
-                let edge = match plan_memory(&self.kind, &sizes, room) {
+                let edge = match plan_memory(&self.kind, &sizes, room, self.least()) {
                     Err(_) if !memory.known => None,
                     e => e?,
                 };
@@ -263,6 +268,14 @@ impl MergeJob {
             }
         };
         Ok((load, sizes))
+    }
+
+    /// The smallest panorama this merge makes to fit its memory, before [`panorama_floor`] lowers
+    /// it for a smaller size asked for or smaller photos: [`MIN_SMALLER_MEGAPIXELS`] for a preview
+    /// and for a merge the user agreed to make smaller ([`MergeJob::fit_memory`]), else
+    /// [`MIN_PANORAMA_MEGAPIXELS`].
+    pub(crate) fn least(&self) -> f64 {
+        if self.preview.is_some() || self.fit_memory { MIN_SMALLER_MEGAPIXELS } else { MIN_PANORAMA_MEGAPIXELS }
     }
 
     /// Run the merge. `progress(fraction, stage)` returns false to cancel.
@@ -351,11 +364,15 @@ impl MergeJob {
                 let p = sub(0.25, 0.9);
                 let scale = areas(&frames, 1);
                 let frame_px = pixels(&frames);
-                let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
-                let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
+                let each = frame_pixels(&frames);
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least())?;
+                let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.least());
                 let r = lightcraft_merge::stitch_with(frames, &fit, &p, &check).map_err(err)?;
-                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
-                let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale);
+                reaches_floor(&r, &floor_options(pano, self.least()), &scale, memory)?;
+                let mut info = pano_info(&r, &self.sources, 1, pano, &fit, &scale);
+                if self.preview.is_some() {
+                    info["forecast"] = forecast_json(&self.kind, &r, &each, 1, &own_sizes(&planned, &real), memory);
+                }
                 (
                     r.image,
                     r.color,
@@ -404,14 +421,18 @@ impl MergeJob {
                 let p = sub(0.6, 0.9);
                 let scale = areas(&merged, b);
                 let frame_px = pixels(&merged);
-                let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
-                let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
+                let each = frame_pixels(&merged);
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least())?;
+                let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.least());
                 let r = lightcraft_merge::stitch_with(merged, &fit, &p, &check).map_err(err)?;
-                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
+                reaches_floor(&r, &floor_options(pano, self.least()), &scale, memory)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale);
                 info["bracket"] = json!(b);
                 info["responseCurve"] = json!(response_curve);
                 info["linearReason"] = json!(linear_reason);
+                if self.preview.is_some() {
+                    info["forecast"] = forecast_json(&self.kind, &r, &each, b, &own_sizes(&planned, &real), memory);
+                }
                 (
                     r.image,
                     r.color,
@@ -466,6 +487,37 @@ pub(crate) fn photo_areas(real: &[Option<PhotoSize>], frames: &[f64], group: usi
             (photos.unwrap_or(frame), frame)
         })
         .collect()
+}
+
+/// Each photo's size for a preview's [`forecast`]: its header's, read before its decode (`real`),
+/// else what the plan took for it (`planned`, empty when the merge ran unplanned).
+fn own_sizes(planned: &[PhotoSize], real: &std::sync::Mutex<Vec<Option<PhotoSize>>>) -> Vec<PhotoSize> {
+    let real = real.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    planned.iter().enumerate().map(|(i, p)| real.get(i).copied().flatten().unwrap_or(*p)).collect()
+}
+
+/// The pixels of each of `frames`.
+fn frame_pixels(frames: &[Frame]) -> Vec<f64> {
+    frames.iter().map(|f| (f.width() * f.height()) as f64).collect()
+}
+
+/// A preview's `forecast`: what the full-size merge of its photos (`sizes`) is expected to make in
+/// `memory` ([`forecast`]), the panorama's own resolution taken from the preview's stitch (`r`, of
+/// frames of `frame_px` pixels, each made from `group` photos: an HDR panorama's bracket) scaled
+/// to the photos' pixels. `{"megapixels", "nativeMegapixels", "limit"}`, or `{"refused"}` when not
+/// even [`MIN_SMALLER_MEGAPIXELS`] fits; `null` when it can't be told (the photos' sizes or the
+/// computer's memory unknown: the merge then runs unplanned, or is never refused on a guess).
+fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &[f64], group: usize, sizes: &[PhotoSize], memory: Memory) -> Value {
+    if sizes.is_empty() || !memory.known {
+        return Value::Null;
+    }
+    let real: Vec<Option<PhotoSize>> = sizes.iter().copied().map(Some).collect();
+    let native = r.native_megapixels * shrunk(r, &photo_areas(&real, frame_px, group));
+    match forecast(kind, sizes, memory.bytes, native) {
+        Ok(Some(f)) => json!({"megapixels": f.megapixels, "nativeMegapixels": f.native, "limit": f.limit}),
+        Ok(None) => Value::Null,
+        Err(e) => json!({"refused": e}),
+    }
 }
 
 /// `asked` is what the command asked for, `fit` what ran (held to memory): when the panorama came
@@ -613,7 +665,8 @@ fn memory_fit(frame_px: f64, room: f64) -> f64 {
 /// before the photos are stitched; whether it holds the floor is [`check_floor`]'s to say once the
 /// stitch has laid out its canvas (issue #3708: the floor used to be kept whatever the memory, and
 /// a 40 MP stitch peaks near 2.7 GB, more than a small computer or a memory limit allows; a
-/// refusal is preferred to a panorama quietly far below it).
+/// refusal is preferred to a panorama far below it that the user didn't agree to,
+/// [`MergeJob::fit_memory`]).
 pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, room: f64) -> std::result::Result<PanoOptions, String> {
     let fits = memory_fit(frame_px, room);
     // a NaN `fits` (a NaN `room`) is refused too
@@ -681,29 +734,30 @@ fn photo_pixels(frame_px: f64, areas: &[(f64, f64)]) -> f64 {
 }
 
 /// The options a panorama's floor follows ([`panorama_floor`] of their `max_megapixels`): `pano`'s,
-/// a `preview`'s at most [`MIN_PREVIEW_MEGAPIXELS`].
-fn floor_options(pano: &PanoOptions, preview: bool) -> PanoOptions {
-    let max_megapixels = if preview { pano.max_megapixels.min(MIN_PREVIEW_MEGAPIXELS) } else { pano.max_megapixels };
-    PanoOptions { max_megapixels, ..pano.clone() }
+/// at most `least` ([`MergeJob::least`]: [`MIN_SMALLER_MEGAPIXELS`] for a preview and for a merge
+/// the user agreed to make smaller; [`MIN_PANORAMA_MEGAPIXELS`], the floor's own, otherwise).
+fn floor_options(pano: &PanoOptions, least: f64) -> PanoOptions {
+    PanoOptions { max_megapixels: pano.max_megapixels.min(least), ..pano.clone() }
 }
 
 /// [`fit_in_memory`] for decoded frames of `frame_px` pixels (`areas`: [`photo_pixels`]). On a
 /// guessed memory ([`Memory::known`]) a panorama is made no smaller than the floor of its photos'
 /// pixels, as before merges were planned: they stand for its own size until the stitch lays out
-/// its canvas, and are never fewer, so that is never under its real floor.
-fn fit_decoded(pano: &PanoOptions, frame_px: f64, areas: &[(f64, f64)], memory: Memory, preview: bool) -> std::result::Result<PanoOptions, String> {
+/// its canvas, and are never fewer, so that is never under its real floor. `least`: the merge's
+/// [`MergeJob::least`] ([`floor_options`]).
+fn fit_decoded(pano: &PanoOptions, frame_px: f64, areas: &[(f64, f64)], memory: Memory, least: f64) -> std::result::Result<PanoOptions, String> {
     if memory.known {
         return fit_in_memory(pano, frame_px, memory.bytes);
     }
-    let floor = panorama_floor(floor_options(pano, preview).max_megapixels, photo_pixels(frame_px, areas));
+    let floor = panorama_floor(floor_options(pano, least).max_megapixels, photo_pixels(frame_px, areas));
     // `max` ignores a NaN fit
     Ok(PanoOptions { max_megapixels: pano.max_megapixels.min(memory_fit(frame_px, memory.bytes).max(floor)), ..pano.clone() })
 }
 
 /// [`check_floor`] for a stitch of decoded frames of `frame_px` pixels whose canvas has `canvas_mp`
 /// megapixels at their resolution: the floor follows its size at the photos' own resolution
-/// (`areas`, [`photo_pixels`]), so frames the plan made smaller don't lower it, and a `preview`'s
-/// is at most [`MIN_PREVIEW_MEGAPIXELS`] ([`floor_options`]). Never refused on a guessed memory
+/// (`areas`, [`photo_pixels`]), so frames the plan made smaller don't lower it, and is at most
+/// `least` ([`MergeJob::least`], [`floor_options`]). Never refused on a guessed memory
 /// ([`fit_decoded`]).
 pub(crate) fn check_decoded(
     pano: &PanoOptions,
@@ -711,7 +765,7 @@ pub(crate) fn check_decoded(
     canvas_mp: f64,
     areas: &[(f64, f64)],
     memory: Memory,
-    preview: bool,
+    least: f64,
 ) -> std::result::Result<(), String> {
     if !memory.known {
         return Ok(());
@@ -719,14 +773,16 @@ pub(crate) fn check_decoded(
     // scaled by all the frames: `stitch_with` gives only the canvas's size, not the frames it used
     // (`reaches_floor` checks those after the stitch)
     let own_mp = canvas_mp * (photo_pixels(frame_px, areas) / frame_px.max(1.0)).max(1.0);
-    check_floor(&floor_options(pano, preview), frame_px, memory.bytes, own_mp)
+    check_floor(&floor_options(pano, least), frame_px, memory.bytes, own_mp)
 }
 
 /// The smallest a panorama is made to fit its memory (megapixels): [`MIN_PANORAMA_MEGAPIXELS`],
 /// or less when less was `asked` for (`min` ignores a NaN one; never under the 0.1 MP cap the
-/// stitch keeps at the least, [`MIN_MEGAPIXELS`]), or when the panorama's own pixels (`own_px`, its
-/// canvas at its photos' resolution, known once the stitch lays it out) are fewer, even under
-/// 0.1 MP: the stitch never scales photos up, so a floor above them couldn't be made.
+/// stitch keeps at the least, [`MIN_MEGAPIXELS`]; a preview's and a merge the user agreed to make
+/// smaller ask for at most [`MIN_SMALLER_MEGAPIXELS`], [`floor_options`]), or when the panorama's
+/// own pixels (`own_px`, its canvas at its photos' resolution, known once the stitch lays it out)
+/// are fewer, even under 0.1 MP: the stitch never scales photos up, so a floor above them couldn't
+/// be made.
 pub(crate) fn panorama_floor(asked: f64, own_px: f64) -> f64 {
     MIN_PANORAMA_MEGAPIXELS.min(asked).max(MIN_MEGAPIXELS).min(own_px / 1e6)
 }
@@ -769,13 +825,16 @@ fn pixels(frames: &[Frame]) -> f64 {
 
 /// The smallest panorama [`fit_with_floor`] plans (megapixels): the size every panorama had before
 /// it followed its photos' resolution. A merge whose memory can't hold it (or the smaller
-/// [`panorama_floor`]) is refused rather than made smaller.
+/// [`panorama_floor`]) is refused rather than made smaller, unless the user agreed to that
+/// ([`MergeJob::fit_memory`]).
 pub(crate) const MIN_PANORAMA_MEGAPIXELS: f64 = 40.0;
 
-/// A preview's floor (megapixels): it shows how the merge will look, so it is made down to this
-/// (or less, as [`panorama_floor`] allows) rather than refused for the floor of the panorama it
-/// previews.
-const MIN_PREVIEW_MEGAPIXELS: f64 = 1.0;
+/// The floor (megapixels) of a panorama that may be made smaller than [`MIN_PANORAMA_MEGAPIXELS`]
+/// (or less, as [`panorama_floor`] allows): a preview's, which shows how the merge will look rather
+/// than being refused for the floor of the panorama it previews, and a merge's whose user agreed to
+/// a smaller panorama ([`MergeJob::fit_memory`]). Under it a panorama is no longer a usable photo,
+/// and a merge whose memory can't hold it is refused.
+pub(crate) const MIN_SMALLER_MEGAPIXELS: f64 = 1.0;
 
 /// Bytes in MB (MiB).
 fn mb(bytes: f64) -> f64 {
@@ -918,7 +977,7 @@ impl Session {
             Some(r) => r.clone(),
             None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
         };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, sizes, memory: None })
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, sizes, memory: None, fit_memory: false })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
@@ -1005,9 +1064,11 @@ impl Session {
         Ok(info)
     }
 
-    /// Plan, run and finish a merge synchronously (CLI, MCP, control channel).
-    pub fn merge_now(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId]) -> Result<Value> {
-        let job = self.plan_merge(kind, finish, ids, false)?;
+    /// Plan, run and finish a merge synchronously (CLI, MCP, control channel). `fit_memory`: a
+    /// panorama may be made smaller than [`MIN_PANORAMA_MEGAPIXELS`] to fit ([`MergeJob::fit_memory`]).
+    pub fn merge_now(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], fit_memory: bool) -> Result<Value> {
+        let mut job = self.plan_merge(kind, finish, ids, false)?;
+        job.fit_memory = fit_memory;
         let out = job.run(&|_, _| true).map_err(EngineError::Other)?;
         self.finish_merge(&job, out)
     }
