@@ -188,14 +188,15 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     toast_live_region(ctx, ends, text, rect);
     if !under && toast_dismissed(ctx, rect) {
-        // A warning toast opens its full report instead of only clearing it; closing the dialog
-        // clears the toast too (#3050). A dialog already on screen keeps its own input.
-        match app.ui.toast.as_ref().and_then(|(_, _, _, details)| details.clone()) {
-            Some(warnings) if !warnings.is_empty() && app.ui.dialog.is_none() => {
-                app.ui.dialog = Some(crate::state::Dialog::ImportWarnings { warnings });
-            }
-            Some(_) => {}
-            None => app.ui.toast = None,
+        // A warning toast opens its full report: the dialog takes the details out of the toast - a
+        // move, not a copy, a large import's warnings are big - and the toast keeps its text; the
+        // report's close clears it (#3050). Any other press clears a toast that carries no details.
+        if app.ui.dialog.is_none()
+            && let Some(warnings) = app.ui.toast.as_mut().and_then(|t| t.3.take())
+        {
+            app.ui.dialog = Some(crate::state::Dialog::ImportWarnings { warnings });
+        } else if app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
+            app.ui.toast = None;
         }
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
@@ -275,7 +276,6 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
     if crate::canvas_keys::has_focus(ctx) {
         ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
-    }
     surface.is_pointer_button_down_on() || shown.clicked()
 }
 
