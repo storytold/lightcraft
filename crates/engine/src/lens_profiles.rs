@@ -147,11 +147,26 @@ fn summary(dir: &Path, whose: &str, db: &LensDb) -> (log::Level, String) {
     }
 }
 
+/// The database's camera for `camera`, the make and model as the library shows them ("Canon PowerShot G7 X"). The
+/// make can have several words ("RICOH IMAGING COMPANY, LTD. RICOH GR III"), so each split is tried, first word first.
+fn camera_named<'a>(db: &'a LensDb, camera: &str) -> Option<&'a lightcraft_lensdb::Camera> {
+    let (first, _) = camera.split_once(' ')?;
+    camera.match_indices(' ').find_map(|(i, _)| db.find_camera(camera.get(..i)?, camera.get(i + 1..)?)).or_else(|| db.find_camera(first, camera))
+}
+
+/// Whether the database may have the built-in lens of `camera` (the make and model as the library shows them): its
+/// mount marks a fixed lens and has a profile. Which profile, if any, [`lookup`] decides from the file, whose lens
+/// specification picks among several (the lens alone, the lens with a converter).
+pub fn has_built_in_lens(db: &LensDb, camera: &str) -> bool {
+    camera_named(db, camera).is_some_and(|cam| {
+        cam.mount.starts_with(char::is_lowercase) && db.lenses.iter().any(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
+    })
+}
+
 /// The database's name for the lens a photo's file calls `lens` (taken with `camera`, the make and model as the
 /// library shows them): "Canon EF 70-200mm f/2.8L IS II USM". `None` without a database or a match.
 pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
-    let cam = camera.split_once(' ').and_then(|(make, model)| db.find_camera(make, model).or_else(|| db.find_camera(make, camera)));
-    let p = db.find_lens(None, lens, cam)?;
+    let p = db.find_lens(None, lens, camera_named(db, camera))?;
     let model = p.models.first()?;
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
 }
@@ -230,7 +245,8 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 }
 
 /// The database profile for a photo with metadata `m`, for its `w × h` (unoriented, default-cropped) image,
-/// re-expressed after `orientation`. Without a lens name/specification, a unique fixed-mount profile may identify it.
+/// re-expressed after `orientation`. Without a lens name, a fixed-lens camera's own mount may identify it: by the
+/// lens specification's focal range, or as the mount's only profile when the file has no specification.
 /// `None` without a database, focal length or unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
@@ -238,11 +254,12 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
     let lens = match m.lens_model.as_deref() {
         Some(model) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
         // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
-        // (a user's alias), since the specification fits other makers' lenses too
+        // (a user's alias), since the specification fits other makers' lenses too. A compact's lens can't be changed,
+        // so its camera's own mount narrows the choice to that lens's profiles (an RX100 II ARW).
         None => match m.lens_spec {
             Some(spec) => {
                 let name = lightcraft_lensdb::spec_name(spec);
-                db.find_lens_named(m.lens_make.as_deref(), &name, camera)?
+                db.find_lens_named(m.lens_make.as_deref(), &name, camera).or_else(|| db.find_built_in_lens(&name, camera?))?
             }
             None => {
                 let camera = camera?;
@@ -435,7 +452,7 @@ mod tests {
         changed.cameras.clear();
         assert!(at(&changed, &unnamed).is_none(), "no camera means no fixed mount");
         let specified = lightcraft_meta::Metadata { lens_spec: Some([18.0, 55.0, 3.5, 5.6]), ..unnamed };
-        assert!(at(&db, &specified).is_none(), "unmatched specification does not fall back to a fixed mount");
+        assert!(at(&db, &specified).is_none(), "a profile named by focal length is not a built-in lens");
         let wrongly_named = lightcraft_meta::Metadata { lens_model: Some("Unknown 1000mm".into()), ..meta() };
         assert!(at(&db, &wrongly_named).is_none(), "unmatched lens name does not fall back");
     }
@@ -476,6 +493,85 @@ mod tests {
         // a lens model, when the file has one, still decides
         let named_other = lightcraft_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..nikon.clone() };
         assert!(lookup(&aliased, &named_other, 6000.0, 4000.0, Orientation::Normal).is_none());
+    }
+
+    /// A compact's raw may name no lens at all: a PowerShot G7 X CR2 has neither a lens model nor a lens
+    /// specification. The database gives the built-in lens the camera's own mount, and that is enough to find it
+    /// (issue #3855). A specification, when the file has one, picks among several profiles on that mount.
+    #[test]
+    fn a_compact_that_names_no_lens_gets_its_built_in_lens() {
+        const COMPACT: &str = r#"<lensdatabase>
+          <camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+          <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>
+          <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><model lang="en">fixed lens</model>
+            <mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+            <calibration>
+              <distortion model="poly3" focal="8.8" k1="-0.03" />
+              <distortion model="poly3" focal="36.8" k1="0.004" />
+            </calibration>
+          </lens>
+          <lens><maker>Testcam</maker><model>Testcam 18-55mm f/3.5-5.6</model><mount>T</mount><cropfactor>1.5</cropfactor>
+            <calibration><distortion model="poly3" focal="18" k1="-0.03" /></calibration>
+          </lens></lensdatabase>"#;
+        let db = LensDb::parse(COMPACT).unwrap();
+        let compact = lightcraft_meta::Metadata {
+            make: Some("Testcam".into()),
+            model: Some("Testcam Compact C1".into()),
+            lens_model: None,
+            lens_spec: None,
+            focal_length: Some(8.8),
+            f_number: Some(4.0),
+            ..Default::default()
+        };
+        let at = |db: &LensDb, m: &lightcraft_meta::Metadata| lookup(db, m, 5472.0, 3648.0, Orientation::Normal);
+        let lens = at(&db, &compact).expect("the camera's built-in lens");
+        assert!(lens.warp.is_some());
+        assert_eq!(lens.source, LensSource::Database);
+        // the same profile when the file records only the lens's specification
+        let with_spec = lightcraft_meta::Metadata { lens_spec: Some([8.8, 36.8, 1.8, 2.8]), ..compact.clone() };
+        assert_eq!(at(&db, &with_spec), Some(lens));
+        // a body with interchangeable lenses that names none still gets nothing: any of its mount's lenses could be on it
+        let body = lightcraft_meta::Metadata { model: Some("TC-1".into()), focal_length: Some(18.0), ..compact.clone() };
+        assert!(at(&db, &body).is_none());
+        // nor does a camera the database doesn't list
+        let unknown = lightcraft_meta::Metadata { model: Some("Testcam Compact C9".into()), ..compact.clone() };
+        assert!(at(&db, &unknown).is_none());
+        // two profiles on the compact's mount: the specification's focal range decides, and without one neither is taken
+        let second = r#"<lens><maker>Testcam</maker><model>Testcam Compact C1 with tele converter</model><mount>testcamC1</mount>
+            <cropfactor>2.7</cropfactor><calibration><distortion model="poly3" focal="62" k1="0.01" /></calibration></lens></lensdatabase>"#;
+        let two = LensDb::parse(&COMPACT.replace("</lensdatabase>", second)).unwrap();
+        assert_eq!(two.lenses.len(), 3);
+        assert_eq!(at(&two, &with_spec), at(&db, &with_spec));
+        assert!(at(&two, &compact).is_none());
+    }
+
+    /// A Sony RX100 II ARW names no lens model; lensfun files its lens under the camera's own mount
+    /// (`sonyRX100II`). The file's EXIF spells the maker `SONY`, and it may or may not record the lens's
+    /// specification: either way the built-in lens is found.
+    #[test]
+    fn an_rx100_ii_raw_gets_its_built_in_lens() {
+        const RX100: &str = r#"<lensdatabase>
+          <camera><maker>Sony</maker><model>DSC-RX100M2</model><mount>sonyRX100II</mount><cropfactor>2.73</cropfactor></camera>
+          <lens><maker>Sony</maker><model>DSC-RX100 II &amp; compatibles</model><mount>sonyRX100II</mount><cropfactor>2.73</cropfactor>
+            <calibration>
+              <distortion model="poly3" focal="10.4" k1="-0.02" />
+              <distortion model="poly3" focal="37.1" k1="0.003" />
+            </calibration>
+          </lens></lensdatabase>"#;
+        let db = LensDb::parse(RX100).unwrap();
+        let no_lens = lightcraft_meta::Metadata {
+            make: Some("SONY".into()),
+            model: Some("DSC-RX100M2".into()),
+            focal_length: Some(10.4),
+            f_number: Some(1.8),
+            ..Default::default()
+        };
+        let with_spec = lightcraft_meta::Metadata { lens_spec: Some([10.4, 37.1, 1.8, 4.9]), ..no_lens.clone() };
+        for m in [&no_lens, &with_spec] {
+            let lens = lookup(&db, m, 5472.0, 3648.0, Orientation::Normal).expect("the RX100 II's built-in lens");
+            assert_eq!(lens.source, LensSource::Database);
+            assert!(lens.warp.is_some());
+        }
     }
 
     /// A full-frame body in APS-C / Super 35 mode (an ILCE-1M2 at 70 mm records 105 mm equivalent) frames only the

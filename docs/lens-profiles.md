@@ -70,13 +70,15 @@ nor a name with a maker in it ("Samyang 85mm f/1.4" for "85mm f/1.4") is taken; 
 files names its profile that way, e.g. a lensfun entry with an extra `<model>24-70mm f/2.8</model>` for the one
 24-70 f/2.8 the photographer owns. lensfun's own database has no such names, so it doesn't correct these files.
 
-A fixed-lens camera that records neither a lens model nor a lens specification can use its camera database
-entry's mount instead. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html).
-The existing camera lookup is retained; exactly one lens profile with its case-sensitive mount is accepted. Missing,
-uppercase interchangeable, mismatching or ambiguous mounts retain the no-profile fallback. Named lenses and
-specification aliases keep their existing lookup rules; an unmatched name/specification does not trigger this
-fallback. This identifies an available correction, not evidence that the camera JPEG uses it: calibration still
-requires the independent geometry gates described in [Camera preview colour](camera-preview-colour.md).
+A fixed-lens camera's file may name no lens (a Canon PowerShot G7 X CR2, a Sony RX100 II ARW). Its lens can't be
+changed, and lensfun files the lens's profile under the camera's own mount (`canonG7X`), so such a file gets its
+camera's built-in lens. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html);
+a body's mount starts with a capital (`Canon EF`), and any lens of the mount could have been on it, so its file gets
+none. Without a lens specification, exactly one profile with the camera's case-sensitive mount is accepted. With one,
+the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter). Missing,
+uppercase, mismatching or ambiguous mounts get no profile. This identifies an available correction, not evidence
+that the camera JPEG uses it: calibration still requires the independent geometry gates described in
+[Camera preview colour](camera-preview-colour.md).
 
 | Correction | Models | Interpolated over |
 |---|---|---|
