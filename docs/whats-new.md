@@ -204,6 +204,10 @@
 
 ## 0.22.0 (2026-11-28)
 
+### ISO for Panasonic and Leica raws
+- Panasonic and Leica raws (RW2, RWL and the older RAW files) now import with their ISO. Many bodies used to show
+  none (issue #3508). Photos imported earlier get it with Photo ▸ Reload from Disk.
+
 ### Brush Density
 - The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
   many times you paint over it (issue #4005). Effect presets carry it with the other brush settings.
