@@ -72,8 +72,10 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse, that is, any
-`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat` — is reported
+unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse (any
+`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat`) and the
+analysis and seed fields `crs:ColorVariance` (a constant across a shoot, written for every photo) and
+`crs:GrainSeed` (the grain RNG seed) — is reported
 separately as skipped metadata that cannot make the photo differ from Lightroom. Warnings do not change the source packet or become catalog edits. The toast at the end of the
 import groups warnings that say the same thing about different photos into one counted line. It lists at most six
 lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
