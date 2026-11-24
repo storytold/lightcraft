@@ -19,6 +19,15 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     let _ = app.session.end_interaction();
 }
 
+/// With the Remove panel open, choose the Remove brush unless one already is, so painting works
+/// straight away; another tool still on (the White Balance eyedropper) gives way. Mode ▸ None is
+/// for choosing in the panel itself.
+fn remove_brush(app: &mut LightcraftApp) {
+    if app.ui.right == RightPanel::Remove && crate::panels::detail::spot_brush(&app.ui.tool).is_none() {
+        app.ui.tool = "remove".into();
+    }
+}
+
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
 fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
@@ -154,9 +163,16 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         return Some(crate::lightroom_import::command(app, id, p, &ctx));
     }
+    if id == "develop.auto" {
+        return Some(crate::auto_settings::command(app, p));
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
+    }
+    if id == "library.findSimilar" {
+        // the photos are read in the background (the first search reads the whole library)
+        return Some(crate::find_similar::command(app, p));
     }
     if let Some(language) = language_from_command(id) {
         app.ui.language = language;
@@ -217,7 +233,14 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "tool.keywordPainter" => {
             // {keyword?}: paint that keyword onto photos in the grid by clicking them; no keyword stops
-            app.ui.keyword_painter = p.get("keyword").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
+            let keyword = p.get("keyword").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()).map(str::to_string);
+            // a new keyword ending in `*` is refused before painting starts, so no click fails unseen
+            if let Some(Err(e)) = keyword.as_deref().map(|k| app.session.catalog.check_keyword_name(k)) {
+                let e = format!("tool.keywordPainter: {e}");
+                app.toast_error(ctx, e.clone());
+                return Some(Err(e));
+            }
+            app.ui.keyword_painter = keyword;
             if app.ui.keyword_painter.is_some() && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
                 app.ui.view = ViewMode::PhotoGrid;
             }
@@ -612,9 +635,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 if p.is_edit_tool() && !matches!(app.ui.view, ViewMode::Detail) {
                     app.ui.view = ViewMode::Detail;
                 }
-                if p == RightPanel::Remove && app.ui.tool.is_empty() {
-                    app.ui.tool = "remove".into();
-                }
+                remove_brush(app);
             }
             // A right panel that is open but not showing (minimized, or behind another tab)
             // keeps its mode; reveal_command brings it to the front.
@@ -852,6 +873,7 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             } else {
                 app.ui.right = RightPanel::Remove;
                 app.ui.visualize_spots = true;
+                remove_brush(app);
             }
             Ok(Value::Null)
         }
@@ -947,9 +969,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "panel.remove" => {
             panel(app, ctx, RightPanel::Remove, "Remove");
-            if app.ui.right == RightPanel::Remove && app.ui.tool.is_empty() {
-                app.ui.tool = "remove".into();
-            }
+            remove_brush(app);
             Ok(Value::Null)
         }
         "panel.masking" => {
@@ -1346,8 +1366,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             let path = match p.get("path").and_then(Value::as_str).map(str::to_string) {
                 Some(path) => Some(path),
                 None => {
-                    let req =
-                        PickRequest::file(crate::i18n::tr("Import Lightroom Catalog"), crate::i18n::tr("Lightroom Classic Catalog"), &["lrcat"]);
+                    let req = PickRequest::file(
+                        crate::i18n::tr("Import Lightroom Catalog"),
+                        crate::i18n::tr("Lightroom Classic Catalog"),
+                        &["lrcat", "zip"],
+                    );
                     match crate::pick::ask(app, id, p, "path", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
                         Picked::Now(v) => v.into_iter().next(),
                         Picked::Later | Picked::Unavailable => None,
@@ -2035,16 +2058,24 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         Ok(paths) => paths,
         Err(answer) => return answer,
     };
+    // .cube LUTs (and those inside zips / folders) become profiles, .dcp files camera profiles
     let lut_paths: Vec<&String> = paths
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            l.ends_with(".cube") || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
+            l.ends_with(".cube") || l.ends_with(".dcp") || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
         })
         .collect();
     let mut news = ImportNews::default();
     let profiles = if lut_paths.is_empty() { Value::Null } else { import_luts(app, &lut_paths, &mut news) };
-    let preset_paths: Vec<&String> = paths.iter().filter(|p| !p.to_ascii_lowercase().ends_with(".cube")).collect();
+    // (.dcp camera profiles went to profile.import above)
+    let preset_paths: Vec<&String> = paths
+        .iter()
+        .filter(|p| {
+            let l = p.to_ascii_lowercase();
+            !l.ends_with(".cube") && !l.ends_with(".dcp")
+        })
+        .collect();
     let r = import_preset_files(app, &preset_paths, &mut news);
     toast_import_news(app, ctx, &news);
     r.map(|mut v| {

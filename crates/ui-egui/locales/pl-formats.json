@@ -220,6 +220,7 @@
   "Added “{keyword}” to {n} photo{}": "Dodano „{keyword}” do zdjęć: {n}{:.0}",
   "Add Keyword “{keywords}”": "Dodaj słowo kluczowe „{keywords}”",
   "On {have} of {of} selected photos": "Na {have} z {of} zaznaczonych zdjęć",
+  "A keyword name can't end with an asterisk: “{name}”": "Nazwa słowa kluczowego nie może kończyć się gwiazdką: „{name}”",
   "Remove “{name}”": "Usuń „{name}”",
   "There is a keyword set “{name}” already": "Istnieje już zestaw słów kluczowych „{name}”",
   "Added {n} keyword{}": "Dodane słowa kluczowe: {n}{:.0}",
@@ -320,5 +321,10 @@
   "Panel layout could not be restored: {error}": "Nie udało się przywrócić układu paneli: {error}",
   "Panel move was not applied: {error}": "Przeniesienie panelu nie zostało zastosowane: {error}",
   "{name} is installed": "{name} jest zainstalowany",
-  "{name} is installed and in use: face recognition is on": "{name} jest zainstalowany i używany: rozpoznawanie twarzy jest włączone"
+  "{name} is installed and in use: face recognition is on": "{name} jest zainstalowany i używany: rozpoznawanie twarzy jest włączone",
+  "Bring photos in with File › Import Photos… ({keys}).": "Zdjęcia importujesz przez Plik › Importuj zdjęcia… ({keys}).",
+  "View › Detail View ({keys}).": "Widok › Widok szczegółów ({keys}).",
+  "File › Export… · File › Print… ({keys}).": "Plik › Eksportuj… · Plik › Drukuj… ({keys}).",
+  "{n} folder{} could not be read": "Nie udało się odczytać folderów: {n}{:.0}",
+  "{n} file{} skipped (not a supported photo type)": "Pominięte pliki (nieobsługiwany typ zdjęcia): {n}{:.0}"
 }
