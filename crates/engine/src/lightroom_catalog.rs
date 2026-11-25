@@ -456,7 +456,9 @@ fn decode_compressed(bytes: &[u8], what: &str) -> Result<String, String> {
 
 /// The `(Temperature, Tint)` of a history step whose white balance is As Shot. Lightroom writes them there as it
 /// read them from the file, and keeps them nowhere else once the photo has a Custom white balance. `None` for any
-/// other step, and for the first steps of a photo, which say As Shot without the values.
+/// other step, for the first steps of a photo, which say As Shot without the values, and for a step whose tint is
+/// Lightroom's deferred marker (`-999999`, as in `strip_lua_sentinels`): that is not a white, and such a step must
+/// not replace an earlier one that has one.
 fn step_as_shot_white(step: &SqlValue) -> Option<(f64, f64)> {
     let decoded;
     let text = match step {
@@ -469,7 +471,7 @@ fn step_as_shot_white(step: &SqlValue) -> Option<(f64, f64)> {
     };
     let props = settings_with_white_balance(text, "As Shot")?;
     let number = |k: &str| props.get(k)?.first()?.parse::<f64>().ok().filter(|v| v.is_finite());
-    Some((number("crs:Temperature").filter(|t| *t > 0.0)?, number("crs:Tint")?))
+    Some((number("crs:Temperature").filter(|t| *t > 0.0)?, number("crs:Tint").filter(|t| *t != -999999.0)?))
 }
 
 /// The parsed develop settings in `text` when their white balance is `mode`; `None` for another mode or text

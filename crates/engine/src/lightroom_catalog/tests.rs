@@ -926,6 +926,8 @@ fn a_custom_white_balance_is_shifted_from_the_as_shot_white_in_its_history() {
             // the last As Shot step with values wins over an earlier one
             vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")],
             vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = 73 }")],
+            // a later deferred tint must not replace the valid white above
+            vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = -999999 }")],
             vec![N, I(1), compressed_step(custom)],
             // another photo's as-shot white is not this photo's
             vec![N, I(2), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 3000, Tint = 0 }")],
@@ -952,6 +954,8 @@ fn only_an_as_shot_step_with_its_values_gives_an_as_shot_white() {
     assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\" }")), None);
     assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 0, Tint = 0 }")), None);
     assert_eq!(white(&compressed_step("s = { WhiteBalance = \"Custom\", Temperature = 4550, Tint = 37 }")), None);
+    // a deferred tint (-999999) is not a white: the step gives none
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = -999999 }")), None);
     // hostile or damaged steps are skipped: a bad length, a truncated stream, not Lua
     assert_eq!(white(&SqlValue::Blob(vec![0xff, 0xff, 0xff, 0xff, 1, 2])), None);
     assert_eq!(white(&SqlValue::Blob(vec![0, 0])), None);
