@@ -11,6 +11,13 @@
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
   Click the icon to reopen its panel at its saved place.
 
+### All missing photos in one window
+- File ▸ Missing Photos… lists every photo whose original isn't where the library expects it, with the folder it
+  was in. When a disk came back under another drive letter, or a library made on Windows is opened on Linux, Replace
+  changes the beginning of all their paths at once (it suggests the folder they share), and each row's new path can
+  also be typed. Every new path is checked: found, not there, another size, or already another photo's. Relink
+  relinks the ticked ones, those found, as one undo step.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
