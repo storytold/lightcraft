@@ -802,18 +802,26 @@ impl Session {
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
-                    invalidated.push((*id, true));
-                    replaced.push(*id);
+                Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
+                    invalidated.push(*id);
+                    if self.catalog.photo(*id).is_some_and(|p| {
+                        (p.width, p.height, p.file_size, &p.content_hash, p.preview_only.is_some())
+                            != (*width, *height, *file_size, content_hash, preview_only.is_some())
+                    }) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
                 {
                     denoise_changed.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push((*id, true)),
-                Op::AddPhoto { photo } => invalidated.push((photo.id, true)),
-                Op::SetAsShotWb { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
+                Op::SetFile { id, .. }
+                | Op::Relink { id, .. }
+                | Op::RemovePhoto { id }
+                | Op::SetAsShotWb { id, .. }
+                | Op::SetEmbeddedLens { id, .. } => invalidated.push(*id),
+                Op::AddPhoto { photo } => invalidated.push(photo.id),
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -826,8 +834,8 @@ impl Session {
         for id in denoise_changed {
             self.denoise_photo_changed(id);
         }
-        for (id, source_changed) in invalidated {
-            if source_changed && invalidate_reads {
+        for id in invalidated {
+            if invalidate_reads {
                 self.reload_tickets.invalidate(id);
             }
             self.media.forget(id);
