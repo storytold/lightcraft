@@ -11,7 +11,7 @@ const T: Duration = Duration::from_secs(20);
 
 fn draft(h: &Headless) -> (f32, bool, f32, f32) {
     match &h.app.ui.dialog {
-        Some(Dialog::Cull { reject_below, pick_best, burst_gap, similarity }) => (*reject_below, *pick_best, *burst_gap, *similarity),
+        Some(Dialog::Cull { reject_below, pick_best, burst_gap, similarity, .. }) => (*reject_below, *pick_best, *burst_gap, *similarity),
         dialog => panic!("unexpected dialog: {dialog:?}"),
     }
 }
@@ -84,7 +84,7 @@ fn cull_controls_edit_the_real_draft_then_confirm_and_reopen() {
 fn production_cull_body_mounts_sdk_controls_without_clamping_typed_values() {
     let ctx = framework_context();
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
-    let mut dialog = Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0 };
+    let mut dialog = Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, stack_groups: false };
     let mut roles = Vec::new();
     for _ in 0..3 {
         let mut frame_out = ctx.run_ui(egui::RawInput::default(), |root_ui| {
@@ -107,7 +107,7 @@ fn production_cull_body_mounts_sdk_controls_without_clamping_typed_values() {
     assert_eq!(roles.iter().filter(|role| role.as_str() == "Slider").count(), 3, "{roles:?}");
     assert_eq!(roles.iter().filter(|role| role.as_str() == "SpinButton").count(), 2, "{roles:?}");
     assert_eq!(roles.iter().filter(|role| role.as_str() == "CheckBox").count(), 1, "{roles:?}");
-    assert!(matches!(dialog, Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0 }));
+    assert!(matches!(dialog, Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, .. }));
 }
 
 #[test]

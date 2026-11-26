@@ -390,12 +390,12 @@ fn sizing_and_framework_measurement_publish_no_calendar_option_or_focus_stop() {
 fn rules_app(value: serde_json::Value) -> crate::LightcraftApp {
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
     app.session.clock = Box::new(|| "2026-10-09T12:00:00".to_owned());
-    app.ui.dialog = Some(crate::state::Dialog::SmartRules {
-        id: None,
-        name: "Unsaved dates".to_owned(),
-        parent: None,
-        rules: serde_json::from_value(serde_json::json!({"rules": [{"field":"captureDate", "op":"is", "value":value}]})).unwrap(),
-    });
+    app.ui.dialog = Some(crate::state::Dialog::smart_rules(
+        None,
+        "Unsaved dates".to_owned(),
+        serde_json::from_value(serde_json::json!({"rules": [{"field":"captureDate", "op":"is", "value":value}]})).unwrap(),
+        None,
+    ));
     app
 }
 

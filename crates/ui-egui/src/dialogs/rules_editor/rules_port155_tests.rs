@@ -10,12 +10,12 @@ const WAIT: Duration = Duration::from_secs(20);
 fn fixture(rows: Value) -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.view = ViewMode::PhotoGrid;
-    app.ui.dialog = Some(Dialog::SmartRules {
-        id: None,
-        name: "Port regression".into(),
-        parent: None,
-        rules: serde_json::from_value(json!({"match": "all", "rules": rows})).unwrap(),
-    });
+    app.ui.dialog = Some(Dialog::smart_rules(
+        None,
+        "Port regression".into(),
+        serde_json::from_value(json!({"match": "all", "rules": rows})).unwrap(),
+        None,
+    ));
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     assert!(h.settle(WAIT));
     h
