@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::albums::pointer_over_row;
 use super::local::same_folder;
 use super::rows::{
-    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, side_list, submenu, tree_open,
+    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, submenu, tree_inside, tree_open,
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
 
@@ -22,6 +22,7 @@ fn flatten<'a>(
     depth: usize,
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta<'a>>,
+    above: Option<Said>,
 ) {
     for n in nodes {
         let key = lightcraft_catalog::query::folder_key(&n.path);
@@ -29,7 +30,9 @@ fn flatten<'a>(
         // a disk starts open, and so does a folder that holds nothing itself and leads to one
         // folder (`Users` → `me`): the first row where the library branches is what you look for
         let leads_on = n.own == 0 && n.children.len() == 1;
-        let open = tree_open(ui, open_id, n.volume || leads_on);
+        let open = tree_open(ui, open_id, n.volume || leads_on, above);
+        // what an Alt-click on this row's triangle said of the folders inside it
+        let inside = tree_inside(ui, open_id, above);
         // a row whose path would cover other disks' photos too only opens and closes
         let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
         let id = format!("libfolder:{}", n.path);
@@ -51,7 +54,7 @@ fn flatten<'a>(
         rows.push(row);
         meta.insert(id, Meta { node: n, open_id, open });
         if open && !n.children.is_empty() && depth < MAX_DEPTH {
-            flatten(app, ui, &n.children, depth + 1, rows, meta);
+            flatten(app, ui, &n.children, depth + 1, rows, meta, inside);
         }
     }
 }
@@ -59,7 +62,7 @@ fn flatten<'a>(
 pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[FolderNode]) {
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, nodes, 0, &mut rows, &mut meta);
+    flatten(app, ui, nodes, 0, &mut rows, &mut meta, None);
     let selected = meta
         .iter()
         .find(|(_, m)| {
@@ -75,7 +78,10 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
         match event {
             SideEvent::Open { key, open } => {
                 if let Some(m) = meta.get(key) {
-                    set_tree_open(ui, m.open_id, *open);
+                    // Alt-click folds every folder inside this one (opening it stays its own, else every
+                // folder on the disk would be read at once); it says so once for all of them
+                let all = ui.input(|i| i.modifiers.alt) && !*open;
+                set_tree_open_with(ui, m.open_id, *open, all);
                 }
             }
             SideEvent::Activate(key) => {
@@ -130,7 +136,7 @@ pub(super) fn reveal_chosen(app: &LightcraftApp, ui: &egui::Ui, tree: &[FolderNo
         for n in nodes {
             if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
                 let key = lightcraft_catalog::query::folder_key(&n.path);
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(("libfolder-open", key)), true));
+                set_tree_open(ui, egui::Id::unique(("libfolder-open", key)), true);
                 open_above(ui, &n.children, chosen);
             }
         }

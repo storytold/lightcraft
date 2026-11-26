@@ -45,14 +45,75 @@ pub(crate) fn disclosure_name(open: bool, name: &str) -> String {
     if open { crate::i18n::tr_format!("Collapse {name}", name = name) } else { crate::i18n::tr_format!("Expand {name}", name = name) }
 }
 
-/// Whether the tree row `key` is open: what the user last chose this session, else `default`.
-pub(super) fn tree_open(ui: &egui::Ui, key: egui::Id, default: bool) -> bool {
-    ui.data(|d| d.get_temp(key)).unwrap_or(default)
+/// What was last said of a tree row (or of all the rows inside one), and when: `at` counts what
+/// the user said this session, so what was said last holds.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Said {
+    open: bool,
+    at: u64,
+}
+
+/// The later of two sayings.
+fn newest(a: Option<Said>, b: Option<Said>) -> Option<Said> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.at > a.at { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Where what is said of the rows inside the tree row `key` is kept.
+fn inside_key(key: egui::Id) -> egui::Id {
+    key.with("inside")
+}
+
+/// Say `open` of the tree row `key` (and of the rows inside it, when `with_inside`) from now on.
+fn say(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
+    ui.data_mut(|d| {
+        let now = d.get_temp_mut_or_default::<u64>(egui::Id::unique("tree-said"));
+        *now += 1;
+        let said = Said { open, at: *now };
+        d.insert_temp(key, said);
+        if with_inside {
+            d.insert_temp(inside_key(key), said);
+        }
+    });
+}
+
+/// Whether the tree row `key` is open: the last thing said of it this session, or of a row above
+/// it (`above`, see [`tree_inside`]), whichever is later, else `default`. A row that is not drawn
+/// yet is as it is said when it is.
+pub(super) fn tree_open(ui: &egui::Ui, key: egui::Id, default: bool, above: Option<Said>) -> bool {
+    newest(ui.data(|d| d.get_temp(key)), above).map_or(default, |s| s.open)
+}
+
+/// What holds for the rows inside the tree row `key`: what was last said of all of them, or of
+/// all the rows above `key` (`above`), whichever is later.
+pub(super) fn tree_inside(ui: &egui::Ui, key: egui::Id, above: Option<Said>) -> Option<Said> {
+    newest(ui.data(|d| d.get_temp(inside_key(key))), above)
 }
 
 /// Open or close the tree row `key` from now on.
 pub(super) fn set_tree_open(ui: &egui::Ui, key: egui::Id, open: bool) {
-    ui.data_mut(|d| d.insert_temp(key, open));
+    say(ui, key, open, false);
+}
+
+/// Open or close the tree row `key` from now on, and with it every row inside it when `with_inside` (the All-click a
+/// disclosure triangle takes with Option (Alt) held): each row inside checks it as it is drawn ([`tree_inside`]).
+pub(super) fn set_tree_open_with(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
+    say(ui, key, open, with_inside);
+}
+
+/// What a click on a triangle with Option (Alt) held does to the rows inside its row.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Inside {
+    /// Nothing: they have no rows inside them, so there is nothing to say of them (a month's
+    /// days, keywords that hold none).
+    Alone,
+    /// They open and fold with it.
+    OpensAndFolds,
+    /// They fold with it; opened, it opens alone (Local: opening every folder inside would read
+    /// them all from the disk, down to the last).
+    Folds,
 }
 
 /// The row (its widget id, lower-case) the sidebar is asked to scroll to this frame

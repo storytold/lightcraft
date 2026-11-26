@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use super::folders::{library_node_for, move_folder_item, reveal_item, synchronize_item};
-use super::rows::{MAX_DEPTH, MenuAt, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, side_list, tree_open};
+use super::rows::{
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, tree_inside, tree_open,
+};
 use super::{LibrarySource, LightcraftApp, SidebarSection, json};
 
 /// Local's folders as they stand this frame, and the folder being browsed among them.
@@ -125,11 +127,14 @@ fn flatten(
     transient: bool,
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta>,
+    above: Option<Said>,
 ) {
     let open_id = open_key(place, path);
     let sel = current.is_some_and(|c| same_folder(c, path));
     let on_the_way = !sel && current.is_some_and(|c| lightcraft_catalog::query::folder_within(c, path));
-    let mut open = tree_open(ui, open_id, false);
+    let mut open = tree_open(ui, open_id, false, above);
+    // what an Alt-click on this folder's triangle said of the folders inside it
+    let inside = tree_inside(ui, open_id, above);
     if reveal && on_the_way {
         // opened once per browsed folder: collapsing it again afterwards sticks
         let revealed_id = egui::Id::unique(("folder-revealed", place.to_string(), path.to_string()));
@@ -146,7 +151,7 @@ fn flatten(
     meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
     if open && depth < MAX_DEPTH.min(8) {
         for (n, p) in subfolders(ui, path).iter() {
-            flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta);
+            flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside);
         }
     }
 }
@@ -159,7 +164,7 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     for (i, (name, path)) in local.places.iter().enumerate() {
         let transient = local.browse_root.as_deref() == Some(path.as_str());
         let reveal = local.owner == Some(i);
-        flatten(ui, path, name, path, 0, current, reveal, transient, &mut rows, &mut meta);
+        flatten(ui, path, name, path, 0, current, reveal, transient, &mut rows, &mut meta, None);
     }
     let browse = app.services.pick_folder.is_some();
     if browse {
@@ -203,7 +208,12 @@ fn apply_row_events(
         match event {
             SideEvent::Open { key, open } => {
                 if let Some(m) = meta.get(key) {
-                    set_tree_open(ui, open_key(&m.place, &m.path), *open);
+                    {
+                    // Alt-click opens or folds every folder inside this one; opening it alone stays its own click,
+                    // else every folder on the disk would be read at once
+                    let all = ui.input(|i| i.modifiers.alt) && !*open;
+                    set_tree_open_with(ui, open_key(&m.place, &m.path), *open, all);
+                }
                 }
             }
             SideEvent::Activate(key) if key == BROWSE => {

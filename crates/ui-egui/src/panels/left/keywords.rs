@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::dates::browse_all_photos;
-use super::rows::{MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, side_list, tree_open};
+use super::rows::{MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open};
 use super::{KeywordNode, LightcraftApp, json};
 
 /// The widget id of a keyword's row: `keyword:<path>`.
@@ -17,11 +17,12 @@ fn open_key(path: &str) -> egui::Id {
 
 /// The rows of `nodes` and, for the open ones, of the keywords inside them; `paths` maps each
 /// row's key back to its keyword.
-fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<SideRow>, paths: &mut HashMap<String, String>) {
+fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<SideRow>, paths: &mut HashMap<String, String>, above: Option<Said>) {
     for n in nodes {
         let id = row_id(&n.path);
         let has_children = !n.children.is_empty();
-        let open = has_children && tree_open(ui, open_key(&n.path), false);
+        let open = has_children && tree_open(ui, open_key(&n.path), false, above);
+        let inside = if has_children { tree_inside(ui, open_key(&n.path), above) } else { None };
         let tip = if has_children { format!("{} (includes the keywords below it)", n.path) } else { n.path.clone() };
         let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
@@ -30,7 +31,7 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
         paths.insert(id, n.path.clone());
         rows.push(row);
         if open && depth < MAX_DEPTH {
-            flatten(ui, &n.children, depth + 1, rows, paths);
+            flatten(ui, &n.children, depth + 1, rows, paths, inside);
         }
     }
 }
@@ -42,7 +43,7 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
     let chosen = app.session.filter.keyword.clone();
     let mut rows = Vec::new();
     let mut paths = HashMap::new();
-    flatten(ui, nodes, 0, &mut rows, &mut paths);
+    flatten(ui, nodes, 0, &mut rows, &mut paths, None);
     // the chosen keyword's row, however its path is cased
     let selected = rows
         .iter()
@@ -55,7 +56,9 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
         match event {
             SideEvent::Open { key, open } => {
                 if let Some(path) = paths.get(key) {
-                    set_tree_open(ui, open_key(path), *open);
+                    // Alt-click opens or folds every keyword inside this one, and says so once for all of them
+                    let all = ui.input(|i| i.modifiers.alt);
+                    set_tree_open_with(ui, open_key(path), *open, all);
                 }
             }
             SideEvent::Activate(key) => {

@@ -1,4 +1,4 @@
-use super::rows::tree_open;
+use super::rows::{Said, set_tree_open_with, tree_inside, tree_open};
 use super::{LibrarySource, LightcraftApp, json};
 
 /// By Date and Keywords count every photo in the library, so choosing a row shows those photos
@@ -8,6 +8,11 @@ pub(crate) fn browse_all_photos(app: &mut LightcraftApp, on: bool) {
     if on && app.session.source != LibrarySource::All {
         let _ = app.run("library.source", json!({"kind": "all"}));
     }
+}
+
+/// The id of the open state of the By Date row `key`.
+fn date_open_id(key: &str) -> egui::Id {
+    egui::Id::unique(("date-open", key.to_owned()))
 }
 
 /// The By Date tree, on the framework's collection lifecycle.
@@ -83,28 +88,32 @@ impl DateItems {
 
     fn from_groups(ui: &egui::Ui, groups: &[lightcraft_catalog::DateGroup]) -> Self {
         let mut shown = Vec::new();
-        let item = |key: &str, count: usize, depth: usize| DateItem {
+        // `above`: what a row above said of the rows inside it (an Alt-click on its triangle opens or folds them all)
+        let item = |key: &str, count: usize, depth: usize, above: Option<Said>| DateItem {
             key: key.into(),
             label: crate::i18n::date_group_label(key, true),
             count,
             depth,
             group: key.len() < 10,
-            open: tree_open(ui, egui::Id::unique(("date-open", key.to_owned())), false),
+            open: tree_open(ui, date_open_id(key), false, above),
         };
         for group in groups {
-            let year = item(&group.year, group.count, 0);
+            let year = item(&group.year, group.count, 0, None);
             let opened = year.open;
+            let year_id = date_open_id(&group.year);
             shown.push(year);
             if !opened {
                 continue;
             }
+            // a year's months open and fold with it; a month's days have nothing inside them to open
+            let in_the_year = tree_inside(ui, year_id, None);
             for (month, count) in &group.months {
-                let row = item(month, *count, 1);
+                let row = item(month, *count, 1, in_the_year);
                 let opened = row.open;
                 shown.push(row);
                 if opened {
                     for (day, count) in group.days.iter().filter(|(day, _)| day.starts_with(month.as_str())) {
-                        shown.push(item(day, *count, 2));
+                        shown.push(item(day, *count, 2, None));
                     }
                 }
             }
@@ -219,7 +228,9 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             CollectionEvent::Open(change) if source.index.contains_key(&change.key) && change.key.len() < 10 => {
                 // The legacy disclosure changes this exact group, including on
                 // Alt-click; it never rewrites the other groups' remembered state.
-                super::rows::set_tree_open(ui, egui::Id::unique(("date-open", change.key.clone())), change.open);
+                // Alt-click opens or folds every row inside a year, and says so once for all of them
+                let all = change.key.len() == 4 && ui.input(|i| i.modifiers.alt);
+                set_tree_open_with(ui, date_open_id(&change.key), change.open, all);
             }
             CollectionEvent::Activate(key) if source.index.contains_key(key) => {
                 let sel = app.session.filter.date.as_deref() == Some(key.as_str());

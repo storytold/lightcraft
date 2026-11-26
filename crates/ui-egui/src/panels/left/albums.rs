@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use super::rows::{AlbumDrag, MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, side_list, submenu, tree_open};
+use super::rows::{
+    AlbumDrag, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, submenu, tree_inside, tree_open,
+};
 use super::{Album, AlbumId, Align2, LibrarySource, LightcraftApp, Rect, Tokens, json, pos2, register, vec2};
 
 /// How far each level of the albums' tree steps in, for the line that shows where a dragged album
@@ -20,7 +22,7 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     }
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta);
+    flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
@@ -29,7 +31,9 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
         match event {
             SideEvent::Open { key, open } => {
                 if let Some(open_id) = meta.get(key).and_then(|m| m.open_id) {
-                    set_tree_open(ui, open_id, *open);
+                    // Alt-click opens or folds every album inside this folder, and says so once for all of them
+                    let all = ui.input(|i| i.modifiers.alt);
+                    set_tree_open_with(ui, open_id, *open, all);
                 }
             }
             SideEvent::Activate(key) => {
@@ -101,6 +105,7 @@ fn flatten(
     open_to: &[AlbumId],
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta>,
+    above: Option<Said>,
 ) {
     // 64 folders deep at most: a catalog that loops must not overflow the stack
     if depth > MAX_DEPTH {
@@ -110,7 +115,9 @@ fn flatten(
     for a in kids {
         if a.folder {
             let open_id = egui::Id::unique(("folder-open", a.id.0));
-            let mut open = tree_open(ui, open_id, true);
+            let mut open = tree_open(ui, open_id, true, above);
+            // what an Alt-click on the folder's triangle said of the albums inside it
+            let inside = tree_inside(ui, open_id, above);
             if open_to.contains(&a.id) && !open {
                 open = true;
                 set_tree_open(ui, open_id, true);
@@ -124,7 +131,7 @@ fn flatten(
             rows.push(row);
             meta.insert(id, Meta { album: a.clone(), depth, open_id: has_children.then_some(open_id), open, problems: false });
             if open && has_children {
-                flatten(app, ui, all, Some(a.id), depth + 1, open_to, rows, meta);
+                flatten(app, ui, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
             }
         } else {
             let icon = if a.is_smart() { "sparkles" } else { "bookmark" };
