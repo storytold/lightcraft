@@ -185,6 +185,9 @@ pub fn begin(ctx: &egui::Context) {
 
 /// Says where the row at `path` was drawn.
 pub fn record(ctx: &egui::Context, path: &[usize], rect: Rect, group: bool) {
+    if std::env::var_os("LC_DEBUG_FOCUS").is_some() {
+        eprintln!("RECORD {path:?} group {group}");
+    }
     with_state(ctx, |s| s.rows.push(RowRec { path: path.to_vec(), rect, group }));
 }
 
