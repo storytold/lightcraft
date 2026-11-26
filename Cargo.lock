@@ -5729,6 +5729,7 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-raw",
  "lightcraft-testkit",
+ "lightcraft-wincolor",
  "log",
  "proptest",
  "serde",
