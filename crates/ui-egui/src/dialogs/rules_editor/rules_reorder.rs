@@ -257,7 +257,10 @@ pub fn grip(ui: &mut Ui, row: &Row) {
         resp.scroll_to_me(None);
     }
     let focused = resp.has_focus();
-    if focused && !dragging {
+    // (a measuring or sizing pass publishes and acts on nothing: a key taken there would move the rules in a state
+    // the real pass never sees, and the focus it asks for would be given up with that pass)
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if focused && !dragging && real {
         // the arrow keys are this widget's: not the focus moving to the next one
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false })
@@ -300,7 +303,7 @@ pub fn grip(ui: &mut Ui, row: &Row) {
 pub fn finish(ui: &mut Ui, rs: &mut RuleSet, salt: &str) {
     let ctx = ui.ctx().clone();
     let (rows, key_move, drag) = with_state(&ctx, |s| (std::mem::take(&mut s.rows), s.key_move.take(), s.drag.clone()));
-    if let Some((from, dir)) = key_move {
+    if let Some((from, dir)) = key_move.filter(|_| !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(&ctx)) {
         if let Some(dest) = key_dest(rs, &from, dir)
             && let Some(at) = move_node(rs, &from, &dest)
         {

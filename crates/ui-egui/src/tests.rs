@@ -50,6 +50,7 @@ mod edit_layout;
 mod empty_library;
 mod error_kinds;
 mod filmstrip;
+mod ported_fills;
 mod filmstrip_drag;
 mod find_similar;
 mod focus_point;
