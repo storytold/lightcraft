@@ -21,19 +21,20 @@ pub(crate) fn tag_toggle(ui: &mut egui::Ui, key: &str) -> bool {
     open
 }
 
-/// "Unknown tag {x} stays as typed" under a template field, when it has one.
+/// "Unknown tag {x} stays as typed" under a template field, when it has one. The row is always laid out, empty when
+/// there is no unknown tag: a warning that appears or goes as the template is typed must not resize the dialog and
+/// move the fields below it (or, in a centred dialog, the field above it) out from under the pointer.
 pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
     let unknown = lightcraft_engine::rename::unknown_tokens(template);
-    if !unknown.is_empty() {
+    let text = if unknown.is_empty() {
+        String::new()
+    } else {
         let s = if unknown.len() == 1 { "" } else { "s" };
-        let text = crate::i18n::tr_format!(
-            "Unknown tag{s} {} stay{} as typed (see Tags)",
-            unknown.join(" "),
-            if unknown.len() == 1 { "s" } else { "" },
-            s = s
-        );
-        ui.label(egui::RichText::new(text).color(Tokens::get(ui.ctx()).caution));
-    }
+        crate::i18n::tr_format!("Unknown tag{s} {} stay{} as typed (see Tags)", unknown.join(" "), if unknown.len() == 1 { "s" } else { "" }, s = s)
+    };
+    let colour = Tokens::get(ui.ctx()).caution;
+    // An empty label still takes the row's line height, so the body's height is the same with and without a warning.
+    ui.label(egui::RichText::new(text).color(colour));
 }
 
 /// Insert `tag` at the text cursor of the template field `edit_id` (replacing its selection); appended when the
