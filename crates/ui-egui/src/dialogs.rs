@@ -1306,7 +1306,8 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, .. } = dlg else { return };
+    crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.0)), egui::Sense::hover());

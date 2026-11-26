@@ -9,7 +9,7 @@ use lightcraft_catalog::{Rule, RuleSet};
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
-use crate::panels::rules_reorder::grip_id;
+use crate::dialogs::rules_editor::rules_reorder::grip_id;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);

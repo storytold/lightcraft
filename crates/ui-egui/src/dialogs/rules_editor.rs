@@ -8,6 +8,9 @@ use lightcraft_catalog::rules::{FIELD_GROUPS, Kind, Problem, TOP_LEVEL_FIELDS, b
 use lightcraft_catalog::{Match, Rule, RuleSet};
 use serde_json::{Value, json};
 
+use self::rules_move::MAX_GROUP_DEPTH;
+use self::rules_reorder as reorder;
+
 use crate::album_picker::{AlbumEntry, AlbumPicker};
 use crate::date_picker::{DatePicker, PickedDate};
 use crate::theme::Tokens;
@@ -21,6 +24,7 @@ fn register(ui: &egui::Ui, id: impl Into<String>, rect: egui::Rect) {
 }
 
 pub mod rules_move;
+pub mod rules_reorder;
 
 /// A sensible starting value for `field` / `op`.
 pub fn default_value(field: &str, op: &str) -> Value {
@@ -296,15 +300,10 @@ fn problem_note(ui: &mut egui::Ui, problem: Option<&Problem>, salt: &str) {
 /// Edit `rs` in place; `salt` keeps widget ids apart between groups, `path` is where `rs` sits
 /// (empty at the top) so each row finds its own problem in `env`.
 pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env) {
-    if controls::measuring(ui) {
-        edit_body(ui, &mut rs.clone(), salt, depth, path, env);
-    } else {
-        edit_body(ui, rs, salt, depth, path, env);
-    }
-}
-
-fn edit_body(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env) {
     let t = Tokens::get(ui.ctx());
+    if depth == 0 {
+        reorder::begin(ui.ctx());
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::i18n::tr("Match")).color(t.text_label));
         match_combo(ui, salt, &mut rs.mode);
@@ -312,14 +311,26 @@ fn edit_body(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path
     });
     let mut remove = None;
     let mut insert: Option<(usize, Rule)> = None;
+    let count = rs.rules.len();
     for (i, rule) in rs.rules.iter_mut().enumerate() {
         let rsalt = format!("{salt}-{i}");
         let here: Vec<usize> = path.iter().copied().chain([i]).collect();
         let problem = env.problems.iter().find(|p| p.path == here);
         match rule {
             Rule::Group { group } => {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let mode = group.mode;
+                        reorder::grip(
+                            ui,
+                            &reorder::Row {
+                                salt: &rsalt,
+                                path: &here,
+                                count,
+                                group: Some((mode, group.rules.len())),
+                                label: &|| reorder::group_heading(mode),
+                            },
+                        );
                         if controls::button(ui, &format!("button:ruleRemoveGroup-{rsalt}"), "−", "Remove this group", 24.0) {
                             remove = Some(i);
                         }
@@ -327,9 +338,13 @@ fn edit_body(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path
                     });
                     problem_note(ui, problem, &rsalt);
                 });
+                reorder::record(ui.ctx(), &here, frame.response.rect, true);
             }
             Rule::Field { field, op, value } => {
+                let (row_left, row_top) = (ui.available_rect_before_wrap(), ui.cursor().top());
                 ui.horizontal(|ui| {
+                    let label = || reorder::rule_text(field, op, value, &env.albums);
+                    reorder::grip(ui, &reorder::Row { salt: &rsalt, path: &here, count, group: None, label: &label });
                     field_menu(ui, &rsalt, field, op, value);
                     let kind = field_kind(field).unwrap_or(Kind::Text);
                     let options: Vec<_> = ops_for(kind).iter().map(|(id, label)| (id.to_string(), crate::i18n::tr(label).to_owned())).collect();
@@ -362,6 +377,8 @@ fn edit_body(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path
                     }
                 });
                 problem_note(ui, problem, &rsalt);
+                let row = egui::Rect::from_min_max(egui::pos2(row_left.left(), row_top), egui::pos2(row_left.right(), ui.min_rect().bottom()));
+                reorder::record(ui.ctx(), &here, row, false);
             }
         }
     }
@@ -378,10 +395,13 @@ fn edit_body(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path
                 rs.rules.push(new_rule());
             }
             let group_width = action_width(ui, "+ Group");
-            if depth < 3 && controls::button(ui, &format!("button:ruleAddGroup-{salt}"), "+ Group", "+ Group", group_width) {
+            if depth < MAX_GROUP_DEPTH && controls::button(ui, &format!("button:ruleAddGroup-{salt}"), "+ Group", "+ Group", group_width) {
                 rs.rules.push(Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![new_rule()] } });
             }
         });
+    }
+    if depth == 0 {
+        reorder::finish(ui, rs, salt);
     }
 }
 
