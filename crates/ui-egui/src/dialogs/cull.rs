@@ -117,7 +117,7 @@ pub(crate) fn gap_control(
 
 /// Production culling controls; the parent dialog still owns Cancel/OK and modality.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::Cull { reject_below, pick_best, burst_gap, similarity } = dlg else { return };
+    let Dialog::Cull { reject_below, pick_best, burst_gap, similarity, .. } = dlg else { return };
     let n = app.session.selection.ids.len();
     let scope = if n > 1 {
         crate::i18n::tr_format!("the {n} selected photos", n = n)

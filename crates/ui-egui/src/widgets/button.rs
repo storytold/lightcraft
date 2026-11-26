@@ -323,7 +323,7 @@ impl Component for FaceButton {
                 if cx.visible.intersects(rect) {
                     let ctx = &cx.response.ctx;
                     let painter = Painter::new(ctx.clone(), cx.response.layer_id, cx.visible);
-                    crate::progress::paint_spinner(&painter, slot_rect, content.egui(), ctx.input(|i| i.time));
+                    crate::progress::paint_spinner(&painter, slot_rect, content.egui(), ctx.input(|i| i.time), crate::motion::reduced(ctx));
                     ctx.request_repaint_after(std::time::Duration::from_millis(33));
                 }
             } else if let Some(icon) = self.icon {
