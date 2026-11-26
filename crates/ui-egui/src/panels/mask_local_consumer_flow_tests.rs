@@ -291,7 +291,9 @@ fn local_parent_exposure_hover_regular_and_shift_are_001_to_005_and_021() {
     }
 }
 #[test]
-fn local_parent_real_slider_focus_and_other_hover_keep_first_eligible_draw_order() {
+fn local_parent_real_slider_focus_beats_another_hover() {
+    // The framework's rule (craft-libs #3271): a focused row wins the arrow over a hovered one, whichever was drawn
+    // first, and hover takes the arrows only where nothing focused uses them.
     for (focused, hovered) in [("exposure", "contrast"), ("contrast", "exposure")] {
         let mut f = Fixture::new();
         f.tab("slider", focused);
@@ -299,7 +301,7 @@ fn local_parent_real_slider_focus_and_other_hover_keep_first_eligible_draw_order
         let (settings, photos, undo, other) = before(&f);
         f.trace("SDK actual focus versus hover before key");
         f.key(Key::ArrowUp, Modifiers::NONE);
-        f.isolated(&settings, &other, &[("exposure", 0.05)]);
+        f.isolated(&settings, &other, &[(focused, 0.05)]);
         assert_eq!(f.app.session.undo.len(), undo.as_array().unwrap().len() + 1);
         let after = f.photos();
         f.roundtrip(&photos, &undo, &after);
