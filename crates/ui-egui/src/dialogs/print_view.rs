@@ -331,9 +331,24 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
     });
     let folders: Vec<Option<String>> = std::iter::once(None).chain(app.session.print_template_folders.iter().cloned().map(Some)).collect();
     let shown = shown_save_folder(app, pu);
+    // (a framework dropdown opens a menu, and a menu opened twice in one pass is two open stages with the same id: the
+    // measuring and sizing passes draw this column too, so only the real pass opens it)
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Folder")).color(t.text_label));
-        crate::widgets::dropdown_menu(ui, "combo:printSaveFolder", crate::i18n::tr("Folder"), &folder_label(shown.as_deref()), Some(120.0), |ui| {
+        if !real {
+            // (the face only, painted whole: a label here would be squeezed and cut to "User Tem…")
+            let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), egui::Sense::hover());
+            ui.painter().text(
+                rect.left_center() + vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                folder_label(shown.as_deref()),
+                t.font(12.0),
+                t.text,
+            );
+            return;
+        }
+        crate::widgets::dropdown_menu(ui, "combo:printSaveFolder", crate::i18n::tr("Folder"), &folder_label(shown.as_deref()), Some(160.0), |ui| {
             for (j, f) in folders.iter().enumerate() {
                 let item = ui.selectable_label(shown == *f, folder_label(f.as_deref()));
                 register(ui, format!("item:printSaveFolder-{j}"), item.rect);
