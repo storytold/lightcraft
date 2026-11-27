@@ -348,16 +348,22 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
             );
             return;
         }
+        // The menu body runs inside the framework's own pass, so a write to `pu` there is not the caller's to keep:
+        // the row records the pick on this stack frame, and it is applied here, after the menu returned.
+        let picked: std::cell::Cell<Option<Option<String>>> = std::cell::Cell::new(None);
         crate::widgets::dropdown_menu(ui, "combo:printSaveFolder", crate::i18n::tr("Folder"), &folder_label(shown.as_deref()), Some(160.0), |ui| {
             for (j, f) in folders.iter().enumerate() {
                 let item = ui.selectable_label(shown == *f, folder_label(f.as_deref()));
                 register(ui, format!("item:printSaveFolder-{j}"), item.rect);
                 if item.clicked() {
-                    pu.save_folder.clone_from(f);
-                    pu.save_folder_chosen = true;
+                    picked.set(Some(f.clone()));
                 }
             }
         });
+        if let Some(folder) = picked.into_inner() {
+            pu.save_folder = folder;
+            pu.save_folder_chosen = true;
+        }
         if text_button(ui, "printTemplateNewFolder", "New Folder…", false).clicked() {
             pu.folder_edit = Some(FolderEdit::default());
             pu.delete_folder = None;
