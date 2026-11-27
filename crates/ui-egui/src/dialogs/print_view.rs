@@ -334,10 +334,14 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
         pu.save_folder = SaveFolder::Unpicked;
     }
     ui.horizontal(|ui| {
-        crate::text_field::TextField::singleline("field:printTemplateName", &mut pu.template_name)
+        let name = crate::text_field::TextField::singleline("field:printTemplateName", &mut pu.template_name)
             .hint(crate::i18n::tr("Template name"))
             .width(140.0)
             .show(ui);
+        // The field resets its draft on Escape; the same key also dismisses uncovered Print.
+        if name.cancelled() {
+            crate::dialogs::field_escape_closes(ui);
+        }
         let folder = folder_param(shown_save_folder(app, pu).as_deref()).to_string();
         let sent = pu.save_folder.sent().map(|f| f.map(str::to_string));
         if text_button(ui, "printSaveTemplate", "Save", false).clicked() && !pu.template_name.trim().is_empty() {
