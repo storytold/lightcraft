@@ -4,6 +4,7 @@ use crate::{Services, headless::HeadlessView};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::DevelopSettings;
+use lightcraft_pipeline::Overlay;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -270,10 +271,50 @@ fn local_parent_all_nineteen_rows_keep_specs_target_units_shift_five_and_exact_u
         f.key(Key::ArrowUp, Modifiers::SHIFT);
         let expected = crate::widgets::nudged(&spec, old, 5.0);
         f.isolated(&settings, &other, &[(spec.id, expected)]);
-        assert_eq!(f.app.ui.mask_overlay, spec.id == "refine");
+        assert!(f.app.ui.mask_overlay, "a completed {} nudge keeps O latched", spec.id);
+        assert!(
+            matches!(crate::panels::detail::view_overlay(&f.app, &f.settings()), Overlay::Mask { id, .. } if u32::from(id) == f.target),
+            "the selected mask's overlay returns after the {} nudge",
+            spec.id
+        );
         assert_eq!(f.app.session.undo.len(), undo.as_array().unwrap().len() + 1);
         let after = f.photos();
         f.roundtrip(&photos, &undo, &after);
+    }
+}
+#[test]
+fn local_parent_overlay_stays_for_held_refine_and_returns_after_exposure() {
+    let exposure = super::LOCAL.iter().find(|spec| spec.id == "exposure").unwrap();
+    for (name, range, shows_while_held) in [("refine", 0.0..=100.0, true), (exposure.id, exposure.min..=exposure.max, false)] {
+        let mut f = Fixture::new();
+        // Start away from the end of the track so both cases drag an existing thumb.
+        f.app.run("mask.refine", json!({"value": 40.0})).unwrap();
+        f.app.run("view.maskOverlay", json!({"show": true})).unwrap();
+        f.frame(vec![]);
+        let visible = crate::panels::detail::view_overlay(&f.app, &f.settings());
+        assert!(matches!(visible, Overlay::Mask { id, .. } if u32::from(id) == f.target));
+        let rect = f.rect("slider", name);
+        let old = f.value(name);
+        let fraction = ((old - range.start()) / (range.end() - range.start())) as f32;
+        let start = egui::pos2(egui::lerp(rect.x_range(), fraction), rect.center().y);
+        let end = start + egui::vec2(rect.width() * 0.06, 0.0);
+        f.frame(vec![Event::PointerMoved(start)]);
+        f.pointer(start, true);
+        f.frame(vec![Event::PointerMoved(end)]);
+        assert!(f.app.session.interaction.is_some(), "{name} is held in a live edit");
+        assert!(f.value(name) > old, "the held {name} drag changes the value");
+        assert!(f.app.ui.mask_overlay, "dragging {name} does not turn O off");
+        assert_eq!(
+            crate::panels::detail::view_overlay(&f.app, &f.settings()),
+            if shows_while_held { visible } else { Overlay::None },
+            "overlay while holding {name}"
+        );
+        f.pointer(end, false);
+        f.frame(vec![]);
+        assert!(f.app.ui.dragging_control.is_none());
+        assert!(f.app.session.interaction.is_none());
+        assert!(f.app.ui.mask_overlay);
+        assert_eq!(crate::panels::detail::view_overlay(&f.app, &f.settings()), visible, "overlay after releasing {name}");
     }
 }
 #[test]
@@ -299,9 +340,11 @@ fn local_parent_real_slider_focus_beats_another_hover() {
         f.tab("slider", focused);
         f.hover(hovered);
         let (settings, photos, undo, other) = before(&f);
+        let spec = super::LOCAL.iter().find(|spec| spec.id == focused).unwrap();
+        let expected = crate::widgets::nudged(spec, f.value(focused), 1.0);
         f.trace("SDK actual focus versus hover before key");
         f.key(Key::ArrowUp, Modifiers::NONE);
-        f.isolated(&settings, &other, &[(focused, 0.05)]);
+        f.isolated(&settings, &other, &[(focused, expected)]);
         assert_eq!(f.app.session.undo.len(), undo.as_array().unwrap().len() + 1);
         let after = f.photos();
         f.roundtrip(&photos, &undo, &after);
