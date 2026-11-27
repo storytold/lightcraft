@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
+use super::albums::refuse_photos;
 use super::dates::browse_all_photos;
-use super::rows::{MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open};
+use super::rows::{
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open,
+};
 use super::{KeywordNode, LightcraftApp, json};
 
 /// The widget id of a keyword's row: `keyword:<path>`.
@@ -23,7 +26,7 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
         let has_children = !n.children.is_empty();
         let open = has_children && tree_open(ui, open_key(&n.path), false, above);
         let inside = if has_children { tree_inside(ui, open_key(&n.path), above) } else { None };
-        let tip = if has_children { format!("{} (includes the keywords below it)", n.path) } else { n.path.clone() };
+        let tip = keyword_tip(&n.path, has_children);
         let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
             row = row.group(open, format!("keywordToggle:{}", n.path));
@@ -71,6 +74,15 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
             SideEvent::Menu { key, at } => request = Some((key.clone(), MenuAt::Point(*at))),
         }
     }
+    for row in &out.shown {
+        refuse_photos(
+            app,
+            ui,
+            row.rect,
+            crate::i18n::tr("Add keywords in the Keyword List"),
+            crate::i18n::tr("Give photos a keyword in the Keyword List (Window → Keywords, K): drop them on it there"),
+        );
+    }
     host_menu(ui, "keywords", crate::i18n::tr("Keyword"), out.response.as_ref(), request, |ui, key| {
         let Some(path) = paths.get(key) else { return };
         keyword_menu(app, ui, path);
@@ -96,5 +108,25 @@ fn keyword_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     }
     if entry("keyword", crate::i18n::tr("Delete Keyword")).show(ui) {
         let _ = app.run("keyword.delete", json!({"keyword": path}));
+    }
+}
+
+/// A keyword row's hover text, on one line like the row's name (a path holding line breaks must not
+/// spill into a tall tooltip).
+fn keyword_tip(path: &str, has_children: bool) -> String {
+    let path = lightcraft_catalog::keywords::one_line(path);
+    if has_children { format!("{path} (includes the keywords below it)") } else { path.into_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A sidebar keyword's hover text is on one line, as its name is painted (CodeRabbit on #2922).
+    #[test]
+    fn a_keyword_path_with_line_breaks_is_hovered_on_one_line() {
+        let path = "Wedding|Bride\r\nGroom\u{2028}Guests\u{2029}Cake";
+        for children in [false, true] {
+            let tip = super::keyword_tip(path, children);
+            assert!(!tip.contains(['\r', '\n', '\u{2028}', '\u{2029}']), "{tip:?}");
+        }
     }
 }

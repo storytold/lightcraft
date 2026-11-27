@@ -292,7 +292,9 @@ impl LightcraftApp {
         // shadow the window's own input for its pass. It goes after the pass numbers agree, because the fork also
         // brought the window's pass count and `set_input` expects the hooks to have run for this context's last pass.
         super::shell::prepare(self, &view.ctx);
+        self.drawing_offscreen = true;
         view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |ui| self.draw_window(ui));
+        self.drawing_offscreen = false;
         let img = capture.then(|| {
             let mut tex = self.renderer.cpu_textures();
             if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels) {
