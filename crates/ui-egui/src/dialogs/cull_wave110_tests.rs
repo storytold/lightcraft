@@ -86,7 +86,7 @@ fn production_cull_body_mounts_sdk_controls_without_clamping_typed_values() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     let mut dialog =
         Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, stack_groups: false, reset_bursts: false };
-    let mut roles = Vec::new();
+    let mut controls = Vec::new();
     for _ in 0..3 {
         let mut frame_out = ctx.run_ui(egui::RawInput::default(), |root_ui| {
             let ctx = &root_ui.ctx().clone();
@@ -95,19 +95,23 @@ fn production_cull_body_mounts_sdk_controls_without_clamping_typed_values() {
                 let (_, record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("wave110-cull-probe"), |ui| {
                     crate::dialogs::cull_body(&mut app, ui, &t, &mut dialog);
                 });
-                roles = record
+                controls = record
                     .iter()
                     .flat_map(|record| record.elements.iter())
-                    .filter_map(|element| element.facts.as_ref().map(|facts| facts.role.clone()))
+                    .filter_map(|element| element.facts.as_ref().map(|facts| (facts.role.clone(), facts.name.clone())))
                     .collect();
             });
         });
         frame_out.textures_delta.clear();
     }
     // reject, burst gap (a framework log slider since the raw-egui port) and similarity
-    assert_eq!(roles.iter().filter(|role| role.as_str() == "Slider").count(), 3, "{roles:?}");
-    assert_eq!(roles.iter().filter(|role| role.as_str() == "SpinButton").count(), 2, "{roles:?}");
-    assert_eq!(roles.iter().filter(|role| role.as_str() == "CheckBox").count(), 1, "{roles:?}");
+    assert_eq!(controls.iter().filter(|(role, _)| role == "Slider").count(), 3, "{controls:?}");
+    assert_eq!(controls.iter().filter(|(role, _)| role == "SpinButton").count(), 2, "{controls:?}");
+    let checks: Vec<_> = controls.iter().filter_map(|(role, name)| (role == "CheckBox").then_some(name.as_deref())).collect();
+    assert_eq!(checks.len(), 3, "{controls:?}");
+    for label in ["Pick the sharpest photo of each burst", "Stack each burst, best photo on top", "Regroup bursts I arranged by hand"] {
+        assert!(checks.contains(&Some(crate::i18n::tr(label))), "missing {label:?} in {checks:?}");
+    }
     assert!(matches!(dialog, Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, .. }));
 }
 

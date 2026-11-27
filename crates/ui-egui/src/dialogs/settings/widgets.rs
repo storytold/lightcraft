@@ -65,6 +65,10 @@ pub(crate) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     // registered as `heading:{text}` whatever the language, where a section starts: for the
     // filter, scripts and tests that look for one.
     let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
+    // Sizing needs the label's geometry, not its live alias or scroll request.
+    if !super::controls::live(ui) {
+        return;
+    }
     register(ui, format!("heading:{text}"), r.rect);
     // (chosen from what the filter found: the section is brought to the top of the page)
     if ui.data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO))).is_some_and(|(_, section)| section == text) {
