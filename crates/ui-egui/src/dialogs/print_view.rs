@@ -370,13 +370,7 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
         if !real {
             // (the face only, painted whole: a label here would be squeezed and cut to "User Tem…")
             let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), egui::Sense::hover());
-            ui.painter().text(
-                rect.left_center() + vec2(8.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                folder_label(shown.as_deref()),
-                t.font(12.0),
-                t.text,
-            );
+            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, folder_label(shown.as_deref()), t.font(12.0), t.text);
             return;
         }
         // A folder pick closes its popup before Save can receive the next click. Take the picked value only after
@@ -400,8 +394,17 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
     });
     folder_editor(app, ui, &ctx, pu);
     folder_delete_confirmation(app, ui, t, &ctx, pu);
-    for (j, folder) in folders.iter().enumerate() {
-        folder_rows(app, ui, t, pu, j, folder.as_deref(), &folders);
+    // Moving or deleting a template during the loop would change later rows' indices or draw a moved row twice.
+    let mut change = None;
+    for (j, _) in folders.iter().enumerate() {
+        folder_rows(app, ui, t, pu, j, &folders, &mut change);
+    }
+    match change {
+        Some(TemplateChange::Move { name, folder }) => move_template(app, &ctx, &name, folder.as_deref()),
+        Some(TemplateChange::Delete { name }) => {
+            run(app, &ctx, "print.template.delete", json!({"name": name}));
+        }
+        None => {}
     }
     template_drag_feedback(&ctx, t, pu);
     // nothing in the Templates column closes the dialog
@@ -489,10 +492,24 @@ fn move_template(app: &mut LightcraftApp, ctx: &egui::Context, name: &str, folde
     }
 }
 
+enum TemplateChange {
+    Move { name: String, folder: Option<String> },
+    Delete { name: String },
+}
+
 /// One Template Browser folder: its row (a click opens or closes it, a template dropped on it moves
 /// there, its menu has New Folder… and, for the user's folders, Rename Folder… and Delete Folder),
 /// then, while it is open, its templates.
-fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, j: usize, folder: Option<&str>, folders: &[Option<String>]) {
+fn folder_rows(
+    app: &mut LightcraftApp,
+    ui: &mut Ui,
+    t: &Tokens,
+    pu: &mut PrintUi,
+    j: usize,
+    folders: &[Option<String>],
+    change: &mut Option<TemplateChange>,
+) {
+    let folder = folders[j].as_deref();
     let ctx = ui.ctx().clone();
     let label = folder_label(folder);
     let key = folder_key(folder_param(folder));
@@ -523,11 +540,12 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
             pu.closed_folders.retain(|c| *c != key);
         }
     }
-    if under_drag
+    if !measuring(ui)
+        && under_drag
         && ui.input(|i| i.pointer.primary_released())
         && let Some(name) = pu.dragging_template.take()
     {
-        move_template(app, &ctx, &name, folder);
+        *change = Some(TemplateChange::Move { name, folder: folder.map(str::to_owned) });
     }
     crate::panels::detail::host::context_menu(ui, &resp, &label, |ui| {
         use crate::widgets::menu_row;
@@ -571,13 +589,13 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
                 for (k, f) in folders.iter().enumerate().filter(|(_, f)| f.as_deref() != folder) {
                     let item = format!("item:printTemplateMove-{i}-{k}");
                     if crate::widgets::menu_row(ui, k, Some(&item), &folder_label(f.as_deref()), None, false, true) {
-                        move_template(app, &ctx, name, f.as_deref());
+                        *change = Some(TemplateChange::Move { name: name.to_owned(), folder: f.clone() });
                     }
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, &format!("printTemplateDelete-{i}"), "Delete", false).clicked() {
-                    run(app, &ctx, "print.template.delete", json!({"name": name}));
+                    *change = Some(TemplateChange::Delete { name: name.to_owned() });
                 }
                 if app.services.save_print_template.is_some() && text_button(ui, &format!("printTemplateExport-{i}"), "Export…", false).clicked() {
                     let stem = lightcraft_engine::slide_template::file_stem(name).unwrap_or_else(|| "Print Template".into());
