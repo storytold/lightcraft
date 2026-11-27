@@ -2212,7 +2212,7 @@ fn tinted(photo: &[[f32; 3]], held: &[[f32; 3]]) -> Vec<([f32; 3], [f32; 3])> {
 
 /// Issue #2549: with the mask overlay hidden (a mask slider hid it, or O) or a colour overlay at
 /// opacity 0, the stroke being painted doesn't tint the photo either, so dodging and burning is
-/// judged on the photo; the effect shows once the stroke is committed. The all-masks overlay still
+/// judged on the live effect. The all-masks overlay still
 /// shows it, as it will the committed stroke.
 #[test]
 fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
@@ -2224,10 +2224,10 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     // dodging: brighten the new, still empty mask first (which hides the overlay), then paint
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     assert!(!h.app.ui.mask_overlay, "a mask slider hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.3);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the hidden overlay tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
-    assert!(h.app.brush_live.is_none(), "nothing is drawn over the photo while painting");
+    // An untinted stroke can still change the pixels: it develops the photo live.
+    let (photo, _) = hold_fast_stroke(&mut h, 0.3);
+    assert!(h.app.brush_live.is_none(), "when O is off the live brush draws no tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.3}]));
     let d = develop(&h);
     let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
@@ -2245,9 +2245,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.app.ui.mask_overlay, "O shows the overlay");
     exec(&mut h, "view.maskOverlayColor", json!({"opacity": 0}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.45);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "an overlay at opacity 0 tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.45);
+    assert!(h.app.brush_live.is_none(), "an overlay at opacity zero draws no live tint");
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::Mask { opacity: 0, .. }));
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.45}]));
 
     // O hides it again, at its usual opacity
@@ -2255,9 +2255,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     let r = h.request("ui.key", json!({"key": "o"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(!h.app.ui.mask_overlay, "O hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.6);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the overlay hidden with O tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.6);
+    assert!(h.app.brush_live.is_none(), "hiding the overlay with O draws no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.6}]));
 
     // the all-masks overlay shows every mask's region, so the stroke being painted is tinted as it
@@ -2277,9 +2277,25 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     // a hidden mask isn't in the all-masks overlay: nor is the stroke being painted into it
     let id = develop(&h).masks[0].id;
     exec(&mut h, "mask.visible", json!({"id": id, "visible": false}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.9);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the all-masks overlay tints a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.9);
+    let settings = develop(&h);
+    assert_eq!(h.app.session.active_mask, Some(id));
+    assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
+    assert!(h.app.brush_live.is_none(), "the hidden mask paints no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &settings), lightcraft_pipeline::Overlay::None);
+    // Compare the same settled, held stroke. A before-stroke image can use a different render.
+    h.settle(SETTLE);
+    let with_all = stroke_centreline(&h, 0.9);
+    let image_rect = h.app.image_rect;
+    exec(&mut h, "view.maskOverlayAll", json!({}));
+    assert!(!h.app.ui.mask_overlay_all);
+    h.settle(SETTLE);
+    assert_eq!(h.app.image_rect, image_rect);
+    assert_eq!(develop(&h), settings, "the comparison didn't change the stroke");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "both samples are still painting");
+    let without_all = stroke_centreline(&h, 0.9);
+    let t = tinted(&without_all, &with_all);
+    assert!(t.is_empty(), "All Masks changes a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
 }
 

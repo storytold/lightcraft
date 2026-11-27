@@ -300,6 +300,8 @@ fn local_parent_overlay_stays_for_held_refine_and_returns_after_exposure() {
         let end = start + egui::vec2(rect.width() * 0.06, 0.0);
         f.frame(vec![Event::PointerMoved(start)]);
         f.pointer(start, true);
+        // The first held move starts capture; the next one proposes a value.
+        f.frame(vec![Event::PointerMoved(start + egui::vec2(rect.width() * 0.03, 0.0))]);
         f.frame(vec![Event::PointerMoved(end)]);
         assert!(f.app.session.interaction.is_some(), "{name} is held in a live edit");
         assert!(f.value(name) > old, "the held {name} drag changes the value");
