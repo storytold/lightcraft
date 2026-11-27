@@ -10,7 +10,7 @@ use std::ops::Deref;
 
 use craft::behavior::{Metrics, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
-use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _};
+use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
@@ -237,11 +237,18 @@ pub(crate) fn live(ui: &Ui) -> bool {
 
 /// The SDK context menu of `response`: secondary click and Shift+F10 open it. While photos are carried, or in a
 /// measuring pass, it shows nothing. The body shows `MenuItem`s (or submenu rows), whose run closes the menu.
-pub(crate) fn context_menu(ui: &mut Ui, response: &Response, label: &str, mut body: impl FnMut(&mut Ui)) {
+pub(crate) fn context_menu(ui: &mut Ui, response: &Response, label: &str, body: impl FnMut(&mut Ui)) {
+    context_menu_with_badge(ui, response, None, label, body);
+}
+
+/// An overlapping badge and its photo open one menu, not two menus at the same pointer position.
+pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: Option<&Response>, label: &str, mut body: impl FnMut(&mut Ui)) {
     if !live(ui) || crate::widgets::carrying(ui.ctx()) {
         return;
     }
-    Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id)).show(ui, |ui, _| body(ui));
+    let menu = Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id));
+    let menu = if let Some(badge) = badge { menu.opened_by(badge, Trigger::Context) } else { menu };
+    menu.show(ui, |ui, _| body(ui));
 }
 
 /// LightCraft's own vector icon as the glyph of a framework button (a leading or trailing icon, 16 points).
