@@ -91,14 +91,17 @@ impl Review {
         let mut last = None;
         let out = Output(ctx.run_ui(raw, |root| {
             // The production shell, scrolling settings, template actions, preview and footer.
-            let (_, recorded) = craft::ui::runtime::inspect::record(root, egui::Id::unique("print-template-name-owner"), |_| {
-                crate::dialogs::show_under_prompt(app, &ctx, |app, blocks| crate::dialogs::show(app, &ctx, blocks));
-            });
+            crate::dialogs::show_under_prompt(app, &ctx, |app, blocks| crate::dialogs::show(app, &ctx, blocks));
+            // The field has its own inner inspection region; an outer dialog record does not own that field.
+            let recorded = craft::ui::runtime::inspect::recorded(root.ctx(), crate::text_field::id(NAME).with("inspect"));
             last = Some((crate::widgets::take_registries(&ctx), recorded));
         }));
         let ((rects, hits), recorded) = last.unwrap();
+        let owner = crate::text_field::id(NAME);
         self.sdk_name_owner = hits.iter().find(|(name, _)| name == NAME).is_some_and(|(_, hit)| {
-            recorded.iter().flat_map(|record| record.elements.iter()).any(|element| element.id == hit.id && element.component == "TextField")
+            // Automation follows keyboard focus onto the editor part of this field, not a separate widget.
+            (hit.id == owner || hit.id == crate::text_field::text_id(owner))
+                && recorded.iter().flat_map(|record| record.elements.iter()).any(|element| element.id == owner && element.component == "TextField")
         });
         (self.rects, self.hits) = (rects, hits);
         drop(out);
