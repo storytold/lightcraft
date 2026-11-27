@@ -10,12 +10,8 @@ const WAIT: Duration = Duration::from_secs(20);
 fn fixture(rows: Value) -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.view = ViewMode::PhotoGrid;
-    app.ui.dialog = Some(Dialog::smart_rules(
-        None,
-        "Port regression".into(),
-        serde_json::from_value(json!({"match": "all", "rules": rows})).unwrap(),
-        None,
-    ));
+    app.ui.dialog =
+        Some(Dialog::smart_rules(None, "Port regression".into(), serde_json::from_value(json!({"match": "all", "rules": rows})).unwrap(), None));
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     assert!(h.settle(WAIT));
     h
@@ -136,6 +132,7 @@ fn rules_port155_idle_and_both_measurement_modes_preserve_invalid_stored_rules()
     ]}))
     .unwrap();
     let before = rules.clone();
+    let mut refocus = super::rules_reorder::Refocus::default();
     for _ in 0..3 {
         // Keep the same editor salts/scopes, but show each mode in its own actual pass.
         // measure::run changes measuring depth; it does not make a normal Ui a sizing Ui.
@@ -147,10 +144,10 @@ fn rules_port155_idle_and_both_measurement_modes_preserve_invalid_stored_rules()
                     match mode {
                         "egui-sizing" => {
                             let mut sizing = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
-                            edit(&mut sizing, &mut rules, "rules", 0, &[], &Env::default());
+                            edit(&mut sizing, &mut rules, &Env::default(), &mut refocus);
                         }
-                        "sdk-measure" => craft::ui::runtime::measure::run(ctx, || edit(ui, &mut rules, "rules", 0, &[], &Env::default())),
-                        _ => edit(ui, &mut rules, "rules", 0, &[], &Env::default()),
+                        "sdk-measure" => craft::ui::runtime::measure::run(ctx, || edit(ui, &mut rules, &Env::default(), &mut refocus)),
+                        _ => edit(ui, &mut rules, &Env::default(), &mut refocus),
                     }
                     let (rects, hits) = crate::widgets::take_registries(ctx);
                     if mode != "idle" {
@@ -172,13 +169,14 @@ fn rules_port155_sdk_controls_keep_real_hit_owners_and_mount_number_role() {
     let ctx = framework_context();
     let mut rules = RuleSet { mode: Match::All, rules: vec![new_rule()] };
     let mut roles = Vec::new();
+    let mut refocus = super::rules_reorder::Refocus::default();
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
             let ctx = &root_ui.ctx().clone();
             egui::CentralPanel::default().show(root_ui, |ui| {
                 crate::widgets::take_registries(ctx);
                 let (_, record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("rules-port155"), |ui| {
-                    edit(ui, &mut rules, "rules", 0, &[], &Env::default());
+                    edit(ui, &mut rules, &Env::default(), &mut refocus);
                 });
                 roles = record.iter().flat_map(|r| r.elements.iter()).filter_map(|e| e.facts.as_ref().map(|f| f.role.clone())).collect();
                 if !controls::measuring(ui) {

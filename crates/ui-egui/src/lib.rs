@@ -182,6 +182,7 @@ pub struct LightcraftApp {
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.
     pub(crate) notice_input: panels::notices::PromptInput,
+    smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
     control_rx: Option<Receiver<ControlRequest>>,

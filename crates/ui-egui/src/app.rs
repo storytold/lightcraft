@@ -80,6 +80,7 @@ impl LightcraftApp {
             updates_rt: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
+            smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
             pending_screenshots: vec![],

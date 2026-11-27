@@ -1308,8 +1308,11 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
     let Dialog::SmartRules { id, name, rules, instance, .. } = dlg else { return };
-    crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if real {
+        crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
+        app.smart_rules_refocus.bind(*instance);
+    }
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.0)), egui::Sense::hover());
     let eligible = real && ui.is_enabled() && ui.is_visible() && ui.clip_rect().intersects(rect);
@@ -1339,7 +1342,7 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
-        crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
+        crate::panels::rules_editor::edit(ui, rules, &env, &mut app.smart_rules_refocus);
     });
     let n = view.count;
     ui.add_space(4.0);

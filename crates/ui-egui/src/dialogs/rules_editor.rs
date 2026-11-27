@@ -297,9 +297,14 @@ fn problem_note(ui: &mut egui::Ui, problem: Option<&Problem>, salt: &str) {
     register(ui, format!("ruleProblem:{salt}"), r.rect);
 }
 
-/// Edit `rs` in place; `salt` keeps widget ids apart between groups, `path` is where `rs` sits
-/// (empty at the top) so each row finds its own problem in `env`.
-pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env) {
+/// Edit the Smart Rules draft and carry focus to the moved row's next real pass.
+pub(crate) fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, env: &Env, refocus: &mut reorder::Refocus) {
+    edit_group(ui, rs, "rules", &[], env, refocus);
+}
+
+/// `salt` keeps widget IDs apart between groups, and `path` locates each row's problem in `env`.
+fn edit_group(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, path: &[usize], env: &Env, refocus: &mut reorder::Refocus) {
+    let depth = path.len();
     let t = Tokens::get(ui.ctx());
     if depth == 0 {
         reorder::begin(ui.ctx());
@@ -330,11 +335,12 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
                                 group: Some((mode, group.rules.len())),
                                 label: &|| reorder::group_heading(mode),
                             },
+                            refocus,
                         );
                         if controls::button(ui, &format!("button:ruleRemoveGroup-{rsalt}"), "−", "Remove this group", 24.0) {
                             remove = Some(i);
                         }
-                        ui.vertical(|ui| edit(ui, group, &rsalt, depth + 1, &here, env));
+                        ui.vertical(|ui| edit_group(ui, group, &rsalt, &here, env, refocus));
                     });
                     problem_note(ui, problem, &rsalt);
                 });
@@ -344,7 +350,7 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
                 let (row_left, row_top) = (ui.available_rect_before_wrap(), ui.cursor().top());
                 ui.horizontal(|ui| {
                     let label = || reorder::rule_text(field, op, value, &env.albums);
-                    reorder::grip(ui, &reorder::Row { salt: &rsalt, path: &here, count, group: None, label: &label });
+                    reorder::grip(ui, &reorder::Row { salt: &rsalt, path: &here, count, group: None, label: &label }, refocus);
                     field_menu(ui, &rsalt, field, op, value);
                     let kind = field_kind(field).unwrap_or(Kind::Text);
                     let options: Vec<_> = ops_for(kind).iter().map(|(id, label)| (id.to_string(), crate::i18n::tr(label).to_owned())).collect();
@@ -401,7 +407,7 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
         });
     }
     if depth == 0 {
-        reorder::finish(ui, rs, salt);
+        reorder::finish(ui, rs, salt, refocus);
     }
 }
 
