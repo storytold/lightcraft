@@ -48,7 +48,7 @@ impl Fixture {
             let id = session.catalog.alloc_photo_id();
             let mut p = Photo::new(id, Source::File { path: format!("/fake-optics-{i}.jpg") }, "Fake photo", "JPEG", 8, 8, "2026-01-01T00:00:00");
             if i == 2 {
-                p.embedded_lens = Some(EmbeddedLens { source: LensSource::File, ..Default::default() });
+                p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::File, ..Default::default() }));
             }
             session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
             ids.push(id);
