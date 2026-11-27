@@ -83,13 +83,23 @@ fn say(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
 /// it (`above`, see [`tree_inside`]), whichever is later, else `default`. A row that is not drawn
 /// yet is as it is said when it is.
 pub(super) fn tree_open(ui: &egui::Ui, key: egui::Id, default: bool, above: Option<Said>) -> bool {
-    newest(ui.data(|d| d.get_temp(key)), above).map_or(default, |s| s.open)
+    tree_open_at(ui.ctx(), key, default, above)
+}
+
+/// The same state read without a drawing UI.
+pub(super) fn tree_open_at(ctx: &egui::Context, key: egui::Id, default: bool, above: Option<Said>) -> bool {
+    newest(ctx.data(|d| d.get_temp(key)), above).map_or(default, |s| s.open)
 }
 
 /// What holds for the rows inside the tree row `key`: what was last said of all of them, or of
 /// all the rows above `key` (`above`), whichever is later.
 pub(super) fn tree_inside(ui: &egui::Ui, key: egui::Id, above: Option<Said>) -> Option<Said> {
-    newest(ui.data(|d| d.get_temp(inside_key(key))), above)
+    tree_inside_at(ui.ctx(), key, above)
+}
+
+/// The same inherited state read without a drawing UI.
+pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<Said>) -> Option<Said> {
+    newest(ctx.data(|d| d.get_temp(inside_key(key))), above)
 }
 
 /// Open or close the tree row `key` from now on.

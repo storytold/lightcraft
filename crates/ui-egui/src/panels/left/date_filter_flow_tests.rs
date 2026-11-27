@@ -376,7 +376,11 @@ impl Fixture {
     fn opened(&self) -> std::collections::BTreeSet<String> {
         GROUPS
             .iter()
-            .filter(|key| self.ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(("date-open", key.to_string())))).unwrap_or(false))
+            .filter(|key| {
+                use super::super::rows::{tree_inside_at, tree_open_at};
+                let above = key.split_once('-').and_then(|(year, _)| tree_inside_at(&self.ctx, date_open_id(year), None));
+                tree_open_at(&self.ctx, date_open_id(key), false, above)
+            })
             .map(|key| key.to_string())
             .collect()
     }
@@ -744,13 +748,13 @@ fn an_expanded_by_date_tree_keeps_showing_past_the_size_guard() {
         let raw = HeadlessView::raw_input(egui::vec2(1000.0, 800.0), 1.0, f64::from(tick) / 60.0, vec![]);
         let _drain = Drain(ctx.run_ui(raw, |root| {
             crate::widgets::take_registries(&ctx);
-            // every year and month open, as scrolling the tree down and opening its groups leaves them
-            for group in &groups {
-                for key in std::iter::once(&group.year).chain(group.months.iter().map(|(month, _)| month)) {
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("date-open", key.clone())), true));
-                }
-            }
             egui::Panel::left("by-date-window-left").resizable(false).default_size(360.0).size_range(360.0..=360.0).show(root, |ui| {
+                if tick == 0 {
+                    // Open every year and its months using the same instruction as an Option-click.
+                    for group in &groups {
+                        set_tree_open_with(ui, date_open_id(&group.year), true, true);
+                    }
+                }
                 draw_section(&mut app, ui);
             });
         }));
@@ -761,8 +765,9 @@ fn an_expanded_by_date_tree_keeps_showing_past_the_size_guard() {
     // the rows in view are drawn: the collection measures the window, not the whole tree
     assert!(!built.is_empty(), "the rows in view are drawn of {tree}");
     assert!(built.len() * 4 < tree, "{} rows built of {tree}: only the rows in view", built.len());
-    // and every row of the tree keeps its name, so the panel scrolls to it and it is built once it is in view
-    for row in ["2025", "2022"] {
-        assert!(names.iter().any(|name| name == &format!("source:date:{row}")), "{row} is named: {names:?}");
+    // Even days beyond the built window are named for scroll-to-row. Checking days in distant years makes sure the
+    // large fixture actually opened the months rather than counting rows that were never shown.
+    for row in ["2025", "2025-01-01", "2022", "2022-01-01"] {
+        assert!(names.iter().any(|name| name == &format!("source:date:{row}")), "{row} is named among {} rows", names.len());
     }
 }
