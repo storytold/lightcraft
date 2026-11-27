@@ -941,6 +941,7 @@ fn sidecar_has_news(
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
+<<<<<<< HEAD
     let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_physical) else { return false };
     let mut sc = sc.with_file_orientation(path);
     // A held crop cannot be compared with the catalog's oriented crop. Report it as news so
@@ -951,6 +952,12 @@ fn sidecar_has_news(
         return true;
     }
     let sc = sc.resolve_label(labels);
+=======
+    let Ok(sc) = crate::sidecar::parse_sidecar_with_as_shot(&text, crate::crs::Target::for_photo(p), naming.region_frame, p.as_shot_physical) else {
+        return false;
+    };
+    let sc = sc.with_file_orientation(path).resolve_label(labels);
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
     // changes nothing from would be news at every synchronize)
@@ -987,6 +994,7 @@ pub struct SyncWork {
     import: Option<(crate::import::ImportJob, Vec<String>)>,
     moved: Vec<FolderMoved>,
     missing: Vec<FolderPhoto>,
+<<<<<<< HEAD
     /// (photo as it was asked about, its file, sidecar naming, white balance target)
     sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
     /// The session's file probe, for the files' orientations ([`SyncInput`]).
@@ -1055,6 +1063,10 @@ fn changed_file(
         *sc = again;
     }
     Some(SidecarReload { info, text, target, region_frame })
+=======
+    /// (photo, its file, how its sidecar is named)
+    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target, Option<(f64, f64)>)>,
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -1127,7 +1139,11 @@ impl SyncJob {
                         return None;
                     }
                     asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
+<<<<<<< HEAD
                     Some((Arc::clone(p), m.path, naming, crate::crs::Target::for_photo(p)))
+=======
+                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p), p.as_shot_physical))
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
                 })
                 .collect()
         } else {
@@ -1203,9 +1219,19 @@ impl SyncWork {
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
+<<<<<<< HEAD
         let (reloads, read) = read_sidecars(sidecars, cancel, step, probe.as_ref(), full_probe.as_ref());
         if !reloads.is_empty() && !send(SyncStep::Reloads(reloads)) {
             return;
+=======
+        let mut read = Vec::with_capacity(sidecars.len());
+        for (id, path, naming, target, as_shot) in sidecars {
+            if cancel.load(Relaxed) {
+                break;
+            }
+            read.push((id, path.clone(), read_sidecar(&path, naming, target, as_shot)));
+            step(1);
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
         }
         if !read.is_empty() {
             send(SyncStep::Sidecars(read));
@@ -1258,21 +1284,34 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
     items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
+<<<<<<< HEAD
 /// Read and parse photo file `path`'s XMP sidecar file, its crop and saved Upright in the frame the
 /// file has now, as import reads them. Also returns the packet's text.
+=======
+/// Read and parse photo file `path`'s XMP sidecar file.
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
 fn read_sidecar(
     path: &str,
     naming: SidecarLookup,
     target: crate::crs::Target,
+<<<<<<< HEAD
     probe: Option<&crate::media::FileProbe>,
 ) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
+=======
+    as_shot: Option<(f64, f64)>,
+) -> std::result::Result<crate::sidecar::SidecarData, String> {
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+<<<<<<< HEAD
     let mut sc = crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
+=======
+    crate::sidecar::parse_sidecar_with_as_shot(&text, target, naming.region_frame, as_shot)
+>>>>>>> 4e59a54c3 (Issue #4432: apply sync sidecars with the same anchor the news check used)
         .map(|sc| sc.with_file_orientation(path))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     framed(&mut sc, path, probe);
