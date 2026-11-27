@@ -203,7 +203,12 @@ fn export_subfolder_variable_dropdown() {
     // Read the production Export dialog's tree, not an unrelated legacy combo fixture.
     h.view.ctx.enable_accesskit();
     let ctx = h.view.ctx.clone();
-    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))), ..Default::default() };
+    // This inspection pass does not advance the harness clock; the next step uses this same time.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))),
+        time: Some(h.time()),
+        ..Default::default()
+    };
     let mut out = ctx.run_ui(raw, |ui| h.app.ui(ui));
     out.textures_delta.clear();
     let update = out.platform_output.accesskit_update.expect("AccessKit update produced");

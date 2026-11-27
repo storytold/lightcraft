@@ -249,9 +249,7 @@ fn hint_over_home(tag: &str, extra_copies: usize, demo: bool, pick: impl Fn(&Hea
         let p = Photo::new(id, Source::Demo { scene: 1 }, "demo.jpg", "JPEG", 8, 8, "2026-01-01T10:00:00");
         h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
-    let toggle = widget(&h, &format!("libraryFolderToggle:{}", folder_key(&root))).unwrap();
-    press(&mut h, toggle.center());
-    release(&mut h, toggle.center());
+    click(&mut h, &format!("libraryFolderToggle:{}", folder_key(&root)));
     let target = folder_row(&h, &home).expect("opened");
     press(&mut h, target.center());
     h.step();
