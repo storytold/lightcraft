@@ -56,11 +56,10 @@ pub struct PrintUi {
     drag: Option<Drag>,
     /// The name typed for Save Template.
     pub template_name: String,
-    /// The folder Save and Import… put a template in; `None`: User Templates.
-    pub save_folder: Option<String>,
-    /// Whether a folder was picked in the Folder selector or made with New Folder…. Until then Save
-    /// over an existing name leaves that template in its folder.
-    pub save_folder_chosen: bool,
+    /// The folder Save and Import… put a template in, as the user last chose it: `Unpicked` until the Folder selector is
+    /// used (Save over an existing name then leaves that template in its folder), `User` for User Templates (an explicit
+    /// choice, which moves an overwritten template out of its folder), `Named` for one of the user's folders.
+    pub save_folder: SaveFolder,
     /// A folder name being typed in the Template Browser.
     pub folder_edit: Option<FolderEdit>,
     /// The folder whose Delete Folder waits for a confirmation.
@@ -269,6 +268,30 @@ pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) -> bool {
     close
 }
 
+/// The folder the Folder selector was set to, and whether it was set at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaveFolder {
+    /// Nothing picked yet: Save over an existing name keeps that template's folder.
+    #[default]
+    Unpicked,
+    /// User Templates, picked: the template has no folder of its own.
+    User,
+    /// One of the user's folders, picked.
+    Named(String),
+}
+
+impl SaveFolder {
+    /// The folder a Save sends: `None` when nothing was picked (the engine then keeps a replaced template's folder, or
+    /// makes a new one with none), a name when one was, and `Some(None)` for User Templates — the explicit clear.
+    fn sent(&self) -> Option<Option<&str>> {
+        match self {
+            SaveFolder::Unpicked => None,
+            SaveFolder::User => Some(None),
+            SaveFolder::Named(name) => Some(Some(name.as_str())),
+        }
+    }
+}
+
 /// The folder a command names for `folder` (`None`: User Templates).
 fn folder_param(folder: Option<&str>) -> &str {
     folder.unwrap_or(DEFAULT_FOLDER)
@@ -289,11 +312,13 @@ fn folder_label(folder: Option<&str>) -> String {
 /// The folder the Folder selector shows, where Save puts the template: the one picked, or until a
 /// folder is picked, the folder of the saved template with the typed name (any ASCII case).
 fn shown_save_folder(app: &LightcraftApp, pu: &PrintUi) -> Option<String> {
-    if pu.save_folder_chosen {
-        return pu.save_folder.clone();
+    match &pu.save_folder {
+        SaveFolder::Named(name) => return Some(name.clone()),
+        SaveFolder::User => return None,
+        SaveFolder::Unpicked => {}
     }
     let name = pu.template_name.trim();
-    app.session.print_templates.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map_or_else(|| pu.save_folder.clone(), |x| x.folder.clone())
+    app.session.print_templates.iter().find(|x| x.name.eq_ignore_ascii_case(name)).and_then(|x| x.folder.clone())
 }
 
 /// The print templates: save the settings as one into a folder, import, and the Template Browser:
@@ -303,9 +328,10 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
     let ctx = ui.ctx().clone();
     heading(ui, t, "Templates");
     // a folder deleted or renamed by a command is no longer the one Save uses
-    if pu.save_folder.as_ref().is_some_and(|f| !app.session.print_template_folders.contains(f)) {
-        pu.save_folder = None;
-        pu.save_folder_chosen = false;
+    if let SaveFolder::Named(name) = &pu.save_folder
+        && !app.session.print_template_folders.contains(name)
+    {
+        pu.save_folder = SaveFolder::Unpicked;
     }
     ui.horizontal(|ui| {
         crate::text_field::TextField::singleline("field:printTemplateName", &mut pu.template_name)
@@ -313,10 +339,15 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
             .width(140.0)
             .show(ui);
         let folder = folder_param(shown_save_folder(app, pu).as_deref()).to_string();
+        let sent = pu.save_folder.sent().map(|f| f.map(str::to_string));
         if text_button(ui, "printSaveTemplate", "Save", false).clicked() && !pu.template_name.trim().is_empty() {
             let mut params = json!({"name": pu.template_name});
-            if pu.save_folder_chosen {
-                params["folder"] = json!(folder);
+            // The engine names User Templates by its label and reads that as "no folder" (`find_folder`), so an
+            // explicit User Templates is sent as the label: that is the clear. A null is refused there.
+            match &sent {
+                Some(Some(name)) => params["folder"] = json!(name),
+                Some(None) => params["folder"] = json!(crate::dialogs::print_view::DEFAULT_FOLDER),
+                None => {}
             }
             run(app, &ctx, "print.template.save", params);
         }
@@ -361,8 +392,7 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
             }
         });
         if let Some(folder) = picked.into_inner() {
-            pu.save_folder = folder;
-            pu.save_folder_chosen = true;
+            pu.save_folder = folder.map_or(SaveFolder::User, SaveFolder::Named);
         }
         if text_button(ui, "printTemplateNewFolder", "New Folder…", false).clicked() {
             pu.folder_edit = Some(FolderEdit::default());
@@ -413,11 +443,11 @@ fn folder_editor(app: &mut LightcraftApp, ui: &mut Ui, ctx: &egui::Context, pu: 
         if let Some(r) = run(app, ctx, id, params) {
             let made = r["name"].as_str().map(str::to_string);
             // a new folder is where the next Save goes; a renamed one keeps its place there and its closed state
-            if edit.from.is_none() || pu.save_folder == edit.from {
-                pu.save_folder.clone_from(&made);
+            if edit.from.is_none() || pu.save_folder == SaveFolder::Named(edit.from.clone().unwrap_or_default()) {
+                pu.save_folder = made.as_deref().map_or(SaveFolder::User, |n| SaveFolder::Named(n.to_string()));
             }
             if edit.from.is_none() {
-                pu.save_folder_chosen = true;
+                // (a new folder is where the next Save goes)
             }
             if let (Some(from), Some(to)) = (&edit.from, &made) {
                 for c in &mut pu.closed_folders {

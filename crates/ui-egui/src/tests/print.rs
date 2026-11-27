@@ -311,7 +311,7 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
     assert_eq!(h.app.session.print_template_folders, ["Weddings"]);
     assert!(h.app.ui.print.folder_edit.is_none());
     assert!(has(&h, "printTemplateFolder-1"));
-    assert_eq!(h.app.ui.print.save_folder.as_deref(), Some("Weddings"), "a new folder is where Save goes");
+    assert_eq!(h.app.ui.print.save_folder, SaveFolder::Named("Weddings".into()), "a new folder is where Save goes");
     // a name taken is refused, and the field stays open
     click(&mut h, "button:printTemplateNewFolder");
     h.app.ui.print.folder_edit.as_mut().unwrap().name = "weddings".into();
@@ -323,7 +323,8 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
 
     h.app.ui.print.template_name = "Sheet".into();
     click(&mut h, "button:printSaveTemplate");
-    h.app.ui.print.save_folder = None;
+    // nothing picked: Save puts this one where it belongs on its own, User Templates
+    h.app.ui.print.save_folder = SaveFolder::Unpicked;
     h.app.ui.print.template_name = "Plain".into();
     click(&mut h, "button:printSaveTemplate");
     assert_eq!(template_folders(&h), [("Sheet".into(), Some("Weddings".into())), ("Plain".into(), None)]);
@@ -660,3 +661,4 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+use crate::dialogs::print_view::SaveFolder;
