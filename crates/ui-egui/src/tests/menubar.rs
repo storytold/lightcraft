@@ -70,13 +70,20 @@ fn no_menu_or_submenu_covers_the_menu_bar() {
                 let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
                 assert_eq!(r["ok"], true, "{what}: {r}");
                 h.settle(SETTLE);
-                let r = h.request("ui.scroll", json!({"dx": 0, "dy": -(row.center().y - level.bottom())}), T);
+                // The reported level includes the bottom scroll strip; put the row's centre slightly
+                // under the strip, not beyond the popup where the whole row may be unreachable.
+                let target = level.bottom() - 12.0;
+                let r = h.request("ui.scroll", json!({"dx": 0, "dy": target - row.center().y}), T);
                 assert_eq!(r["ok"], true, "{what}: {r}");
                 h.settle(SETTLE);
                 level = widget(&h, "menu-level:1").unwrap_or_else(|| panic!("{what}: menu after scrolling"));
                 check_bar_clear(&h, "menu-level:1", &what);
             }
-            let rows: Vec<String> = widgets_with(&h, "menusub:").into_iter().filter(|(_, r)| level.contains_rect(*r)).map(|(id, _)| id).collect();
+            let rows: Vec<String> = widgets_with(&h, "menusub:")
+                .into_iter()
+                .filter(|(id, rect)| rect.intersects(level) && visible_rect(&h, id).is_some_and(|visible| visible.is_positive()))
+                .map(|(id, _)| id)
+                .collect();
             for row in rows {
                 let full = widget(&h, &row).unwrap_or_else(|| panic!("{what}: no {row}"));
                 let visible = visible_rect(&h, &row).unwrap_or_else(|| panic!("{what}: no hit area for {row}"));
