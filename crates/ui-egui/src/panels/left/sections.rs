@@ -131,6 +131,9 @@ pub(crate) fn section_drop_before(placed: &[PlacedSection], y: f32) -> Option<Si
 /// them): the app's own `dragging_section` and `dragging_album` follow the session, which the drop
 /// targets, the auto-scroll and the tests read. Called first thing, before the lists are drawn.
 pub(super) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
+    if app.drawing_offscreen {
+        return;
+    }
     let ctx = ui.ctx();
     let down = ui.input(|i| i.pointer.primary_down());
     let (section, album) = (craft::ui::runtime::drag::active::<SectionDrag>(ctx), craft::ui::runtime::drag::active::<AlbumDrag>(ctx));
@@ -175,13 +178,6 @@ pub(super) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
 pub(super) fn section_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, placed: &[PlacedSection]) {
     let Some(dragged) = app.ui.dragging_section else { return };
     let (released, pos) = ui.input(|i| (i.pointer.primary_released(), i.pointer.latest_pos()));
-    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if esc {
-        // the drag's Esc, not also a dialog's or a view's
-        crate::widgets::take_escape(ui.ctx());
-        app.ui.dragging_section = None;
-        return;
-    }
     let view = ui.clip_rect();
     let Some(pos) = pos.filter(|p| view.contains(*p)) else {
         if released {
@@ -228,7 +224,7 @@ pub fn section_drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// tree rows have theirs), then the bold title; a click folds or unfolds the section (kept in the
 /// UI state, so it survives restarts), and what the section adds to its header (its button, see
 /// `header_button`) sits at the visible edge. A folded section says how many rows it holds (`rows`,
-/// with View ▸ Show Photo Counts). `pinned`: this is the copy kept at the top of the sidebar (see
+/// with Window ▸ Show Photo Counts). `pinned`: this is the copy kept at the top of the sidebar (see
 /// `pinned_header`). Dragged by its header, a section moves among the others.
 fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection, r: Rect, rows: usize, pinned: bool) -> HeaderOutcome {
     let id = section.id();
@@ -455,7 +451,7 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 const TITLE_HEIGHT: f32 = 44.0;
 
 /// How many library photos have no file (Local browse records are not checked; see
-/// `cmd::missing::checked_path`). Checking stats every file, which on a network share takes
+/// `Photo::library_file`). Checking stats every file, which on a network share takes
 /// seconds, so it runs on a worker thread: the count shown is the last finished one, refreshed
 /// at most every 5 s, and at once (after the running check) when the catalog changed. The first
 /// count and a recount after a catalog change are pending sidebar work

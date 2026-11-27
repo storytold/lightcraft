@@ -84,7 +84,8 @@ fn cull_controls_edit_the_real_draft_then_confirm_and_reopen() {
 fn production_cull_body_mounts_sdk_controls_without_clamping_typed_values() {
     let ctx = framework_context();
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
-    let mut dialog = Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, stack_groups: false };
+    let mut dialog =
+        Dialog::Cull { reject_below: 25.0, pick_best: false, burst_gap: 1800.0, similarity: 1.0, stack_groups: false, reset_bursts: false };
     let mut roles = Vec::new();
     for _ in 0..3 {
         let mut frame_out = ctx.run_ui(egui::RawInput::default(), |root_ui| {

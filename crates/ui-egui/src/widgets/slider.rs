@@ -59,6 +59,17 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
     slider_salted(ui, spec, value, enabled, label_override, egui::Id::NULL)
 }
 
+/// [`slider`] with an already translated spoken name, distinct from the short painted caption.
+/// HSL's All view repeats each colour under three group headings.
+pub fn slider_named(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label: Option<&str>, spoken: Option<&str>) -> SliderOut {
+    let row = Row { spec, value, enabled, label, salt: egui::Id::NULL, record: None };
+    let shown = field_named(ui, &row, spoken);
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.out.events, value)
+}
+
 /// [`slider`], its state kept apart per `salt` (the photo it edits).
 pub(crate) fn slider_salted(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label: Option<&str>, salt: egui::Id) -> SliderOut {
     slider_row(ui, &Row { spec, value, enabled, label, salt, record: None })
@@ -116,6 +127,10 @@ pub(crate) fn summarize(events: &EditEvents<f64>, current: f64) -> SliderOut {
 
 /// The framework row for `row`, with LightCraft's steps, grammar, track and automation names.
 pub(crate) fn field(ui: &mut Ui, row: &Row<'_>) -> Shown {
+    field_named(ui, row, None)
+}
+
+fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     let spec = row.spec;
     let number_spec = *spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
@@ -183,7 +198,7 @@ pub(crate) fn field(ui: &mut Ui, row: &Row<'_>) -> Shown {
     });
     let mut track = None;
     if let Some(record) = record {
-        track = publish(ui, row, id, &name, &out, &record);
+        track = publish(ui, row, id, spoken.unwrap_or(&name), &out, &record);
     }
     Shown { out, track }
 }
@@ -250,6 +265,8 @@ fn publish(
         match prefix {
             "slider" => {
                 track = Some(element.id);
+                // Keep the framework slider and all its semantics; only qualify its spoken name.
+                super::screen_reader_name(ctx, element.id, name);
                 let thumb = record
                     .hits
                     .iter()

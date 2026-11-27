@@ -1,7 +1,7 @@
 use super::display::duration_slider;
 use super::widgets::{check, choices, heading, hint, row};
-use crate::widgets::register;
 use super::{LightcraftApp, Tokens, Value, json};
+use crate::widgets::register;
 
 /// The Slideshow tab: the slide preview, then the settings, in one column the width of the page
 /// (the page scrolls; a column beside the preview would be wider than the window). Without
@@ -24,11 +24,11 @@ pub(super) fn slideshow_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
     export_section(app, ui, t);
 }
 
-/// Export: PDF, JPEG sequence or video of the slideshow (View ▸ Export Slideshow…).
+/// Export: PDF, JPEG sequence or video of the slideshow (View ▸ Slideshow ▸ Export Slideshow…).
 fn export_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     use craft::ui::buttons::Button as FrameworkButton;
     use craft::ui::contract::{Props as _, Show as _};
-    heading(ui, t, crate::i18n::tr("Export"));
+    heading(ui, t, "Export");
     let running = app.session.slideshow_export.as_ref().is_some_and(|r| r.running());
     #[cfg(test)]
     let mut controls = Vec::new();
@@ -68,7 +68,7 @@ fn export_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn playback_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     use lightcraft_engine::slideshow::{FADE_MAX, SLIDE_MAX, SLIDE_MIN};
-    heading(ui, t, crate::i18n::tr("Playback"));
+    heading(ui, t, "Playback");
     let s = app.session.slideshow.clone();
     let mut v = s.manual;
     if check(ui, "settings.slideshowManual", &mut v, "Manual slideshow") {

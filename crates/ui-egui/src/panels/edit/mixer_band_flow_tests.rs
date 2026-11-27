@@ -94,6 +94,8 @@ impl Fixture {
         app.ui.open_sections = vec!["color".into()];
         app.ui.open_flyouts = vec!["mixer".into()];
         app.ui.mixer_mode = "red".into();
+        // This suite exercises the Color-mode swatch palette; HSL is the app default.
+        app.ui.mixer_adjust = "color".into();
         app.ui.right_width = width;
         app.run("develop.merge", json!({"settings":{"light":{"exposure":0.9}},"label":"Fixture redo"})).unwrap();
         app.run("edit.undo", json!({})).unwrap();
@@ -830,12 +832,14 @@ fn stale_pointer_and_held_key_releases_do_not_replay_after_parent_transitions() 
 #[test]
 fn neighbor_point_color_and_tat_actions_remain_distinct_from_band_choice() {
     let mut f = Fixture::normal();
-    f.click("flyout:pointColor");
+    f.click("button:mixerTab-point");
     let document = f.document();
     f.click("pointColor:1");
     assert_eq!(f.app.ui.point_color, 1);
     f.click("pointColorVisualize");
     assert!(f.app.ui.point_color_visualize);
+    assert_eq!(f.document(), document);
+    f.click("button:mixerTab-mixer");
     assert_eq!(f.document(), document);
     f.choose(7);
     assert_eq!(f.app.ui.point_color, 1);

@@ -98,6 +98,16 @@ fn window_menu_reopens_closed_panels_in_their_dock_columns() {
 }
 
 #[test]
+fn the_color_mixer_command_brings_tools_forward() {
+    let mut h = app();
+    dock(&mut h, json!({"operation":"move","panel":"tools","target":"library","zone":"center"}));
+    dock(&mut h, json!({"operation":"activate","panel":"library"}));
+    assert!(!crate::docking::exposed_in(h.app.ui.docking.as_ref().unwrap(), Panel::Tools));
+    h.app.run("view.colorMixer", json!({})).unwrap();
+    assert!(crate::docking::exposed_in(h.app.ui.docking.as_ref().unwrap(), Panel::Tools), "the mixer is shown, not left behind Library");
+}
+
+#[test]
 fn inactive_same_mode_commands_reveal_without_closing_or_editing() {
     let mut h = app();
     dock(&mut h, json!({"operation":"move","panel":"tools","target":"library","zone":"center"}));
@@ -228,6 +238,7 @@ fn dock_tab_keeps_activation_keys_and_global_command_remains_reachable() {
     h.view.ctx.enable_accesskit();
     h.app.run("app.setShortcut", json!({"id":"panel.crop","shortcut":"K"})).unwrap();
     dock(&mut h, json!({"operation":"move","panel":"tools","target":"library","zone":"center"}));
+    let before = h.app.ui.right;
     h.app.run("panel.crop", json!({})).unwrap();
     h.step();
     h.step();
@@ -251,7 +262,9 @@ fn dock_tab_keeps_activation_keys_and_global_command_remains_reachable() {
     key(&mut h, egui::Key::Enter);
     assert_eq!(h.app.ui.right, RightPanel::Crop, "Enter activates the tab without tool.done");
     key(&mut h, egui::Key::K);
-    assert_eq!(h.app.ui.right, RightPanel::None, "the global crop toggle is reachable from tab focus");
+    // toggled off, Crop gives back the panel it took the place of (KEY-INFO / UiState::toggle_panel)
+    assert_eq!(h.app.ui.right, before, "the global crop toggle is reachable from tab focus");
+    assert_ne!(before, RightPanel::Crop);
 }
 
 #[test]

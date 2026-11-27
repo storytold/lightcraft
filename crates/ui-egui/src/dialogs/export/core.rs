@@ -37,10 +37,16 @@ pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
 /// Each format/option remains independently addressable, with one roving keyboard group.
 pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
-        ui.horizontal_wrapped(|ui| {
-            for (i, (value, label)) in options.iter().enumerate() {
-                let response = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
-                register(format!("button:{id}-{i}"), &response);
+        let columns = if id == "exportWmAnchor" { 3 } else { options.len().max(1) };
+        ui.vertical(|ui| {
+            for (row, options) in options.chunks(columns).enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    for (col, (value, label)) in options.iter().enumerate() {
+                        let i = row * columns + col;
+                        let response = Radio::new(*value).id_salt((id, i)).label(crate::i18n::tr(label).to_owned()).show(ui);
+                        register(format!("button:{id}-{i}"), &response);
+                    }
+                });
             }
         });
     };
@@ -63,7 +69,8 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
         let width = if one_line <= 560.0 { ui.available_width().max(one_line) } else { ui.available_width() }.max(1.0);
         let size = measure(&mut *ui, width);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, size.y.max(24.0)), egui::Sense::hover());
-        RadioGroup::new(crate::i18n::tr(label).to_owned(), Bind::bound(value)).id_salt(id).show_at(ui, rect, body);
+        let nav = if id == "exportWmAnchor" { craft::behavior::NavShape::bounded_grid(3) } else { craft::behavior::NavShape::Flat };
+        RadioGroup::new(crate::i18n::tr(label).to_owned(), Bind::bound(value)).id_salt(id).nav(nav).show_at(ui, rect, body);
     });
 }
 
@@ -582,8 +589,35 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
             });
         });
     }
+    let subfolder_widget = "field:exportSubfolder";
+    let subfolder_id = crate::text_field::id(subfolder_widget);
     field(ui, "Subfolder", |ui| {
-        text(ui, "field:exportSubfolder", "Subfolder", &mut opts.subfolder, "none");
+        trailing_button_row(ui, |ui| {
+            let entries = [
+                Entry::new("{album}", "{album}").stepped(false).description(crate::i18n::tr("Album name (empty outside an album view)")),
+                Entry::new("{date}", "{date}").stepped(false).description(crate::i18n::tr("Export date (YYYYMMDD)")),
+                Entry::new("{hour}", "{hour}").stepped(false).description(crate::i18n::tr("Export time (HHMM)")),
+            ];
+            let mut chosen = "";
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::hover());
+            let shown = Select::new(crate::i18n::tr("Insert variable"), Bind::bound(&mut chosen), &entries)
+                .id_salt("exportSubfolderTags")
+                .placeholder(crate::i18n::tr("Insert…"))
+                .show_at(ui, rect);
+            register("combo:exportSubfolderTags", &shown.response);
+            if !craft::ui::runtime::measure::active(ui.ctx()) && ui.is_enabled() && !chosen.is_empty() {
+                crate::import::insert_at_cursor(ui.ctx(), subfolder_id, &mut opts.subfolder, chosen);
+            }
+            crate::import::template_field(
+                ui,
+                subfolder_widget,
+                crate::i18n::tr("Subfolder"),
+                &mut opts.subfolder,
+                subfolder_id,
+                crate::i18n::tr("none  ({album}, {date}, {hour})"),
+                ui.available_width(),
+            );
+        });
     });
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);

@@ -117,7 +117,7 @@ pub(crate) fn gap_control(
 
 /// Production culling controls; the parent dialog still owns Cancel/OK and modality.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::Cull { reject_below, pick_best, burst_gap, similarity, .. } = dlg else { return };
+    let Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts } = dlg else { return };
     let n = app.session.selection.ids.len();
     let scope = if n > 1 {
         crate::i18n::tr_format!("the {n} selected photos", n = n)
@@ -144,11 +144,26 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg:
         let shown =
             Checkbox::new(Bind::bound(pick_best)).id_salt("cull-pick-best").label(crate::i18n::tr("Pick the sharpest photo of each burst")).show(ui);
         register(ui, "check:cullPick", &shown.response);
+        let shown = Checkbox::new(Bind::bound(stack_groups))
+            .id_salt("cull-stack-groups")
+            .label(crate::i18n::tr("Stack each burst, best photo on top"))
+            .show(ui);
+        register(ui, "check:cullStack", &shown.response);
         ui.add_space(6.0);
         gap(ui, burst_gap);
         number(ui, "field:cullSimilar", "Burst: how alike (loose … strict)", similarity, true);
         clamp_cull_burst(burst_gap, similarity);
         Text::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).shade(Shade::Muted).show(ui);
+        let shown = Checkbox::new(Bind::bound(reset_bursts))
+            .id_salt("cull-reset-bursts")
+            .label(crate::i18n::tr("Regroup bursts I arranged by hand"))
+            .show(ui);
+        register(ui, "check:cullResetBursts", &shown.response);
+        Text::new(crate::i18n::tr(
+            "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        ))
+        .shade(Shade::Muted)
+        .show(ui);
         Text::new(crate::i18n::tr("Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots."))
             .shade(Shade::Muted)
             .show(ui);
