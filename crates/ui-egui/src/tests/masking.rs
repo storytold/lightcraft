@@ -2278,13 +2278,13 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     let id = develop(&h).masks[0].id;
     exec(&mut h, "mask.visible", json!({"id": id, "visible": false}));
     let _ = hold_fast_stroke(&mut h, 0.9);
+    // Compare the same settled, held stroke. A before-stroke image can use a different render.
+    h.settle(SETTLE);
     let settings = develop(&h);
     assert_eq!(h.app.session.active_mask, Some(id));
     assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
     assert!(h.app.brush_live.is_none(), "the hidden mask paints no live tint");
     assert_eq!(crate::panels::detail::view_overlay(&h.app, &settings), lightcraft_pipeline::Overlay::None);
-    // Compare the same settled, held stroke. A before-stroke image can use a different render.
-    h.settle(SETTLE);
     let with_all = stroke_centreline(&h, 0.9);
     let image_rect = h.app.image_rect;
     exec(&mut h, "view.maskOverlayAll", json!({}));
