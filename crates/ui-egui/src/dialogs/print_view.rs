@@ -529,23 +529,21 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
     {
         move_template(app, &ctx, &name, folder);
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        let new = ui.button(crate::i18n::tr("New Folder…"));
-        register(ui, format!("item:printFolderNew-{j}"), new.rect);
-        if new.clicked() {
+    crate::panels::detail::host::context_menu(ui, &resp, &label, |ui| {
+        use crate::widgets::menu_row;
+        let new = format!("item:printFolderNew-{j}");
+        if menu_row(ui, "new", Some(&new), crate::i18n::tr("New Folder…"), None, false, true) {
             pu.folder_edit = Some(FolderEdit::default());
             pu.delete_folder = None;
         }
         if let Some(f) = folder {
-            let rename = ui.button(crate::i18n::tr("Rename Folder…"));
-            register(ui, format!("item:printFolderRename-{j}"), rename.rect);
-            if rename.clicked() {
+            let rename = format!("item:printFolderRename-{j}");
+            if menu_row(ui, "rename", Some(&rename), crate::i18n::tr("Rename Folder…"), None, false, true) {
                 pu.folder_edit = Some(FolderEdit { from: Some(f.to_string()), name: f.to_string() });
                 pu.delete_folder = None;
             }
-            let delete = ui.button(crate::i18n::tr("Delete Folder"));
-            register(ui, format!("item:printFolderDelete-{j}"), delete.rect);
-            if delete.clicked() {
+            let delete = format!("item:printFolderDelete-{j}");
+            if menu_row(ui, "delete", Some(&delete), crate::i18n::tr("Delete Folder"), None, false, true) {
                 pu.delete_folder = Some(f.to_string());
                 pu.folder_edit = None;
             }
@@ -565,13 +563,14 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
             if resp.drag_started() {
                 pu.dragging_template = Some(name.to_string());
             }
-            crate::widgets::context_menu(&resp, |ui| {
+            crate::panels::detail::host::context_menu(ui, &resp, name, |ui| {
                 let header = ui.label(crate::i18n::tr("Move to Folder"));
-                register(ui, format!("item:printTemplateMoveMenu-{i}"), header.rect);
+                if !measuring(ui) {
+                    register(ui, format!("item:printTemplateMoveMenu-{i}"), header.rect);
+                }
                 for (k, f) in folders.iter().enumerate().filter(|(_, f)| f.as_deref() != folder) {
-                    let item = ui.button(folder_label(f.as_deref()));
-                    register(ui, format!("item:printTemplateMove-{i}-{k}"), item.rect);
-                    if item.clicked() {
+                    let item = format!("item:printTemplateMove-{i}-{k}");
+                    if crate::widgets::menu_row(ui, k, Some(&item), &folder_label(f.as_deref()), None, false, true) {
                         move_template(app, &ctx, name, f.as_deref());
                     }
                 }
