@@ -1,4 +1,4 @@
-use self::core::{check, num};
+use self::core::{check, choice_combo, num};
 use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
@@ -274,21 +274,22 @@ const PPI: ControlSpec = spec("export.ppi", "Resolution (ppi)", 1.0, 1200.0, 240
 /// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
 pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft_engine::export::Resize, ppi: &mut u16) {
     use lightcraft_engine::export::ResizeMode as R;
-    const MODES: [(R, &str); 8] = [
-        (R::LongEdge, "Long Edge"),
-        (R::ShortEdge, "Short Edge"),
-        (R::Width, "Width"),
-        (R::Height, "Height"),
-        (R::WidthHeight, "Width & Height"),
-        (R::Dimensions, "Dimensions"),
-        (R::Megapixels, "Megapixels"),
-        (R::Percent, "Percentage"),
+    const MODES: [(R, &str, &str); 8] = [
+        (R::LongEdge, "Long Edge", "longEdge"),
+        (R::ShortEdge, "Short Edge", "shortEdge"),
+        (R::Width, "Width", "width"),
+        (R::Height, "Height", "height"),
+        (R::WidthHeight, "Width & Height", "widthHeight"),
+        (R::Dimensions, "Dimensions", "dimensions"),
+        (R::Megapixels, "Megapixels", "megapixels"),
+        (R::Percent, "Percentage", "percent"),
     ];
     check(ui, "check:exportFullSize", "Full size", full);
     if !*full {
         let before = r.mode;
-        core::resize_mode(ui, &MODES, &mut r.mode);
+        choice_combo(ui, "Resize to", "exportResizeMode", &MODES, &mut r.mode);
         if r.mode != before {
+            // A sensible value for the new unit.
             r.value = match r.mode {
                 R::Megapixels => 12.0,
                 R::Percent => 50.0,

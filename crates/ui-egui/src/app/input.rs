@@ -132,7 +132,9 @@ impl LightcraftApp {
         // primary release in the same pass can commit a drop. Keep the key for the framework.
         self.drop_cancel_requested |= self.ui.drag_active()
             && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
-        // last, on what egui gets: the framework's key stage takes the clipboard events out of egui's input
+        // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
+        // retain clipboard events on the actual input egui gets for the shortcut pass.
+        crate::shortcuts::reserve_panel_tab(ctx, raw);
         crate::shortcuts::note_clipboard(ctx, raw);
     }
 

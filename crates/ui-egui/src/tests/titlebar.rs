@@ -359,3 +359,37 @@ fn the_title_bar_handle_stays_below_a_dropdown_open_in_the_dialog() {
     assert!(h.app.ui.dialog.is_some(), "and leaves the dialog");
     assert!(handle_at(&mut h), "the handle is back");
 }
+
+// Scenario: the search box's padding, around the text, is the field's too: pressing there (where
+// a selection often starts) never moves the window, and a click there puts the cursor in the
+// field (#2807)
+#[test]
+fn the_search_box_edges_keep_the_window_from_moving() {
+    let mut h = integrated();
+    let r = widget(&h, "field:search");
+    let hover = |h: &mut Headless, p: egui::Pos2| {
+        h.events.push(egui::Event::PointerMoved(p));
+        play(h);
+        craft_window::title_bar::window_movable(&h.view.ctx)
+    };
+    // The SDK search field owns the whole painted box, including the padding outside its editor.
+    let field = crate::text_field::id("field:search");
+    let editor = h.view.ctx.read_response(crate::text_field::text_id(field)).expect("the search editor").rect;
+    let left_edge = egui::pos2(r.left() + 2.0, r.center().y);
+    let top_edge = egui::pos2(r.center().x, r.top() + 1.0);
+    assert!(!editor.contains(left_edge) && !editor.contains(top_edge), "both points hit the field's padding, not its editor: {editor:?}");
+    assert!(!hover(&mut h, left_edge), "the box's left padding");
+    assert!(!hover(&mut h, top_edge), "the box's top padding");
+    assert!(!hover(&mut h, r.center()), "the text field");
+    // above the box, the bar is empty again
+    assert!(hover(&mut h, egui::pos2(r.center().x, r.center().y - 18.0)), "the empty bar above the box moves the window");
+    h.request("ui.click", json!({"x": left_edge.x, "y": left_edge.y}), T);
+    play(&mut h);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "a click on the box's edge focuses the field");
+    assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
+    // the box takes no keyboard focus: Shift+Tab from the field goes past it
+    h.request("ui.key", json!({"key": "Tab", "shift": true}), T);
+    play(&mut h);
+    assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some(), "Tab moves to a real stop");
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:search"), "Tab moves past the search field");
+}

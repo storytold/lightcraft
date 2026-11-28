@@ -268,7 +268,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::Welcome { .. } => 460.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
-        // its format row on one line (#780): 615 wide with the dialog's padding, as before
+        // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
     }

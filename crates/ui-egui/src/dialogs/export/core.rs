@@ -3,9 +3,8 @@
 use craft::behavior::Proposal;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
-use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use lightcraft_engine::export::{ExportOptions, Resize};
@@ -34,7 +33,7 @@ pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egu
     .inner
 }
 
-/// Each format/option remains independently addressable, with one roving keyboard group.
+/// Each radio option remains independently addressable, with one roving keyboard group.
 pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         let columns = if id == "exportWmAnchor" { 3 } else { options.len().max(1) };
@@ -63,8 +62,7 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
             );
             RadioGroup::new(crate::i18n::tr(label).to_owned(), Bind::bound(&mut measuring)).id_salt(id).measure_in(&child, Proposal::Ideal, body)
         };
-        // A short group keeps to one line, as main's chips did (the nine formats, "Original files" too): the dialog
-        // takes the few points more the radios need. A long one (the watermark's positions) wraps in the room.
+        // A short group keeps to one line, as main's chips did. A long one (the watermark's positions) wraps in the room.
         let one_line = measure(&mut *ui, 10_000.0).x.ceil();
         let width = if one_line <= 560.0 { ui.available_width().max(one_line) } else { ui.available_width() }.max(1.0);
         let size = measure(&mut *ui, width);
@@ -74,19 +72,16 @@ pub(super) fn choices<V: PartialEq + Copy + Send + Sync + 'static>(ui: &mut egui
     });
 }
 
-/// Keep the eight resize modes compact, as the existing dialog was: the pixel field must
-/// remain visible without scrolling just because a dropdown became eight separate rows.
-pub(super) fn resize_mode(
-    ui: &mut egui::Ui,
-    options: &[(lightcraft_engine::export::ResizeMode, &str)],
-    value: &mut lightcraft_engine::export::ResizeMode,
-) {
-    field(ui, "Resize to", |ui| {
-        let entries: Vec<_> = options.iter().map(|(value, label)| Entry::new(*value, crate::i18n::tr(label).to_owned())).collect();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(180.0_f32.min(ui.available_width().max(1.0)), 24.0), egui::Sense::hover());
-        let shown = Select::new(crate::i18n::tr("Resize"), Bind::bound(value), &entries).id_salt("exportResizeMode").show_at(ui, rect);
-        register("combo:exportResizeMode", &shown.response);
-    });
+fn choice_menu<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str, &str)], value: &mut V) {
+    if let Some(chosen) = field(ui, label, |ui| crate::widgets::menu_dropdown(ui, id, label, "", options, *value)) {
+        *value = chosen;
+    }
+}
+
+pub(super) fn choice_combo<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str, &str)], value: &mut V) {
+    if let Some(chosen) = field(ui, label, |ui| crate::widgets::boxed_menu_dropdown(ui, id, label, options, *value, 150.0)) {
+        *value = chosen;
+    }
 }
 
 pub(super) fn check(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> egui::Response {
@@ -253,20 +248,20 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
     let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
-    choices(
+    choice_menu(
         ui,
         "Format",
         "exportFormat",
         &[
-            (F::Jpeg, "JPEG"),
-            (F::Png, "PNG"),
-            (F::Tiff, "TIFF"),
-            (F::Psd, "PSD"),
-            (F::Webp, "WebP"),
-            (F::Avif, "AVIF"),
-            (F::Jxl, "JPEG XL"),
-            (F::Dng, "DNG"),
-            (F::Original, "Original files"),
+            (F::Jpeg, "JPEG", "jpeg"),
+            (F::Png, "PNG", "png"),
+            (F::Tiff, "TIFF", "tiff"),
+            (F::Psd, "PSD", "psd"),
+            (F::Webp, "WebP", "webp"),
+            (F::Avif, "AVIF", "avif"),
+            (F::Jxl, "JPEG XL", "jxl"),
+            (F::Dng, "DNG", "dng"),
+            (F::Original, "Original files", "original"),
         ],
         &mut shown,
     );
@@ -331,11 +326,17 @@ fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         ui.label(egui::RichText::new(crate::i18n::tr("Color space: sRGB (AVIF)")).color(t.text_dim));
     } else {
         use lightcraft_engine::export::OutputSpace as C;
-        choices(
+        choice_combo(
             ui,
             "Color space",
             "exportColorSpace",
-            &[(C::Srgb, "sRGB"), (C::DisplayP3, "P3"), (C::AdobeRgb, "Adobe RGB"), (C::ProPhoto, "ProPhoto"), (C::Rec2020, "Rec.2020")],
+            &[
+                (C::Srgb, "sRGB", "srgb"),
+                (C::DisplayP3, "P3", "p3"),
+                (C::AdobeRgb, "Adobe RGB", "adobeRgb"),
+                (C::ProPhoto, "ProPhoto", "proPhoto"),
+                (C::Rec2020, "Rec.2020", "rec2020"),
+            ],
             &mut opts.color_space,
         );
         if opts.effective_space() != opts.color_space {
@@ -375,21 +376,22 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
 fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
     use lightcraft_engine::export::{MetadataPolicy as M, SharpenAmount as A, SharpenFor as S};
-    choices(
+    choice_combo(
         ui,
         "Sharpen",
         "exportSharpen",
-        &[(S::None, "None"), (S::Screen, "Screen"), (S::Matte, "Matte"), (S::Glossy, "Glossy")],
+        &[(S::None, "None", "none"), (S::Screen, "Screen", "screen"), (S::Matte, "Matte", "matte"), (S::Glossy, "Glossy", "glossy")],
         &mut opts.sharpen,
     );
     if opts.sharpen != S::None {
-        choices(ui, "Amount", "exportSharpenAmount", &[(A::Low, "Low"), (A::Standard, "Standard"), (A::High, "High")], &mut opts.sharpen_amount);
+        let amounts = [(A::Low, "Low", "low"), (A::Standard, "Standard", "standard"), (A::High, "High", "high")];
+        choice_menu(ui, "Amount", "exportSharpenAmount", &amounts, &mut opts.sharpen_amount);
     }
-    choices(
+    choice_menu(
         ui,
         "Metadata",
         "exportMetadata",
-        &[(M::All, "All"), (M::AllExceptCamera, "No camera"), (M::Copyright, "Copyright"), (M::None, "None")],
+        &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
     if !matches!(opts.metadata, M::None | M::Copyright) {
@@ -731,6 +733,11 @@ mod sdk_export_tests {
         ask(h, "ui.clickWidget", json!({"id": id}));
     }
 
+    fn choose_format(h: &mut Headless, key: &str) {
+        click(h, "dropdown:exportFormat");
+        click(h, &format!("exportFormat:{key}"));
+    }
+
     fn edit(h: &mut Headless, id: &str, text: &str) {
         click(h, id);
         ask(h, "ui.key", json!({"key": "A", "cmd": true, "ctrl": true}));
@@ -755,11 +762,11 @@ mod sdk_export_tests {
         let undo = h.app.session.undo.len();
         let revision = h.app.session.catalog.revision;
         let last = h.app.session.last_export.clone();
-        click(&mut h, "button:exportFormat-2");
+        choose_format(&mut h, "tiff");
         assert_eq!(opts(&h).format, ExportFormat::Tiff);
         click(&mut h, "button:exportBitDepth-2");
         assert_eq!(opts(&h).bit_depth, Some(32));
-        click(&mut h, "button:exportFormat-1");
+        choose_format(&mut h, "png");
         assert_eq!(opts(&h).format, ExportFormat::Png);
         assert_eq!(opts(&h).bit_depth, Some(8), "new format starts at its own default");
         edit(&mut h, "field:exportSubfolder", "Proofs");
@@ -807,32 +814,28 @@ mod sdk_export_tests {
     fn sdk_export_keyboard_settings_and_exact_pixels_never_start() {
         let (mut h, writes) = fixture();
         let undo = h.app.session.undo.len();
-        click(&mut h, "button:exportFormat-0");
-        // Mouse selection does not promise keyboard focus in the existing modal. Reach the
-        // real selected radio through Tab, rather than testing arrows with no focused stop.
-        let jpeg = crate::control::widget_hit(&h.app, "button:exportFormat-0").expect("real JPEG radio hit");
+        choose_format(&mut h, "jpeg");
+        assert_eq!(opts(&h).format, ExportFormat::Jpeg);
+        // Reach the actual SDK dropdown through Tab, not a direct focus request.
+        let opener = crate::control::widget_hit(&h.app, "dropdown:exportFormat").expect("real Format dropdown hit");
         let mut visited = Vec::new();
-        let mut reached = false;
         for _ in 0..48 {
             ask(&mut h, "ui.key", json!({"key": "Tab"}));
             let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|record| record.stop.id);
             visited.push(focused);
-            if focused == Some(jpeg.id) {
-                reached = true;
+            if focused == Some(opener.id) {
                 break;
             }
         }
-        assert!(reached, "Tab must reach the real selected format radio, wanted {:?}, visited {visited:?}", jpeg.id);
-        let focused_before = format!("{:?}", craft::ui::runtime::focus::focused_rec(&h.view.ctx));
-        ask(&mut h, "ui.key", json!({"key": "ArrowRight"}));
-        let focused_after_move = format!("{:?}", craft::ui::runtime::focus::focused_rec(&h.view.ctx));
+        assert_eq!(visited.last(), Some(&Some(opener.id)), "Tab must reach Format, visited {visited:?}");
+        ask(&mut h, "ui.key", json!({"key": "Enter"}));
+        assert!(crate::control::widget_hit(&h.app, "exportFormat:png").is_some(), "Enter opens the Format menu");
+        ask(&mut h, "ui.key", json!({"key": "Home"}));
+        ask(&mut h, "ui.key", json!({"key": "ArrowDown"}));
         ask(&mut h, "ui.key", json!({"key": "Space"}));
-        assert_eq!(
-            opts(&h).format,
-            ExportFormat::Png,
-            "roving radio keyboard selection: before={focused_before}, moved={focused_after_move}, after={:?}",
-            craft::ui::runtime::focus::focused_rec(&h.view.ctx)
-        );
+        assert_eq!(opts(&h).format, ExportFormat::Png, "roving menu keyboard selection");
+        assert!(!crate::dialogs::popup_open(&h.view.ctx), "Space closes the Format menu");
+        assert_eq!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|record| record.stop.id), Some(opener.id));
         edit(&mut h, "sliderValue:export.sizePx", "3000");
         let Some(Dialog::Export { resize, .. }) = &h.app.ui.dialog else { panic!("no draft") };
         assert_eq!(resize.value, 3000.0, "no snapping to multiples of sixteen");
@@ -862,7 +865,7 @@ mod sdk_export_tests {
         ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": ids}}));
         let undo = h.app.session.undo.len();
         let revision = h.app.session.catalog.revision;
-        click(&mut h, "button:exportFormat-1");
+        choose_format(&mut h, "png");
         edit(&mut h, "field:exportSubfolder", "Proofs");
         click(&mut h, "button:dialogOk");
         assert!(h.app.ui.dialog.is_none(), "Start accepted the draft");
@@ -907,12 +910,19 @@ mod sdk_export_tests {
 
     #[test]
     fn sdk_export_pointer_choice_then_single_escape_cancels_without_writes() {
-        for id in ["button:exportFormat-1", "check:exportHdr"] {
+        for id in ["exportFormat:png", "check:exportHdr"] {
             let (mut h, writes) = fixture();
             let undo = h.app.session.undo.len();
             let selected = h.app.session.selected();
             let last_export = h.app.session.last_export.clone();
-            click(&mut h, id);
+            if id == "exportFormat:png" {
+                choose_format(&mut h, "png");
+                assert_eq!(opts(&h).format, ExportFormat::Png);
+            } else {
+                let before = opts(&h).hdr;
+                click(&mut h, id);
+                assert_ne!(opts(&h).hdr, before);
+            }
             assert!(h.app.ui.dialog.is_some());
             ask(&mut h, "ui.key", json!({"key": "Escape"}));
             assert!(h.app.ui.dialog.is_none(), "single Escape after pointer pick of {id}");

@@ -664,57 +664,98 @@ pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, co
 /// its name and the item as its value. The dropdown registers as `dropdown:{id}` and each menu item
 /// as `{id}:{key}`. Returns the value chosen this frame.
 pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
-    use craft::ui::contract::overlay::Trigger;
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim));
+        menu_dropdown(ui, id, label, hint, items, current)
+    })
+    .inner
+}
+
+/// The borderless dropdown of [`labeled_dropdown`] without its caption, for a labelled dialog row.
+pub(crate) fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
+    value_dropdown(ui, id, label, hint, items, current, None)
+}
+
+/// The same value menu with a boxed face. Registers `combo:{id}` and each live row as `{id}:{key}`.
+pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    width: f32,
+) -> Option<T> {
+    value_dropdown(ui, id, label, "", items, current, Some(width))
+}
+
+fn value_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    hint: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    box_width: Option<f32>,
+) -> Option<T> {
+    use craft::ui::contract::overlay::{Trigger, opened_from};
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
     use craft::ui::menu::{Menu, MenuItem};
-    let t = Tokens::get(ui.ctx());
+
+    let name = crate::i18n::tr(label);
     let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
-    let mut chosen = None;
-    ui.horizontal(|ui| {
-        let name = crate::i18n::tr(label);
-        ui.label(egui::RichText::new(name).color(t.text_dim));
-        let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
-        let mut r = dropdown(ui, id, shown, t.font(12.5), t.text_label);
-        if !hint.is_empty() {
-            r = r.on_hover_text(crate::i18n::tr(hint));
-        }
-        ui.ctx().accesskit_node_builder(r.id, |node| {
-            node.set_label(name.to_string());
-            node.set_value(shown.to_string());
-        });
-        // The framework's value menu, as White Balance has: its rows own real responses, and it handles the
-        // keyboard focus and dismissal.
-        // A sizing or measuring run shows no menu, as the Tool Overlay dropdown: it publishes nothing and takes no
-        // pick, and rows run inside a measuring run claim the stages of the menu's real run in the same pass.
+    let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
+    let r = if let Some(width) = box_width {
+        let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width().max(1.0)), 24.0));
         if measuring(ui) {
-            return;
+            return None;
         }
-        let mut rows = Vec::new();
-        Menu::new(name.to_owned()).id_salt(("labeled-dropdown", id)).values().opened_by(&r, Trigger::Click).show(ui, |ui, _| {
-            for (i, (v, l, key)) in items.iter().enumerate() {
-                let mut row =
-                    MenuItem::new(crate::i18n::tr(l).replace('&', "&&")).id_salt(("labeled-dropdown-item", id, *key)).entry_checked(i == active);
-                if i == active {
-                    row = row.default_stop();
-                }
-                let out = row.show(ui);
-                if !measuring(ui) {
-                    rows.push((format!("{id}:{key}"), out.response.clone()));
-                    if out.ran {
-                        chosen = Some(*v);
-                    }
-                }
+        let r = menu_field(ui, rect, id, name, shown);
+        register_response(format!("combo:{id}"), r.rect, &r);
+        r
+    } else {
+        let t = Tokens::get(ui.ctx());
+        dropdown(ui, id, shown, t.font(12.5), t.text_label).response
+    };
+    // A sizing or measuring run publishes no menu or pick. In particular, speculative rows must not consume
+    // the real menu's state for this pass.
+    if measuring(ui) {
+        return None;
+    }
+    let r = if hint.is_empty() { r } else { r.on_hover_text(crate::i18n::tr(hint)) };
+    let mut rows = Vec::new();
+    let mut chosen = None;
+    // The SDK owns navigation, the checked row's appearance, dismissal and focus restoration.
+    Menu::new(name.to_owned()).id_salt(("labeled-dropdown", id)).values().opened_by(&r, Trigger::Click).show(ui, |ui, _| {
+        for (i, (v, l, key)) in items.iter().enumerate() {
+            let mut row =
+                MenuItem::new(crate::i18n::tr(l).replace('&', "&&")).id_salt(("labeled-dropdown-item", id, *key)).entry_checked(i == active);
+            if i == active {
+                row = row.default_stop();
             }
-        });
-        // A closing menu may still paint its rows: they are live (published) only while the menu is open, so a
-        // pick, Escape or a press outside leaves no row to click.
-        if craft::ui::contract::overlay::opened_from(ui.ctx(), r.id) {
-            for (name, response) in &rows {
-                register_response(name.clone(), response.rect, response);
+            let out = row.show(ui);
+            if !measuring(ui) {
+                rows.push((format!("{id}:{key}"), out.response.clone()));
+                if out.ran {
+                    chosen = Some(*v);
+                }
             }
         }
     });
-    if measuring(ui) || !ui.is_enabled() { None } else { chosen }
+    let open = opened_from(ui.ctx(), r.id);
+    // A closing menu may still paint its rows; only the open menu has live automation hits.
+    if open {
+        for (name, response) in &rows {
+            register_response(name.clone(), response.rect, response);
+        }
+    }
+    ui.ctx().accesskit_node_builder(r.id, |node| {
+        node.set_role(egui::accesskit::Role::ComboBox);
+        node.set_label(name.to_owned());
+        node.set_value(shown.to_owned());
+        node.set_expanded(open);
+    });
+    if ui.is_enabled() { chosen } else { None }
 }
 
 #[cfg(test)]
