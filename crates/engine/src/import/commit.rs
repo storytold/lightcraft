@@ -234,8 +234,11 @@ fn back_up(
     Ok(copy.to_string_lossy().to_string())
 }
 
-fn has_verified_content(path: &str, hash: Option<&str>) -> bool {
+fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
     let (Some(hash), Some(stamp)) = (hash, restore_stamp(path)) else { return false };
+    if let Some(matches) = check.and_then(|check| check.content_matches(path, hash, stamp)) {
+        return matches;
+    }
     crate::cmd::missing::file_hash(path).as_deref() == Some(hash) && restore_stamp(path) == Some(stamp)
 }
 
@@ -245,13 +248,8 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
     if cfg!(target_arch = "wasm32") || hash.is_none() || photo.content_hash.as_deref() != hash {
         return false;
     }
-    if check
-        .is_some_and(|check| check.path == *path && Some(check.hash.as_str()) == hash && check.stamp.is_some() && restore_stamp(path) == check.stamp)
-    {
-        return false;
-    }
     // A changed stamp can still name the same bytes, and the catalog may have changed since preparation.
-    !has_verified_content(path, hash)
+    !has_verified_content(path, hash, check)
 }
 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
@@ -397,7 +395,7 @@ fn report_unverified_dng_paths(s: &Session, report: &mut ImportReport, paths: Ve
 fn replacement_is_current(path: &str, hash: Option<&str>, output: Option<&CopyOutput>) -> bool {
     match output {
         Some(copy) => copy.is_current(path, hash),
-        None => has_verified_content(path, hash),
+        None => has_verified_content(path, hash, None),
     }
 }
 
@@ -405,7 +403,7 @@ fn restore_legacy_dng(photo: &Photo, check: Option<&RestoreCheck>, ops: &mut Vec
     let Source::File { path } = &photo.source else { return None };
     let check = check.filter(|check| check.path == *path && photo.content_hash.as_deref() == Some(check.hash.as_str()))?;
     let info = check.legacy_dng.as_ref()?;
-    if check.stamp != restore_stamp(path) && !has_verified_content(path, info.content_hash.as_deref()) {
+    if check.stamp != restore_stamp(path) && !has_verified_content(path, info.content_hash.as_deref(), None) {
         return None;
     }
     ops.extend(crate::cmd::convert::content_facts_op(photo.id, photo, &info.format, info));
@@ -437,7 +435,7 @@ fn restore_duplicate(
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
             && let Some(expected) = photo.content_hash.as_deref()
-            && !has_verified_content(path, Some(expected))
+            && !has_verified_content(path, Some(expected), check)
         {
             return Err("the file at this deleted photo's path has changed");
         }
@@ -950,6 +948,36 @@ mod clock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_preparation_keeps_the_verdict_for_a_reused_original_path() {
+        let dir = crate::tests::TestDir::new("restore-worker-verdict");
+        let original = dir.join("original.dng").to_string_lossy().into_owned();
+        let incoming = dir.join("incoming.dng").to_string_lossy().into_owned();
+        let dng = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        std::fs::write(&original, &dng).unwrap();
+        std::fs::write(&incoming, &dng).unwrap();
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions::default();
+        let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
+        let id = PhotoId(report.imported[0]);
+        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
+        std::fs::write(&original, b"a different file now occupies this path").unwrap();
+
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(std::slice::from_ref(&incoming), &std::sync::atomic::AtomicBool::new(false));
+        let check = &batch.restore_checks[&id];
+        let observed = restore_stamp(&original).unwrap();
+        assert_eq!(check.content_matches(&original, &hash, observed), Some(false));
+        assert_eq!(check.content_matches(&original, &hash, restore_stamp(&incoming).unwrap()), None);
+
+        let report = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(report.restored, [id.0]);
+        assert_eq!(s.catalog.photo(id).unwrap().library_file(), Some(incoming.as_str()));
+        assert_eq!(std::fs::read(original).unwrap(), b"a different file now occupies this path");
+    }
 
     #[test]
     fn an_in_place_edit_before_capturing_the_dng_stamp_does_not_become_verified() {

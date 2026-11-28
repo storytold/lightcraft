@@ -88,11 +88,19 @@ pub(super) struct RestoreCheck {
     pub(super) path: String,
     pub(super) hash: String,
     pub(super) stamp: Option<RestoreStamp>,
+    content_matches: Option<bool>,
     pub(super) legacy_dng: Option<Box<ProbeInfo>>,
     // Windows does not expose the file change time through stable Rust. Hold the original
     // open without write or delete sharing from verification through catalog reconciliation.
     #[cfg(windows)]
     _read_guard: Option<std::fs::File>,
+}
+
+impl RestoreCheck {
+    /// Reuse a definite worker verdict while it still describes this source.
+    pub(super) fn content_matches(&self, path: &str, hash: &str, stamp: RestoreStamp) -> Option<bool> {
+        self.content_matches.filter(|_| self.path == path && self.hash == hash && self.stamp == Some(stamp))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -893,9 +901,10 @@ impl ImportJob {
                 break;
             }
             let (id, incoming) = match item {
-                PreparedItem::Duplicate {
-                    path, existing, reason: "content", hash: Some(hash), restore: RestoreTarget::Decide { format }, ..
-                } => (existing.or_else(|| self.by_hash.get(hash).copied().flatten()), format.as_deref().map(|format| (path.as_str(), format))),
+                PreparedItem::Duplicate { path, existing, reason: "content" | "path", hash, restore: RestoreTarget::Decide { format }, .. } => (
+                    existing.or_else(|| self.by_hash.get(hash.as_ref()?).copied().flatten()),
+                    format.as_deref().map(|format| (path.as_str(), format)),
+                ),
                 PreparedItem::Ready(r) => (r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten()), None),
                 _ => (None, None),
             };
@@ -911,26 +920,27 @@ impl ImportJob {
                 let stamp = restore_stamp(path);
                 #[cfg(windows)]
                 let stamp = stamp.filter(|_| read_guard.is_some());
+                let mut content_matches = None;
                 let mut legacy_dng = None;
                 let stamp = stamp.filter(|stamp| {
-                    if crate::cmd::missing::file_hash(path).as_deref() == Some(hash) {
-                        return restore_stamp(path) == Some(*stamp);
-                    }
-                    if format.eq_ignore_ascii_case("DNG")
+                    content_matches = crate::cmd::missing::file_hash(path).map(|actual| actual == *hash);
+                    if content_matches != Some(true)
+                        && format.eq_ignore_ascii_case("DNG")
                         && let Some((input, input_format)) = incoming
                         && !input_format.is_empty()
                         && !input_format.eq_ignore_ascii_case("DNG")
                         && !cfg!(target_arch = "wasm32")
                     {
-                        legacy_dng = probe_legacy_dng(path, input, hash).filter(|_| restore_stamp(path) == Some(*stamp)).map(Box::new);
+                        legacy_dng = probe_legacy_dng(path, input, hash).map(Box::new);
                     }
-                    legacy_dng.is_some()
+                    (content_matches.is_some() || legacy_dng.is_some()) && restore_stamp(path) == Some(*stamp)
                 });
                 RestoreCheck {
                     path: path.clone(),
                     hash: hash.clone(),
                     stamp,
-                    legacy_dng,
+                    content_matches,
+                    legacy_dng: legacy_dng.filter(|_| stamp.is_some()),
                     #[cfg(windows)]
                     _read_guard: read_guard,
                 }
