@@ -620,6 +620,35 @@ fn auto_applies_to_every_selected_photo() {
     }
 }
 
+/// Auto Fix applies to the whole selection in one undo step, skips what it can't read and refuses
+/// a wrong id (#4856).
+#[test]
+fn auto_fix_applies_to_the_selection_in_one_undo_step() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let missing = s.catalog.alloc_photo_id();
+    let photo = Photo::new(missing, Source::File { path: "/lightcraft-test/missing.jpg".into() }, "missing.jpg", "JPEG", 100, 100, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let before: Vec<_> = ids.iter().map(|id| (*s.develop_of(PhotoId(*id)).unwrap()).clone()).collect();
+    let mut selected = ids.clone();
+    selected.push(missing.0);
+    s.execute("library.select", &json!({"ids": selected, "active": ids[0]})).unwrap();
+    let reply = s.execute("develop.autoFix", &json!({})).unwrap();
+    assert_eq!((reply["fixed"].as_u64(), reply["skipped"].as_u64()), (Some(2), Some(1)), "{reply}");
+    for (id, b) in ids.iter().zip(&before) {
+        assert_ne!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "photo {id} was fixed");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, b) in ids.iter().zip(&before) {
+        assert_eq!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "one undo restores photo {id}");
+    }
+    assert!(s.execute("develop.autoFix", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id is refused, not skipped");
+    for junk in [json!({"ids": "junk"}), json!({"ids": [-1, 1.5, null]}), json!({"ids": [u64::MAX]}), json!([1, 2])] {
+        let _ = s.execute("develop.autoFix", &junk); // an error or nothing, never a panic
+    }
+}
+
 /// A photo that can't be read is left out: the rest of the selection still gets Auto.
 #[test]
 fn auto_skips_a_selected_photo_it_cannot_read() {
