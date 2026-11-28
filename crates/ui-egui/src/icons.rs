@@ -112,6 +112,8 @@ pub enum Icon {
     Warning,
     /// A virtual copy: a page with a folded corner.
     VirtualCopy,
+    /// Auto Fix (#4856): a magic wand, a diagonal stick with sparkles round its tip.
+    Wand,
 }
 
 struct Pen<'a> {
@@ -172,6 +174,18 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .map(|i| {
             let a = (-90.0 + i as f32 * 36.0f32).to_radians();
             let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            (cx + rr * a.cos(), cy + rr * a.sin())
+        })
+        .collect()
+}
+
+/// A four-pointed sparkle round (`cx`, `cy`): points of radius `r` up, right, down and left,
+/// pinched to a third of it between them.
+fn sparkle_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+    (0..8)
+        .map(|i| {
+            let a = (-90.0 + i as f32 * 45.0f32).to_radians();
+            let rr = if i % 2 == 0 { r } else { r * 0.3 };
             (cx + rr * a.cos(), cy + rr * a.sin())
         })
         .collect()
@@ -364,6 +378,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.closed(&[(10.0, 3.0), (17.5, 16.5), (2.5, 16.5)]);
             pen.line(&[(10.0, 8.0), (10.0, 11.8)]);
             pen.dot(10.0, 14.1, 0.9);
+        }
+        Wand => {
+            // the stick, from the bottom left up to its tip, with a band just below the tip
+            pen.line(&[(3.5, 16.5), (11.5, 8.5)]);
+            pen.line(&[(9.6, 8.6), (11.4, 10.4)]);
+            // sparkles: a large one past the tip, two small ones either side
+            for (cx, cy, r) in [(14.5, 5.5, 3.6), (17.2, 11.0, 1.8), (8.8, 3.4, 1.8)] {
+                let pts = sparkle_pts(cx, cy, r);
+                for i in 0..8 {
+                    pen.fill(&[(cx, cy), pts[i], pts[(i + 1) % 8]], color);
+                }
+            }
         }
         VirtualCopy => {
             // a page whose top right corner is folded down
@@ -660,5 +686,23 @@ mod tests {
                 assert!(upper.abs_diff(lower) < upper / 20, "arrowhead must be symmetric at scale {scale}: {upper} above, {lower} below");
             }
         }
+    }
+
+    #[test]
+    fn wand_has_its_stick_and_its_sparkles() {
+        let mut view = crate::headless::HeadlessView::new();
+        let raw = crate::headless::HeadlessView::raw_input(vec2(40.0, 40.0), 1.0, 0.0, vec![]);
+        view.run(raw, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+            paint(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0)), Icon::Wand, Color32::WHITE);
+        });
+        let image = view.paint(&Default::default());
+        let w = image.size[0];
+        let lit = |x0: usize, y0: usize, x1: usize, y1: usize| -> u64 {
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| u64::from(image.pixels[y * w + x].r())).sum()
+        };
+        // the stick runs through the bottom left quarter, the large sparkle sits in the top right
+        assert!(lit(4, 22, 18, 36) > 0, "the stick must render");
+        assert!(lit(22, 4, 36, 18) > 0, "the sparkle must render");
     }
 }
