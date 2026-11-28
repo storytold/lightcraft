@@ -7,7 +7,7 @@
   next to Unrated. Choosing ★★★ only selects the photos in view rated exactly three stars, where before the menu
   could only select three stars and up (#3311).
 
-## Unreleased
+## 0.22.0 (2026-11-28)
 
 ### Auto Fix: light and colour in one click
 - Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
