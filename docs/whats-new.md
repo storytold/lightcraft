@@ -9,6 +9,11 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### JPEG brackets merge in linear light
+- Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
+  itself, and undoes it before merging, so the frames agree about each part of the scene and gradients no longer
+  band or bend. It needs the photos' exposure times; brackets without them merge as before (#4853).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
