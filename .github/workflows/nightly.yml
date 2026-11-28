@@ -1,8 +1,9 @@
 name: LightCraft unsigned nightly
 
-# Enabled for supervised manual runs by the reviewed manual actor only; no schedule yet.
-# A later explicit opt-in may add a cadence (and turn on nightly-dispatch.yml with it).
+# Runs automatically on the reviewed daily schedule (04:00 UTC) and on supervised manual dispatch.
 on:
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
 
 permissions:
