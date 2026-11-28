@@ -7,7 +7,7 @@
   next to Unrated. Choosing ★★★ only selects the photos in view rated exactly three stars, where before the menu
   could only select three stars and up (#3311).
 
-## Unreleased
+## 0.22.0 (2026-11-28)
 
 ### Scripted imports say what they skipped
 - `library.import` now reports what its folder walk left out, `skipped: {unreadable, unsupported}`, as
