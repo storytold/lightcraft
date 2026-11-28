@@ -3577,6 +3577,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff"
+version = "0.2.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
+]
+
+[[package]]
+name = "jiff-core"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "0.2.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+dependencies = [
+ "jiff-tzdb",
+]
+
+[[package]]
 name = "jixel"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3959,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "craft-update",
@@ -3990,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-catalog"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -4011,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-cli"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "dhat",
  "lightcraft-codecs",
@@ -4028,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-codecs"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "bytemuck",
  "craft-cms",
@@ -4058,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-color"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-color-transform",
  "lightcraft-geom",
@@ -4068,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-denoise"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "faer-core",
  "lightcraft-denoise-core",
@@ -4085,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-denoise-core"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "dhat",
  "lightcraft-raster",
@@ -4101,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-develop"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-mime",
  "lightcraft-color",
@@ -4114,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-engine"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -4130,6 +4182,7 @@ dependencies = [
  "crc32fast",
  "fs4",
  "harfrust 0.13.3",
+ "jiff",
  "libc",
  "lightcraft-catalog",
  "lightcraft-codecs",
@@ -4166,7 +4219,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-faces"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "lightcraft-testkit",
  "matrixmultiply",
@@ -4181,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-fetch"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-http-url",
  "log",
@@ -4193,14 +4246,14 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-film"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "lightcraft-geocode"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-zip",
  "serde",
@@ -4208,7 +4261,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-geom"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4216,9 +4269,10 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-gpu"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "bytemuck",
+ "candle-core",
  "lightcraft-color",
  "lightcraft-denoise",
  "lightcraft-develop",
@@ -4228,6 +4282,7 @@ dependencies = [
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
+ "lightcraft-segment",
  "lightcraft-testkit",
  "log",
  "pollster 1.0.1",
@@ -4236,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-inpaint"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-develop",
  "rayon",
@@ -4244,7 +4299,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-lensdb"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-xml",
  "lightcraft-develop",
@@ -4253,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-mcp"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-mime",
  "lightcraft-codecs",
@@ -4265,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-merge"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "lightcraft-codecs",
  "lightcraft-color",
@@ -4281,7 +4336,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-meta"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "craft-heif",
@@ -4297,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-pipeline"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-cms",
  "craft-color",
@@ -4322,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-preview"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-image-codecs",
  "lightcraft-raster",
@@ -4332,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-raster"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "libc",
  "lightcraft-color",
@@ -4344,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-raw"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "craft-color",
@@ -4371,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-scenes"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-image-codecs",
  "lightcraft-color",
@@ -4382,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-segment"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -4397,7 +4452,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-slideshow"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "lightcraft-raster",
  "serde",
@@ -4406,15 +4461,15 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-sysmem"
-version = "0.21.1"
+version = "0.22.0"
 
 [[package]]
 name = "lightcraft-testkit"
-version = "0.21.1"
+version = "0.22.0"
 
 [[package]]
 name = "lightcraft-ui-egui"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "craft-ui",
  "craft-update",
@@ -4447,7 +4502,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-web"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "crc32fast",
  "eframe",
@@ -4470,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "lightcraft-wincolor"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "lightcraft-testkit",
  "windows-sys 0.61.2",
@@ -8386,7 +8441,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "brotli",
  "flate2",
