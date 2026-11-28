@@ -372,12 +372,9 @@ fn the_search_box_edges_keep_the_window_from_moving() {
         play(h);
         craft_window::title_bar::window_movable(&h.view.ctx)
     };
-    // The SDK search field owns the whole painted box, including the padding outside its editor.
-    let field = crate::text_field::id("field:search");
-    let editor = h.view.ctx.read_response(crate::text_field::text_id(field)).expect("the search editor").rect;
+    // The SDK search editor's hit target includes the painted padding, not just the text.
     let left_edge = egui::pos2(r.left() + 2.0, r.center().y);
     let top_edge = egui::pos2(r.center().x, r.top() + 1.0);
-    assert!(!editor.contains(left_edge) && !editor.contains(top_edge), "both points hit the field's padding, not its editor: {editor:?}");
     assert!(!hover(&mut h, left_edge), "the box's left padding");
     assert!(!hover(&mut h, top_edge), "the box's top padding");
     assert!(!hover(&mut h, r.center()), "the text field");

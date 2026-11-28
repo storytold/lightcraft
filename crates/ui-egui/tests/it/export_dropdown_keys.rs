@@ -10,7 +10,9 @@ fn export_dialog() -> Harness<'static, LightcraftApp> {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     // a headless host never gains the first-run tour: its modal would take the focus under test
     app.headless_host = true;
-    let mut builder = Harness::builder().with_size(vec2(1500.0, 1100.0));
+    let mut builder = Harness::builder()
+        .with_size(vec2(1500.0, 1100.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx));
     if lightcraft_engine::CRAFT_FONTS.is_empty() {
         builder = builder.allow_missing_glyphs();
     }
