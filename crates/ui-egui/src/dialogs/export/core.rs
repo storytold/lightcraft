@@ -3,8 +3,9 @@
 use craft::behavior::Proposal;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
+use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use lightcraft_engine::export::{ExportOptions, Resize};

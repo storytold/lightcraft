@@ -223,7 +223,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::tr("Size"));
                 let r = ui.label(egui::RichText::new(size).color(Tokens::get(ui.ctx()).text_dim));
-                register(ui, "cropSize", r.rect);
+                crate::widgets::register(ui, "cropSize", r.rect);
             });
         }
         ui.add_space(6.0);
