@@ -375,6 +375,14 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
 pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+    if lightcraft_engine::cloud_files::is_online_only_error(error) {
+        // not a failure: the file is in a cloud folder and only online, and a thumbnail doesn't download it (#4857)
+        return format!(
+            "{}\n{}",
+            crate::i18n::tr("Online only · not downloaded"),
+            crate::i18n::tr("Open it to download it, then Right-click ▸ Reload from Disk to read its details.")
+        );
+    }
     let (head, hint) = if offline {
         (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
     } else {
@@ -465,7 +473,8 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
     let icon = Rect::from_center_size(th.rect.center(), vec2(side, side));
     // (the text colour: it stands 3:1 on every theme's placeholder, which the amber does not on the light ones)
-    paint(&clipped(ui, th), icon, Icon::Warning, t.text);
+    let mark = if lightcraft_engine::cloud_files::is_online_only_error(error) { Icon::Cloud } else { Icon::Warning };
+    paint(&clipped(ui, th), icon, mark, t.text);
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
@@ -922,5 +931,13 @@ mod tests {
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
         let broken = failure_text(false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
+    }
+
+    /// A thumbnail left undrawn because its file is only online says so, and not that the photo is broken (#4857).
+    #[test]
+    fn an_online_only_file_is_not_called_broken() {
+        let error = format!("/cloud/a.jpg: {}", lightcraft_engine::cloud_files::ONLINE_ONLY);
+        let text = failure_text(false, &error);
+        assert!(text.contains("Online only") && !text.contains("can't be opened"), "{text}");
     }
 }

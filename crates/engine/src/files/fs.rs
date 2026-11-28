@@ -84,6 +84,11 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
     let loader: FileLoader =
         Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec(bytes, max_edge, with)));
     let probe: FileProbe = Arc::new(|path: &str| {
+        // an online-only file of a cloud folder is described from its metadata: opening or reading
+        // it would make the sync client download it (#4857)
+        if let Some(info) = online_only_probe(path) {
+            return Ok(info);
+        }
         // one open, then everything from the open file: its size and modification time are not
         // round trips of their own (on a network share each of them is one)
         let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -98,6 +103,36 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
     (loader, probe)
 }
 
+/// Why a background load (a grid thumbnail, a neighbour read ahead) left an online-only file alone:
+/// reading it would download it. Showing it in the loupe, exporting it or asking for its previews
+/// reads it, and the sync client downloads it then (#4857).
+pub(crate) fn online_only_error(path: &str) -> String {
+    format!("{path}: {}", crate::cloud_files::ONLINE_ONLY)
+}
+
+/// What the file system says of `path` when it is an online-only file of a cloud folder
+/// ([`crate::cloud_files`]); `None` for any other file. Only macOS and Windows mark such files, so
+/// elsewhere this asks nothing (on a network share a question is a round trip).
+fn online_only_probe(path: &str) -> Option<super::ProbeInfo> {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    crate::cloud_files::is_placeholder(&meta).then(|| described_by_metadata(path, &meta))
+}
+
+/// A photo described by its name and file-system metadata alone, as an online-only file is: no
+/// size in pixels, no capture details and no content hash until its bytes are on this computer.
+pub(crate) fn described_by_metadata(path: &str, meta: &std::fs::Metadata) -> super::ProbeInfo {
+    super::ProbeInfo {
+        format: std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(),
+        kind: crate::cloud_files::kind_by_name(path),
+        file_size: meta.len(),
+        file_modified: modified_iso(meta),
+        ..Default::default()
+    }
+}
+
 /// The filesystem [`ReducedLoader`]: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
 pub fn fs_reduced_loader() -> ReducedLoader {
     Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, with)))
@@ -105,7 +140,11 @@ pub fn fs_reduced_loader() -> ReducedLoader {
 
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
-    let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+    let meta = std::fs::metadata(path).ok();
+    if crate::memory::is_background() && meta.as_ref().is_some_and(crate::cloud_files::is_placeholder) {
+        return Err(online_only_error(path));
+    }
+    let len = meta.map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
     let weight = len.saturating_mul(if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
     let gate = crate::memory::work_gate();
     let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };

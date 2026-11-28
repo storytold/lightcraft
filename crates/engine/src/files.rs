@@ -24,6 +24,8 @@ mod probe;
 pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
 #[cfg(test)]
+pub(crate) use fs::described_by_metadata;
+#[cfg(test)]
 use fs::quick_image_srgb;
 pub use fs::{fs_hooks, fs_pair_loader, fs_reduced_loader};
 pub(crate) use load::{DngWhite, WbScaleOf, dng_tone_curve};
