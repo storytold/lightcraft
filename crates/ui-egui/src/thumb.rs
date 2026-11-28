@@ -384,9 +384,9 @@ pub(crate) fn failure_text(offline: bool, error: &str) -> String {
         return format!("{head}\n{hint}");
     }
     let (head, hint) = if offline {
-        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
+        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click → Locate Missing File… to find it again."))
     } else {
-        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click ▸ Reload from Disk to try again."))
+        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click → Reload from Disk to try again."))
     };
     format!("{head}\n{hint}\n{error}")
 }
