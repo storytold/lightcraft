@@ -99,6 +99,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
+        // Auto Fix (#4856) on a row of its own: one more header button would push Reset onto a second row
+        ui.add_space(6.0);
+        if crate::widgets::text_button(ui, "fix", crate::i18n::tr("Auto Fix"), false).clicked() {
+            let _ = app.run("develop.autoFix", json!({}));
+        }
     });
     if let Some(why) = &preview_only {
         let reload = egui::Frame::NONE
