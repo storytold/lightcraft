@@ -7,7 +7,7 @@
 #[cfg(test)]
 use craft_tiff::tags as t;
 
-use crate::ColorData;
+use crate::{ColorData, Mat3};
 
 /// The magic number of a DNG camera profile file (`IIRC` / `MMCR`).
 pub use craft_raw::dcp::DCP_MAGIC;
@@ -29,7 +29,13 @@ impl DcpProfile {
     /// white, and its white-balance presets), analog balance and baseline exposure stay, plus its
     /// camera calibration when the profile has the same calibration illuminants (DNG 6.3:
     /// calibration belongs to the camera, the profile to the look).
+    ///
+    /// A profile with a forward matrix and no colour matrix (one read from a camera's ICC profile, which describes
+    /// white-balanced camera RGB only) is applied by `forward_applied_to` instead.
     pub fn applied_to(&self, color: &ColorData) -> ColorData {
+        if let Some(forward) = self.forward_only() {
+            return self.forward_applied_to(color, forward);
+        }
         let calibration = if self.color.illuminant == color.illuminant { color.camera_calibration } else { [None, None] };
         ColorData {
             illuminant: self.color.illuminant,
@@ -45,6 +51,70 @@ impl DcpProfile {
             kelvin_presets: color.kelvin_presets.clone(),
         }
     }
+
+    /// `color` developed through `forward` (white-balanced camera RGB → XYZ D50) and this profile's look. White balance
+    /// stays the file's: its colour matrices, illuminants and calibration say what a neutral is under each light, which
+    /// a matrix for white-balanced RGB doesn't. A file without colour matrices gets the one `forward` implies at D50
+    /// (the inverse: XYZ → white-balanced camera RGB), so its as-shot white still balances and white-balance changes
+    /// move by the ratio between the two whites; its Kelvin scale is no more absolute than the neutral fallback's. A raw
+    /// file goes through [`applied_to_shot`](Self::applied_to_shot), which gives it matrices first.
+    fn forward_applied_to(&self, color: &ColorData, forward: Mat3) -> ColorData {
+        let look = crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() };
+        let baseline_exposure = color.baseline_exposure + self.color.baseline_exposure;
+        if crate::color::has_matrix(color) {
+            return ColorData { forward_matrix: [Some(forward), None], profile: look, baseline_exposure, ..color.clone() };
+        }
+        ColorData {
+            illuminant: [D50_ILLUMINANT, 0],
+            color_matrix: [forward.inverse(), None],
+            forward_matrix: [Some(forward), None],
+            camera_calibration: [None, None],
+            profile: look,
+            baseline_exposure,
+            ..color.clone()
+        }
+    }
+
+    /// The forward matrix of a profile with no colour matrix (one read from a camera's ICC profile), else `None`.
+    pub fn forward_only(&self) -> Option<Mat3> {
+        if crate::color::has_matrix(&self.color) {
+            return None;
+        }
+        self.color.forward_matrix.iter().flatten().next().copied()
+    }
+
+    /// [`applied_to`](Self::applied_to) for a raw file from camera `make` / `model`, shot with white-balance
+    /// `multipliers`. A forward-only profile describes white-balanced camera RGB, not which camera values a light's
+    /// white gives. With the inverse of the forward matrix alone as the colour matrix, a Nikon D800 NEF's flash-lit
+    /// grey patch read as tint +150, the end of the scale, and the white-balance picker could not neutralise it. So a
+    /// file without colour matrices of its own first takes its camera's measured ones ([`crate::spectral::find`]): As
+    /// Shot, the presets and the picker then read the Kelvin and tint they read without the profile. For a camera with
+    /// none, the inverse is anchored at the file's as-shot neutral (which then reads as D50), so other whites are
+    /// reached by their ratio to it and stay near the locus. Any other file or profile: `applied_to`.
+    pub fn applied_to_shot(&self, color: &ColorData, make: Option<&str>, model: Option<&str>, multipliers: Option<[f32; 3]>) -> ColorData {
+        let Some(forward) = self.forward_only().filter(|_| !crate::color::has_matrix(color)) else {
+            return self.applied_to(color);
+        };
+        let mut base = color.clone();
+        let measured = model.and_then(|m| crate::spectral::find(make, m)).is_some_and(|camera| camera.fill(&mut base));
+        if !measured && let (Some(n), Some(inverse)) = (color.as_shot_neutral.or_else(|| multipliers.and_then(neutral_of)), forward.inverse()) {
+            base.illuminant = [D50_ILLUMINANT, 0];
+            base.color_matrix = [Some(Mat3::diag(n[0], n[1], n[2]).mul(&inverse)), None];
+            base.forward_matrix = [None, None];
+            base.camera_calibration = [None, None];
+        }
+        self.applied_to(&base)
+    }
+}
+
+/// D50 (DNG `CalibrationIlluminant` 23), the white a forward matrix is relative to.
+const D50_ILLUMINANT: u16 = 23;
+
+/// The camera neutral white-balance `multipliers` balance (their reciprocals, the largest 1), when they are usable.
+fn neutral_of(multipliers: [f32; 3]) -> Option<[f64; 3]> {
+    let r = multipliers.map(|v| 1.0 / f64::from(v));
+    let largest = r.iter().copied().fold(0.0, f64::max);
+    (r.iter().all(|v| v.is_finite() && *v > 0.0) && largest > 0.0).then(|| r.map(|v| v / largest))
 }
 
 pub use craft_raw::dcp::{DcpError, MAX_DCP_BYTES, is_dcp, read_dcp};
@@ -232,6 +302,118 @@ mod tests {
         assert_eq!(c.color_matrix, p.color.color_matrix);
         assert!(c.profile.hue_sat_map[0].is_some());
         assert!((c.baseline_exposure - 0.25).abs() < 1e-12);
+    }
+
+    /// A profile that is only a forward matrix (as read from a camera's ICC profile; our own numbers, white (1, 1, 1)
+    /// at D50) and the camera red/blue swap it makes visible.
+    fn forward_only() -> (DcpProfile, Mat3) {
+        let srgb_d50 = Mat3([[0.4361, 0.3851, 0.1431], [0.2225, 0.7169, 0.0606], [0.0139, 0.0971, 0.7141]]);
+        let fm = srgb_d50.mul(&Mat3([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]));
+        let p = DcpProfile {
+            name: "Forward".into(),
+            camera_model: String::new(),
+            color: ColorData { forward_matrix: [Some(fm), None], ..Default::default() },
+        };
+        (p, fm)
+    }
+
+    #[test]
+    fn a_forward_matrix_profile_keeps_the_files_white_balance_matrices() {
+        let (p, fm) = forward_only();
+        let own = parse_dcp(&synthetic_dcp(true, false)).unwrap().color;
+        let file = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..own };
+        let c = p.applied_to(&file);
+        assert_eq!((c.illuminant, c.color_matrix), (file.illuminant, file.color_matrix), "white balance stays the file's");
+        assert_eq!(c.forward_matrix[0], Some(fm));
+        assert_eq!(c.as_shot_neutral, file.as_shot_neutral);
+        // the colour now goes through the profile's matrix: the camera's red channel, white balanced, is the
+        // profile's first colorant (here the swapped-in blue), not what the file's own matrix makes of it
+        let white = crate::color::as_shot_white_of(&c, None);
+        let n = crate::color::camera_neutral(&c, white);
+        let red = crate::color::camera_to_xyz_d50(&c, white).apply([n[0], 0.0, 0.0]);
+        let want = fm.apply([1.0, 0.0, 0.0]);
+        assert!(red.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{red:?} vs {want:?}");
+        let before = crate::color::camera_to_xyz_d50(&file, white).apply([n[0], 0.0, 0.0]);
+        assert!(before.iter().zip(want).any(|(a, b)| (a - b).abs() > 1e-2), "the file's own matrix differs: {before:?}");
+    }
+
+    #[test]
+    fn a_forward_matrix_profile_gives_a_file_without_matrices_a_colour_model() {
+        let (p, fm) = forward_only();
+        let file = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..Default::default() };
+        assert!(!crate::color::has_matrix(&file));
+        let c = p.applied_to(&file);
+        assert!(crate::color::has_matrix(&c), "no longer the neutral fallback");
+        // under D50 the camera transform is the profile's own matrix
+        let to_d50 = crate::color::camera_to_xyz_d50(&c, lightcraft_color::D50);
+        assert!(to_d50.0.iter().flatten().zip(fm.0.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3), "{to_d50:?} vs {fm:?}");
+        // and the as-shot neutral is still neutral after white balance
+        let t = crate::color::camera_transform_of(&c, crate::color::as_shot_white_of(&c, None));
+        let balanced = t.matrix.apply([0.5 * f64::from(t.wb[0]), f64::from(t.wb[1]), 0.7 * f64::from(t.wb[2])]);
+        let spread = balanced.iter().fold(0.0f64, |m, v| m.max((v - balanced[1]).abs()));
+        assert!(spread < 1e-3 * balanced[1].abs().max(1e-9), "{balanced:?}");
+    }
+
+    fn close(a: lightcraft_color::Xy, b: lightcraft_color::Xy, tolerance: f64) -> bool {
+        (a.x - b.x).abs() < tolerance && (a.y - b.y).abs() < tolerance
+    }
+
+    /// A raw without colour matrices from a camera with measured ones (a Nikon D800 NEF) keeps that camera's
+    /// white-balance scale under a forward-only profile: As Shot and a picked grey read the whites they read without
+    /// the profile, the picked grey develops neutral, and the colour is the profile's.
+    #[test]
+    fn a_forward_matrix_profile_keeps_a_measured_cameras_white_balance_scale() {
+        let (p, fm) = forward_only();
+        let (make, model) = (Some("NIKON CORPORATION"), "NIKON D800");
+        // the camera set to about 5000 K; a grey under the flash (about 6100 K) gives other camera values
+        let multipliers = Some([1.93, 1.0, 1.42]);
+        let flash_grey = [1.0 / 2.155, 1.0, 1.0 / 1.149];
+        let file = ColorData::default();
+        let mut own = file.clone();
+        assert!(crate::spectral::find(make, model).expect("the D800 has measured matrices").fill(&mut own));
+        let c = p.applied_to_shot(&file, make, Some(model), multipliers);
+        assert_eq!((c.illuminant, c.color_matrix), (own.illuminant, own.color_matrix), "white balance is the camera's");
+        assert_eq!(c.forward_matrix, [Some(fm), None], "colour is the profile's");
+        let as_shot = crate::color::as_shot_white_of(&c, multipliers);
+        assert!(close(as_shot, crate::color::as_shot_white_of(&own, multipliers), 1e-9), "{as_shot:?}");
+        let picked = crate::color::neutral_to_xy(&c, flash_grey);
+        assert!(close(picked, crate::color::neutral_to_xy(&own, flash_grey), 1e-9), "{picked:?}");
+        let t = crate::color::camera_transform_of(&c, picked);
+        let balanced = t.matrix.apply(std::array::from_fn(|i| flash_grey[i] * f64::from(t.wb[i])));
+        let spread = balanced.iter().fold(0.0f64, |m, v| m.max((v - balanced[1]).abs()));
+        assert!(spread < 1e-3 * balanced[1].abs(), "the picked grey develops neutral: {balanced:?}");
+        // without the camera's make and model it is the anchored fallback below, on another scale
+        let anchored = p.applied_to_shot(&file, None, None, multipliers);
+        assert_ne!(anchored.color_matrix, own.color_matrix);
+    }
+
+    /// A raw without colour matrices from a camera with none measured: the profile's inverse is anchored at the
+    /// as-shot neutral, which reads as D50, and another white's camera values are the as-shot neutral times what the
+    /// profile says white-balanced camera RGB is for it. The inverse alone read the as-shot neutral as a white well
+    /// off the locus (the green the picker could not undo).
+    #[test]
+    fn a_forward_matrix_profile_anchors_an_unmeasured_camera_at_its_as_shot_white() {
+        let (p, fm) = forward_only();
+        let shot = [2.0f32, 1.0, 1.5];
+        let multipliers = Some(shot);
+        let file = ColorData::default();
+        let c = p.applied_to_shot(&file, Some("Nobody"), Some("Unmeasured One"), multipliers);
+        assert_eq!(c.forward_matrix, [Some(fm), None]);
+        assert!(close(crate::color::as_shot_white_of(&c, multipliers), lightcraft_color::D50, 1e-3));
+        let d65 = lightcraft_color::D65;
+        let n = crate::color::camera_neutral(&c, d65);
+        let want = fm.inverse().unwrap().apply(d65.to_xyz());
+        let want: [f64; 3] = std::array::from_fn(|i| want[i] / f64::from(shot[i]));
+        let ratio: [f64; 3] = std::array::from_fn(|i| n[i] / want[i]);
+        assert!(ratio.iter().all(|r| (r / ratio[1] - 1.0).abs() < 1e-6), "{n:?} vs {want:?}");
+        let plain = crate::color::as_shot_white_of(&p.applied_to(&file), multipliers);
+        assert!(!close(plain, lightcraft_color::D50, 0.03), "the inverse alone: {plain:?}");
+        // a file stating its own as-shot neutral is anchored at that, and a file with matrices keeps them
+        let stated = ColorData { as_shot_neutral: Some([0.6, 1.0, 0.8]), ..Default::default() };
+        let c = p.applied_to_shot(&stated, None, None, None);
+        assert!(close(crate::color::as_shot_white_of(&c, None), lightcraft_color::D50, 1e-3));
+        let own = parse_dcp(&synthetic_dcp(true, false)).unwrap().color;
+        assert_eq!(p.applied_to_shot(&own, None, None, multipliers), p.applied_to(&own));
     }
 }
 

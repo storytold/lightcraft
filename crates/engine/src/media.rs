@@ -101,7 +101,33 @@ impl LoadedCameraProfile {
     /// Parse a `.dcp` file's bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, lightcraft_raw::dcp::DcpError> {
         let profile = lightcraft_raw::dcp::parse_dcp(bytes)?;
-        Ok(LoadedCameraProfile { profile: Arc::new(profile), fingerprint: Hasher128::new().update(bytes).finish().0 as u64 | 1 })
+        Ok(Self::with_fingerprint(profile, bytes))
+    }
+
+    /// Parse a camera's ICC profile (`.icc` / `.icm`, device class input): its colorant matrix becomes the forward
+    /// matrix of a profile with no colour matrices, which develops a raw's white-balanced RGB and leaves white balance
+    /// to the file ([`DcpProfile::applied_to`]). `name` is used when the profile has no description.
+    pub fn parse_icc(bytes: &[u8], name: &str) -> Result<Self, lightcraft_codecs::icc::CameraIccError> {
+        let camera = lightcraft_codecs::icc::camera_input(bytes)?;
+        let color = lightcraft_raw::ColorData { forward_matrix: [Some(camera.forward_matrix), None], ..Default::default() };
+        let profile = DcpProfile { name: camera.description.unwrap_or_else(|| name.to_string()), camera_model: String::new(), color };
+        Ok(Self::with_fingerprint(profile, bytes))
+    }
+
+    /// Read and parse a camera profile file of either kind, by its extension (`.dcp`, else ICC).
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        // (a bounded read of any camera profile file, 64 MiB at most)
+        let bytes = lightcraft_raw::dcp::read_dcp(path).map_err(|e| e.to_string())?;
+        if crate::cmd::dcp_profiles::is_icc_file(path) {
+            let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            Self::parse_icc(&bytes, &stem).map_err(|e| e.to_string())
+        } else {
+            Self::parse(&bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    fn with_fingerprint(profile: DcpProfile, bytes: &[u8]) -> Self {
+        LoadedCameraProfile { profile: Arc::new(profile), fingerprint: Hasher128::new().update(bytes).finish().0 as u64 | 1 }
     }
 }
 

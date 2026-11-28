@@ -147,8 +147,10 @@ fn load_bytes_now(
         // `Photo::relative_wb` and the quick previews use: a profile's matrices must not turn a relative white balance
         // into Kelvin, which would read existing edits as absolute temperatures)
         let own_scale = dcp.map(|_| WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata));
+        // (a forward-only profile, a camera's ICC profile, keeps the camera's measured matrices for white balance)
         if let Some(p) = dcp {
-            raw.color = p.applied_to(&raw.color);
+            let meta = &raw.metadata;
+            raw.color = p.applied_to_shot(&raw.color, meta.make.as_deref(), meta.model.as_deref(), raw.wb_multipliers);
         }
         // Which scale white balance is edited on, and the as-shot white on it, from the file's own colour tags or
         // the camera's measured matrices (`Photo::relative_wb` decides the same from the catalog's camera)

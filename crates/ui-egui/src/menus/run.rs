@@ -2120,6 +2120,11 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// Whether lower-cased `path` names a camera profile file (`.dcp`, `.icc`, `.icm`), which `profile.import` takes.
+fn camera_profile_path(path: &str) -> bool {
+    [".dcp", ".icc", ".icm"].iter().any(|ext| path.ends_with(ext))
+}
+
 /// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
@@ -2227,22 +2232,22 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         Ok(paths) => paths,
         Err(answer) => return answer,
     };
-    // .cube LUTs (and those inside zips / folders) become profiles, .dcp files camera profiles
+    // .cube LUTs (and those inside zips / folders) become profiles, .dcp and camera .icc / .icm files camera profiles
     let lut_paths: Vec<&String> = paths
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            l.ends_with(".cube") || l.ends_with(".dcp") || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
+            l.ends_with(".cube") || camera_profile_path(&l) || l.ends_with(".zip") || std::path::Path::new(p.as_str()).is_dir()
         })
         .collect();
     let mut news = ImportNews::default();
     let profiles = if lut_paths.is_empty() { Value::Null } else { import_luts(app, &lut_paths, &mut news) };
-    // (.dcp camera profiles went to profile.import above)
+    // (camera profiles went to profile.import above)
     let preset_paths: Vec<&String> = paths
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            !l.ends_with(".cube") && !l.ends_with(".dcp")
+            !l.ends_with(".cube") && !camera_profile_path(&l)
         })
         .collect();
     let r = import_preset_files(app, &preset_paths, &mut news);

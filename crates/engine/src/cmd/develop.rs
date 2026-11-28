@@ -795,7 +795,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             // an imported camera profile whose file is missing or damaged: choosing it would develop with the
             // file's own colour without saying so
-            if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
+            if crate::cmd::dcp_profiles::is_camera_profile_id(&id) && !s.media.camera_profiles.contains_key(&id) {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
             }
             edit(s, "develop.profile", "Profile", |d| {
