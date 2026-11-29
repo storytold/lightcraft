@@ -124,9 +124,11 @@ impl DcpProfile {
         let measured = model.and_then(|m| crate::spectral::find(make, m)).is_some_and(|camera| camera.fill(&mut base));
         if !measured && let (Some(n), Some(inverse)) = (color.as_shot_neutral.or_else(|| multipliers.and_then(neutral_of)), forward.inverse()) {
             base.illuminant = [D50_ILLUMINANT, 0];
-            // XYZ of the as-shot white, adapted to D50, gives (1, 1, 1) through the inverse: the as-shot neutral `n`
+            // XYZ of the as-shot white, adapted to D50, gives (1, 1, 1) through the inverse: the as-shot neutral `n`,
+            // less the file's analog balance, which the colour model applies on top (AB · CM) and which stays
             let adapt = as_shot_white.map_or(Mat3::IDENTITY, |w| lightcraft_color::bradford(w, lightcraft_color::D50));
-            base.color_matrix = [Some(Mat3::diag(n[0], n[1], n[2]).mul(&inverse).mul(&adapt)), None];
+            let ab = color.analog_balance.filter(|a| a.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or([1.0; 3]);
+            base.color_matrix = [Some(Mat3::diag(n[0] / ab[0], n[1] / ab[1], n[2] / ab[2]).mul(&inverse).mul(&adapt)), None];
             base.forward_matrix = [None, None];
             base.camera_calibration = [None, None];
         }
@@ -493,6 +495,12 @@ mod tests {
         // a file stating its own as-shot neutral is anchored at that, and a file with matrices keeps them
         let stated = ColorData { as_shot_neutral: Some([0.6, 1.0, 0.8]), ..Default::default() };
         let c = p.applied_to_shot(&stated, None, None, None, None);
+        assert!(close(crate::color::as_shot_white_of(&c, None), lightcraft_color::D50, 1e-3));
+        // CodeRabbit on #4884: with an analog balance, which the colour model multiplies in again, the as-shot
+        // neutral still reads as the anchor, and the balance stays
+        let balanced = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), analog_balance: Some([2.0, 1.0, 1.0]), ..Default::default() };
+        let c = p.applied_to_shot(&balanced, None, None, None, None);
+        assert_eq!(c.analog_balance, Some([2.0, 1.0, 1.0]));
         assert!(close(crate::color::as_shot_white_of(&c, None), lightcraft_color::D50, 1e-3));
         // given the white the file's own scale reads at As Shot (its Kelvin presets'), the anchor reads that instead
         let presets_white = lightcraft_color::Xy { x: 0.362, y: 0.371 };
