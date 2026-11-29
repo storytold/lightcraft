@@ -50,6 +50,11 @@ the current photo and key before drawing. Loading or failure leaves an empty bac
 label; a previous photo's distribution is never used as a fallback. Library and display resets
 clear the diagnostic. It never reads or writes rendered thumbnail or view caches.
 
+Before it prepares local masks, the diagnostic checks every visible brush mask against its dab
+budget at the diagnostic's own size and crop, as the normal preview does. Past the budget, mask
+preparation would drop the later strokes, so the request fails instead, in the native renderer and
+in the browser worker. The backdrop then shows "Input histogram unavailable".
+
 Native previews use the selected monitor primaries and proof transform. Browser worker previews
 currently use their existing sRGB request semantics. HDR edits use the SDR preview rendition,
 including its brightness and contrast offsets; this graph does not represent the HDR export's
@@ -59,9 +64,10 @@ headroom. The help text states this limit. No output toggle or new edit setting 
 
 Procedural regressions cover exposure, nonidentity curves and their order, built-in and LUT
 profiles, crop and window handling, size bounds, HDR and nonfinite boundaries, display primaries,
-proof transforms, cache separation and late completions across edits, photos, channels and library
-resets. A GPU comparison checks each curve prefix against the existing GPU renderer. Headless UI
-tests check channel selection, output separation, loading, failure and no-photo states.
+proof transforms, over-budget brush masks, cache separation and late completions across edits,
+photos, channels and library resets. A GPU comparison checks each curve prefix against the existing
+GPU renderer. Headless UI tests check channel selection, output separation, loading, failure
+(including an over-budget brush) and no-photo states.
 
 These tests establish LightCraft's stage contract. They do not establish Lightroom colour parity,
 real-camera accuracy or performance on every platform.

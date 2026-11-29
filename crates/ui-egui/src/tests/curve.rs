@@ -701,3 +701,31 @@ fn review_unknown_curve_channel_uses_point_input_and_default_stays_parametric() 
     assert_ne!(parametric.2, point.2);
     assert!(h.painted_text().iter().any(|s| s == "Sampled input"));
 }
+
+// Review of #987: a brush mask past its dab budget fails the input sample, as it fails the preview,
+// and the backdrop shows its unavailable state instead of a sample of a mask missing later strokes
+#[test]
+fn an_over_budget_brush_mask_leaves_the_input_histogram_unavailable() {
+    use crate::render::Slot;
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskShape};
+    let mut h = curve_input_open();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    let before = h.app.renderer.curve_histogram.clone().expect("a real input histogram before the brush");
+    // ten far-flung strokes, 640,000 dabs each at 256 px: past the mask's budget of two million
+    let far = BrushStroke {
+        points: vec![lightcraft_geom::Point::new(-4000.0, 0.5), lightcraft_geom::Point::new(4000.0, 0.5)],
+        size: 0.05,
+        ..Default::default()
+    };
+    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+    let mut edit = (*h.app.session.develop_of(PhotoId(1)).unwrap()).clone();
+    edit.masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    h.app.session.set_develop(PhotoId(1), edit, "brush").unwrap();
+    assert!(h.settle(T), "still pending: {:?}", h.app.renderer.pending_slots());
+    let failure = h.app.renderer.failure_of(Slot::CurveHistogram, PhotoId(1)).unwrap_or_default();
+    assert!(failure.contains("dabs"), "{failure}");
+    assert_eq!(h.app.renderer.curve_histogram.as_ref(), Some(&before), "the rejected request stores no sample");
+    assert!(h.painted_text().iter().any(|t| t == "Input histogram unavailable"));
+    assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
+}

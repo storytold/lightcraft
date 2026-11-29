@@ -12,7 +12,7 @@ fn bent() -> Vec<Point> {
     vec![Point::new(0.0, 0.04), Point::new(0.25, 0.65), Point::new(1.0, 0.95)]
 }
 fn sample(s: &DevelopSettings, ch: CurveInput) -> Rendered {
-    render(&source(), &SourceInfo::default(), s, &RenderRequest::fit(128, 32), None, ch)
+    render(&source(), &SourceInfo::default(), s, &RenderRequest::fit(128, 32), None, ch).unwrap()
 }
 
 #[test]
@@ -102,26 +102,26 @@ fn grain_lut_and_proof_warning_colours_are_after_the_sample() {
     assert_ne!(output.image, after.image);
     let mut req = RenderRequest::fit(128, 32);
     req.proof = Some(Proof { space: OutputSpace::Srgb, dest_warning: true, display_warning: true, ..Default::default() });
-    let warning = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master);
+    let warning = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master).unwrap();
     req.proof.as_mut().unwrap().dest_warning = false;
     req.proof.as_mut().unwrap().display_warning = false;
-    assert_eq!(warning.histogram, render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master).histogram);
+    assert_eq!(warning.histogram, render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master).unwrap().histogram);
 }
 
 #[test]
 fn crop_changes_the_sample_but_zoom_windows_do_not_and_sizes_are_bounded() {
     let mut s = DevelopSettings::default();
     let req = RenderRequest::fit(128, 32);
-    let whole = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master);
+    let whole = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master).unwrap();
     let window = RenderRequest { window: Some(PixelWindow { x: 32, y: 0, w: 32, h: 32 }), ..req };
-    assert_eq!(whole.histogram, render(&source(), &SourceInfo::default(), &s, &window, None, CurveInput::Master).histogram);
+    assert_eq!(whole.histogram, render(&source(), &SourceInfo::default(), &s, &window, None, CurveInput::Master).unwrap().histogram);
     s.crop.geometry.rect = lightcraft_geom::Rect::new(0.5, 0.0, 1.0, 1.0);
-    let cropped = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master);
+    let cropped = render(&source(), &SourceInfo::default(), &s, &req, None, CurveInput::Master).unwrap();
     assert_ne!(whole.histogram, cropped.histogram);
     let uncropped = RenderRequest { apply_crop: false, ..req };
-    assert_eq!(whole.histogram, render(&source(), &SourceInfo::default(), &s, &uncropped, None, CurveInput::Master).histogram);
+    assert_eq!(whole.histogram, render(&source(), &SourceInfo::default(), &s, &uncropped, None, CurveInput::Master).unwrap().histogram);
     let huge = RenderRequest::fit(usize::MAX, usize::MAX);
-    let bounded = render(&source(), &SourceInfo::default(), &s, &huge, None, CurveInput::Master);
+    let bounded = render(&source(), &SourceInfo::default(), &s, &huge, None, CurveInput::Master).unwrap();
     assert!(bounded.image.width <= EDGE && bounded.image.height <= EDGE);
     assert!(bounded.histogram.total <= (EDGE * EDGE) as u32);
 }
@@ -144,7 +144,7 @@ fn hdr_preview_uses_its_sdr_rendition_and_bins_do_not_alias_headroom_to_white() 
     assert_eq!(h.luma, h.r);
     let src = Arc::new(Rgb32f::from_fn(8, 8, |_, _| [4.0; 3]));
     let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(8, 8) };
-    let high = render(&src, &SourceInfo::default(), &s, &req, None, CurveInput::Parametric);
+    let high = render(&src, &SourceInfo::default(), &s, &req, None, CurveInput::Parametric).unwrap();
     assert_eq!(high.histogram.r.iter().sum::<u32>(), 0, "HDR values lie beyond the curve axes");
 }
 
@@ -159,8 +159,8 @@ fn diagnostic_and_normal_renders_share_spatial_cache_without_changing_pixels() {
     let req = RenderRequest::fit(128, 32);
     let cache = StageCache::default();
     let before = crate::render_cached(&src, &info, &s, &req, &cache);
-    let a = render(&src, &info, &s, &req, Some(&cache), CurveInput::Red);
-    let b = render(&src, &info, &s, &req, None, CurveInput::Red);
+    let a = render(&src, &info, &s, &req, Some(&cache), CurveInput::Red).unwrap();
+    let b = render(&src, &info, &s, &req, None, CurveInput::Red).unwrap();
     let after = crate::render_cached(&src, &info, &s, &req, &cache);
     assert_eq!(a.histogram, b.histogram);
     assert_eq!(before.image, after.image);
@@ -177,21 +177,46 @@ fn input_uses_the_display_primaries_and_effective_edit() {
     s.curve.master = bent();
     s.set_section_enabled("light", false);
     let req = RenderRequest::fit(128, 32);
-    let disabled = render(&src, &info, &s, &req, None, CurveInput::Red);
+    let disabled = render(&src, &info, &s, &req, None, CurveInput::Red).unwrap();
     let mut effective = s.effective().into_owned();
     effective.curve = CurveInput::Red.predecessors(&effective.curve);
     assert_eq!(disabled.image, crate::render(&src, &info, &effective, &req).image);
     let mut previous = DevelopSettings::default();
     previous.curve.lights = 45.0;
-    let srgb = render(&src, &info, &previous, &req, None, CurveInput::Red);
+    let srgb = render(&src, &info, &previous, &req, None, CurveInput::Red).unwrap();
     for space in [OutputSpace::DisplayP3, OutputSpace::Rec2020] {
         let display = RenderRequest { display: crate::DisplaySpace::of(space, 7), ..req };
-        let input = render(&src, &info, &previous, &display, None, CurveInput::Red);
+        let input = render(&src, &info, &previous, &display, None, CurveInput::Red).unwrap();
         let normal = crate::render(&src, &info, &previous, &display);
         assert_eq!(input.image, normal.image, "the prefix is encoded in the actual preview primaries");
         assert_ne!(input.histogram, srgb.histogram);
         let proof = RenderRequest { proof: Some(Proof { space: OutputSpace::Srgb, ..Default::default() }), ..display };
-        let proof_input = render(&src, &info, &previous, &proof, None, CurveInput::Red);
+        let proof_input = render(&src, &info, &previous, &proof, None, CurveInput::Red).unwrap();
         assert_eq!(proof_input.image, crate::render(&src, &info, &previous, &proof).image);
     }
+}
+
+/// A visible brush mask of `strokes`.
+fn brush(strokes: Vec<lightcraft_develop::BrushStroke>) -> lightcraft_develop::Mask {
+    use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes } };
+    Mask { visible: true, components: vec![component], ..Default::default() }
+}
+
+// Review of #987: mask preparation drops the strokes past the budget, so a sample of an over-budget
+// brush is not this edit's input. It fails, like the normal preview, at the diagnostic's own size.
+#[test]
+fn an_over_budget_brush_mask_fails_the_sample_instead_of_dropping_strokes() {
+    use lightcraft_develop::BrushStroke;
+    let stroke = |x0: f64, x1: f64| BrushStroke { points: vec![Point::new(x0, 0.5), Point::new(x1, 0.5)], size: 0.05, ..Default::default() };
+    let full_size = RenderRequest::fit(4096, 4096);
+    // ten far-flung strokes, 640,000 dabs each at the sample's 256 px: past the mask's budget of two million
+    let mut s = DevelopSettings::default();
+    s.masks.push(brush(vec![stroke(-4000.0, 4000.0); 10]));
+    let err = render(&source(), &SourceInfo::default(), &s, &full_size, None, CurveInput::Master).err().unwrap_or_default();
+    assert!(err.contains("dabs"), "{err}");
+    // a brush within its budget still samples
+    let mut s = DevelopSettings::default();
+    s.masks.push(brush(vec![stroke(0.2, 0.6)]));
+    assert!(render(&source(), &SourceInfo::default(), &s, &full_size, None, CurveInput::Master).is_ok());
 }

@@ -61,6 +61,10 @@ impl CurveInput {
 /// before quantization. For Master/Parametric, `luma` is an encoded luminance summary (the actual
 /// curves act on each RGB component). Values outside 0..1 and nonfinite values are not plotted.
 /// An 8-bit preview request of an HDR edit uses its SDR rendition, like the main preview.
+///
+/// Fails when a visible brush mask is over its dab budget at this diagnostic's own size and crop
+/// ([`crate::check_brush_budget`]): mask preparation would drop the later strokes, and the caller
+/// would show a sample of the wrong mask as the curve's input.
 pub fn render(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
@@ -68,7 +72,7 @@ pub fn render(
     request: &RenderRequest,
     cache: Option<&StageCache>,
     input: CurveInput,
-) -> Rendered {
+) -> Result<Rendered, String> {
     let request = RenderRequest {
         max_w: request.max_w.clamp(1, EDGE),
         max_h: request.max_h.clamp(1, EDGE),
@@ -76,7 +80,8 @@ pub fn render(
         overlay: crate::Overlay::None,
         ..*request
     };
-    crate::render_impl(crate::Src::Shared(src), info, settings, &request, cache, Some(input))
+    crate::check_brush_budget(src, info, settings, &request)?;
+    Ok(crate::render_impl(crate::Src::Shared(src), info, settings, &request, cache, Some(input)))
 }
 
 pub(crate) fn finish(

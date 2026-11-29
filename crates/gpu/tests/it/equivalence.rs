@@ -172,7 +172,7 @@ fn curve_input_matches_the_gpu_prefix_and_keeps_later_operations_out() {
     let info = SourceInfo::default();
     let req = RenderRequest::fit(128, 64);
     for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red, CurveInput::Green, CurveInput::Blue] {
-        let input = curve_input::render(&src, &info, &s, &req, None, ch);
+        let input = curve_input::render(&src, &info, &s, &req, None, ch).unwrap();
         let mut previous = s.clone();
         previous.curve = ch.predecessors(&s.curve);
         previous.grain = Default::default();

@@ -369,6 +369,7 @@ impl RenderJob {
                 let src = &source.image_for(self.settings.denoise_amount());
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
+                    // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                     let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);
                     return RenderResult {
                         request_id: self.request_id,
@@ -376,7 +377,7 @@ impl RenderJob {
                         photo: self.photo,
                         level: self.level,
                         key: self.key,
-                        rendered: Ok(rendered),
+                        rendered,
                         gpu_fallback: None,
                         loaded: (!was_loaded).then_some(source),
                         quick: None,

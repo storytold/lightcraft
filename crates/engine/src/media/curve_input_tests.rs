@@ -31,3 +31,22 @@ fn curve_input_jobs_never_read_or_write_photo_caches_and_key_on_preceding_edits(
     let changed = s.thumb_job(id, EDGE).unwrap().with_curve_input(CurveInput::Master);
     assert_ne!(changed.key, input_key, "the preceding parametric curve invalidates master input");
 }
+
+// Review of #987: an over-budget brush mask fails the diagnostic job, as it fails every other render
+// job, instead of returning a sample of a mask that is missing its later strokes
+#[test]
+fn an_over_budget_brush_mask_fails_the_curve_input_job() {
+    use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskShape};
+    use lightcraft_geom::Point;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    // ten far-flung strokes, 640,000 dabs each at 256 px: past the mask's budget of two million
+    let far = BrushStroke { points: vec![Point::new(-4000.0, 0.5), Point::new(4000.0, 0.5)], size: 0.05, ..Default::default() };
+    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+    let mut edit = (*s.develop_of(id).unwrap()).clone();
+    edit.masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    s.set_develop(id, edit, "brush").unwrap();
+    let r = s.thumb_job(id, EDGE).unwrap().with_curve_input(CurveInput::Master).run();
+    let err = r.rendered.err().unwrap_or_default();
+    assert!(err.contains("dabs"), "{err}");
+}
