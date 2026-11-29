@@ -162,8 +162,9 @@ pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io:
     let root_path = browse_path(Path::new(root))?;
     let root = root_path.to_string_lossy().to_string();
     // one of the library's data folders, or the library under another name: nothing to browse
-    // (the library compared in the root's spelling)
+    // (the library compared in the root's spelling; a folder that is not there is an error)
     if input.skip.as_deref().is_some_and(|lib| crate::walk::keeps_out(&root_path, &browse_path(lib).unwrap_or_else(|_| lib.to_path_buf()))) {
+        std::fs::metadata(&root_path)?;
         return Ok(Vec::new());
     }
     if subfolders {

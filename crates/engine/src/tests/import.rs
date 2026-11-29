@@ -831,6 +831,9 @@ fn browsing_with_subfolders_matches_a_library_named_through_dots() {
     assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
     let lib = dir.join("lib").to_string_lossy().to_string();
     assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    // a folder in a data folder that is not there is an error, not an empty listing
+    let gone = dir.join("lib").join("thumbs").join("gone").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &gone, false).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

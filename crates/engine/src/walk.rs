@@ -149,17 +149,20 @@ impl<'a> LibraryFolder<'a> {
     /// Whether a walk stays out of `folder` ([`keeps_out`]).
     fn keeps_out(&self, folder: &Path) -> bool {
         let data = |rest: &Path| rest.components().next().is_some_and(|c| crate::library::DATA_FOLDERS.iter().any(|d| c.as_os_str() == *d));
-        // the folder under the library's name as given, else in the same absolute spelling (a
-        // relative library and an absolute folder, or a library named through `..`). The folder is
-        // spelled by name; when it has a `..` in it, the match counts only when the spelling with
-        // the links before each `..` resolved ([`crate::import::browse_path`]) is the same, so a
-        // link before a `..` is compared where it points
+        // the folder under the library's name as given, else in the same absolute spelling (a relative library and an absolute
+        // folder, or a library named through `..`). A folder with `..` takes that spelling only
+        // when its `..`s lead the same way by name and with the links before them resolved
+        // ([`crate::import::browse_path`]); otherwise it is compared where it resolves, below.
+        let has_parent = |p: &Path| p.components().any(|c| c == std::path::Component::ParentDir);
         let by_name = folder.strip_prefix(self.named).map(Path::to_path_buf).ok().or_else(|| {
-            let spelling = crate::import::browse_spelling(folder).ok()?;
-            let rest = spelling.strip_prefix(&self.spelled).ok()?.to_path_buf();
-            let parent = folder.components().any(|c| c == std::path::Component::ParentDir);
-            let same = !parent || crate::import::browse_path(folder).is_ok_and(|resolved| resolved == spelling);
-            same.then_some(rest)
+            let spelling = if has_parent(folder) {
+                let by_name = crate::import::browse_spelling(folder).ok()?;
+                by_name.strip_prefix(&self.spelled).ok()?;
+                (crate::import::browse_path(folder).ok()? == by_name).then_some(by_name)?
+            } else {
+                std::path::absolute(folder).ok()?
+            };
+            spelling.strip_prefix(&self.spelled).ok().map(Path::to_path_buf)
         });
         // one of the library's data folders (or a folder in one), named as the library is
         if by_name.as_deref().is_some_and(data) {
@@ -531,6 +534,29 @@ mod tests {
         let w = files_in(&library, Some(&dotted), Limits::default(), |_| true);
         assert_eq!(w.files, vec![library.join("photos").join("a.jpg")], "{w:?}");
         assert!(keeps_out(&library.join("thumbs"), &dotted));
+        // and the other way round: the library by its plain name, the folder through `..`
+        let photos = dotted.join("photos");
+        assert_eq!(files_in(&photos, Some(&library), Limits::default(), |_| true).files, [photos.join("a.jpg")]);
+        assert!(keeps_out(&dotted.join("thumbs"), &library));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link into the library followed by `..` stays an alias of the library and is not walked;
+    /// a link inside the library followed by `..` names an ordinary photo folder and is walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_dots_into_the_library_stay_an_alias() {
+        let d = tmp("alias-dots");
+        let library = d.join("library");
+        std::fs::create_dir_all(library.join("photos")).unwrap();
+        std::fs::create_dir_all(library.join("album").join("sub")).unwrap();
+        std::fs::create_dir_all(d.join("incoming")).unwrap();
+        std::fs::write(library.join("photos").join("a.jpg"), b"photo").unwrap();
+        std::fs::write(library.join("album").join("b.jpg"), b"photo").unwrap();
+        std::os::unix::fs::symlink(library.join("photos"), d.join("incoming").join("link")).unwrap();
+        std::os::unix::fs::symlink(library.join("album").join("sub"), library.join("link")).unwrap();
+        assert!(keeps_out(&d.join("incoming").join("link").join(".."), &library));
+        assert!(!keeps_out(&library.join("link").join(".."), &library));
         let _ = std::fs::remove_dir_all(&d);
     }
 
