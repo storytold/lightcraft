@@ -58,17 +58,23 @@ photo has no label of its own, and the keyword finds the photo. Setting a label 
 colour (Edit → Undo brings it back); importing the catalog again brings it back too.
 
 **Smart albums.** A smart album whose every condition has a LightCraft smart album rule comes in as a smart album
-with those rules: rating, colour tag, keywords, any text, capture date (also its year or month), orientation,
+with those rules: rating, colour tag, keywords, capture date (also its year or month), orientation,
 lens, serial number, ISO, aperture, shutter speed, focal length, exposure compensation, has GPS, title,
-description, creator, copyright, location, city, state and country. Orange and pink are found by their keyword;
-"is not" on keywords and dates becomes a "none of" group. Conditions switched off in Capture One are left out.
+description, creator, copyright, location, city, state and country. Orange and pink are found by their keyword,
+and "no colour tag" leaves out the photos with that keyword; "is not" on keywords and dates becomes a "none of"
+group. Conditions switched off in Capture One are left out.
 
 Where LightCraft has no rule that means the same (file size, pixel width or height, adjusted, annotated, flash
-mode, the camera owner, the camera's make or model, the IPTC fields LightCraft has no field for, …), the smart
+mode, the camera owner, the camera's make or model, the IPTC fields LightCraft has no field for, Capture One's
+text search, which reads other fields than LightCraft's, …), the smart
 album comes in as a plain album holding the photos its rule selects in the catalog at the time of the import, and
 the import's result names it and the fields. The camera's make or model is one of these because LightCraft's camera
 is both together. Capture One's "is" on keywords tells upper and lower case apart and LightCraft's doesn't, so such
-a condition stays a rule only while the catalog and the library have its keyword in one spelling. Orientation is
+a condition stays a rule only while the catalog and the library have its keyword in one spelling. Its "starts
+with" on keywords tests each level of a keyword (`Nature|Lake` starts with "Lake"), LightCraft's the whole keyword,
+so it counts as one LightCraft has no rule for. A keyword condition that the keyword given to orange and pink
+photos would meet in LightCraft ("is Orange", "contains capture") does too, while the catalog has such photos.
+Orientation is
 taken as Capture One shows the photo, turned by the file's orientation or by hand; LightCraft turns a photo only as
 its file says, so an orientation condition stays a rule only while no photo of the catalog was turned by hand. A
 catalog that doesn't say how its photos are turned leaves a smart album on orientation out, with a warning.

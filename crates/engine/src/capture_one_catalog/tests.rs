@@ -1430,13 +1430,13 @@ fn lightcraft_rules(all: bool, conditions: &[(&str, i64, &str)]) -> serde_json::
 fn smart_album_rules_become_lightcraft_rules() {
     use serde_json::json;
     let one = |key: &str, op: i64, value: &str| lightcraft_rules(true, &[(key, op, value)])["rules"][0].clone();
-    // as in Capture One's dialog: any of rating ≥ 3, the keyword "nature", any text containing "DSCF"
+    // as in Capture One's dialog: any of rating ≥ 3, the keyword "nature", a title containing "DSCF"
     assert_eq!(
-        lightcraft_rules(false, &[("IB_I_BASIC_RATING", 2, "3"), ("IB_S_CONTENT_KEYWORDS", 0, "nature"), ("_textSearch", 6, "DSCF")]),
+        lightcraft_rules(false, &[("IB_I_BASIC_RATING", 2, "3"), ("IB_S_CONTENT_KEYWORDS", 0, "nature"), ("IB_S_STATUS_TITLE", 6, "DSCF")]),
         json!({"match": "any", "rules": [
             {"field": "rating", "op": "gte", "value": 3.0},
             {"field": "keywords", "op": "is", "value": "nature"},
-            {"field": "text", "op": "contains", "value": "DSCF"},
+            {"field": "title", "op": "contains", "value": "DSCF"},
         ]})
     );
     // every number operator
@@ -1584,6 +1584,52 @@ fn smart_album_rules_select_as_capture_one_does() {
     assert_eq!((smart::matches(&tall, &photo, &known()), smart::matches(&tall, &turned, &known())), (Some(false), Some(true)));
     // and unknown when the catalog's rotations weren't read
     assert_eq!(smart::matches(&tall, &CatalogPhoto { turned: None, ..photo }, &known()), None);
+}
+
+/// Conditions LightCraft has a field for but reads otherwise than Capture One: the album holds the
+/// photos Capture One's rule selects, as a smart album would select others.
+#[test]
+fn a_rule_lightcraft_would_read_otherwise_holds_the_photos_it_selects() {
+    let mut headline = CatalogPhoto::default();
+    headline.iptc.headline = "Lakeside".into();
+    // Capture One's text search reads the headline, LightCraft's doesn't
+    assert_eq!(told(smart_outcome(true, &[("_textSearch", 6, "Lakeside")], &[headline])), "[0]: Any Searchable Text");
+    // "starts with" on keywords tests each level in Capture One, the whole keyword in LightCraft
+    let lake = CatalogPhoto { keywords: vec!["Nature|Lake".into()], ..Default::default() };
+    assert_eq!(told(smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", 9, "Lake")], &[lake])), "[0]: Keywords");
+    // an orange photo gets the keyword `Capture One|Orange`, which LightCraft's "is Orange" finds
+    // and Capture One's didn't
+    let orange = CatalogPhoto { color_tag: ColorTag::Orange, ..Default::default() };
+    for (op, value, selected) in [(0, "Orange", "[]"), (1, "orange", "[0]"), (6, "capture", "[]")] {
+        let outcome = smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", op, value)], std::slice::from_ref(&orange));
+        assert_eq!(told(outcome), format!("{selected}: Keywords"), "{op} {value}");
+    }
+    // without orange or pink photos the keyword isn't there, and the rule stays
+    let plain = CatalogPhoto::default();
+    assert!(matches!(smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", 0, "Orange")], &[plain]), smart::Outcome::Smart(_)));
+}
+
+/// "No colour tag" doesn't take in the orange and pink photos LightCraft shows without a label.
+#[test]
+fn a_no_colour_tag_rule_leaves_out_orange_and_pink_photos() {
+    use lightcraft_catalog::{Catalog, ColorLabel, Photo, PhotoId, Source};
+    let photos = [CatalogPhoto { color_tag: ColorTag::Pink, ..Default::default() }, CatalogPhoto::default()];
+    let rules = |op: i64| match smart_outcome(true, &[("IB_S_BASIC_URGENCY", op, "0")], &photos) {
+        smart::Outcome::Smart(rules) => rules,
+        other => panic!("{other:?}"),
+    };
+    let photo = |label: Option<ColorLabel>, keywords: &[&str]| {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 10, 10, "2026-01-01");
+        p.label = label;
+        p.meta.keywords = keywords.iter().map(|k| k.to_string()).collect();
+        p
+    };
+    let cat = Catalog::default();
+    let (pink, untagged, red) = (photo(None, &["Capture One|Pink"]), photo(None, &[]), photo(Some(ColorLabel::Red), &[]));
+    let (none, some) = (rules(0), rules(1));
+    assert_eq!([&pink, &untagged, &red].map(|p| none.matches(p, &cat)), [false, true, false]);
+    assert_eq!([&pink, &untagged, &red].map(|p| some.matches(p, &cat)), [true, false, true]);
+    assert_eq!(none.check(&cat), []);
 }
 
 #[test]
