@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Editing a photo out of the view keeps your place
+- Any edit that takes the open photo out of the view now moves on to the photo after it, or the one before it at the end
+  of the view: un-naming a face in the loupe under a person filter, removing a keyword under a keyword filter, changing a
+  caption under a search, and the like. Before, only a rating, flag or color label did this, and the loupe kept showing a
+  photo the filmstrip no longer had. Compare and Survey still keep showing the photo you edit, and so does View ▸ Hold
+  View Until Refreshed.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
