@@ -312,6 +312,30 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
     }
     let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 300, "wait": true})).unwrap();
     assert_eq!(r["skipped"], 3, "the build asked for skips what the background made {r}");
+    // vangel76 on #4096: a new size in the same view is prepared again, at that size
+    let first = s.preview_build.clone().expect("the build asked for");
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let bigger = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &first)).expect("built again at the new size");
+    assert!(bigger.background);
+    assert!(wait_finished(&bigger), "built");
+    for id in &ids {
+        let p = s.catalog.photo(*id).unwrap().clone();
+        let (w, h) = s.media.rendered.disk().expect("a disk cache").dims(s.view_key(&p, true)).expect("on disk");
+        assert!(w.max(h) > 300, "bigger than the size before");
+    }
+    // a stop from its row still holds for the view, whatever size comes next
+    let hold = crate::prep::TestHold::new();
+    s.prep.edge = 400;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let stopped = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &bigger)).expect("started at the next size");
+    stopped.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&stopped), "a cancelled build stops");
+    s.prep_tick(mode, Some(ids[2]), false);
+    s.prep.edge = 450;
+    s.prep_tick(mode, Some(ids[1]), false);
+    assert!(same_build(&s, &stopped), "not started again in the view it was stopped in");
     let _ = std::fs::remove_dir_all(root);
 }
 
