@@ -1596,6 +1596,12 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
                 let _ = app.run(id, json!({}));
             }
         }
+        if ui
+            .add_enabled(crate::menus::ui_enabled(app, "dialog.mergeHdrBatch"), egui::Button::new(crate::i18n::tr("HDR for Each Bracket Set…")))
+            .clicked()
+        {
+            let _ = app.run("dialog.mergeHdrBatch", json!({}));
+        }
     });
     divider(ui);
     if Row::new(crate::i18n::tr("Rotate Left")).show(ui) {

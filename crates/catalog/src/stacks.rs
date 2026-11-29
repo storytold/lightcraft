@@ -246,7 +246,8 @@ impl Catalog {
         for id in ids {
             match self.stack_of(*id) {
                 Some(s) if stacks.insert(s.id) => {
-                    let set: Vec<PhotoId> = s.photos.iter().copied().filter(|p| self.photos.get(p).is_some_and(|p| !merged(p))).collect();
+                    let set: Vec<PhotoId> =
+                        s.photos.iter().copied().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted && !merged(p))).collect();
                     if set.len() >= 2 {
                         sets.push(set);
                     }
@@ -454,6 +455,9 @@ mod tests {
         let op = c.stack_with_ops(ids[3], &[ids[0], ids[1], ids[2]]).unwrap();
         c.apply(op).unwrap();
         assert_eq!(c.bracket_sets(&[ids[3], ids[0]]), vec![vec![ids[0], ids[1], ids[2]]]);
+        // An older catalog can retain a deleted member in the stack.
+        c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[3]]), vec![vec![ids[0], ids[2]]]);
     }
 
     #[test]

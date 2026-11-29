@@ -89,7 +89,8 @@ USAGE:
         --deghost none|low|medium|high   --no-align   --bracket N (HDR panorama)
         --projection auto|spherical|cylindrical|perspective   --boundary-warp 0..100
         --auto-crop   --fill-edges   --no-auto-settings
-        --preview OUT.png   only render a ≤ 1024 px preview (nothing written next to the files)
+        --preview OUT.png   only render a ≤ 1024 px preview (single merge only)
+        --list-sets         list hdr-batch source sets and unmatched files without merging
   lightcraft-cli synth-merge hdr|panorama -o DIR
       Write synthetic merge inputs (procedural scene; bracketed DNGs or overlapping PNG views).
   lightcraft-cli denoise-serve [OPTIONS]
@@ -430,6 +431,7 @@ fn merge(args: &[String]) -> Result<(), String> {
     };
     let mut p = serde_json::Map::new();
     let mut files = Vec::new();
+    let mut list_sets = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -457,6 +459,9 @@ fn merge(args: &[String]) -> Result<(), String> {
             "--no-auto-settings" => {
                 p.insert("autoSettings".into(), json!(false));
             }
+            "--list-sets" if cmd == "merge.hdrBatch" => list_sets = true,
+            "--list-sets" => return Err("--list-sets is only available for hdr-batch".into()),
+            "--preview" if cmd == "merge.hdrBatch" => return Err("use --list-sets to preview the hdr-batch source sets".into()),
             "--preview" => {
                 p.insert("preview".into(), json!(true));
                 p.insert("previewPath".into(), json!(take_value(args, &mut i, "--preview")?));
@@ -481,7 +486,8 @@ fn merge(args: &[String]) -> Result<(), String> {
     });
     p.insert("ids".into(), json!(ids));
     let t0 = std::time::Instant::now();
-    let mut out = s.execute(cmd, &Value::Object(p)).map_err(|e| e.to_string())?;
+    let command = if list_sets { "merge.hdrBatchPlan" } else { cmd };
+    let mut out = s.execute(command, &Value::Object(p)).map_err(|e| e.to_string())?;
     out["seconds"] = json!(t0.elapsed().as_secs_f64());
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     Ok(())
