@@ -229,7 +229,7 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(appearance_json(app))
 }
 
-/// View ▸ Loupe Background: `{color?}` sets the colour behind the photo, `{}` reads it; an unknown
+/// View ▸ Appearance ▸ Loupe Background: `{color?}` sets the colour behind the photo, `{}` reads it; an unknown
 /// colour is refused and changes nothing.
 fn loupe_background_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     use crate::state::LoupeBackground;

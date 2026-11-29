@@ -230,7 +230,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "view.fullScreenPreview",
             "view.lightsOut",
-            "@Loupe Background",
             "view.enterFullScreen",
             "@Slideshow",
             "---",
@@ -347,6 +346,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
+    ("View", "Appearance", &["*", "---", "@Loupe Background"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (
         "View",
@@ -1306,7 +1306,7 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
     confirmed
 }
 
-/// View ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
+/// View ▸ Appearance ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
 fn loupe_background_items(current: crate::state::LoupeBackground) -> Vec<MenuNode> {
     use crate::state::LoupeBackground;
     let mut v = vec![item(

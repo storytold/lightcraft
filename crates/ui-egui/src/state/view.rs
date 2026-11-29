@@ -340,7 +340,7 @@ impl LightsOut {
     }
 }
 
-/// View ▸ Loupe Background (and a right-click on the canvas around the photo; issue #4102): the
+/// View ▸ Appearance ▸ Loupe Background (and a right-click on the canvas around the photo; issue #4102): the
 /// colour behind the photo in the Detail view and the full-screen preview. Theme keeps the theme's
 /// canvas colour (black in full screen); the others are fixed neutrals to judge the photo against,
 /// White exactly `#FFFFFF`.

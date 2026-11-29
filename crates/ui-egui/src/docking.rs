@@ -427,7 +427,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         let ui = &mut canvas;
         crate::panels::bottombar::show(app, ui);
         let bg = match app.ui.view {
-            // View ▸ Loupe Background: the colour behind the photo in the Detail view
+            // View ▸ Appearance ▸ Loupe Background: the colour behind the photo in the Detail view
             crate::state::ViewMode::Detail => app.ui.settings.loupe_background.color().unwrap_or(t.canvas),
             crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => t.canvas,
             _ => t.grid_bg,

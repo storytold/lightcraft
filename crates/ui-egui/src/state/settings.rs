@@ -199,7 +199,7 @@ pub struct AppSettings {
     /// View ▸ Loupe Overlay ▸ View Options…: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
-    /// View ▸ Loupe Background: the colour behind the photo in the Detail view and the full-screen
+    /// View ▸ Appearance ▸ Loupe Background: the colour behind the photo in the Detail view and the full-screen
     /// preview (`view.loupeBackground`). A value this version doesn't know reads as Theme.
     #[serde(deserialize_with = "lenient")]
     pub loupe_background: LoupeBackground,
