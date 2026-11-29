@@ -79,9 +79,8 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
         match event {
             SideEvent::Open { key, open } => {
                 if let Some(m) = meta.get(key) {
-                    // Alt-click folds every folder inside this one (opening it stays its own, else every
-                    // folder on the disk would be read at once); it says so once for all of them
-                    let all = ui.input(|i| i.modifiers.alt) && !*open;
+                    // Imported folders are already in the catalog, so Alt-click opens or folds the whole branch.
+                    let all = ui.input(|i| i.modifiers.alt);
                     set_tree_open_with(ui, m.open_id, *open, all);
                 }
             }
