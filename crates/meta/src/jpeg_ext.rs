@@ -8,7 +8,7 @@ pub fn jpeg_extended_xmp_guid(b: &[u8]) -> Option<String> {
     if !b.starts_with(&[0xff, 0xd8]) {
         return None;
     }
-    let mut ext: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut ext: Vec<(u32, usize)> = Vec::new();
     let mut ext_headers: Vec<(&[u8], u32)> = Vec::new();
     let mut i = 2usize;
     while i + 4 <= b.len() {
@@ -33,7 +33,7 @@ pub fn jpeg_extended_xmp_guid(b: &[u8]) -> Option<String> {
                 let full = u32::from_be_bytes([p[32], p[33], p[34], p[35]]);
                 let off = u32::from_be_bytes([p[36], p[37], p[38], p[39]]);
                 ext_headers.push((&p[..32], full));
-                ext.push((off, p[40..].to_vec()));
+                ext.push((off, p.len() - 40));
             }
         }
         i = end;
@@ -45,19 +45,19 @@ pub fn jpeg_extended_xmp_guid(b: &[u8]) -> Option<String> {
     verified_extension_guid(&ext_headers, &ext)
 }
 
-/// The GUID shared by all Extended XMP segments when their offset-sorted chunks are contiguous from
-/// zero and add up to the full length every segment declares; `None` otherwise.
-fn verified_extension_guid(headers: &[(&[u8], u32)], chunks_by_offset: &[(u32, Vec<u8>)]) -> Option<String> {
+/// The GUID shared by all Extended XMP segments when their offset-sorted chunk lengths are contiguous
+/// from zero and add up to the full length every segment declares; `None` otherwise.
+fn verified_extension_guid(headers: &[(&[u8], u32)], chunks_by_offset: &[(u32, usize)]) -> Option<String> {
     let (&(guid, full), rest) = headers.split_first()?;
     if rest.iter().any(|&(other_guid, other_full)| other_guid != guid || other_full != full) {
         return None;
     }
     let mut next = 0u64;
-    for (offset, data) in chunks_by_offset {
-        if u64::from(*offset) != next {
+    for &(offset, len) in chunks_by_offset {
+        if u64::from(offset) != next {
             return None;
         }
-        next = next.checked_add(u64::try_from(data.len()).ok()?)?;
+        next = next.checked_add(u64::try_from(len).ok()?)?;
     }
     (next == u64::from(full)).then(|| String::from_utf8_lossy(guid).into_owned())
 }
