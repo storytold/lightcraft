@@ -356,10 +356,18 @@ impl RegionsAsDrawn {
         let mut regions = self.regions.clone();
         if orientation.swaps_axes() {
             upright_regions(&mut regions, self.drawn_on, orientation, stored);
-        } else {
-            regions_onto_turned_pixels(&mut regions, self.drawn_on, stored, self.turn);
+        } else if regions_onto_turned_pixels(&mut regions, self.drawn_on, stored, self.turn) {
+            onto_shown(&mut regions, orientation);
         }
         regions
+    }
+}
+
+/// Boxes [`regions_onto_turned_pixels`] put on the pixels as stored go where `orientation` (a half turn or a mirror,
+/// which no shape tells) shows them (CodeRabbit on #4378).
+fn onto_shown(regions: &mut [Region], orientation: Orientation) {
+    for r in regions.iter_mut() {
+        r.rect = orientation.map_norm_rect(r.rect);
     }
 }
 
@@ -402,7 +410,9 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
                 // no quarter turn stated, yet the boxes were drawn on a frame of the other shape: the pixels themselves
                 // were turned after the boxes were drawn (an iPhone photo saved upright, its faces left as shot)
                 _ => {
-                    regions_onto_turned_pixels(&mut m.regions, drawn_on, stored, xmp.regions_turn());
+                    if regions_onto_turned_pixels(&mut m.regions, drawn_on, stored, xmp.regions_turn()) {
+                        onto_shown(&mut m.regions, exif_orientation.unwrap_or_default());
+                    }
                 }
             }
         }
@@ -674,6 +684,26 @@ mod tests {
             let (did, r) = turned(o, drawn_on, stored);
             assert!(!did && near(r, DRAWN), "{o:?} drawn on {drawn_on:?} of {stored:?}: {r:?}");
         }
+    }
+
+    /// Boxes drawn before the pixels were turned, on a photo whose Exif also turns it a half turn: turned onto the
+    /// pixels, then shown with that half turn (CodeRabbit on #4378).
+    #[test]
+    fn boxes_put_on_turned_pixels_follow_a_half_turn_too() {
+        let drawn = RegionsAsDrawn {
+            regions: vec![Region {
+                rect: Rect { x0: DRAWN[0], y0: DRAWN[1], x1: DRAWN[2], y1: DRAWN[3] },
+                kind: RegionKind::Face,
+                name: None,
+                description: None,
+            }],
+            drawn_on: (5712.0, 4284.0),
+            turn: Orientation::Rotate90,
+        };
+        let upright = drawn.placed(Orientation::Normal, (1536, 2048));
+        assert!(near(upright[0].rect, TURNED_6), "{:?}", upright[0].rect);
+        let half = drawn.placed(Orientation::Rotate180, (1536, 2048));
+        assert!(near(half[0].rect, [0.325, 0.7, 0.475, 0.8]), "{:?}", half[0].rect);
     }
 
     /// Issue #2674: an app that doesn't say how the photo was turned (no `mwg-rs:Rotation`) drew the faces of a photo
