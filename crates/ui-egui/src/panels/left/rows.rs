@@ -791,7 +791,7 @@ fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> Si
         with_env(
             ui,
             |env| {
-                env.values.set(TreeIndent(step));
+                env.values.set(TreeIndent::new(step));
             },
             move |ui| side_list_rows(ui, spec, rows),
         )

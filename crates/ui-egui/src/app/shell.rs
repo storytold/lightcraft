@@ -76,20 +76,27 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .edge_reveal(false)
         .document_tabs(false)
         .body_label(crate::i18n::tr("Photos"))
-        .title_bar(|ui, _cx, app| {
-            if craft::ui::runtime::measure::active(ui.ctx()) {
-                return;
-            }
-            ui.set_style(host_style.clone());
-            crate::panels::topbar::show(app, ui);
-        })
-        .end(Slot::new("lightcraft.tools").label(crate::i18n::tr("Tool strip")), |ui, cx, app| {
-            if craft::ui::runtime::measure::active(ui.ctx()) {
-                return;
-            }
-            ui.set_style(host_style.clone());
-            crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
-        })
+        .title_bar(
+            |_| None,
+            |ui, _cx, app| {
+                if craft::ui::runtime::measure::active(ui.ctx()) {
+                    return;
+                }
+                ui.set_style(host_style.clone());
+                crate::panels::topbar::show(app, ui);
+            },
+        )
+        .end(
+            Slot::new("lightcraft.tools").label(crate::i18n::tr("Tool strip")),
+            |_| None,
+            |ui, cx, app| {
+                if craft::ui::runtime::measure::active(ui.ctx()) {
+                    return;
+                }
+                ui.set_style(host_style.clone());
+                crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
+            },
+        )
         .body(|ui, _cx, app| {
             if craft::ui::runtime::measure::active(ui.ctx()) {
                 return;
@@ -194,24 +201,31 @@ mod intrinsic_shell_tests {
                     .allow_reveal(false)
                     .edge_reveal(false)
                     .document_tabs(false)
-                    .title_bar(|ui, _cx, app| {
-                        if craft::ui::runtime::measure::active(ui.ctx()) {
-                            return;
-                        }
-                        ui.set_style(host_style.clone());
-                        crate::panels::topbar::show(app, ui);
-                    })
-                    .end(Slot::new("lightcraft.tools"), |ui, cx, app| {
-                        if craft::ui::runtime::measure::active(ui.ctx()) {
-                            return;
-                        }
-                        ui.set_style(host_style.clone());
-                        if adapted {
-                            crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
-                        } else {
-                            crate::panels::strip::show(app, ui);
-                        }
-                    })
+                    .title_bar(
+                        |_| None,
+                        |ui, _cx, app| {
+                            if craft::ui::runtime::measure::active(ui.ctx()) {
+                                return;
+                            }
+                            ui.set_style(host_style.clone());
+                            crate::panels::topbar::show(app, ui);
+                        },
+                    )
+                    .end(
+                        Slot::new("lightcraft.tools"),
+                        |_| None,
+                        |ui, cx, app| {
+                            if craft::ui::runtime::measure::active(ui.ctx()) {
+                                return;
+                            }
+                            ui.set_style(host_style.clone());
+                            if adapted {
+                                crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
+                            } else {
+                                crate::panels::strip::show(app, ui);
+                            }
+                        },
+                    )
                     .body(|ui, cx, _app| {
                         if craft::ui::runtime::measure::active(ui.ctx()) {
                             return;

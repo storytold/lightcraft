@@ -172,11 +172,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
                                 NumberCodec::new(Reader::new(), usize::from(spec.decimals))
                                     .parse_with(move |text| super::typed_value(&number_spec, text)),
                             )
-                            .scale(if spec.id == "wb.temp" {
-                                SliderScale::Custom { position: kelvin_position, value_at: kelvin_value_at }
-                            } else {
-                                SliderScale::Linear
-                            })
+                            .scale(if spec.id == "wb.temp" { SliderScale::custom(kelvin_position, kelvin_value_at) } else { SliderScale::Linear })
                             .fill(false)
                             .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                             .enabled(enabled)
