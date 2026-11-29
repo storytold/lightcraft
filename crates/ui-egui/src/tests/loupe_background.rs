@@ -1,4 +1,4 @@
-//! Headless tests of View ▸ Loupe Background: the colour around the photo in the Detail view
+//! Headless tests of View ▸ Appearance ▸ Loupe Background: the colour around the photo in the Detail view
 //! (Theme Color by default, Black, Dark/Medium/Light Gray, White), from the View menu, the
 //! right-click menu around the photo and `view.loupeBackground`; full screen follows it.
 
@@ -146,13 +146,13 @@ fn view_menu_lists_the_colours_with_the_current_one_checked() {
     set(&mut h, json!({"color": "black"}));
     let bar = crate::menubar::menu_bar(&h.app);
     let view = &bar.iter().find(|(l, _)| l == "View").expect("a View menu").1;
-    let children = view
-        .iter()
-        .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Loupe Background" => Some(children),
+    fn submenu<'a>(nodes: &'a [MenuNode], name: &str) -> Option<&'a Vec<MenuNode>> {
+        nodes.iter().find_map(|n| match n {
+            MenuNode::Submenu { label, children } if label == name => Some(children),
             _ => None,
         })
-        .expect("View ▸ Loupe Background");
+    }
+    let children = submenu(view, "Appearance").and_then(|a| submenu(a, "Loupe Background")).expect("View ▸ Appearance ▸ Loupe Background");
     let items: Vec<_> = children
         .iter()
         .filter_map(|n| match n {
@@ -208,7 +208,9 @@ fn labels_on_the_canvas_stay_readable_on_white() {
     assert!(on_white.r() < 0x80, "dark on white: {on_white:?}");
     set(&mut h, json!({"color": "mediumGray"}));
     h.snapshot(SETTLE);
-    assert!(color(&h, "Before").r() < 0x30, "dark enough on medium gray (L* 50)");
+    let on_gray = color(&h, "Before");
+    let ratio = crate::widgets::button::contrast(on_gray, egui::Color32::from_gray(0x77));
+    assert!(ratio >= 4.5, "the Before label reads at 4.5:1 on medium gray: {on_gray:?} at {ratio:.2}:1");
     set(&mut h, json!({"color": "black"}));
     h.snapshot(SETTLE);
     assert!(color(&h, "After").r() > 0x80, "light on black");
@@ -231,5 +233,18 @@ fn find_color(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Color32> 
         egui::epaint::Shape::Text(t) if t.galley.job.text == text => t.galley.job.sections.first().map(|s| s.format.color),
         egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find_color(s, text)),
         _ => None,
+    }
+}
+
+#[test]
+fn canvas_text_reads_at_4_5_to_1_on_every_fixed_background() {
+    use crate::widgets::button::contrast;
+    for b in crate::state::LoupeBackground::ALL {
+        let Some(bg) = b.color() else { continue };
+        let (text, dim) = crate::panels::detail::canvas_palette(bg);
+        for (name, c) in [("text", text), ("dim text", dim)] {
+            let ratio = contrast(c, bg);
+            assert!(ratio >= 4.5, "{name} {c:?} on {} reads at {ratio:.2}:1", b.id());
+        }
     }
 }

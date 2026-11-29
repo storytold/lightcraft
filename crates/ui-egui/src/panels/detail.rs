@@ -434,15 +434,31 @@ fn loupe_context_menu(app: &mut LightcraftApp, resp: &egui::Response, id: PhotoI
 }
 
 /// Text painted straight on the canvas (render messages, Before / After labels) in colours that read
-/// on the chosen Loupe Background: dark from Medium Gray up (light text on `#777777` stays near
-/// 2:1), light on Dark Gray and Black. The theme colour keeps the theme's text, and so does soft
+/// on the chosen Loupe Background. The theme colour keeps the theme's text, and so does soft
 /// proofing's paper-white surround, except in full screen, which shows the chosen colour instead.
 fn canvas_text(app: &LightcraftApp, t: &Tokens) -> Tokens {
     let surround = app.ui.soft_proof && !app.ui.fullscreen;
     let Some(bg) = app.ui.settings.loupe_background.color().filter(|_| !surround) else { return *t };
-    let light = u16::from(bg.r()) + u16::from(bg.g()) + u16::from(bg.b()) > 3 * 0x60;
-    let (text, dim) = if light { (0x0c, 0x26) } else { (0xee, 0xb4) };
-    Tokens { text: Color32::from_gray(text), text_dim: Color32::from_gray(dim), ..*t }
+    let (text, text_dim) = canvas_palette(bg);
+    Tokens { text, text_dim, ..*t }
+}
+
+/// Text and dim text for a fixed canvas colour, both at 4.5:1 or more (AGENTS.md rule 21): dark
+/// grays (`#0c0c0c`, `#262626`) where black reads better than white, light ones (`#eeeeee`,
+/// `#b4b4b4`) otherwise, each moved toward black or white only as far as 4.5:1 needs. Only Medium
+/// Gray (`#777777`) needs it: there only near-black reaches 4.5:1 (black 4.69:1, white 4.48:1), so
+/// text and dim text are almost the same.
+pub(crate) fn canvas_palette(bg: Color32) -> (Color32, Color32) {
+    use crate::widgets::button::contrast;
+    let dark = contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg);
+    let readable = |gray: u8| {
+        let mut v = gray;
+        while contrast(Color32::from_gray(v), bg) < 4.5 && v != 0 && v != 255 {
+            v = if dark { v - 1 } else { v + 1 };
+        }
+        Color32::from_gray(v)
+    };
+    if dark { (readable(0x0c), readable(0x26)) } else { (readable(0xee), readable(0xb4)) }
 }
 
 /// The right-click menu around the photo: the Loupe Background colours, the current one checked.
