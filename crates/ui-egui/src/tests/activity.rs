@@ -657,9 +657,19 @@ fn hdr_batch_review_checkbox_can_be_unchecked_by_keyboard() {
     session.execute("stack.group", &json!({"ids": ids})).unwrap();
     let mut app = LightcraftApp::new(session, Services::default());
     app.run("dialog.mergeHdrBatch", json!({"ids": ids})).unwrap();
-    let mut harness = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(900.0, 700.0))
-        .build_ui_state(|ui, app| crate::panels::dialogs::show(app, ui.ctx(), false), app);
+    let mut ready = false;
+    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+        move |ui, app| {
+            if !ready {
+                crate::theme::install_fonts(ui.ctx());
+                crate::theme::apply(ui.ctx());
+                ready = true;
+                return;
+            }
+            crate::panels::dialogs::show(app, ui.ctx(), false);
+        },
+        app,
+    );
     harness.run_steps(4);
     let label = "Bracket set 1 (2 photos)";
     let checkbox = harness.get_by_label(label).accesskit_node();

@@ -275,7 +275,9 @@ pub fn batch_body(app: &mut LightcraftApp, ui: &mut egui::Ui, sets: &mut [Review
 fn batch_source(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(photo) = app.session.catalog.photo(id) else { return };
     let name = photo.file_name.clone();
-    ui.allocate_ui_with_layout(egui::vec2(100.0, 84.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+    let caption_height = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
+    let height = 64.0 + ui.spacing().item_spacing.y + caption_height;
+    ui.allocate_ui_with_layout(egui::vec2(100.0, height), egui::Layout::top_down(egui::Align::Center), |ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 64.0), egui::Sense::hover());
         if ui.is_rect_visible(rect) {
             if app.renderer.thumb(id).is_none() {
@@ -288,7 +290,7 @@ fn batch_source(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.place(dest, egui::Image::from_texture((texture.id(), dest.size())).alt_text(&name));
             }
         }
-        ui.add_sized([96.0, 18.0], egui::Label::new(&name).truncate()).on_hover_text(&name);
+        ui.add_sized([96.0, caption_height], egui::Label::new(&name).truncate()).on_hover_text(&name);
     });
 }
 
