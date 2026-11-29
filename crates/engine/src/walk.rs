@@ -182,8 +182,10 @@ impl<'a> LibraryFolder<'a> {
         };
         // a data folder reached through a link, or the library reached under another name: a link
         // or alias to it or to a folder above it (issue #1077), whose photos the library knows by
-        // their own path
-        data(&rest) || by_name.is_none()
+        // their own path; or a link named under the library that leads back to the library's own
+        // folder, whose photos the walk reaches under their own path already
+        let to_root = rest.as_os_str().is_empty() && by_name.as_deref().is_some_and(|n| !n.as_os_str().is_empty());
+        data(&rest) || by_name.is_none() || to_root
     }
 }
 
@@ -578,6 +580,25 @@ mod tests {
         assert!(keeps_out(&d.join("incoming").join("link").join(".."), &library));
         assert!(!keeps_out(&library.join("link").join(".."), &library));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link inside the library that leads back to the library's own folder is not walked: the
+    /// walk lists each photo once, under its own path.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_back_to_the_library_is_not_walked() {
+        let library = tmp("link-back");
+        std::fs::create_dir_all(library.join("trip")).unwrap();
+        std::fs::create_dir_all(library.join("other")).unwrap();
+        std::fs::write(library.join("trip").join("a.jpg"), b"photo").unwrap();
+        std::fs::write(library.join("other").join("b.jpg"), b"photo").unwrap();
+        std::os::unix::fs::symlink(&library, library.join("trip").join("back")).unwrap();
+        assert!(keeps_out(&library.join("trip").join("back"), &library));
+        assert!(!keeps_out(&library, &library));
+        let root = library.join("trip");
+        let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
+        assert_eq!(photos.files, [root.join("a.jpg")], "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     /// A folder named through a link and `..` is compared where it points: a `thumbs` folder that
