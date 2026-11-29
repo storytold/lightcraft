@@ -635,6 +635,53 @@ fn file_uris_encode_for_show_items() {
     assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
 }
 
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). Absolute paths stay byte-identical,
+/// and a missing file still resolves (no `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(uri.starts_with("file:///"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.ends_with("/settings/logs/lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(missing.starts_with("file:///"), "missing file must still resolve, got {missing}");
+    assert!(missing.ends_with("/nowhere-lightcraft-relative/a%20b.jpg"), "got {missing}");
+    assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+    assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+    assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
+}
+
 /// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
 /// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
 /// would otherwise cost two reply timeouts on one UI command).
