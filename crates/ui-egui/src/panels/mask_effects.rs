@@ -495,6 +495,14 @@ fn save_naming_field(ui: &mut egui::Ui, widget: &str, value: &mut String, hint: 
     {
         ui.memory_mut(|memory| memory.surrender_focus(focused.stop.root));
     }
+    // A focus this field already holds keeps the runtime's press rule (8.3: egui never surrenders
+    // it on a press or click elsewhere). The focus Tab or a request gives has that rule, but the
+    // landed text adapter leaves a focus egui's text edit took again on its own click to egui's
+    // click-away rule, so a click on Create, which takes no focus, would drop the name being
+    // corrected after a refusal. This requests no focus: it only keeps the one held.
+    if eligible && let Some(focused) = focus::focused_rec(ui.ctx()).filter(|record| record.stop.id == shown.response.id && record.stop.text) {
+        ui.memory_mut(|memory| memory.set_focus_surrender(focused.stop.root, egui::SurrenderFocusOn::Never));
+    }
     if eligible && autofocus && value.is_empty() && ui.memory(|memory| memory.focused().is_none()) {
         focus::request(ui.ctx(), FocusTarget::Id(shown.response.id));
     }
