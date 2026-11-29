@@ -1133,10 +1133,11 @@ fn a_picture_written_again_while_a_clear_deletes_its_folder_stays() {
     }
     assert!(d.begin_clear());
     let looks = std::cell::Cell::new(0);
-    // (asked before the folder is listed, then before its last file is deleted: every picture is written again then)
+    // (asked before the folder is listed, once while it is listed (after as many entries), then before its last
+    // file is deleted: every picture is written again then)
     let stop = || {
         looks.set(looks.get() + 1);
-        if looks.get() == 2 {
+        if looks.get() == 3 {
             for k in &keys {
                 assert!(d.put(*k, &gradient(8, 8, 2)));
             }
@@ -1144,7 +1145,7 @@ fn a_picture_written_again_while_a_clear_deletes_its_folder_stays() {
         false
     };
     d.finish_clear(&stop, &|_, _| {}).unwrap();
-    assert_eq!(looks.get(), 2, "the folder was listed before the pictures were written again");
+    assert_eq!(looks.get(), 3, "the folder was listed before the pictures were written again");
     let kept = keys.iter().filter(|k| d.get(**k).is_some()).count();
     assert_eq!(kept, keys.len(), "every picture written again stays");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1363,5 +1364,59 @@ fn a_second_clear_right_after_the_first_takes_what_was_written_between() {
     assert!(d.get(between).is_none(), "taken by the second");
     d.finish_clear(&|| false, &|_, _| {}).unwrap();
     assert!(!cache_file(&dir, between).exists() && !d.clearing());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Work on the writer thread may queue more work (a removal goes on in turns, issue #4690) while a clear is waiting
+/// for the cache: neither waits for the other for good.
+#[test]
+fn writer_work_can_queue_more_while_a_clear_waits() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let dir = temp_dir("queue-while-clearing");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+    let (started, has_started) = channel();
+    let (go, may_go) = channel::<()>();
+    let (done, is_done) = channel();
+    let weak = Arc::downgrade(&cache);
+    cache.after_writes(Box::new(move |_| {
+        let _ = started.send(());
+        let _ = may_go.recv();
+        if let Some(c) = weak.upgrade() {
+            c.after_writes(Box::new(move |_| {
+                let _ = done.send(());
+            }));
+        }
+    }));
+    has_started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let clearing = {
+        let c = cache.clone();
+        std::thread::spawn(move || c.clear())
+    };
+    // (time for the clear to be waiting for the cache)
+    std::thread::sleep(Duration::from_millis(200));
+    go.send(()).unwrap();
+    assert!(is_done.recv_timeout(Duration::from_secs(10)).is_ok(), "the work queued from the writer thread ran");
+    clearing.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sweep can be stopped while it lists a big shard folder, not only between folders or while it removes files: a
+/// folder of files that all stay may be thousands of entries on a slow drive.
+#[test]
+fn a_sweep_stops_while_it_lists_a_big_shard() {
+    let dir = temp_dir("sweep-stop-listing");
+    let _ = std::fs::remove_dir_all(&dir);
+    let shard = dir.join("ab");
+    std::fs::create_dir_all(&shard).unwrap();
+    for i in 0..(3 * crate::disk::TIDY_GATE_EVERY) {
+        std::fs::write(shard.join(format!("ab{i:030x}.{}", crate::disk::EXT)), b"x").unwrap();
+    }
+    let disk = DiskCache::new(&dir, 1 << 30);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    // (go on into the first shard, then stop at the next look)
+    let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+    let swept = disk.sweep(&|_| true, std::time::SystemTime::now() + std::time::Duration::from_secs(3600), &stop, &|_, _| {});
+    assert!(swept.is_none(), "stopped while listing: {swept:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

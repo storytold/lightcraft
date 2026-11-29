@@ -149,7 +149,8 @@ impl Session {
 #[cfg(not(target_arch = "wasm32"))]
 /// Sweep `disk` for the files nothing uses ([`lightcraft_preview::DiskCache::sweep`]), keeping every picture of
 /// `photos`' current looks and anything used within [`UNUSED_FOR`]. `stopped` may wait and says whether to give up;
-/// `progress` is told (done, of). Marks the cache swept when it went through all of it. `None`: given up.
+/// `progress` is told (done, of). Marks the cache swept when it went through all of it and could read all of it.
+/// `None`: given up.
 pub(crate) fn sweep(
     disk: &lightcraft_preview::DiskCache,
     photos: Vec<(Arc<Photo>, KeySalts)>,
@@ -171,13 +172,21 @@ pub(crate) fn sweep(
     let keyed = t0.elapsed();
     let before = std::time::SystemTime::now().checked_sub(unused_for).unwrap_or(std::time::UNIX_EPOCH);
     let swept = disk.sweep(&|k| live.binary_search(&k).is_ok(), before, stopped, progress)?;
-    disk.mark_swept();
+    // (a folder that could not be read is swept at the next open, not a week later)
+    if swept.unread == 0 {
+        disk.mark_swept();
+    }
     log::info!(
-        "thumbnail cache: swept in {:.1} s ({:.2} s for the keys of {n} photos): {} unused files removed, {:.1} MB",
+        "thumbnail cache: swept in {:.1} s ({:.2} s for the keys of {n} photos): {} unused files removed, {:.1} MB{}",
         t0.elapsed().as_secs_f64(),
         keyed.as_secs_f64(),
         swept.files,
         swept.bytes as f64 / (1 << 20) as f64,
+        if swept.unread == 0 {
+            String::new()
+        } else {
+            format!("; {} folders or files could not be read, swept again at the next open", swept.unread)
+        },
     );
     Some(swept)
 }

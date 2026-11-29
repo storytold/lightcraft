@@ -237,14 +237,19 @@ impl PreviewCache {
     /// wasm, which has no threads): for removing files nothing will ask for again (issue #4690), which a write still
     /// waiting in line would otherwise bring back, without holding up the caller. Nothing is done without a disk,
     /// or once the cache is [`Self::retire`]d (its folder may be another cache's by then).
+    ///
+    /// Work may queue more work from the writer thread. That is why the generation is not looked at here: the writer
+    /// holds it while the work runs, and asking for it again would wait for good behind a clear or retire that is
+    /// waiting for it. The writer looks at it before each piece of work instead.
     pub fn after_writes(self: &Arc<Self>, work: DiskWork) {
         let Some(d) = &self.disk else { return };
-        if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-            return;
-        }
         #[cfg(target_arch = "wasm32")]
         {
-            work(d);
+            // (one thread: nothing can retire the cache while the work runs, and the guard goes before it)
+            let live = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+            if live {
+                work(d);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

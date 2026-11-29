@@ -448,9 +448,9 @@ impl DiskCache {
 
     /// Delete the files a clear left ([`Self::begin_clear`]): every cache file dated up to its mark and not written
     /// since, one shard folder at a time, then the mark. Files written since stay. `stop` is asked before each shard
-    /// and every [`TIDY_GATE_EVERY`] files: it may wait (for the photo on screen) and says whether to give up.
-    /// `progress` is told (shards done, of). `None`: given up, or the gate closed. `Some` with [`Swept::failed`]: a
-    /// folder could not be looked at or listed, a file or the mark could not be removed. Either way the rest is
+    /// and every [`TIDY_GATE_EVERY`] files listed or removed: it may wait (for the photo on screen) and says whether to give up.
+    /// `progress` is told (shards done, of). `None`: given up, or the gate closed. `Some` with [`Swept::unread`] or
+    /// [`Swept::failed`]: a folder or entry could not be read, a file or the mark could not be removed. Either way the rest is
     /// deleted next time: the mark stays, and the files under it still count as gone. Nothing to do: `Some` with
     /// nothing removed.
     ///
@@ -462,7 +462,7 @@ impl DiskCache {
         let listed = |_: &str, _: Option<u128>, m: &std::fs::Metadata| m.modified().is_ok_and(|at| at <= line);
         // (none of them is counted in the size: nothing is taken off it)
         let mut swept = self.remove_where(&listed, &|_, _, m| self.gone(m.modified().ok()), false, stop, progress)?;
-        if swept.failed > 0 {
+        if swept.unread > 0 || swept.failed > 0 {
             return Some(swept);
         }
         let mark = self.dir.join(CLEARING);
@@ -711,8 +711,18 @@ impl DiskCache {
 
     /// Note that the whole cache was swept now ([`Self::sweep`]).
     pub fn mark_swept(&self) {
-        if self.writable() && is_real_dir(&self.dir) {
-            let _ = std::fs::write(self.dir.join(SWEPT), self.sweep_note.get().map_or("", String::as_str));
+        if !self.writable() || !is_real_dir(&self.dir) {
+            return;
+        }
+        // a new temp file renamed over the marker: a link planted under either name is replaced, never written
+        // through (as in `put`)
+        let tmp = self.dir.join(format!("{SWEPT}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        let note = self.sweep_note.get().map_or("", String::as_str);
+        let written =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
+        if written.is_err() || std::fs::rename(&tmp, self.dir.join(SWEPT)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -722,9 +732,10 @@ impl DiskCache {
     /// files a write left behind before then.
     ///
     /// One shard folder at a time (listed, then its files removed), so that what is held in memory stays small
-    /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files: it may wait
-    /// (for the photo on screen) and says whether to give up. `progress` is told (shards done, of). `None`: given up
-    /// or the gate is closed; what was removed until then stays removed.
+    /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files listed or
+    /// removed: it may wait (for the photo on screen) and says whether to give up. `progress` is told (shards done,
+    /// of). `None`: given up or the gate is closed; what was removed until then stays removed. A folder or entry
+    /// that could not be read is gone past and counted in [`Swept::unread`]: the sweep did not see all of the cache.
     ///
     /// For a background thread: a big cache is hundreds of thousands of files.
     pub fn sweep(
@@ -752,7 +763,7 @@ impl DiskCache {
     /// [`Self::finish_clear`] do. `listed` picks the files to look at again from the listing, without a lock: it must
     /// pick every file `gone` could pick then or later. `gone` decides, under the lock a write replaces its file
     /// under, just before the removal. `counted`: the removed bytes are taken off the cache's size. `stop` is asked
-    /// before each shard and every [`TIDY_GATE_EVERY`] files; `progress` is told (shards done, of). `None`: given up or
+    /// before each shard and every [`TIDY_GATE_EVERY`] files listed or removed; `progress` is told (shards done, of). `None`: given up or
     /// the gate is closed; what was removed until then stays removed.
     fn remove_where(
         &self,
@@ -769,13 +780,13 @@ impl DiskCache {
             Ok(rd) => rd,
             // (no folder: nothing to remove)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Swept::default()),
-            Err(_) => return Some(Swept { failed: 1, ..Swept::default() }),
+            Err(_) => return Some(Swept { unread: 1, ..Swept::default() }),
         };
         let mut swept = Swept::default();
         let mut shards: Vec<PathBuf> = Vec::new();
         for e in rd {
             let Ok(e) = e else {
-                swept.failed += 1;
+                swept.unread += 1;
                 continue;
             };
             if !e.file_name().to_str().is_some_and(is_shard_name) {
@@ -787,11 +798,16 @@ impl DiskCache {
                 Ok(m) if m.is_dir() => shards.push(e.path()),
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => swept.failed += 1,
+                Err(_) => swept.unread += 1,
             }
         }
         shards.sort();
+        // (asked every TIDY_GATE_EVERY files listed or removed)
         let mut looked = 0usize;
+        let mut go_on = || {
+            looked += 1;
+            !looked.is_multiple_of(TIDY_GATE_EVERY) || (!stop() && self.writable())
+        };
         let forget = |swept: &Swept| {
             if counted {
                 self.forget(swept.bytes);
@@ -812,14 +828,17 @@ impl DiskCache {
                 // (gone since the folder was listed: nothing in it to remove)
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
-                    swept.failed += 1;
+                    swept.unread += 1;
                     continue;
                 }
             };
             let mut out: Vec<(PathBuf, String)> = Vec::new();
             for f in files {
+                if !go_on() {
+                    return give_up(&swept);
+                }
                 let Ok(f) = f else {
-                    swept.failed += 1;
+                    swept.unread += 1;
                     continue;
                 };
                 let name = f.file_name();
@@ -832,12 +851,11 @@ impl DiskCache {
                     Ok(m) if m.is_file() && listed(name, key_of(&f.path()), &m) => out.push((f.path(), name.to_owned())),
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => swept.failed += 1,
+                    Err(_) => swept.unread += 1,
                 }
             }
             for (p, name) in out {
-                looked += 1;
-                if looked.is_multiple_of(TIDY_GATE_EVERY) && (stop() || !self.writable()) {
+                if !go_on() {
                     return give_up(&swept);
                 }
                 // Looked at again, and removed, under the lock a write replaces its file under: a write that came
@@ -850,7 +868,7 @@ impl DiskCache {
                 match std::fs::symlink_metadata(shard) {
                     Ok(m) if m.is_dir() => {}
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        swept.failed += 1;
+                        swept.unread += 1;
                         continue;
                     }
                     _ => continue,
@@ -859,7 +877,7 @@ impl DiskCache {
                     Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(_) => {
-                        swept.failed += 1;
+                        swept.unread += 1;
                         continue;
                     }
                 };
@@ -928,8 +946,11 @@ pub struct Counted {
 pub struct Swept {
     pub files: usize,
     pub bytes: u64,
-    /// Folders that could not be listed and files that could not be looked at or removed (a file that was gone
-    /// already is not one): the pass is not complete. What was removed stays removed.
+    /// Folders and entries that could not be read (a network drive that dropped out a moment): when not 0, the
+    /// pass did not see the whole cache, and the files it did not see are still there.
+    pub unread: usize,
+    /// Files that could not be removed (a file that was gone already is not one), and for a clear its mark: the pass
+    /// is not complete. What was removed stays removed.
     pub failed: usize,
 }
 

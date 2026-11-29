@@ -219,8 +219,12 @@ impl Session {
                         }
                         // (a file that can't be removed now, say one another program holds open: tried again at the
                         // next open, and the files still count as gone meanwhile)
-                        Some(s) if s.failed > 0 => {
-                            log::warn!("thumbnail cache: {} cleared files or folders could not be deleted; tried again at a later open", s.failed);
+                        Some(s) if s.unread > 0 || s.failed > 0 => {
+                            log::warn!(
+                                "thumbnail cache: of the clear, {} folders or files could not be read and {} could not be deleted; tried again at a later open",
+                                s.unread,
+                                s.failed
+                            );
                             break;
                         }
                         Some(_) => {}
