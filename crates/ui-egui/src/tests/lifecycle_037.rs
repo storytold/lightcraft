@@ -996,6 +996,7 @@ fn synthetic_pointer_requests_bound_clicks_and_drag_steps() {
 fn a_gesture_never_uses_the_previous_widget_registry() {
     let ctx = egui::Context::default();
     let mut app = app();
+    app.install_framework(&ctx);
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
     assert!(app.fonts_ready);
@@ -1019,6 +1020,7 @@ fn a_gesture_never_uses_the_previous_widget_registry() {
 fn a_gesture_cancels_when_the_view_changes_before_the_fresh_layout() {
     let ctx = egui::Context::default();
     let mut app = app();
+    app.install_framework(&ctx);
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
     assert!(app.fonts_ready);
