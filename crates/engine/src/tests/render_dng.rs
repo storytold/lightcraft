@@ -137,3 +137,23 @@ fn a_cancelled_render_writes_and_adds_nothing() {
     assert_eq!((r["rendered"].as_array().unwrap().len(), r["cancelled"].as_bool()), (0, Some(true)), "{r}");
     assert_eq!(s.catalog.photos().count(), photos);
 }
+
+/// A DNG that is already in the library by its own path when the render is added (an auto-import
+/// took it while it rendered) is that render: it is kept on disk and stacked, not removed as a
+/// duplicate (CodeRabbit on #4896).
+#[test]
+fn a_dng_imported_while_it_rendered_is_kept_and_stacked() {
+    let dir = temp_dir("imported");
+    let (mut s, originals) = library_with(&dir.0, &["dune.png"]);
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file_durable(path, bytes);
+    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let path = dir.0.join("dune-Rendered.dng").to_string_lossy().into_owned();
+    let early = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let early = early["imported"][0].as_u64().unwrap();
+    let r = render_dng::apply(&mut s, rendered).unwrap();
+    assert_eq!((r["rendered"][0]["id"].as_u64(), r["rendered"][0]["reused"].as_bool()), (Some(early), Some(false)), "{r}");
+    assert!(Path::new(&path).exists(), "the library photo keeps its file");
+    let st = s.catalog.stack_of(PhotoId(early)).expect("stacked");
+    assert_eq!((st.top(), st.photos.contains(&originals[0])), (PhotoId(early), true));
+}
