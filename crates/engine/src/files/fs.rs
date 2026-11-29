@@ -114,7 +114,9 @@ pub(crate) fn online_only_error(path: &str) -> String {
 /// ([`crate::cloud_files`]); `None` for any other file. Only macOS and Windows mark such files, so
 /// elsewhere this asks nothing (on a network share a question is a round trip).
 fn online_only_probe(path: &str) -> Option<super::ProbeInfo> {
-    if !cfg!(any(target_os = "macos", windows)) {
+    // Reload from Disk (or opening the photo) asked for this file: it is read, and downloaded
+    let asked = crate::cloud_files::take_reading_request(path);
+    if asked || !cfg!(any(target_os = "macos", windows)) {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;

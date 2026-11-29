@@ -377,11 +377,7 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 pub(crate) fn failure_text(offline: bool, error: &str) -> String {
     if lightcraft_engine::cloud_files::is_online_only_error(error) {
         // not a failure: the file is in a cloud folder and only online, and a thumbnail doesn't download it (#4857)
-        return format!(
-            "{}\n{}",
-            crate::i18n::tr("Online only · not downloaded"),
-            crate::i18n::tr("Open it to download it, then Right-click ▸ Reload from Disk to read its details.")
-        );
+        return format!("{}\n{}", crate::i18n::tr("Online only · not downloaded"), crate::i18n::tr("Open it to download it and read its details."));
     }
     let (head, hint) = if offline {
         (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))

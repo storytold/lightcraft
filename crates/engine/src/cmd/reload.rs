@@ -65,6 +65,9 @@ pub fn probe(
     progress: &dyn Fn(usize),
 ) -> Vec<std::result::Result<ProbeInfo, String>> {
     let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    // a reload is asked for: an online-only file is read (downloaded), not described from its
+    // metadata as a folder walk describes it (#4857)
+    crate::cloud_files::request_reading(paths.iter().map(String::as_str));
     let done = AtomicUsize::new(0);
     #[cfg(not(target_arch = "wasm32"))]
     let r = std::thread::scope(|sc| {

@@ -59,6 +59,21 @@ pub fn path_is_placeholder(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| is_placeholder(&m))
 }
 
+/// Online-only files whose reading was asked for (Reload from Disk, or opening a photo listed
+/// from its metadata): the next probe of each reads the file, and the sync client downloads it.
+static REQUESTED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Ask for `paths` to be read even when they are online only: the next probe of each downloads it.
+pub fn request_reading<'a>(paths: impl IntoIterator<Item = &'a str>) {
+    let mut set = REQUESTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.extend(paths.into_iter().map(str::to_string));
+}
+
+/// Whether `path`'s reading was asked for ([`request_reading`]); the request is used up.
+pub fn take_reading_request(path: &str) -> bool {
+    REQUESTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path)
+}
+
 /// How a load that left an online-only file alone says so (the end of its error text).
 pub const ONLINE_ONLY: &str = "online only: not downloaded for a thumbnail";
 
@@ -108,6 +123,15 @@ mod tests {
         assert_eq!(kind_by_name("/cloud/b.heic"), MediaKind::Image);
         assert_eq!(kind_by_name("/cloud/c.CR3"), MediaKind::Raw);
         assert_eq!(kind_by_name("/cloud/d.dng"), MediaKind::Raw);
+    }
+
+    #[test]
+    fn a_reading_request_holds_for_one_probe() {
+        let path = "/cloud/requested-once.jpg";
+        assert!(!take_reading_request(path), "nothing asked yet");
+        request_reading([path]);
+        assert!(take_reading_request(path), "asked for");
+        assert!(!take_reading_request(path), "used up by the probe that read it");
     }
 
     #[test]

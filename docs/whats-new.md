@@ -5,8 +5,8 @@
 ### Cloud folders are browsed without downloading them
 - A folder kept in OneDrive, iCloud Drive, Dropbox or another sync client on Windows or macOS can be browsed and
   imported without its online-only files being downloaded: each is listed from its name, size and date, and its
-  thumbnail shows a cloud instead of reading the file. Opening a photo downloads it as usual; Reload from Disk then
-  reads its details (#4857).
+  thumbnail shows a cloud instead of reading the file. Opening a photo in the loupe downloads it and reads its size
+  and details, as Reload from Disk does (#4857).
 
 ## 2026-10-29
 
