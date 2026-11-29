@@ -347,21 +347,17 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         m.keywords = k.clone();
     }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
-        // (the photo's size is the upright one)
-        if let Some(drawn_on) = sc.regions_drawn_on {
-            match sc.orientation {
-                Some(o) if o.swaps_axes() => {
-                    lightcraft_meta::upright_regions(&mut m.regions, drawn_on, o, (p.height, p.width));
-                }
-                // no quarter turn: the pixels are as shown, and boxes drawn on a frame of the other shape were drawn
-                // before the pixels themselves were turned
-                _ => {
-                    let turn = sc.regions_turn.unwrap_or(lightcraft_meta::Orientation::Rotate90);
-                    lightcraft_meta::regions_onto_turned_pixels(&mut m.regions, drawn_on, (p.width, p.height), turn);
-                }
+        m.regions = match sc.regions_drawn_on {
+            // placed as import places them (CodeRabbit on #4378): the photo's size is the upright one, so a quarter
+            // turn's stored size is the other way round
+            Some(drawn_on) => {
+                let o = sc.orientation.unwrap_or_default();
+                let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+                let turn = sc.regions_turn.unwrap_or(lightcraft_meta::Orientation::Rotate90);
+                lightcraft_meta::RegionsAsDrawn { regions: r.clone(), drawn_on, turn }.placed(o, stored)
             }
-        }
+            None => r.clone(),
+        };
     }
     let develop = match &sc.develop {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
