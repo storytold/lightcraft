@@ -28,9 +28,14 @@ interfaz, con el catálogo comparado con `main` del 2026-11-29:
 
 Mientras el trabajo estaba en curso, `main` añadió funciones nuevas (ráfagas, eliminación de
 franjas con IA, plantillas de impresión) con 46 mensajes y 4 valores más, que también se
-tradujeron: 411 mensajes y 13 valores en total. No falta ningún mensaje de la interfaz ni ningún
-valor. Las líneas de **Novedades** se dejan en inglés a propósito: son notas de una versión
-concreta y cambian con cada publicación.
+tradujeron: 411 mensajes y 13 valores en total. No falta ningún mensaje que use la aplicación ni
+ningún valor.
+
+Las líneas de **Novedades** se dejan en inglés a propósito: son notas de una versión concreta y
+cambian con cada publicación. Por eso este catálogo no lleva algunas claves que otros siguen
+arrastrando, como «Activity stack», «Portable mode» o «Languages»: hoy solo aparecen como
+títulos del archivo de Novedades, no como texto de la interfaz. Comparar los conjuntos de claves
+de dos catálogos, por tanto, no mide la cobertura real; el informe sobre las cadenas del código sí.
 
 ## Terminología
 

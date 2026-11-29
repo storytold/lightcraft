@@ -55,7 +55,7 @@ string follows that.
 |---|---|---|---:|---|---|---|---|---:|
 | 1 | English | `en` | 2,304 / 2,304 (100%, source) | all; Help ▸ What's New and the shortcut sheet; no full user manual | Latin (Inter) | n/a | **full** | 0 h |
 | 2 | Simplified Chinese | `zh-hans` | 1,994 / 2,304 (87%) | menus, panels, dialogs, presets, profiles, dates; lower-layer errors English | Hans via craft-fonts (Noto Sans CJK SC); IME through winit; no vertical text in UI (not in target either) | no (community edits) | partial | 6–10 h |
-| 3 | Spanish | `es` | every plain and format message (2026-11-29; What's New lines left in English) | as zh-hans | Latin | no (community edits) | partial (lower-layer errors English) | 2–4 h (native review, lower-layer errors) |
+| 3 | Spanish | `es` | every message the app uses, plain and format (2026-11-29; What's New archive left in English) | as zh-hans | Latin | no (community edits) | partial (lower-layer errors English) | 2–4 h (native review, lower-layer errors) |
 | 4 | Hindi | `hi` | 0 (0%) | none | **Devanagari shaping missing** (egui has no complex shaping) | no | none (target: not shipped) | 50–90 h (shaping 25–50 h, shared with Arabic) |
 | 5 | Arabic | `ar` | 0 (0%) | none | **RTL layout and Arabic shaping missing** | no | none (target: not shipped) | 60–110 h (RTL mirroring 30–50 h + shaping, shared with Hindi) |
 | 6 | French | `fr` | 2,315 / 2,398 (97%; 2026-10-12, the rest are words spelled the same) | as zh-hans | Latin | no (community edits) | partial | 2–4 h (native review, lower-layer errors) |
