@@ -86,14 +86,26 @@ impl Tickets {
     }
 }
 
-/// Supersede earlier reads after a successful batch, including a successful read with no
-/// changes. A partial rollback can leave new facts behind, so preserve their ordering too.
+/// Supersede earlier reads for successful probes, including no-op probes. After a partial
+/// rollback, only families with changes still in the catalog supersede earlier reads.
 pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: Result<()>) -> Result<()> {
-    if result.is_ok() || matches!(result, Err(crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. }))) {
-        for item in accepted {
-            let latest = tickets.applied.entry((item.family, item.path)).or_default();
-            *latest = (*latest).max(item.ticket);
+    let retained = match &result {
+        Ok(()) => None,
+        Err(crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { remaining, .. })) => {
+            let mut ids = HashSet::new();
+            remaining.photo_ids(&mut |id| {
+                ids.insert(id);
+            });
+            Some(ids)
         }
+        Err(_) => return result,
+    };
+    for item in accepted {
+        if retained.as_ref().is_some_and(|ids| !item.source_targets.iter().any(|id| ids.contains(id))) {
+            continue;
+        }
+        let latest = tickets.applied.entry((item.family, item.path)).or_default();
+        *latest = (*latest).max(item.ticket);
     }
     result
 }

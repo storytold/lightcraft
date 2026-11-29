@@ -245,6 +245,50 @@ fn rejected_recheck_does_not_supersede_an_older_reload() {
     assert_eq!(reload::apply(&mut x.s, older, vec![Ok(old)]).unwrap().reloaded, [x.id]);
 }
 
+#[test]
+fn partly_rolled_back_recheck_supersedes_reads_only_for_retained_changes() {
+    use crate::cmd::reload;
+    const KELVIN_CAMERA: &str = "SONY ILCA-99M2";
+    let mut x = checked_orf("partial-batch");
+    let original = x.s.catalog.photo(x.id).unwrap().clone();
+    let mut add = |name: &str, wb| {
+        let mut photo = (*original).clone();
+        photo.id = x.s.catalog.alloc_photo_id();
+        photo.source = lightcraft_catalog::Source::File { path: x.dir.join(name).to_string_lossy().into() };
+        photo.meta.camera = KELVIN_CAMERA.into();
+        photo.as_shot_wb = wb;
+        photo.captured = None;
+        let id = photo.id;
+        x.s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        id
+    };
+    // Replacing an invalid old measurement succeeds, but rolling back to it fails.
+    let retained = add("retained.orf", Some((f64::NAN, 0.0)));
+    let rejected = add("rejected.orf", None);
+    let older = reload::plan(&mut x.s, &json!({"ids": [x.id.0, retained.0]})).unwrap();
+    replace_checked_orf(&x.file);
+    let old = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    let newer: Vec<_> = recheck::stale(&mut x.s, true)
+        .into_iter()
+        .map(|item| {
+            let mut info = old.clone();
+            if item.id == retained {
+                info.meta.camera = KELVIN_CAMERA.into();
+                info.as_shot_wb = Some((4700.0, 3.0));
+            } else if item.id == rejected {
+                info.captured = Some("invalid capture date".into());
+            }
+            (item, Ok(info))
+        })
+        .collect();
+
+    let error = recheck::apply(&mut x.s, newer).unwrap_err();
+    assert!(matches!(error, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })));
+    assert_eq!(x.s.catalog.photo(x.id).unwrap(), &original);
+    assert_eq!(x.s.catalog.photo(retained).unwrap().as_shot_wb, Some((4700.0, 3.0)));
+    assert_eq!(reload::apply(&mut x.s, older, vec![Ok(old.clone()), Ok(old)]).unwrap().checked, [x.id]);
+}
+
 /// Relinked copies must be checked independently, and must not receive their parent's file facts.
 #[test]
 fn relinked_copy_rechecks_its_own_file() {
