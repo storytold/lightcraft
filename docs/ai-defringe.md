@@ -97,9 +97,14 @@ Use a short identifier of up to 64 ASCII letters, digits, dots, underscores or h
 `name` and `version` are the model's display name and version string.
 Keep `contract` set to `lightcraftDefringe1`.
 
-To compute the SHA-256 of your ONNX, run `Get-FileHash -Algorithm SHA256 ./my-defringe.onnx`
-in PowerShell, `shasum -a 256 my-defringe.onnx` on macOS, or `sha256sum my-defringe.onnx`
-on Linux. Copy only the 64 hexadecimal digits into `sha256`.
+To compute the SHA-256 of your ONNX, replace the example path with the path to
+your model file. Keep the path in quotes if it contains spaces.
+
+- PowerShell: `Get-FileHash -Algorithm SHA256 -LiteralPath "./my defringe.onnx"`
+- macOS: `shasum -a 256 "./my defringe.onnx"`
+- Linux: `sha256sum "./my defringe.onnx"`
+
+Copy only the 64 hexadecimal digits into `sha256`.
 
 The ONNX file is read by LightCraft's own bounded reader: operators Conv, LeakyRelu, MaxPool (2 × 2), ConvTranspose
 (2 × 2, stride 2), Concat and DepthToSpace (CRD), as for AI Denoise.
