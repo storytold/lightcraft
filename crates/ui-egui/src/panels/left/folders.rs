@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use super::albums::pointer_over_row;
 use super::local::same_folder;
 use super::rows::{
-    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, submenu, tree_inside, tree_open,
+    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
+    submenu, tree_inside, tree_open,
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
 
@@ -79,9 +80,9 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
             SideEvent::Open { key, open } => {
                 if let Some(m) = meta.get(key) {
                     // Alt-click folds every folder inside this one (opening it stays its own, else every
-                // folder on the disk would be read at once); it says so once for all of them
-                let all = ui.input(|i| i.modifiers.alt) && !*open;
-                set_tree_open_with(ui, m.open_id, *open, all);
+                    // folder on the disk would be read at once); it says so once for all of them
+                    let all = ui.input(|i| i.modifiers.alt) && !*open;
+                    set_tree_open_with(ui, m.open_id, *open, all);
                 }
             }
             SideEvent::Activate(key) => {

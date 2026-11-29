@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use super::folders::{library_node_for, move_folder_item, reveal_item, synchronize_item};
 use super::rows::{
-    MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, tree_inside, tree_open,
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
+    tree_inside, tree_open,
 };
 use super::{LibrarySource, LightcraftApp, SidebarSection, json};
 
@@ -209,11 +210,11 @@ fn apply_row_events(
             SideEvent::Open { key, open } => {
                 if let Some(m) = meta.get(key) {
                     {
-                    // Alt-click opens or folds every folder inside this one; opening it alone stays its own click,
-                    // else every folder on the disk would be read at once
-                    let all = ui.input(|i| i.modifiers.alt) && !*open;
-                    set_tree_open_with(ui, open_key(&m.place, &m.path), *open, all);
-                }
+                        // Alt-click opens or folds every folder inside this one; opening it alone stays its own click,
+                        // else every folder on the disk would be read at once
+                        let all = ui.input(|i| i.modifiers.alt) && !*open;
+                        set_tree_open_with(ui, open_key(&m.place, &m.path), *open, all);
+                    }
                 }
             }
             SideEvent::Activate(key) if key == BROWSE => {

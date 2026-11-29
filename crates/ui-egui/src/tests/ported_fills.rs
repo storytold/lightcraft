@@ -51,8 +51,10 @@ fn every_ported_bar_paints_its_own_fill() {
         assert!(seen != egui::Color32::TRANSPARENT, "{what} painted nothing at {at:?}");
         // (its fill is one of the theme's chrome colours, not an arbitrary photo pixel)
         let chrome = [t.chrome, t.canvas, t.grid_bg];
-        assert!(chrome.iter().any(|c| c.to_array()[..3].iter().zip(seen.to_array()[..3].iter()).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 6)),
-            "{what} at {at:?} is {seen:?}, which is not a chrome colour ({chrome:?})");
+        assert!(
+            chrome.iter().any(|c| c.to_array()[..3].iter().zip(seen.to_array()[..3].iter()).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 6)),
+            "{what} at {at:?} is {seen:?}, which is not a chrome colour ({chrome:?})"
+        );
     }
 }
 
