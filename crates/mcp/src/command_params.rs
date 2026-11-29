@@ -189,8 +189,9 @@ pub fn schema(doc: &str) -> Value {
 }
 
 /// Undo a client's stringifying of top-level arguments, given the command's params `doc`: a string
-/// that is a JSON list or object becomes that value, unless the key takes only text ([`string_only`]),
-/// and one that is a JSON number, boolean or null does too, unless the key holds text. A key holds
+/// that is a JSON list or object becomes that value, unless the key takes only text ([`string_only`])
+/// or holds text and its doc doesn't offer that shape (`watermark?: text | {…}` decodes an object,
+/// never a list), and one that is a JSON number, boolean or null does too, unless the key holds text. A key holds
 /// text when it is one of [`TEXT_KEYS`] or the doc describes it as text ([`TEXT_DESCRIPTIONS`]);
 /// `"null"` still clears a text key whose doc offers `null`. Anything else (real text, nested
 /// values) is left alone.
@@ -204,7 +205,8 @@ pub fn repair_args(args: &Value, doc: &str) -> Value {
             let text = is_text_key(k) || is_text_description(desc);
             let structured = !string_only(k, desc);
             let fixed = v.as_str().and_then(|s| serde_json::from_str::<Value>(s.trim()).ok()).filter(|parsed| match parsed {
-                Value::Array(_) | Value::Object(_) => structured,
+                Value::Array(_) => structured && (!text || desc.contains('[')),
+                Value::Object(_) => structured && (!text || desc.contains('{')),
                 Value::Number(_) | Value::Bool(_) => !text,
                 Value::Null => !text || (!is_text_key(k) && desc.contains("null")),
                 Value::String(_) => false,
@@ -318,7 +320,7 @@ mod tests {
         assert_eq!(fixed["name"], "[2026]");
         assert_eq!(fixed["title"], "{\"a\": 1}");
         assert_eq!(fixed["photosAlbum"], "[x]");
-        assert_eq!(fixed["watermark"], json!([1]), "text or an object: decoded");
+        assert_eq!(fixed["watermark"], "[1]", "text or an object: a list stays text (CodeRabbit on #4677)");
         assert_eq!(fixed["ids"], json!([1]));
         assert_eq!(repair_args(&json!({"name": "[\"a\"]"}), "{name: [name]}"), json!({"name": ["a"]}), "the doc names a list");
     }
