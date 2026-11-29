@@ -91,42 +91,73 @@ fn xdg_open_dir(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder a reveal falls back to opening when selection fails (issue #4652): the file's
+/// parent, or `"."` when the path has none. Extracted so the batch fallback opens it directly
+/// instead of retrying `ShowItems` for the first file.
+pub(crate) fn parent_dir_for(path: &str) -> String {
+    std::path::Path::new(path).parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or_else(|| ".".into())
+}
+
+/// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
+/// session bus. A folder opens as before; a file is selected once, then its parent opens.
+pub(crate) fn reveal_one_with(
+    path: &str,
+    show_items: impl Fn(&[String]) -> Result<(), String>,
+    open_dir: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if std::path::Path::new(path).is_dir() {
+        return open_dir(path);
+    }
+    let uri = file_uri(path);
+    if show_items(std::slice::from_ref(&uri)).is_ok() {
+        return Ok(());
+    }
+    open_dir(&parent_dir_for(path))
+}
+
+/// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
+/// call selects them in the same window; when that fails the first file's folder opens
+/// directly. The fallback never retries `ShowItems` for the first file, so an unresponsive
+/// file manager costs at most one reply timeout on one UI command.
+pub(crate) fn reveal_files_with(
+    paths: &[String],
+    show_items: impl Fn(&[String]) -> Result<(), String>,
+    open_dir: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("no photo selected".into());
+    }
+    if paths.len() == 1 {
+        return reveal_one_with(&paths[0], show_items, open_dir);
+    }
+    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+    if show_items(&uris).is_ok() {
+        return Ok(());
+    }
+    if std::path::Path::new(&paths[0]).is_dir() {
+        return open_dir(&paths[0]);
+    }
+    open_dir(&parent_dir_for(&paths[0]))
+}
+
 /// Reveal one path on Linux/FreeBSD (issue #4652): a folder opens as before, a file is selected
 /// in the file manager and only falls back to opening its parent folder. Unconditional (with the
 /// D-Bus attempt Linux-only) so every platform build references it via `session`'s runtime `cfg!`.
 pub(crate) fn linux_reveal_one(path: &str) -> Result<(), String> {
-    if std::path::Path::new(path).is_dir() {
-        return xdg_open_dir(path);
-    }
     #[cfg(target_os = "linux")]
-    {
-        let uri = file_uri(path);
-        if linux_show_items(std::slice::from_ref(&uri)).is_ok() {
-            return Ok(());
-        }
-    }
-    let dir = std::path::Path::new(path).parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or_else(|| ".".into());
-    xdg_open_dir(&dir)
+    return reveal_one_with(path, linux_show_items, xdg_open_dir);
+    #[cfg(not(target_os = "linux"))]
+    return reveal_one_with(path, |_: &[String]| Err("unsupported".into()), xdg_open_dir);
 }
 
 /// Reveal several files on Linux (issue #4652): one `ShowItems` call selects them in the same
 /// window; without the service it opens the first file's folder, as a single reveal did before.
 /// Unconditional (D-Bus attempt Linux-only) so every platform build references it.
 pub(crate) fn linux_reveal_files(paths: &[String]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Err("no photo selected".into());
-    }
-    if paths.len() == 1 {
-        return linux_reveal_one(&paths[0]);
-    }
     #[cfg(target_os = "linux")]
-    {
-        let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
-        if linux_show_items(&uris).is_ok() {
-            return Ok(());
-        }
-    }
-    linux_reveal_one(&paths[0])
+    return reveal_files_with(paths, linux_show_items, xdg_open_dir);
+    #[cfg(not(target_os = "linux"))]
+    return reveal_files_with(paths, |_: &[String]| Err("unsupported".into()), xdg_open_dir);
 }
 /// The file dialogs' parent, set once the window exists (`services`). A dialog with a parent is
 /// a child of the app's window; without one, the xdg-desktop-portal picker on Wayland is a stray
