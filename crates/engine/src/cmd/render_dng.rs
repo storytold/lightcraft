@@ -151,8 +151,13 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
     let mut warning = None;
     let (id, path, reused) = if let Some(id) = report.imported.first() {
         (*id, path.to_string(), false)
+    } else if let Some((existing, "path")) = report.duplicates.first().and_then(|d| Some((d.existing?, d.reason))) {
+        // this very file is in the library already (an auto-import took it while it rendered): that photo is this
+        // render, so it is kept and stacked like a new one
+        (existing, path.to_string(), false)
     } else if let Some(existing) = report.duplicates.first().and_then(|d| d.existing) {
-        // written moments ago by this render, so it is ours to remove; one that stays is said
+        // the same bytes in another file: this one was written moments ago by this render, so it is ours to remove;
+        // one that stays is said
         if let Err(e) = std::fs::remove_file(path) {
             warning = Some(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
         }
