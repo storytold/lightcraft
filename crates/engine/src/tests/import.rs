@@ -812,6 +812,33 @@ fn browsing_with_subfolders_skips_the_librarys_data_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library made in a folder of photos (the Pictures folder itself): each folder of photos inside
+/// it lists its photos in Local, with and without subfolders, and its data folders stay empty
+/// (issue #4569).
+#[test]
+fn browsing_a_folder_of_photos_inside_the_library_lists_its_photos() {
+    let dir = temp_dir("browse-in-lib");
+    let pictures = dir.join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(pictures.clone(), false).unwrap();
+    write_png(&pictures.join("trip").join("a.png"), 1);
+    write_png(&pictures.join("trip").join("day 2").join("b.png"), 2);
+    write_png(&pictures.join("thumbs").join("cached.png"), 3);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let trip = pictures.join("trip").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &trip, false).unwrap()), ["a.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &trip, true).unwrap()), ["a.png", "b.png"]);
+    let day = pictures.join("trip").join("day 2").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &day, false).unwrap()), ["b.png"]);
+    let root = pictures.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "b.png"]);
+    let thumbs = pictures.join("thumbs").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &thumbs, false).unwrap().is_empty(), "{thumbs}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Browsing's queue breaks ties the way the catalog does (by name, in the view's direction), and
 /// the import- and edit-date sorts, where new photos tie, go by name rather than file time.
 #[test]
