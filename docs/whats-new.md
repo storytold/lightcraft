@@ -16,6 +16,13 @@
   the edge. Auto Mask strokes, whose edge follows the photo's, are unchanged. New photos (and Reset) get it;
   photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### Render to DNG from the Photo menu
+- Photo ▸ Render to DNG renders each selected photo with its edit as a linear DNG next to the original
+  (`<name>-Rendered.dng`), adds it to the library and stacks it on top of the original, so a raw editor that doesn't
+  read our edits can open the finished look. It runs in the background with a row in the activity stack that you can
+  stop; the same edit rendered again isn't added twice. Export's “DNG of: Rendered photo” still writes one anywhere
+  you choose (#4893).
+
 ### Brush Flow as in Lightroom (process 15)
 - Flow now builds up the way it does in Lightroom: one stroke at Flow 25 covers a little under half, at Flow 50 about
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).

@@ -44,6 +44,7 @@ mod print;
 mod query;
 pub mod recheck;
 pub mod reload;
+pub mod render_dng;
 pub mod similar;
 mod slideshow;
 mod sync;
@@ -163,6 +164,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(cull::specs());
         v.extend(convert::specs());
         v.extend(convert::edit_specs());
+        v.extend(render_dng::specs());
         v.extend(merge::specs());
         v.extend(query::specs());
         v.extend(xmp::specs());
