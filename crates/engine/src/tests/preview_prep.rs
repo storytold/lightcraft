@@ -343,19 +343,26 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
 /// doesn't undo the stop: the view it was stopped in isn't prepared again at the new size.
 #[test]
 fn a_stop_holds_when_the_size_changes_while_the_build_winds_down() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
     let (mut s, root, ids) = library("prep-edge-stop", 3);
     s.prep.edge = 300;
     let mode = crate::prep::Mode::Library;
-    // the build's lanes wait at their foreground check, so it is still running when stopped
-    let hold = crate::prep::TestHold::new();
+    // a lane parked at the gate keeps the build unfinished whatever `cancel` says (the foreground
+    // hold doesn't: its wait gives up once `cancel` is set), so the stop is still winding down
+    // when the size changes; the gate also opens if an assertion below fails
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
     for id in &ids {
         s.prep_tick(mode, Some(*id), false);
     }
     let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(gate.wait_entered(1), "a lane reached its first photo");
     b.cancel.store(true, Ordering::Relaxed);
     s.prep.edge = 500;
     s.prep_tick(mode, Some(ids[2]), false);
-    drop(hold);
+    assert!(b.running(), "the size changed while the stopped build was still winding down");
+    drop(release);
     assert!(wait_finished(&b), "a cancelled build stops");
     for k in 0..3 {
         s.prep_tick(mode, Some(ids[k]), false);
