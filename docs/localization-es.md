@@ -18,18 +18,19 @@ Inter, incluye todos los caracteres del español; no hacen falta fuentes adicion
 ## Cobertura
 
 Recuento del informe `i18n::tests::translation_gaps_report` al completar la cobertura de la
-interfaz:
+interfaz, con el catálogo comparado con `main` del 2026-11-29:
 
-| | Antes | Después |
+| | Al empezar (base del 2026-11-19) | Al terminar |
 |---|---|---|
-| Mensajes sin traducir | 367 | 2 |
+| Mensajes sin traducir | 367 | 0 |
 | Mensajes con valores sin traducir | 9 | 0 |
-| Líneas de Novedades sin traducir | 1821 | 1821 |
+| Líneas de Novedades sin traducir | 1821 | 2135 |
 
-Los dos mensajes restantes son líneas antiguas de Novedades que otros catálogos conservan y que
-el informe sigue contando; no son texto de la interfaz y no se traducen. Por tanto, no falta
-ningún mensaje de la interfaz ni ningún mensaje con valores. Las líneas de **Novedades** se dejan
-en inglés a propósito: son notas de una versión concreta y cambian con cada publicación.
+Mientras el trabajo estaba en curso, `main` añadió funciones nuevas (ráfagas, eliminación de
+franjas con IA, plantillas de impresión) con 46 mensajes y 4 valores más, que también se
+tradujeron: 411 mensajes y 13 valores en total. No falta ningún mensaje de la interfaz ni ningún
+valor. Las líneas de **Novedades** se dejan en inglés a propósito: son notas de una versión
+concreta y cambian con cada publicación.
 
 ## Terminología
 

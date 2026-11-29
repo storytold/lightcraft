@@ -344,5 +344,9 @@
   "{n} photos in view · {slides} slides · {time}": "{n} fotos en la vista · {slides} diapositivas · {time}",
   "{n} selected photos · {pages} pages": "{n} fotos seleccionadas · {pages} páginas",
   "{title}: {line}": "{title}: {line}",
-  "{} of {} (no catalog has this)": "{} de {} (ningún catálogo lo tiene)"
+  "{} of {} (no catalog has this)": "{} de {} (ningún catálogo lo tiene)",
+  "AI Defringe failed: {why}": "Error en la eliminación de franjas con IA: {why}",
+  "Licence: {licence}": "Licencia: {licence}",
+  "Removing fringes… {pct}%": "Eliminando franjas… {pct}%",
+  "{} only": "solo {}"
 }
