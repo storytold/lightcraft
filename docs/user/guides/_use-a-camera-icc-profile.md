@@ -12,7 +12,7 @@ Choose **File** > **Import Profiles & Presets…** and pick your camera's `.icc`
 2. Open a raw photo in Edit.
 3. Open the **Profile** menu and choose the profile under **Camera Profiles**.
 
-The photo is decoded again with the profile. White balance stays as it was: the profile changes how the camera's colours are read, not what counts as white. **Temp** and **Tint** keep your camera's scale, so the **White Balance Selector** (W) and the white balance presets work as they do without the profile.
+The photo is decoded again with the profile. White balance stays as it was: the profile changes how the camera's colours are read, not what counts as white. **Temp** and **Tint** keep your camera's scale, so the **White Balance Selector** (W) and the white balance presets work as they do without the profile. A temperature you set before choosing the profile still names the same white, but the picture can look slightly different: the profile reads the camera's colours its own way.
 
 ## Which profiles work
 

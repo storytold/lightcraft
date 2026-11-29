@@ -54,7 +54,12 @@ impl DcpProfile {
 
     /// `color` developed through `forward` (white-balanced camera RGB → XYZ D50) and this profile's look. White balance
     /// stays the file's: its colour matrices, illuminants and calibration say what a neutral is under each light, which
-    /// a matrix for white-balanced RGB doesn't. A file without colour matrices gets the one `forward` implies at D50
+    /// a matrix for white-balanced RGB doesn't. The calibration (`CameraCalibration`) is folded into the colour matrices
+    /// (`XYZtoCamera` = AB · CC · CM is unchanged): an ICC camera profile is made from white-balanced native camera RGB,
+    /// while a DNG forward matrix meets RGB after the inverse of the calibration, so with a non-diagonal one (red and
+    /// blue swapped, say) native red would reach the profile as blue. (With a different calibration per illuminant, the
+    /// products are interpolated between the two illuminants, not the two factors: slightly different in between.) A
+    /// file without colour matrices gets the one `forward` implies at D50
     /// (the inverse: XYZ → white-balanced camera RGB), so its as-shot white still balances and white-balance changes
     /// move by the ratio between the two whites; its Kelvin scale is no more absolute than the neutral fallback's. A raw
     /// file goes through [`applied_to_shot`](Self::applied_to_shot), which gives it matrices first.
@@ -62,7 +67,16 @@ impl DcpProfile {
         let look = crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() };
         let baseline_exposure = color.baseline_exposure + self.color.baseline_exposure;
         if crate::color::has_matrix(color) {
-            return ColorData { forward_matrix: [Some(forward), None], profile: look, baseline_exposure, ..color.clone() };
+            let cc = |i: usize| color.camera_calibration[i].or(color.camera_calibration[1 - i]);
+            let color_matrix = std::array::from_fn(|i| color.color_matrix[i].map(|cm| cc(i).map_or(cm, |c| c.mul(&cm))));
+            return ColorData {
+                color_matrix,
+                camera_calibration: [None, None],
+                forward_matrix: [Some(forward), None],
+                profile: look,
+                baseline_exposure,
+                ..color.clone()
+            };
         }
         ColorData {
             illuminant: [D50_ILLUMINANT, 0],
@@ -91,8 +105,10 @@ impl DcpProfile {
     /// Shot, the presets and the picker then read the Kelvin and tint they read without the profile. For a camera with
     /// none, the inverse is anchored at the file's as-shot neutral, which then reads as `as_shot_white` (the white the
     /// file's own scale reads at As Shot, such as its Kelvin presets'; D50 when there is none), so As Shot keeps its
-    /// Kelvin and tint, and other whites are reached by their ratio to it and stay near the locus. Any other file or
-    /// profile: `applied_to`.
+    /// Kelvin and tint, and other whites are reached by their ratio to it and stay near the locus. A saved temperature
+    /// names the same white with the profile as without it, but the raw is balanced toward it through the profile's
+    /// colour model instead of the presets, as with any camera profile, so an edit away from As Shot can render a little
+    /// differently. Any other file or profile: `applied_to`.
     pub fn applied_to_shot(
         &self,
         color: &ColorData,
@@ -363,6 +379,29 @@ mod tests {
         let balanced = t.matrix.apply([0.5 * f64::from(t.wb[0]), f64::from(t.wb[1]), 0.7 * f64::from(t.wb[2])]);
         let spread = balanced.iter().fold(0.0f64, |m, v| m.max((v - balanced[1]).abs()));
         assert!(spread < 1e-3 * balanced[1].abs().max(1e-9), "{balanced:?}");
+    }
+
+    /// CodeRabbit on #4884: a camera ICC profile is made from white-balanced native camera RGB, but a DNG's forward
+    /// matrix meets RGB after the inverse of its `CameraCalibration`. With a calibration that swaps red and blue (white
+    /// stays neutral), native red reached the profile's matrix as blue. Folded into the colour matrices, the
+    /// calibration still decides the whites, and native red is the profile's first colorant.
+    #[test]
+    fn a_forward_matrix_profile_meets_native_rgb_under_a_camera_calibration() {
+        let (p, fm) = forward_only();
+        let own = parse_dcp(&synthetic_dcp(true, false)).unwrap().color;
+        let swap = Mat3([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+        let file = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), camera_calibration: [Some(swap), Some(swap)], ..own };
+        let c = p.applied_to(&file);
+        assert_eq!(c.camera_calibration, [None, None]);
+        let white = crate::color::as_shot_white_of(&file, None);
+        assert!(close(crate::color::as_shot_white_of(&c, None), white, 1e-9), "the as-shot white is the file's");
+        let d65 = lightcraft_color::D65;
+        let (with, without) = (crate::color::camera_neutral(&c, d65), crate::color::camera_neutral(&file, d65));
+        assert!(with.iter().zip(without).all(|(a, b)| (a - b).abs() < 1e-9), "{with:?} vs {without:?}");
+        let n = crate::color::camera_neutral(&c, white);
+        let red = crate::color::camera_to_xyz_d50(&c, white).apply([n[0], 0.0, 0.0]);
+        let want = fm.apply([1.0, 0.0, 0.0]);
+        assert!(red.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "native red is the profile's red: {red:?} vs {want:?}");
     }
 
     fn close(a: lightcraft_color::Xy, b: lightcraft_color::Xy, tolerance: f64) -> bool {
