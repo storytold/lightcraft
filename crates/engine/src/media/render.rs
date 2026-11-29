@@ -353,10 +353,7 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        if let Some((cache, key)) = &self.cache
-            && let Some(img) = cache.get_at(self.cache_generation, *key)
-        {
-            let image = Arc::unwrap_or_clone(img);
+        if let Some(image) = self.cached_thumbnail() {
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -568,6 +565,23 @@ impl RenderJob {
             }
             Err(e) => self.failed(e),
         }
+    }
+
+    pub(super) fn cached_thumbnail(&self) -> Option<Rgba8> {
+        let (cache, key) = self.cache.as_ref()?;
+        if let Some(img) = cache.get_at(self.cache_generation, *key) {
+            return Some(Arc::unwrap_or_clone(img));
+        }
+        self.cached_larger_thumbnail()
+    }
+
+    pub(super) fn cached_larger_thumbnail(&self) -> Option<Rgba8> {
+        let (cache, _) = self.cache.as_ref()?;
+        let img = cache.get_at(self.cache_generation, self.cache_only.as_ref()?.larger?)?;
+        if img.width <= self.request.max_w && img.height <= self.request.max_h {
+            return Some(Arc::unwrap_or_clone(img));
+        }
+        fit_cached(&img, self.request.max_w, self.request.max_h)
     }
 }
 

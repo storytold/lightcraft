@@ -137,6 +137,7 @@ impl crate::Session {
             request,
             key,
             cache,
+
             stages: None,
             view_cache: None,
             display: None,
@@ -253,6 +254,7 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
             cache: Some((self.media.rendered.clone(), ck)),
+
             stages: None,
             view_cache: None,
             display: None,
@@ -318,6 +320,7 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
             cache: Some((self.media.rendered.clone(), ck)),
+
             stages: None,
             view_cache: None,
             display: None,

@@ -22,6 +22,7 @@ pub struct ImportTask {
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
+    added: Vec<u64>,
     pub duplicates: usize,
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
@@ -384,6 +385,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
             task.imported += len("imported");
             task.restored += len("restored");
+            task.added.extend(["imported", "restored"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)));
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
@@ -480,6 +482,12 @@ fn undo_label(task: &ImportTask) -> String {
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     app.session.merge_undo(steps, &undo_label(&task));
+    if !task.browse
+        && !task.cancelled
+        && let Err(e) = app.session.prepare_imported_thumbnails(&task.added)
+    {
+        log::warn!("import: could not queue thumbnails: {e}");
+    }
     if task.auto || task.browse {
         quiet_finish(app, ctx, &task);
         return;

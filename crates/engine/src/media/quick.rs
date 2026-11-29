@@ -92,6 +92,9 @@ impl QuickJob {
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Cached));
             }
         }
+        if let Some(image) = self.small.as_deref().and_then(RenderJob::cached_larger_thumbnail) {
+            return done(rendered(image), Some(QuickSource::Cached));
+        }
         // (asked only once no kept picture answered: it reads the file's metadata)
         let cache_only = || self.cache_only.as_ref().is_some_and(|(only, path)| (only.check)(std::path::Path::new(path)));
         let mut embedded_fallback = None;
