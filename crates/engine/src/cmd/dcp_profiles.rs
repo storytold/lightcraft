@@ -6,6 +6,10 @@
 //!
 //! A library on disk keeps a copy of each file in its `Profiles/` folder; the list lives in the
 //! library's prefs and the profiles are parsed again when the library opens.
+//!
+//! Profiles imported from a folder are listed in a profile browser group named after the folder that holds them
+//! (like LUT profiles); a single file, or a folder with a generic name (`Profiles`, `DCP`…), goes to
+//! [`DCP_GROUP`].
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +21,7 @@ use crate::{Result, Session};
 
 /// Profile id prefix of imported camera profiles.
 pub const DCP_PREFIX: &str = "dcp:";
-/// Profile browser group of imported camera profiles.
+/// Profile browser group of imported camera profiles that have no folder group of their own.
 pub const DCP_GROUP: &str = "Camera Profiles";
 
 /// One imported camera profile.
@@ -33,6 +37,28 @@ pub struct DcpEntry {
     pub camera_model: String,
     /// The `.dcp` file (the library's copy when there is a library on disk).
     pub file: String,
+    /// The profile browser group: the name of the folder it was imported from (empty: [`DCP_GROUP`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+impl DcpEntry {
+    /// The profile browser group it is listed in.
+    pub fn group(&self) -> &str {
+        if self.group.is_empty() { DCP_GROUP } else { &self.group }
+    }
+}
+
+/// The group of a profile found in folder `dir` while importing a folder: the folder's name, unless it says no more
+/// than that it holds profiles (`Profiles`, `DCP`, `Camera Profiles`, `Lightroom`…) — then empty, for [`DCP_GROUP`].
+fn group_of_folder(dir: &Path) -> String {
+    const PROFILE_WORDS: &[&str] = &["profile", "profiles", "dcp", "dcps", "camera", "imported"];
+    let generic = |g: &str| {
+        let lower = g.to_ascii_lowercase();
+        lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| PROFILE_WORDS.contains(&w))
+    };
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    crate::preset_import::group_from_dir(&name).filter(|g| !generic(g)).unwrap_or_default()
 }
 
 /// Is `id` an imported camera profile id?
@@ -77,23 +103,28 @@ fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     (here != saved && here.is_file()).then_some(here)
 }
 
-/// `.dcp` files under `paths` (folders searched).
-pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
+/// `.dcp` files under `paths` (folders searched), each with the group of the folder it was found in (`None`: a file
+/// named on its own).
+pub fn dcp_files(paths: &[String]) -> Vec<(PathBuf, Option<String>)> {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            out.extend(crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp).files);
+            for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp).files {
+                let group = f.parent().map(group_of_folder).unwrap_or_default();
+                out.push((f, Some(group)));
+            }
         } else if is_dcp(path) {
-            out.push(path.to_path_buf());
+            out.push((path.to_path_buf(), None));
         }
     }
     out
 }
 
-/// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
-/// A profile already imported (same name, camera and bytes) is not added twice.
+/// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel, group}]`, failed `[[file, error]]`).
+/// A profile already imported (same name, camera and bytes) is not added twice; imported again from a folder, it
+/// moves to that folder's group.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     const C: &str = "profile.import";
     let dir = profiles_dir(s);
@@ -101,7 +132,7 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
     }
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
-    for f in dcp_files(paths) {
+    for (f, group) in dcp_files(paths) {
         let shown = f.display().to_string();
         let bytes = match lightcraft_raw::dcp::read_dcp(&f) {
             Ok(b) => b,
@@ -121,13 +152,17 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let stem = f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Camera Profile".into());
         let name = if profile.name.trim().is_empty() { stem.clone() } else { profile.name.trim().to_string() };
         // the same profile imported again: keep the one there is
-        let same = s.dcp_profiles.iter().find(|p| {
+        let same = s.dcp_profiles.iter_mut().find(|p| {
             p.name == name && p.camera_model == profile.camera_model && lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).is_ok_and(|b| b == bytes)
         });
         if let Some(p) = same {
-            imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "existing": true}));
+            if let Some(g) = group {
+                p.group = g;
+            }
+            imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "group": p.group(), "existing": true}));
             continue;
         }
+        let group = group.unwrap_or_default();
         // (the file name keeps profiles with the same ProfileName apart, e.g. per-body copies)
         let slug = crate::presets::slug(&format!("{}-{stem}", profile.camera_model));
         let mut id = format!("{DCP_PREFIX}{slug}");
@@ -154,8 +189,9 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
             None => f.to_string_lossy().to_string(),
         };
         s.media.camera_profiles.insert(id.clone(), loaded);
-        s.dcp_profiles.push(DcpEntry { id: id.clone(), name: name.clone(), camera_model: profile.camera_model.clone(), file });
-        imported.push(json!({"id": id, "name": name, "cameraModel": profile.camera_model}));
+        let entry = DcpEntry { id: id.clone(), name: name.clone(), camera_model: profile.camera_model.clone(), file, group };
+        imported.push(json!({"id": id, "name": name, "cameraModel": profile.camera_model, "group": entry.group()}));
+        s.dcp_profiles.push(entry);
     }
     Ok((imported, failed))
 }
@@ -195,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Imported Camera Profiles",
             [],
             None,
-            "{} → {profiles: [{id, name, cameraModel, file}]}: the imported .dcp camera profiles (use with develop.profile)",
+            "{} → {profiles: [{id, name, cameraModel, file, group?}]}: the imported .dcp camera profiles (use with develop.profile)",
             always,
             |s, _| Ok(json!({"profiles": s.dcp_profiles}))
         ),

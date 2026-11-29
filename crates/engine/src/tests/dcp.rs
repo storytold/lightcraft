@@ -561,3 +561,43 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Camera profiles imported from a folder are listed in a group named after it, as LUT profiles are; one imported on
+/// its own stays in Camera Profiles until it is imported again from a folder, and the group is kept with the library.
+#[test]
+fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
+    let dir = temp_dir("folder-group");
+    let (lib, looks) = (dir.join("lib"), dir.join("Film Looks"));
+    std::fs::create_dir_all(&looks).unwrap();
+    std::fs::write(looks.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let group_of = |s: &Session, id: &str| -> Option<String> {
+        let menu = s.profile_menu();
+        menu["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["profiles"].as_array().unwrap().iter().any(|p| p["id"] == id))
+            .and_then(|g| g["name"].as_str().map(str::to_string))
+    };
+    let id;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [looks.join("Swap.dcp").to_string_lossy()]})).unwrap();
+        id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(group_of(&s, &id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+        let r = s.execute("profile.import", &json!({"paths": [looks.to_string_lossy()]})).unwrap();
+        assert_eq!(r["imported"][0]["id"], id.as_str(), "the same profile, not a second copy: {r}");
+        assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"));
+        assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"), "kept with the library");
+    let menu = s.profile_menu();
+    let groups: Vec<&str> = menu["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
+    assert!(!groups.contains(&crate::cmd::dcp_profiles::DCP_GROUP), "no empty Camera Profiles group: {groups:?}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
