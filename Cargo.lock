@@ -4381,6 +4381,7 @@ version = "0.22.0"
 dependencies = [
  "craft-image-codecs",
  "lightcraft-raster",
+ "lightcraft-testkit",
  "log",
  "siphasher",
 ]

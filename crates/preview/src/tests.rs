@@ -1046,3 +1046,106 @@ fn a_clear_left_to_the_background_hides_its_files_at_once_and_the_next_open_fini
     assert!(!path(new).exists() && !d.clearing(), "deleted then");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The file of `key` in the cache folder `dir`.
+fn cache_file(dir: &std::path::Path, key: Hash128) -> std::path::PathBuf {
+    let hex = key.to_string();
+    dir.join(&hex[..2]).join(format!("{hex}.lcthumb"))
+}
+
+/// Issue #4689 (CodeRabbit on #4919): a write that fails while a clear's files are deleted keeps nothing, and the
+/// picture of before under its key stays gone and is deleted with the others.
+#[test]
+fn a_write_that_fails_while_a_clear_deletes_leaves_the_picture_of_before_gone() {
+    let dir = temp_dir("clear-failed-write");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"one picture");
+    assert!(d.put(key, &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    // the write's temp file can't be made: a folder has its name
+    let tmp = cache_file(&dir, key).with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(!d.put(key, &gradient(16, 16, 2)), "not written");
+    assert!(d.get(key).is_none(), "the picture of before is still gone");
+    std::fs::remove_dir(&tmp).unwrap();
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(!cache_file(&dir, key).exists() && !d.clearing(), "and deleted with the others");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): when a cleared file can't be deleted (another program holds it open), the
+/// clear is not done: its mark stays, the files still count as gone, and the next open goes on with it.
+#[test]
+fn a_clear_whose_file_cant_be_deleted_stays_in_force_for_the_next_open() {
+    let dir = temp_dir("clear-held");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"held open");
+    assert!(d.put(key, &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    let file = cache_file(&dir, key);
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // (shared with nobody: it can't be deleted while this is open)
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()
+    };
+    #[cfg(unix)]
+    let held = {
+        use std::os::unix::fs::PermissionsExt;
+        let shard = file.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(shard.join("probe"), b"").is_ok() {
+            std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+            lightcraft_testkit::skip!(System, "a read-only folder can be written here (running as root)");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        shard
+    };
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed > 0, "{s:?}");
+    assert!(d.clearing() && d.get(key).is_none(), "the clear is still in force");
+    drop(d);
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.clearing(), "the next open goes on with it");
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed == 0 && !file.exists() && !d.clearing(), "and finishes it: {s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): a picture written again after a clear's deleting listed its folder, before
+/// its turn to be deleted, is a new file, and stays.
+#[test]
+fn a_picture_written_again_while_a_clear_deletes_its_folder_stays() {
+    let dir = temp_dir("clear-rewrite");
+    let d = DiskCache::new(&dir, 1 << 30);
+    // (one shard folder, and as many files as go by before the deleting looks at `stop` again)
+    let keys: Vec<Hash128> = (0..disk::TIDY_GATE_EVERY as u128).map(|i| Hash128((0xab << 120) | i)).collect();
+    for k in &keys {
+        assert!(d.put(*k, &gradient(8, 8, 1)));
+    }
+    assert!(d.begin_clear());
+    let looks = std::cell::Cell::new(0);
+    // (asked before the folder is listed, then before its last file is deleted: every picture is written again then)
+    let stop = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 2 {
+            for k in &keys {
+                assert!(d.put(*k, &gradient(8, 8, 2)));
+            }
+        }
+        false
+    };
+    d.finish_clear(&stop, &|_, _| {}).unwrap();
+    assert_eq!(looks.get(), 2, "the folder was listed before the pictures were written again");
+    let kept = keys.iter().filter(|k| d.get(**k).is_some()).count();
+    assert_eq!(kept, keys.len(), "every picture written again stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}

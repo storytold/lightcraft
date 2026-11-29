@@ -212,9 +212,18 @@ impl Session {
                 // (a clear begun while this deleted has a later mark: this goes on until none is left)
                 while disk.clearing() {
                     let report = |done: usize, of: usize| row.progress(done as u64, of as u64);
-                    if disk.finish_clear(&waiting, &report).is_none() {
-                        log::info!("thumbnail cache: deleting the cleared files stopped; it goes on at a later open");
-                        break;
+                    match disk.finish_clear(&waiting, &report) {
+                        None => {
+                            log::info!("thumbnail cache: deleting the cleared files stopped; it goes on at a later open");
+                            break;
+                        }
+                        // (a file that can't be removed now, say one another program holds open: tried again at the
+                        // next open, and the files still count as gone meanwhile)
+                        Some(s) if s.failed > 0 => {
+                            log::warn!("thumbnail cache: {} cleared files or folders could not be deleted; tried again at a later open", s.failed);
+                            break;
+                        }
+                        Some(_) => {}
                     }
                 }
             }
