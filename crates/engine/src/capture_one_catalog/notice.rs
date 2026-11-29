@@ -128,6 +128,7 @@ pub(crate) const ADJUSTED: &str =
     "{n} photo(s) have Capture One adjustments other than crop, rotation, flip and lens corrections; those are not imported yet";
 // ---- crop, rotation, perspective and lens settings
 pub(crate) const GEOMETRY_LEFT_OUT: &str = "{n} photo(s) use {setting} in Capture One, which isn't imported";
+pub(crate) const GEOMETRY_NOT_IMPORTED: &str = "{n} photo(s) use {setting} in Capture One, which can't be imported; their crop, rotation, flip and perspective aren't imported either, so they show as their files are";
 pub(crate) const NO_LENS_PROFILE: &str =
     "{n} photo(s) were lens-corrected in Capture One but have no lens profile in LightCraft yet; the correction applies once LightCraft finds one";
 pub(crate) const PERSPECTIVE: &str = "a perspective skew";
@@ -200,6 +201,7 @@ pub const MESSAGES: &[&str] = &[
     KEPT_COLOURS,
     ADJUSTED,
     GEOMETRY_LEFT_OUT,
+    GEOMETRY_NOT_IMPORTED,
     NO_LENS_PROFILE,
     PERSPECTIVE,
     TILT_WITH_CROP,

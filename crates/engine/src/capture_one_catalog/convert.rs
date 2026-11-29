@@ -87,6 +87,16 @@ pub(crate) fn to_import(catalog: CaptureOneCatalog) -> CatalogImport {
     for (message, n) in left_out {
         warnings.push(Notice::new(notice::GEOMETRY_LEFT_OUT).count("n", n).notice("setting", Notice::new(message)));
     }
+    let mut shown_as_file: Vec<(&'static str, usize)> = Vec::new();
+    for message in developed.iter().flatten().filter_map(|d| d.shown_as_file) {
+        match shown_as_file.iter_mut().find(|(m, _)| *m == message) {
+            Some((_, n)) => *n = n.saturating_add(1),
+            None => shown_as_file.push((message, 1)),
+        }
+    }
+    for (message, n) in shown_as_file {
+        warnings.push(Notice::new(notice::GEOMETRY_NOT_IMPORTED).count("n", n).notice("setting", Notice::new(message)));
+    }
 
     // an image's first variant is the master of its further ones
     let mut masters: HashMap<i64, i64> = HashMap::new();

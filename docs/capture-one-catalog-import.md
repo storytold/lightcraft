@@ -131,8 +131,12 @@ With a keystone, a crop of the user's own keeps its rule: its centre on the stor
 and its size is in pixels as shown, with the camera turn's homography scaled so that its last entry is 1 (by the
 cosine of the tilt).
 
-Left out, and named in the import's result with the number of photos: a keystone skew, a keystone aspect change or
-a straighten together with a keystone and a crop of the user's own (not measured yet), a crop reaching past the
+A keystone the import can't carry (a skew, or an aspect change or a straighten together with a keystone and a crop of
+the user's own, not measured yet) takes the photo's whole geometry with it: its crop, turn and flip were set on the
+corrected photo, so the photo comes in without any of them, as its file is, and the import's result says how many
+photos that is. Its lens correction is treated as an untouched photo's.
+
+Left out, and named in the import's result with the number of photos: a crop reaching past the
 photo (it is kept on the photo), distortion correction with the generic profile, a lens profile
 chosen by hand (LightCraft takes the lens from the file), distorted areas shown, sharpness falloff, diffraction
 correction, light falloff, purple fringing, shift lens movement and LCC.

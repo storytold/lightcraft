@@ -2125,12 +2125,49 @@ fn a_keystone_tilt_widens_the_same_edge_and_keeps_the_crop_on_the_photo() {
     }
     // not measured yet: a skew, and a tilt with a crop of its own
     let skewed = geometry::develop(&photo(0.0, keystone(0.0, 30.0, 20.0), None)).unwrap();
-    assert_eq!(skewed.left_out, [notice::PERSPECTIVE]);
+    assert_eq!(skewed.shown_as_file, Some(notice::PERSPECTIVE));
     assert!(!skewed.partial.contains_key("geometry"));
     let aspect_and_crop = geometry::Keystone { aspect: Some(20.0), ..keystone(0.0, 30.0, 0.0) };
     let cropped = geometry::develop(&photo(0.0, aspect_and_crop, Some([3000.0, 2000.0, 2000.0, 1000.0]))).unwrap();
-    assert_eq!(cropped.left_out, [notice::TILT_WITH_CROP]);
+    assert_eq!(cropped.shown_as_file, Some(notice::TILT_WITH_CROP));
     assert!(!cropped.partial.contains_key("geometry"));
+}
+
+/// A keystone LightCraft can't carry takes the photo's whole geometry with it: its crop, turn and
+/// flip were set on the corrected photo, and without the correction they would show something
+/// else (a crop reaching past the photo). The photo shows as its file is, and the import says so.
+#[test]
+fn a_keystone_that_cant_be_carried_leaves_the_whole_geometry_out() {
+    let keystone = |skew: f64| geometry::Keystone {
+        tilt_x: Some(-6.4),
+        tilt_y: Some(21.4),
+        skew: Some(skew),
+        aspect: Some(-10.0),
+        amount: Some(100.0),
+        focal: Some(1.0),
+    };
+    // a quarter turn and 10° more, flipped, with a crop of the user's own
+    let photo = |keystone: geometry::Keystone| CatalogPhoto {
+        width: 6000,
+        height: 4000,
+        geometry: Some(geometry::Geometry {
+            default: layer(0.0, 0, None),
+            adjusted: geometry::Layer { keystone, ..layer(100.0, 1, Some([3300.0, 2200.0, 2000.0, 1300.0])) },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (skew, why) in [(30.0, notice::PERSPECTIVE), (0.0, notice::TILT_WITH_CROP)] {
+        let d = geometry::develop(&photo(keystone(skew))).unwrap();
+        assert_eq!(d.shown_as_file, Some(why));
+        for key in ["orientation", "crop", "geometry"] {
+            assert!(!d.partial.contains_key(key), "{key}: {:?}", d.partial);
+        }
+    }
+    // without a keystone the same turn, flip and crop come in
+    let plain = geometry::develop(&photo(geometry::Keystone::default())).unwrap();
+    assert_eq!(plain.shown_as_file, None);
+    assert!(plain.partial.contains_key("orientation") && plain.partial.contains_key("crop"), "{:?}", plain.partial);
 }
 
 /// A crop of the user's own on a tilted photo shows what Capture One shows: its centre on the

@@ -2542,6 +2542,7 @@
   "{n} photo(s) have Capture One's orange or pink colour tag, which has no label here yet: the colour is kept with the photo, and the keywords “{first}” and “{second}” find them": "Capture One のオレンジまたはピンクのカラーラベルを持ち、ここにはまだ対応するラベルがない写真: {n}。色は写真に保持され、キーワード「{first}」と「{second}」で見つけられます",
   "{n} photo(s) have Capture One adjustments other than crop, rotation, flip and lens corrections; those are not imported yet": "切り抜き・回転・反転・レンズ補正以外の Capture One の調整がある写真: {n}。これらはまだ読み込まれません",
   "{n} photo(s) use {setting} in Capture One, which isn't imported": "Capture One の{setting}: {n} 枚。読み込まれません",
+  "{n} photo(s) use {setting} in Capture One, which can't be imported; their crop, rotation, flip and perspective aren't imported either, so they show as their files are": "Capture One の{setting}: {n} 枚。読み込めないため、切り抜き・回転・反転・遠近補正も読み込まれず、ファイルのままの表示になります",
   "{n} photo(s) were lens-corrected in Capture One but have no lens profile in LightCraft yet; the correction applies once LightCraft finds one": "Capture One でレンズ補正されたが、LightCraft にまだレンズプロファイルがない写真: {n}。LightCraft がプロファイルを見つけると補正が適用されます",
   "a perspective skew": "遠近補正の傾斜",
   "a perspective aspect change or a straighten together with a perspective correction and a crop": "遠近補正と切り抜きに加えた縦横比の変更または傾き補正",

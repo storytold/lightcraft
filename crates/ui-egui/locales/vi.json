@@ -2823,6 +2823,7 @@
   "{n} photo(s) have Capture One's orange or pink colour tag, which has no label here yet: the colour is kept with the photo, and the keywords “{first}” and “{second}” find them": "Ảnh có nhãn màu cam hoặc hồng của Capture One, loại nhãn chưa có ở đây: {n}. Màu được giữ cùng ảnh, và các từ khóa «{first}» và «{second}» tìm thấy chúng",
   "{n} photo(s) have Capture One adjustments other than crop, rotation, flip and lens corrections; those are not imported yet": "Ảnh có điều chỉnh của Capture One ngoài cắt, xoay, lật và hiệu chỉnh ống kính: {n}; các điều chỉnh này chưa được nhập",
   "{n} photo(s) use {setting} in Capture One, which isn't imported": "{setting} trong Capture One: {n} ảnh; không được nhập",
+  "{n} photo(s) use {setting} in Capture One, which can't be imported; their crop, rotation, flip and perspective aren't imported either, so they show as their files are": "{setting} trong Capture One: {n} ảnh; không thể nhập, nên cũng không nhập phần cắt, xoay, lật và phối cảnh: ảnh hiển thị như tệp gốc",
   "{n} photo(s) were lens-corrected in Capture One but have no lens profile in LightCraft yet; the correction applies once LightCraft finds one": "Ảnh đã hiệu chỉnh ống kính trong Capture One nhưng chưa có hồ sơ ống kính trong LightCraft: {n}; hiệu chỉnh sẽ áp dụng khi LightCraft tìm thấy hồ sơ",
   "a perspective skew": "Độ nghiêng của phối cảnh",
   "a perspective aspect change or a straighten together with a perspective correction and a crop": "Thay đổi tỉ lệ phối cảnh hoặc làm thẳng cùng với hiệu chỉnh phối cảnh và vùng cắt",

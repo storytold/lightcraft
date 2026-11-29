@@ -162,6 +162,9 @@ pub(super) struct Develop {
     pub partial: Map<String, Value>,
     /// Messages naming each setting that has no LightCraft counterpart.
     pub left_out: Vec<&'static str>,
+    /// The keystone LightCraft can't carry, for which none of the photo's crop, rotation, flip
+    /// and perspective came in: it shows as its file is.
+    pub shown_as_file: Option<&'static str>,
 }
 
 /// Fill each photo's [`CatalogPhoto::geometry`], and [`CatalogPhoto::turned`] from it. A catalog
@@ -417,16 +420,17 @@ pub(super) fn develop(photo: &CatalogPhoto) -> Option<Develop> {
     let own_crop = shown.crop.filter(|c| c[2] > 0.0 && c[3] > 0.0).filter(|_| w > 0.0 && h > 0.0);
     let keystoned = shown.keystone.is_set().then(|| keystone(&shown.keystone, quarters(turns), w, h, own_crop)).flatten();
     // a skew (LightCraft's Transform has no shear), or a crop of its own with an aspect change or
-    // a straighten on top (not measured yet): not carried
+    // a straighten on top (not measured yet): not carried, and nothing else of the photo's
+    // geometry either, as its crop, turn and flip were set on the corrected photo
     let unmeasured = own_crop.is_some() && (shown.keystone.aspect.is_some_and(|a| a.abs() > NONE) || straighten.abs() > NONE);
-    if shown.keystone.is_set() {
-        match keystoned {
-            None => left_out(notice::PERSPECTIVE),
-            Some(_) if unmeasured => left_out(notice::TILT_WITH_CROP),
-            Some(_) => {}
-        }
+    if shown.keystone.is_set() && (keystoned.is_none() || unmeasured) {
+        let mut p = Map::new();
+        lens(&shown, def, adj, corrected, &mut p, &mut left_out);
+        out.partial = p;
+        out.shown_as_file = Some(if keystoned.is_none() { notice::PERSPECTIVE } else { notice::TILT_WITH_CROP });
+        return Some(out);
     }
-    let keystoned = keystoned.filter(|(_, crop)| !unmeasured && (own_crop.is_none() || crop.is_some()));
+    let keystoned = keystoned.filter(|(_, crop)| own_crop.is_none() || crop.is_some());
     let tilt = keystoned.map(|(t, _)| t);
     let (sin, cos) = theta.to_radians().sin_cos();
     let rect = match own_crop {
