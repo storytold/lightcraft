@@ -210,15 +210,19 @@ fn kept_label(tag: ColorTag) -> Option<&'static str> {
     matches!(tag, ColorTag::Orange | ColorTag::Pink).then(|| tag.name()).flatten()
 }
 
-/// The photo's keywords, with one that finds an orange or pink photo while the library can't
-/// show or filter those colours: `Capture One|Orange`, `Capture One|Pink`.
+/// The keyword that finds an orange or pink photo while the library can't show or filter those
+/// colours: `Capture One|Orange`, `Capture One|Pink`.
+pub(super) fn colour_keyword(tag: ColorTag) -> Option<String> {
+    kept_label(tag).map(|name| format!("{KEYWORD_PARENT}|{name}"))
+}
+
+/// The photo's keywords, with its [`colour_keyword`].
 fn keywords(photo: &CatalogPhoto) -> Vec<String> {
     let mut keywords = photo.keywords.clone();
-    if let Some(name) = kept_label(photo.color_tag) {
-        let keyword = format!("{KEYWORD_PARENT}|{name}");
-        if !keywords.contains(&keyword) {
-            keywords.push(keyword);
-        }
+    if let Some(keyword) = colour_keyword(photo.color_tag)
+        && !keywords.contains(&keyword)
+    {
+        keywords.push(keyword);
     }
     keywords
 }
