@@ -120,6 +120,7 @@ fn conditional_fields_report_away_from_their_default() {
     // correction LightCraft does not carry over
     for scale in ["LensProfileDistortionScale", "LensProfileVignettingScale", "LensProfileChromaticAberrationScale"] {
         assert!(at(scale, "100").is_empty(), "{scale} at its default is quiet");
+        assert!(at(scale, "100.0").is_empty(), "{scale} spelled as a real is its default too");
         assert_eq!(at(scale, "60"), [scale], "{scale} away from its default is reported");
     }
     // an empty Point Colors set is the profile's own bookkeeping; a used slot is a real gap

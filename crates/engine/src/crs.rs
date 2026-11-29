@@ -478,7 +478,7 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
             // profile; Lightroom writes no CA scale at all in a real sidecar set, so its
             // default comes from the same strength family
             || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale" | "LensProfileChromaticAberrationScale")
-                && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
+                && value_is(k, &|v| v.iter().all(|s| s.trim().parse::<f64>().is_ok_and(|x| x == 100.0))))
     };
     let mut unmapped: Vec<String> = props
         .keys()

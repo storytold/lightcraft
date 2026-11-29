@@ -208,10 +208,10 @@ References are resolved again whenever profiles are imported or deleted, so a pa
 either order. The look's embedded `Parameters` are not read.
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
-process-version 2010 field names, and AI features. Local adjustments and spot removal are read as described below.
+and AI features. Local adjustments and spot removal are read as described below.
 
 **Reported, not applied:** the legacy leftovers (`Defringe`, `Smoothness`, the process-version 2010 channel curves
-`ToneCurveRed/Green/Blue` - the old master `ToneCurve` is read when the packet has no 2012 curve), the ACR HDR fields with no control (`SDRBlend`, `ToneMapStrength`), `MoireFilter`, `ToggleStyleAmount` / `ToggleStyleDigest`, the
+`ToneCurveRed/Green/Blue` - the old master `ToneCurve` is read when the packet has no 2012 curve), the ACR fields with no control (`SDRBlend`, `ToneMapStrength`), `MoireFilter`, `ToggleStyleAmount` / `ToggleStyleDigest`, the
 lens-profile strengths away from their default (`LensProfileDistortionScale`, `LensProfileVignettingScale`,
 `LensProfileChromaticAberrationScale`), a used `PointColors` set, `LookName`, `Highlight2012`,
 `DepthBasedCorrections` / `DepthMapInfo` and a stray top-level `RangeMaskMapInfo` reach the import report as

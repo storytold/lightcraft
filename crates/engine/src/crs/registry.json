@@ -1177,7 +1177,7 @@
                    {
                        "name":  "ToneMapStrength",
                        "decision":  "reported",
-                       "note":  "the process-version 2010 channel curves: only the 2012 set is read"
+                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
                    },
                    {
                        "name":  "UprightCenterMode",
