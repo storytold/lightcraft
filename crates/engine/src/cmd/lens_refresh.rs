@@ -62,7 +62,7 @@ pub fn listing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
     let mut seen = std::collections::HashSet::new();
     let mut skipped = std::collections::HashSet::new();
     let mut out = Listing::default();
-    let from_database = |p: &Photo| p.embedded_lens.is_some_and(|l| l.source == LensSource::Database);
+    let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
     let checked = crate::lens_profiles::stamp(db);
     let sweep = ids.is_none() && !again;
     let photos = cat
@@ -75,7 +75,7 @@ pub fn listing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         let wanted = match &p.embedded_lens {
             None if lens.is_empty() => again,
             None if sweep && p.lens_checked == checked => {
-                if crate::cmd::missing::checked_path(p).is_some() && skipped.insert(p.id) {
+                if p.library_file().is_some() && skipped.insert(p.id) {
                     out.skipped += 1;
                 }
                 false
@@ -83,7 +83,7 @@ pub fn listing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
             None => crate::lens_profiles::profile_name(db, &p.meta.camera, lens).is_some(),
             Some(_) => again && from_database(p),
         };
-        let Some(path) = crate::cmd::missing::checked_path(p).filter(|_| wanted) else { continue };
+        let Some(path) = p.library_file().filter(|_| wanted) else { continue };
         if !seen.insert(p.id) {
             continue;
         }
@@ -121,14 +121,14 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
-        if s.catalog.photo(item.id).and_then(|p| crate::cmd::missing::checked_path(p)) != Some(item.path.as_str()) {
+        if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
             continue;
         }
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
             // nothing found for a photo without a database profile: a file's own correction is Reload's business
-            let from_database = p.embedded_lens.is_some_and(|l| l.source == LensSource::Database);
+            let from_database = p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
             if info.embedded_lens.is_some() || from_database {
                 let mine = crate::cmd::convert::lens_ops(id, p, &info);
                 if !mine.is_empty() {
