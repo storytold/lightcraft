@@ -142,6 +142,30 @@ fn spelled(path: &Path) -> PathBuf {
     out.unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Whether `a` and `b` name the same entry in the same canonical parent folder. Names must match exactly on non-Unix platforms.
+/// On Unix, names may differ in case if the device and inode match.
+fn same_link(a: &Path, b: &Path) -> bool {
+    let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
+    let folder = |p: &Path| p.parent().and_then(|p| std::fs::canonicalize(p).ok());
+    let Some(holder) = folder(a) else { return false };
+    if folder(b).as_ref() != Some(&holder) {
+        return false;
+    }
+    if x != y && !x.to_str().zip(y.to_str()).is_some_and(|(x, y)| x.to_lowercase() == y.to_lowercase()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(x), Ok(y)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else { return false };
+        x.dev() == y.dev() && x.ino() == y.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        x == y
+    }
+}
+
 impl<'a> LibraryFolder<'a> {
     pub(crate) fn new(named: &'a Path) -> Self {
         let data = crate::library::DATA_FOLDERS.iter().filter_map(|d| std::fs::canonicalize(named.join(d)).ok()).collect();
@@ -205,9 +229,25 @@ impl<'a> LibraryFolder<'a> {
             });
         // a folder in the library named in another spelling that no link is part of (another letter
         // case on a volume that ignores case) is compared where it resolves, like a folder named as
-        // the library is
+        // the library is. A link that the library's own name also goes through (in any letter case) is
+        // not counted, unless a `..` in the folder's name is resolved through it.
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         let linked = || {
-            std::path::absolute(folder).is_ok_and(|f| f.ancestors().any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())))
+            let Ok(f) = std::path::absolute(folder) else { return false };
+            if has_parent(folder) {
+                return f.ancestors().any(is_link);
+            }
+            let mut components = f.components();
+            let mut a = PathBuf::new();
+            let mut b = PathBuf::new();
+            let shared = self.spelled.components().all(|c| {
+                let Some(other) = components.next() else { return false };
+                a.push(other);
+                b.push(c);
+                a == b || same_link(&a, &b)
+            });
+            let extra = if shared { f.components().count() - self.spelled.components().count() } else { f.components().count() };
+            f.ancestors().take(extra).any(is_link)
         };
         data(rest) || (by_name.is_none() && linked()) || alias
     }
@@ -627,6 +667,36 @@ mod tests {
         let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
         assert_eq!(photos.files, [root.join("a.jpg")], "{photos:?}");
         let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// A library opened through a link to the folder above it: a photo folder named through the
+    /// same link in another letter case (on a volume that ignores case) is walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_shared_with_the_library_does_not_keep_another_case_out() {
+        let d = tmp("shared-link");
+        let trip = d.join("photos").join("Pictures").join("trip");
+        std::fs::create_dir_all(&trip).unwrap();
+        std::fs::write(trip.join("a.jpg"), b"photo").unwrap();
+        std::os::unix::fs::symlink(d.join("photos"), d.join("shortcut")).unwrap();
+        let library = d.join("shortcut").join("Pictures");
+        for link in ["shortcut", "SHORTCUT"] {
+            let other = d.join(link).join("pictures").join("trip");
+            if std::fs::canonicalize(&other).is_ok() {
+                assert!(!keeps_out(&other, &library), "{other:?}");
+                assert_eq!(files_in(&other, Some(&library), Limits::default(), |_| true).files, [other.join("a.jpg")]);
+            }
+        }
+        std::os::unix::fs::symlink(d.join("photos"), d.join("photos").join("shortcut")).unwrap();
+        let library = d.join("photos").join("shortcut").join("Pictures");
+        let repeated = d.join("photos").join("shortcut").join("shortcut").join("Pictures");
+        assert!(keeps_out(&repeated, &library));
+        // a `..` after the shared link is resolved where the link points: the library under another name
+        std::fs::create_dir_all(d.join("storage").join("album").join("Pictures")).unwrap();
+        std::os::unix::fs::symlink(d.join("storage").join("album"), d.join("up")).unwrap();
+        let library = d.join("up").join("Pictures");
+        assert!(keeps_out(&d.join("up").join("..").join("album").join("Pictures"), &library));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
