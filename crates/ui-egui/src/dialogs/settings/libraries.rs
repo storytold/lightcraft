@@ -135,13 +135,12 @@ pub fn library_name(dir: &std::path::Path) -> String {
 /// entry has is shown by its name alone. A path in `home` starts at `~`; one that is the end of
 /// another entry's path is shown whole (`/x/work` beside `/y/x/work`). Issue #4000.
 pub fn recent_library_labels(recent: &[String], home: Option<&str>) -> Vec<String> {
-    let names = |path: &str| -> Vec<String> { path.split(['/', '\\']).filter(|n| !n.is_empty()).map(str::to_string).collect() };
-    let home = home.map(names).filter(|h| !h.is_empty());
+    let home = home.map(path_names).filter(|h| !h.is_empty());
     // each entry's names from the top, `~` in place of the home folder's
     let entries: Vec<Vec<String>> = recent
         .iter()
         .map(|path| {
-            let n = names(path);
+            let n = path_names(path);
             match &home {
                 Some(h) if n.starts_with(h) => std::iter::once("~".to_string()).chain(n.iter().skip(h.len()).cloned()).collect(),
                 _ => n,
@@ -161,6 +160,28 @@ pub fn recent_library_labels(recent: &[String], home: Option<&str>) -> Vec<Strin
                 None if n.first().is_some_and(|f| f == "~") => n.join("/"),
                 None => path.clone(),
             }
+        })
+        .collect()
+}
+
+/// The folder names of a recent library's path, from the top. A path written the Windows way (a
+/// drive letter or `\\server`) is split at `\` and `/` on every host; any other path at this
+/// host's separators, so `\` stays part of a name on macOS and Linux (`/photos/Client\Work` is
+/// named `Client\Work`, as [`library_name`] names it).
+fn path_names(path: &str) -> Vec<String> {
+    let bytes = path.as_bytes();
+    let drive =
+        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') && bytes.get(2).is_some_and(|b| matches!(b, b'\\' | b'/'));
+    if drive || path.starts_with(r"\\") {
+        return path.split(['/', '\\']).filter(|n| !n.is_empty()).map(str::to_string).collect();
+    }
+    use std::path::Component;
+    std::path::Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            Component::RootDir => None,
+            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => Some(c.as_os_str().to_string_lossy().into_owned()),
         })
         .collect()
 }
@@ -352,6 +373,16 @@ mod tests {
         assert_eq!(labels(&["/", "", "lib"], Some("")), ["/", "", "lib"]);
         assert_eq!(labels(&["/x/lib", "/x/lib"], None), ["/x/lib", "/x/lib"], "listed twice");
         assert_eq!(labels(&["/Users/me"], Some("/Users/me/")), ["~"]);
+    }
+
+    /// On macOS and Linux `\` is a character in a folder name, not a separator: the menu names
+    /// such a library as the open library's own label does.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_unix_folder_name_stays_in_its_label() {
+        let path = r"/photos/Client\Work";
+        let own_name = library_name(std::path::Path::new(path));
+        assert_eq!(labels(&[path, "/photos/holiday"], None)[0], own_name);
     }
 
     #[test]
