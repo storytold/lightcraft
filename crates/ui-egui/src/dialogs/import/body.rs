@@ -201,7 +201,12 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     let n = d.candidates.len();
     let (_, _, trashed) = dup_counts(d);
     // files of photos in Recently Deleted are not "already in the library": they are counted apart
-    let dups = lightcraft_engine::import::DuplicateCounts::of(d.candidates.iter().enumerate().filter(|(i, _)| !d.is_trashed(*i)).map(|(_, c)| c));
+    let mut dups = lightcraft_engine::import::DuplicateCounts::of(
+        d.candidates.iter().enumerate().filter(|(i, _)| !d.is_trashed(*i) && !d.is_copy_twin(*i)).map(|(_, c)| c),
+    );
+    if d.copy {
+        dups.in_library += (0..n).filter(|&i| d.is_browsed(i)).count();
+    }
     let sel = d.selected_paths().len();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} found · {sel} selected", n = n, sel = sel)).color(t.text));

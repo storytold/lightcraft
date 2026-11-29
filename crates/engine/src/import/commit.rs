@@ -219,7 +219,7 @@ fn photos_by_base_hash(cat: &lightcraft_catalog::Catalog, wanted: bool) -> HashM
     if !wanted {
         return by_base;
     }
-    for p in cat.photos() {
+    for p in cat.photos().filter(|p| !p.local || p.deleted) {
         if let Some(h) = &p.content_hash {
             by_base.entry(crate::sync::base_hash(h).to_string()).or_default().push(p.id);
         }
@@ -313,10 +313,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content =
                     fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
-                if let Some(old) = content.as_ref().and_then(|h| trash_hash.get(h))
-                    && purged.insert(*old)
-                {
-                    purge.push(*old);
+                for old in content.as_deref().and_then(|h| trash_hash.remove(crate::sync::base_hash(h))).into_iter().flatten() {
+                    if purged.insert(old) {
+                        purge.push(old);
+                    }
                 }
                 report.imported.push(id.0);
             }
@@ -384,7 +384,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     *h = format!("{h}:dup{}", id.0);
                     report.imported_anyway += 1;
                 }
-                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default());
+
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);

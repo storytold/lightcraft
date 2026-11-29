@@ -168,8 +168,12 @@ impl ImportDialog {
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out
     /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i) || (c.duplicate.as_deref() == Some("content") && c.browsed_twin.is_none())))
-            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+        self.candidates.get(i).is_some_and(|c| {
+            c.error.is_none()
+                && (c.duplicate.is_none()
+                    || self.is_trashed(i)
+                    || (c.duplicate.as_deref() == Some("content") && !c.local && c.browsed_twin.is_none()))
+        }) && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
             || self.is_copy_twin(i)
     }
     /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
@@ -203,11 +207,11 @@ impl ImportDialog {
     pub fn checked_by_default(&self, i: usize) -> bool {
         self.importable(i)
             && !(self.is_trashed(i) && self.on_deleted.is_empty())
-            && self.candidates.get(i).is_some_and(|c| c.duplicate.is_none() || self.is_trashed(i))
+            && self.candidates.get(i).is_some_and(|c| c.duplicate.is_none() || self.is_trashed(i) || self.is_copy_twin(i))
     }
     /// The checked files that import although another photo has their content (`importAnyway`).
     pub fn import_anyway_paths(&self) -> Vec<String> {
-        let anyway = |i: usize, c: &ImportCandidate| c.duplicate.as_deref() == Some("content") && !self.is_trashed(i);
+        let anyway = |i: usize, c: &ImportCandidate| c.duplicate.as_deref() == Some("content") && !self.is_trashed(i) && !self.is_copy_twin(i);
         self.candidates
             .iter()
             .zip(&self.checked)
@@ -423,7 +427,7 @@ mod tests {
         d.copy = true;
         assert!(!d.importable(0) && !d.importable(1), "browsed photos are not copied");
         assert!(d.importable(2), "the first copy that is a file of its own is");
-        assert!(!d.importable(3), "the next one is a copy of it");
+        assert!(d.importable(3) && !d.checked_by_default(3), "the next copy is available only by manual override");
         d.checked[2] = true;
         assert_eq!(d.selected_paths(), ["c.png"]);
         assert_eq!(dup_counts(&d), (1, 2, 0), "a (browsed) counts as there already; b and d are copies; c is offered");

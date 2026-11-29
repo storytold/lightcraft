@@ -1,7 +1,7 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
-use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::scan::index_hash;
+use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// Import files/folders. See the module docs.
@@ -498,8 +498,11 @@ impl ImportJob {
             }
             // same bytes as a library photo: skipped below, once its capture time is known (and,
             // when the import makes a record of it, once it is read as a file import reads it)
-            let duplicate_of =
-                info.content_hash.as_ref().filter(|_| !opts.local && !anyway).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
+            let duplicate_of = info
+                .content_hash
+                .as_ref()
+                .filter(|_| !opts.local && !anyway)
+                .and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
