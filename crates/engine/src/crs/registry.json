@@ -480,8 +480,8 @@
                    },
                    {
                        "name":  "HDRMaxValue",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "Highlight2012",
@@ -961,28 +961,33 @@
                    },
                    {
                        "name":  "SDRBrightness",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
+                   },
+                   {
+                       "name":  "SDRClarity",
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "SDRContrast",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "SDRHighlights",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "SDRShadows",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "SDRWhites",
-                       "decision":  "reported",
-                       "note":  "a real setting or container LightCraft does not apply: the import reports it unmapped"
+                       "decision":  "mapped",
+                       "note":  "light"
                    },
                    {
                        "name":  "Shadows",

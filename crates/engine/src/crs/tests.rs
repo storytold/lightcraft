@@ -147,6 +147,24 @@ fn manual_chromatic_aberration_imports_and_stops_reporting() {
     assert_eq!(at("MoireFilter", "On"), ["MoireFilter"], "MoireFilter stays reported: an On/Off string, not an amount");
 }
 
+/// The HDR rendition values and the headroom import like every other slider and leave the
+/// unmapped report; `SDRBlend` keeps its gap - nothing in our offsets design carries it (#4913).
+#[test]
+fn hdr_rendition_values_import_and_stop_reporting() {
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:SDRBrightness="25" crs:SDRContrast="-10" crs:SDRHighlights="5" crs:SDRShadows="-5" crs:SDRWhites="15" crs:SDRClarity="20" crs:HDRMaxValue="4.0" crs:SDRBlend="0.5"/>"#;
+    let p = props(x);
+    let s = apply_partial(&DevelopSettings::for_raw(5000.0, 0.0), &to_partial(&p, Target::Any), 1.0);
+    assert_eq!(
+        (s.hdr.sdr_brightness, s.hdr.sdr_contrast, s.hdr.sdr_highlights, s.hdr.sdr_shadows),
+        (25.0, -10.0, 5.0, -5.0),
+        "the SDR rendition offsets reach the controls"
+    );
+    assert_eq!((s.hdr.sdr_whites, s.hdr.sdr_clarity), (15.0, 20.0), "whites and clarity reach the controls");
+    assert_eq!(s.hdr.max_ev, 4.0, "the headroom reaches the control (both public fixtures sit inside 0..5)");
+    let warnings = to_partial_report(&p, None, Target::Any, 1.5).1;
+    assert_eq!(warnings, ["SDRBlend"], "only the field with no consumer stays reported: {warnings:?}");
+}
+
 /// Every metadata-classified field stays out of the unmapped report: the classification says
 /// silently skipped, so the report must not list it as a lost adjustment (#4831 review).
 #[test]

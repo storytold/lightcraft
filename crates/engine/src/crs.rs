@@ -175,6 +175,15 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     if let Some(on) = boolean(props, "crs:HDREditMode") {
         put(o, "hdr.enabled", json!(on));
     }
+    // the headroom and the SDR rendition beside it: they pass through like every other slider,
+    // clamped by the control spec (headroom 0..5 EV; the public fixtures write +2.30 and +4.00)
+    n(o, "SDRBrightness", "hdr.sdr_brightness");
+    n(o, "SDRContrast", "hdr.sdr_contrast");
+    n(o, "SDRHighlights", "hdr.sdr_highlights");
+    n(o, "SDRShadows", "hdr.sdr_shadows");
+    n(o, "SDRWhites", "hdr.sdr_whites");
+    n(o, "SDRClarity", "hdr.sdr_clarity");
+    n(o, "HDRMaxValue", "hdr.max_ev");
     // older process versions (most `.lrtemplate` presets): approximate the 2012 sliders from the
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
     let has = |o: &Value, path: &str| path.split('.').try_fold(o, |v, k| v.get(k)).is_some();
