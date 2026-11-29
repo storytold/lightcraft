@@ -260,6 +260,10 @@ fn assert_format_values_kept(language: &Locale) {
     for n in [0, 1, 2, 5, 22] {
         let imported = tr_format!("Imported {} photo{}", n, if n == 1 { "" } else { "s" });
         assert!(imported.contains(&n.to_string()), "{language:?}: {imported}");
+        // Lithuanian uses a count-neutral wording, not English-style singular/plural suffixes.
+        if *language == Locale::Lt {
+            assert_eq!(imported, format!("Importuota nuotraukų: {n}"), "{language:?}");
+        }
     }
     // The trailing argument is queue progress, not an English plural suffix.
     let queued = tr_format!(" · {queued} waiting", queued = 5);
