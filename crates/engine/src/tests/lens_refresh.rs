@@ -361,7 +361,7 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
 fn a_copy_reload_that_changes_lookup_inputs_clears_the_originals_stamp_too() {
     let mut s = Session::new();
     let mut master = raw(1, "50mm F1.8", false);
-    master.embedded_lens = Some(lens(-0.01));
+    master.embedded_lens = Some(Box::new(lens(-0.01)));
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
     for p in [master, copy] {
@@ -465,7 +465,7 @@ fn relinking_to_a_changed_file_applies_its_lens_and_drops_the_miss_stamp() {
     s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() })));
     s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
     let p = s.catalog.photo(id).unwrap();
-    assert_eq!(p.embedded_lens, Some(lens(-0.01)), "the replacement's lens data follows it");
+    assert_eq!(p.embedded_lens, Some(Box::new(lens(-0.01))), "the replacement's lens data follows it");
     assert!(p.lens_checked.is_empty(), "the old file's miss stamp is invalidated");
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -485,7 +485,7 @@ fn relinking_to_a_changed_file_applies_its_lens_and_drops_the_miss_stamp() {
             height: ph.height,
             file_size: ph.file_size,
             content_hash: ph.content_hash.clone(),
-            embedded_lens: ph.embedded_lens,
+            embedded_lens: ph.embedded_lens.as_deref().cloned(),
             ..Default::default()
         })
     }));
