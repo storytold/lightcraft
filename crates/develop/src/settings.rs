@@ -1513,6 +1513,11 @@ impl Enhance {
     pub fn denoise_enabled(&self) -> bool {
         self.denoise_on.unwrap_or(self.denoise > 0.0)
     }
+
+    /// Remember the model when denoise is enabled, or when a disabled switch retains a positive amount.
+    pub fn needs_denoise_model(&self) -> bool {
+        self.denoise_model.is_none() && (self.denoise_enabled() || self.denoise > 0.0)
+    }
 }
 
 /// HDR editing. When enabled, an HDR render ([`Hdr::peak`]) keeps highlights above SDR white (1.0)

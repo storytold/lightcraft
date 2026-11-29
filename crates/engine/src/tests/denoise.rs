@@ -274,6 +274,69 @@ fn before_and_hover_render_their_own_denoiser_without_replacing_the_live_source(
 }
 
 #[test]
+fn a_late_render_cannot_restore_an_evicted_historical_product() {
+    let mut x = setup("denoise-late-product", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    let product = x.s.media.denoise.spec(id).unwrap().product.clone();
+    let late = x.s.render_job(id, 160, 160, false, true).unwrap().run();
+    assert!(late.loaded.as_ref().unwrap().denoised.is_some());
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let ready = x.s.variant_job(id, &saved, 160).unwrap().key;
+    x.s.denoise_evict_to(0, None);
+    let missing = x.s.variant_job(id, &saved, 160).unwrap().key;
+    assert_ne!(missing, ready);
+
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "accept cannot resurrect an evicted product");
+    std::fs::write(&product, b"incomplete product").unwrap();
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "the file must match its product key");
+    assert!(x.s.media.denoise.spec(id).is_none());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
+    let mut x = setup("denoise-pending-variant", true);
+    let id = photo(&x.s);
+    let plain = x.s.develop_of(id).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let plain_key = x.s.variant_job(id, &plain, 160).unwrap().key;
+    let expected = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run().rendered.unwrap().image;
+    let pending = x.s.variant_job(id, &saved, 160).unwrap();
+    let old_texture = pending.key;
+    let (cache, key) = pending.cache.clone().unwrap();
+    let generation = pending.cache_generation;
+    assert_eq!(x.s.execute("denoise.clear", &json!({})).unwrap()["deleted"], 1);
+
+    let fallback = pending.run();
+    assert!(fallback.loaded.unwrap().denoised.is_none());
+    assert_ne!(fallback.rendered.unwrap().image.data, expected.data);
+    assert!(cache.get_at(generation, key).is_none(), "the plain fallback must not occupy the denoised thumbnail's key");
+
+    x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
+    let made = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    x.s.accept(&made);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let restored = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(restored.key, old_texture, "the frontend must request a new texture after the product is remade");
+    assert_eq!(restored.cache.as_ref().unwrap().1, key, "the disk thumbnail still identifies the same pixels");
+    assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
+    assert_eq!(x.s.variant_job(id, &plain, 160).unwrap().key, plain_key);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let mut x = setup("model", false);
     let onnx = model_files(&x.dir, "stand-in");
@@ -980,6 +1043,26 @@ fn without_a_models_folder_the_cache_still_obeys_the_default_limit() {
         assert_eq!(x.s.denoise_photo_state(photo(&x.s)), PhotoState::Ready, "the photo's own picture stays");
     }
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn a_preset_enabling_denoise_at_zero_remembers_the_current_model() {
+    let mut x = setup("preset-denoise-at-zero", true);
+    let id = photo(&x.s);
+    let preset = x.dir.join("enabled.lcpreset");
+    let settings = json!({"id":"enabled", "name":"Enabled", "group":"Test", "settings":{"enhance":{"denoise_on":true,"denoise":0}}});
+    std::fs::write(&preset, settings.to_string()).unwrap();
+    x.s.execute("preset.import", &json!({"paths":[preset]})).unwrap();
+    x.s.execute("preset.apply", &json!({"id":"enabled","ids":[id.0]})).unwrap();
+
+    let edit = x.s.develop_of(id).unwrap();
+    assert!(edit.enhance.denoise_enabled() && edit.denoise_amount() == 0.0);
+    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
+    x.s.execute("develop.set", &json!({"control":"enhance.denoise","value":20,"ids":[id.0]})).unwrap();
+    let info = x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap();
+    assert_eq!(info["model"]["id"], "stand-in", "raising the amount uses the model chosen when the preset enabled denoise");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

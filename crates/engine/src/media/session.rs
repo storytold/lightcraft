@@ -90,6 +90,7 @@ impl crate::Session {
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17)
             ^ salt
+            ^ self.denoise.texture_epoch(denoise_salt)
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43);
@@ -157,6 +158,7 @@ impl crate::Session {
         let decoder = super::quick::decoder_key(&p);
         job.key = settings.hash64()
             ^ denoise_salt
+            ^ self.denoise.texture_epoch(denoise_salt)
             ^ crate::files::hot_pixel_key(settings)
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -238,7 +240,7 @@ impl crate::Session {
             info: source_info(&p),
             settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
-            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
+            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,

@@ -456,6 +456,7 @@ impl Session {
         if gone.is_empty() {
             return;
         }
+        self.denoise.eviction_epoch += 1;
         for id in self.media.denoise.ids() {
             if self.media.denoise.spec(id).is_some_and(|s| gone.contains(&s.product)) {
                 self.media.denoise.remove(id);
@@ -478,6 +479,9 @@ impl Session {
             }
         }
         self.denoise.failed.clear();
+        if files > 0 {
+            self.denoise.eviction_epoch += 1;
+        }
         self.denoise_reindex();
         (files, bytes)
     }
@@ -574,7 +578,11 @@ impl Session {
     }
 
     pub(crate) fn denoise_note_product(&mut self, key: &str) {
-        if !self.denoise.products.contains(key) {
+        // A render can arrive after its product was evicted or the library's cache was cleared.
+        if !self.denoise.products.contains(key)
+            && let Some(dir) = self.denoise_products_dir()
+            && product::is_current(&product_path(&dir, key), key)
+        {
             self.denoise.products.insert(key.to_owned());
         }
     }

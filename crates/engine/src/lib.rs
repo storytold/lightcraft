@@ -1234,10 +1234,7 @@ impl Session {
 
     /// Amount edits, presets and the first toggle all remember which denoiser made the picture.
     fn pin_denoiser(&self, id: PhotoId, settings: &mut DevelopSettings) {
-        if settings.enhance.denoise_model.is_none()
-            && settings.enhance.denoise > 0.0
-            && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo))
-        {
+        if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
             settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
         }
     }

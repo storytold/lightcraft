@@ -142,6 +142,14 @@ impl DevelopSettings {
         a == d
     }
 
+    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    pub fn matches_default_look(&self, mut defaults: Self) -> bool {
+        if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
+            defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
+        }
+        self == &defaults
+    }
+
     pub fn section_enabled(&self, section: &str) -> bool {
         !self.disabled_sections.iter().any(|s| s == section)
     }

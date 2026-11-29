@@ -109,6 +109,9 @@ pub(crate) struct State {
     pub(super) registry: std::collections::BTreeMap<String, Active>,
     /// Product names in this library, including those used only by a saved version.
     pub(super) products: super::HashSet<String>,
+    /// Advances when cached products are deleted, so a late plain fallback cannot stand in
+    /// for a denoised texture after its product is made again.
+    pub(super) eviction_epoch: u64,
     pub(super) active_seen: Option<web_time::Instant>,
     /// `settings.json` as last read (with the model choice).
     pub(crate) settings: Settings,
@@ -138,6 +141,7 @@ impl Default for State {
             active: None,
             registry: Default::default(),
             products: Default::default(),
+            eviction_epoch: 0,
             active_seen: None,
             settings: Settings::default(),
             dirty: true,
@@ -162,6 +166,12 @@ impl Drop for State {
 }
 
 impl State {
+    /// Only transient keys of renders asking for a product follow its cache's lifetime.
+    /// The disk cache is content-addressed and keeps its keys across evictions.
+    pub(crate) fn texture_epoch(&self, denoise_salt: u64) -> u64 {
+        if denoise_salt == 0 { 0 } else { self.eviction_epoch.rotate_left(17) }
+    }
+
     /// The library was replaced: nothing carries over (photo ids are per library).
     pub fn library_changed(&mut self) {
         if let Some(r) = self.running.take() {

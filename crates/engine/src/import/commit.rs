@@ -205,8 +205,7 @@ impl Session {
             return;
         }
         for settings in photo.settings_holders_mut() {
-            let enhance = &settings.enhance;
-            if enhance.denoise_model.is_none() && (enhance.denoise > 0.0 || enhance.denoise_enabled()) {
+            if settings.enhance.needs_denoise_model() {
                 let pin = default.get_or_insert_with(|| self.denoise_assignment_pin());
                 std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
             }

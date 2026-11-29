@@ -753,11 +753,7 @@ impl Catalog {
 
     /// Freeze a pre-v15 library's global denoiser before writing its upgraded snapshot.
     fn pin_legacy_denoise(&mut self, resolve: impl FnOnce() -> Result<DenoiseModelPin>) -> Result<()> {
-        let needs_pin = |settings: &DevelopSettings| {
-            let e = &settings.enhance;
-            // An off switch can still hold an amount the user may turn back on.
-            e.denoise_model.is_none() && (e.denoise > 0.0 || e.denoise_enabled())
-        };
+        let needs_pin = |settings: &DevelopSettings| settings.enhance.needs_denoise_model();
         let mut photos = self.photos.values_mut().filter(|photo| photo.settings_holders().any(|s| needs_pin(s)));
         let Some(first) = photos.next() else { return Ok(()) };
         let pin = resolve()?;
