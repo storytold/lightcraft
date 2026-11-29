@@ -149,12 +149,20 @@ impl<'a> LibraryFolder<'a> {
     /// Whether a walk stays out of `folder` ([`keeps_out`]).
     fn keeps_out(&self, folder: &Path) -> bool {
         let data = |rest: &Path| rest.components().next().is_some_and(|c| crate::library::DATA_FOLDERS.iter().any(|d| c.as_os_str() == *d));
-        // the folder under the library's name as given, else in the same absolute spelling (a relative library and an absolute
+        // the folder under the library's name as given (with any `.` and `..` after the name taken
+        // out as the disk resolves them), else in the same absolute spelling (a relative library and an absolute
         // folder, or a library named through `..`). A folder with `..` takes that spelling only
         // when its `..`s lead the same way by name and with the links before them resolved
         // ([`crate::import::browse_path`]); otherwise it is compared where it resolves, below.
         let has_parent = |p: &Path| p.components().any(|c| c == std::path::Component::ParentDir);
-        let by_name = folder.strip_prefix(self.named).map(Path::to_path_buf).ok().or_else(|| {
+        let direct = folder.strip_prefix(self.named).ok().and_then(|rest| {
+            if !has_parent(rest) {
+                return Some(rest.to_path_buf());
+            }
+            let normalized = crate::import::browse_path(folder).ok()?;
+            normalized.strip_prefix(&self.spelled).ok().or_else(|| normalized.strip_prefix(self.resolved.as_deref()?).ok()).map(Path::to_path_buf)
+        });
+        let by_name = direct.or_else(|| {
             let spelling = if has_parent(folder) {
                 let by_name = crate::import::browse_spelling(folder).ok()?;
                 by_name.strip_prefix(&self.spelled).ok()?;
@@ -539,6 +547,18 @@ mod tests {
         assert_eq!(files_in(&photos, Some(&library), Limits::default(), |_| true).files, [photos.join("a.jpg")]);
         assert!(keeps_out(&dotted.join("thumbs"), &library));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dots_after_a_data_folder_can_reach_photo_folders() {
+        let library = tmp("data-dots");
+        std::fs::create_dir_all(library.join("thumbs")).unwrap();
+        std::fs::create_dir_all(library.join("trip")).unwrap();
+        std::fs::write(library.join("trip").join("a.jpg"), b"photo").unwrap();
+        let root = library.join("thumbs").join("..").join(".").join("trip");
+        let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
+        assert_eq!(photos.files, [root.join("a.jpg")], "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     /// A link into the library followed by `..` stays an alias of the library and is not walked;
