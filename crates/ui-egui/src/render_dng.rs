@@ -58,13 +58,17 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
 }
 
 /// What a finished Render to DNG says: how many of the `count` photos asked were rendered, the first
-/// failure and whether it was stopped.
-fn summary(r: &Value, count: usize) -> String {
+/// failure, the first warning (a duplicate render left on disk) and whether it was stopped.
+pub(crate) fn summary(r: &Value, count: usize) -> String {
     let n = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let (ok, failed) = (n("rendered"), n("failed"));
     let mut m = crate::i18n::tr_format!("Rendered {ok} of {count} to DNG", ok = ok, count = count);
     if let Some(first) = r["failed"].get(0) {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed, first["error"].as_str().unwrap_or("error"));
+    }
+    let rendered = r["rendered"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if let Some(w) = rendered.iter().find_map(|v| v["warning"].as_str()) {
+        m += &format!(" · {w}");
     }
     if r["cancelled"] == true {
         m += &format!(" · {}", crate::i18n::tr("stopped"));

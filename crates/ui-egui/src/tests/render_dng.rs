@@ -50,3 +50,13 @@ fn render_to_dng_runs_in_the_background_and_adds_a_stacked_dng() {
     assert!(dir.join("pier-Rendered.dng").exists());
     assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t == "Rendered 1 of 1 to DNG"), "{:?}", app.ui.toast);
 }
+
+/// A duplicate render the engine couldn't remove is said in the toast, not only in the command's
+/// result (CodeRabbit on #4896).
+#[test]
+fn the_toast_says_when_a_duplicate_render_stays_on_disk() {
+    let w = "/p/a-Rendered-2.dng is the same render as the photo already in the library and could not be removed: denied";
+    let r = json!({"rendered": [{"id": 2, "reused": true, "warning": w}], "failed": [], "cancelled": false});
+    let m = crate::render_dng::summary(&r, 1);
+    assert!(m.starts_with("Rendered 1 of 1 to DNG") && m.contains(w), "{m}");
+}
