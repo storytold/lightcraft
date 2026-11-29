@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Filter, Photo, PhotoId, Source};
+use crate::{Filter, Photo, PhotoId, Source, Stack};
 
 /// A camera preset's keyword list written as one `dc:subject` item, a keyword a line, is one
 /// keyword a line; names stay one line wherever they are drawn.
@@ -865,7 +865,7 @@ fn many_synonyms_are_gathered_once_each_in_order() {
 
 #[test]
 fn suggestions_read_the_library_as_it_is_now() {
-    // suggestions work off the per-revision keyword index: an applied change is what the next
+    // suggestions work off the keyword index: an applied change is what the next
     // ask sees, whatever was asked before it
     let (mut c, ids) = lib(&[&["sunset"], &["sunset", "beach"]]);
     assert_eq!(c.keyword_suggestions(&kws(&c, ids[0]), "", 5), ["beach"]);
@@ -894,6 +894,18 @@ fn suggestions_read_the_library_as_it_is_now() {
     c.apply(Op::SetKeyword { path: "harbor".into(), info: Some(KeywordInfo::default()) }).unwrap();
     let s = c.keyword_suggestions(&["sunset".into()], "har", 5);
     assert_eq!(s, ["harbor"], "{s:?}: a created keyword is what the next ask sees");
+    // a batch that fails part way and cannot be rolled back whole leaves the library partly as
+    // the batch made it: the photo the rollback put back is counted, and finishing the rollback
+    // is what the next ask sees
+    let stack = c.alloc_stack_id();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[0], ids[1]], collapsed: false } }).unwrap();
+    let torn =
+        Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+    let Err(CatalogError::PartlyApplied { remaining, .. }) = c.apply(torn) else { panic!("expected a partly applied batch") };
+    assert_eq!(c.keywords(), vec![("Dusk".to_string(), 2), ("beach".to_string(), 1)], "the photo the rollback put back is counted");
+    c.apply(*remaining).unwrap();
+    let s = c.keyword_suggestions(&["Dusk".into()], "", 5);
+    assert_eq!(s.first().map(String::as_str), Some("beach"), "{s:?}: finishing the rollback is what the next ask sees");
 }
 
 #[test]
