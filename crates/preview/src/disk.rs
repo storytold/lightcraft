@@ -515,8 +515,18 @@ impl DiskCache {
 
     /// Note that the whole cache was swept now ([`Self::sweep`]).
     pub fn mark_swept(&self) {
-        if self.writable() && is_real_dir(&self.dir) {
-            let _ = std::fs::write(self.dir.join(SWEPT), self.sweep_note.get().map_or("", String::as_str));
+        if !self.writable() || !is_real_dir(&self.dir) {
+            return;
+        }
+        // a new temp file renamed over the marker: a link planted under either name is replaced, never written
+        // through (as in `put`)
+        let tmp = self.dir.join(format!("{SWEPT}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        let note = self.sweep_note.get().map_or("", String::as_str);
+        let written =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
+        if written.is_err() || std::fs::rename(&tmp, self.dir.join(SWEPT)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -526,9 +536,10 @@ impl DiskCache {
     /// files a write left behind before then.
     ///
     /// One shard folder at a time (listed, then its files removed), so that what is held in memory stays small
-    /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files: it may wait
-    /// (for the photo on screen) and says whether to give up. `progress` is told (shards done, of). `None`: given up
-    /// or the gate is closed; what was removed until then stays removed.
+    /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files listed or
+    /// removed: it may wait (for the photo on screen) and says whether to give up. `progress` is told (shards done,
+    /// of). `None`: given up or the gate is closed; what was removed until then stays removed. A folder or entry
+    /// that could not be read is gone past and counted in [`Swept::unread`]: the sweep did not see all of the cache.
     ///
     /// For a background thread: a big cache is hundreds of thousands of files.
     pub fn sweep(
@@ -541,18 +552,30 @@ impl DiskCache {
         if !self.writable() {
             return None;
         }
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Some(Swept::default()) };
-        let mut shards: Vec<PathBuf> = rd
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(is_shard_name))
+        let mut swept = Swept::default();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            swept.unread = 1;
+            return Some(swept);
+        };
+        let mut shards: Vec<PathBuf> = Vec::new();
+        for e in rd {
+            let Ok(e) = e else {
+                swept.unread += 1;
+                continue;
+            };
             // a shard that is a symlink (or junction) leads outside the cache: never walk it
-            .filter(|e| is_real_dir(&e.path()))
-            .map(|e| e.path())
-            .collect();
+            if e.file_name().to_str().is_some_and(is_shard_name) && is_real_dir(&e.path()) {
+                shards.push(e.path());
+            }
+        }
         shards.sort();
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut swept = Swept::default();
+        // (asked every TIDY_GATE_EVERY files listed or removed)
         let mut looked = 0usize;
+        let mut go_on = || {
+            looked += 1;
+            !looked.is_multiple_of(TIDY_GATE_EVERY) || (!stop() && self.writable())
+        };
         let give_up = |swept: &Swept| {
             self.forget(swept.bytes);
             None
@@ -563,16 +586,29 @@ impl DiskCache {
             }
             progress(i, shards.len());
             let Some(shard_name) = shard.file_name().and_then(|n| n.to_str()) else { continue };
-            let Ok(files) = std::fs::read_dir(shard) else { continue };
+            let Ok(files) = std::fs::read_dir(shard) else {
+                swept.unread += 1;
+                continue;
+            };
             let mut gone: Vec<(PathBuf, u64)> = Vec::new();
-            for f in files.flatten() {
+            for f in files {
+                if !go_on() {
+                    return give_up(&swept);
+                }
+                let Ok(f) = f else {
+                    swept.unread += 1;
+                    continue;
+                };
                 let name = f.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if !is_cache_file(shard_name, name) {
                     continue;
                 }
                 // `DirEntry::metadata` does not follow symlinks: a link is never a cache file
-                let Ok(m) = f.metadata() else { continue };
+                let Ok(m) = f.metadata() else {
+                    swept.unread += 1;
+                    continue;
+                };
                 if !m.is_file() || m.modified().is_ok_and(|at| at >= unused_before) {
                     continue;
                 }
@@ -583,8 +619,7 @@ impl DiskCache {
                 }
             }
             for (p, len) in gone {
-                looked += 1;
-                if looked.is_multiple_of(TIDY_GATE_EVERY) && (stop() || !self.writable()) {
+                if !go_on() {
                     return give_up(&swept);
                 }
                 if std::fs::remove_file(&p).is_ok() {
@@ -631,6 +666,9 @@ impl DiskCache {
 pub struct Swept {
     pub files: usize,
     pub bytes: u64,
+    /// Folders and entries that could not be read (a network drive that dropped out a moment): when not 0, the
+    /// sweep did not see the whole cache, and the files it did not see are still there.
+    pub unread: usize,
 }
 
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.

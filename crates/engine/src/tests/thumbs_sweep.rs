@@ -41,18 +41,22 @@ fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
 
 /// The pictures in the cache folder `thumbs`.
 fn pictures(thumbs: &Path) -> Vec<PathBuf> {
+    // (an entry that can't be read fails the test: dropping it would make a count look smaller than it is)
     std::fs::read_dir(thumbs)
         .unwrap()
-        .flatten()
+        .map(|e| e.unwrap())
         .filter(|e| e.path().is_dir())
-        .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten().map(|f| f.path()))
+        .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().map(|f| f.unwrap().path()))
         .filter(|p| p.extension().is_some_and(|e| e == lightcraft_preview::disk::EXT))
         .collect()
 }
 
 fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
-    s.execute("library.buildPreviews", &json!({"ids": ids, "edge": 1024, "wait": true})).unwrap()
+    let r = s.execute("library.buildPreviews", &json!({"ids": ids, "edge": 1024, "wait": true})).unwrap();
+    // (grid thumbnails are saved by the cache's writer thread: counted once it is done)
+    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the thumbnails were saved");
+    r
 }
 
 /// Deleting photos permanently removes their pictures from the cache, except those a photo still in the library has
