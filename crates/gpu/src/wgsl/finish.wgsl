@@ -198,17 +198,26 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
     return r[0] * (1.0 - lb.f) + r[1] * lb.f;
 }
 
-// One pass of `MixerStage::apply` (calibration or the mixer), through OkLCh: the keys and table at `keys` in `aux`.
-fn mixer_stage(d: vec3<f32>, keys: u32) -> vec3<f32> {
+// One pass of `MixerStage::apply` (calibration or the mixer) on OkLCh: the keys and table at `keys` in `aux`.
+fn mixer_pass(lch: vec3<f32>, keys: u32) -> vec3<f32> {
+    let r = mstage_look(keys, lch.x, lch.y, lch.z);
+    return vec3<f32>(max(lch.x + r.z, 0.0), lch.y * r.y, lch.z + r.x);
+}
+
+// `MixerStage::apply`: calibration's primaries (`cal`), then the mixer (`mix`), with one conversion to
+// OkLCh and back for both passes, as on the CPU.
+fn mixer_stage(d: vec3<f32>, cal: bool, mix: bool) -> vec3<f32> {
     let lab = oklab(d);
-    let l = lab.x;
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
-    let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
-    let r = mstage_look(keys, l, c, h);
-    let h2 = h + r.x;
-    let c2 = c * r.y;
-    return oklab_inv(vec3<f32>(max(l + r.z, 0.0), c2 * cos(h2), c2 * sin(h2)));
+    var lch = vec3<f32>(lab.x, c, select(atan2(lab.z, lab.y), 0.0, c == 0.0));
+    if (cal) {
+        lch = mixer_pass(lch, pu(F_MSTAGE_CAL_OFF));
+    }
+    if (mix) {
+        lch = mixer_pass(lch, pu(F_MSTAGE_OFF));
+    }
+    return oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
 }
 
 // A table of process V9's curve stage (`Lut1::eval`) at offset `o` in `aux`.
@@ -881,12 +890,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- process V9: the colour mixer, then Whites and the tone curves
     if (pu(F_MSTAGE) != 0u) {
         // calibration's primaries first, then the mixer (`MixerStage::apply`)
-        if (pu(F_MSTAGE_CAL) != 0u) {
-            d = mixer_stage(d, pu(F_MSTAGE_CAL_OFF));
-        }
-        if (pu(F_MSTAGE_MIX) != 0u) {
-            d = mixer_stage(d, pu(F_MSTAGE_OFF));
-        }
+        d = mixer_stage(d, pu(F_MSTAGE_CAL) != 0u, pu(F_MSTAGE_MIX) != 0u);
     }
     if (pu(F_STAGE) != 0u) {
         d = curve_stage(d);
