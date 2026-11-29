@@ -216,7 +216,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     captured: None,
                     orientation: None,
                     sidecar: None,
-                    gain_table_map: false,
+                    proraw_local_tone: false,
                 })),
             }],
             ..Default::default()
@@ -313,7 +313,7 @@ fn a_content_duplicate_takes_the_gain_table_map_from_its_own_file() {
         p.kind = lightcraft_catalog::MediaKind::Raw;
         p.as_shot_wb = Some((5200.0, 4.0));
         // stored before the flag existed
-        p.gain_table_map = false;
+        p.proraw_local_tone = false;
     });
     let mut data = sample();
     data.photos.retain(|p| number(&p.image, "masterImage") == 0);
@@ -324,7 +324,7 @@ fn a_content_duplicate_takes_the_gain_table_map_from_its_own_file() {
             existing: Some(other.0),
             reason: "content",
             existing_deleted: false,
-            file: Some(Box::new(crate::import::FileFacts { gain_table_map: true, ..Default::default() })),
+            file: Some(Box::new(crate::import::FileFacts { proraw_local_tone: true, ..Default::default() })),
         }],
         ..Default::default()
     };
@@ -344,9 +344,9 @@ fn a_content_duplicate_takes_the_gain_table_map_from_its_own_file() {
     .unwrap()
     .report;
     let new = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
-    assert!(new.gain_table_map, "{r}");
+    assert!(new.proraw_local_tone, "{r}");
     assert!(new.develop.profile.camera_local_tone, "the new record's defaults: {r}");
-    assert!(!s.catalog.photo(other).unwrap().gain_table_map, "the other photo is left as it was");
+    assert!(!s.catalog.photo(other).unwrap().proraw_local_tone, "the other photo is left as it was");
 }
 /// A content duplicate keeps the metadata its file carries (copyright, rights, creator) and the
 /// capture time its file gives it, as a file import of it would, when the catalog doesn't restate

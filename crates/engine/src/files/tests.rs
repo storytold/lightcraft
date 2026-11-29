@@ -1764,10 +1764,11 @@ fn dng_gain_table_map_renders_when_asked() {
     assert!(!lightcraft_pipeline::local_tone::enabled(&jpeg, &s));
 }
 
-/// Import learns from the file's header alone whether a raw carries a gain table map, which turns
-/// Camera local tone mapping on in its defaults (`Photo::camera_defaults`).
+/// Import learns from the file's header alone whether a raw is an Apple ProRAW carrying its gain
+/// table map, which turns Camera local tone mapping on in its defaults (`Photo::camera_defaults`).
+/// Another DNG with a map keeps it off (rendering the map runs the scene-linear stage on the CPU).
 #[test]
-fn probing_a_dng_tells_whether_it_carries_a_gain_table_map() {
+fn probing_a_dng_tells_whether_it_is_a_proraw_with_a_gain_table_map() {
     use lightcraft_raw::gaintable::GainTableMap;
     let plain = crate::tests_xmp::synthetic_dng_with(None, Default::default());
     let mut raw = lightcraft_raw::decode(&plain).unwrap();
@@ -1783,9 +1784,16 @@ fn probing_a_dng_tells_whether_it_carries_a_gain_table_map() {
         gamma: 1.0,
         gains: vec![2.0],
     });
-    let with_map = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-    assert!(probe_bytes("a.dng", &with_map).unwrap().gain_table_map);
-    assert!(!probe_bytes("b.dng", &plain).unwrap().gain_table_map);
+    raw.metadata.make = Some("Example Camera".into());
+    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.metadata.make = Some("Apple".into());
+    let no_curve = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.color.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]] });
+    let proraw = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(probe_bytes("a.dng", &proraw).unwrap().proraw_local_tone, "Apple ProRAW");
+    assert!(!probe_bytes("b.dng", &other_camera).unwrap().proraw_local_tone, "another camera's DNG with a map");
+    assert!(!probe_bytes("c.dng", &no_curve).unwrap().proraw_local_tone, "Apple without the ProRAW tone curve");
+    assert!(!probe_bytes("d.dng", &plain).unwrap().proraw_local_tone, "no map");
 }
 
 #[test]

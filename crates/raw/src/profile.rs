@@ -13,7 +13,7 @@
 //! - `ProfileToneCurve`: (input, output) pairs in linear gamma from (0, 0) to (1, 1).
 //! - `ProfileGainTableMap*` ([`crate::gaintable`]) is read and kept (a DNG export writes it back)
 //!   and rendered by the photo's "Camera local tone mapping" option, in the pipeline. Import turns
-//!   the option on for a raw that carries a map (`lightcraft_catalog::Photo::camera_defaults`):
+//!   the option on for Apple ProRAW that carries a map (`lightcraft_catalog::Photo::camera_defaults`):
 //!   Apple's tone curve is made to follow it, and recent ProRAW renders far too dark without it.
 //!   Lightroom Classic rendered the iPhone 12 Pro corpus file without a look without the map
 //!   (measured against Lightroom Classic 15.6: with the map, mean ΔE00 19), while its "Apple
