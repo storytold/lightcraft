@@ -123,12 +123,13 @@ pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl 
 }
 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
-struct LibraryFolder<'a> {
+pub(crate) struct LibraryFolder<'a> {
     named: &'a Path,
     /// `named` as an absolute path with `.` and `..` taken out ([`spelled`]), compared with a
     /// folder's own spelling when `named` is not a prefix of the folder as given.
     spelled: PathBuf,
     resolved: Option<PathBuf>,
+    data: Vec<PathBuf>,
 }
 
 /// `path` as an absolute path. A path with `.` or `..` in it has them taken out as the disk resolves
@@ -142,8 +143,17 @@ fn spelled(path: &Path) -> PathBuf {
 }
 
 impl<'a> LibraryFolder<'a> {
-    fn new(named: &'a Path) -> Self {
-        LibraryFolder { named, spelled: spelled(named), resolved: std::fs::canonicalize(named).ok() }
+    pub(crate) fn new(named: &'a Path) -> Self {
+        let data = crate::library::DATA_FOLDERS.iter().filter_map(|d| std::fs::canonicalize(named.join(d)).ok()).collect();
+        LibraryFolder { named, spelled: spelled(named), resolved: std::fs::canonicalize(named).ok(), data }
+    }
+
+    pub(crate) fn keeps_file_out(&self, file: &Path) -> bool {
+        std::fs::canonicalize(file).is_ok_and(|f| self.in_data(&f))
+    }
+
+    fn in_data(&self, resolved: &Path) -> bool {
+        self.data.iter().any(|d| resolved.starts_with(d))
     }
 
     /// Whether a walk stays out of `folder` ([`keeps_out`]).
@@ -176,16 +186,30 @@ impl<'a> LibraryFolder<'a> {
         if by_name.as_deref().is_some_and(data) {
             return true;
         }
+        let Ok(resolved) = std::fs::canonicalize(folder) else { return false };
+        if self.in_data(&resolved) {
+            return true;
+        }
         let Some(lib) = &self.resolved else { return false };
-        let Some(rest) = std::fs::canonicalize(folder).ok().and_then(|f| f.strip_prefix(lib).ok().map(Path::to_path_buf)) else {
-            return false;
+        let Ok(rest) = resolved.strip_prefix(lib) else { return false };
+        // a folder named under the library through a link (or a Windows junction) that leads back
+        // into the library: the walk reaches that folder under its own path already (only a folder
+        // that resolves somewhere else than its name says is looked at link by link)
+        let alias = by_name.as_deref().is_some_and(|n| lib.join(n) != resolved)
+            && by_name.as_deref().is_some_and(|n| {
+                let mut at = self.named.to_path_buf();
+                n.components().any(|c| {
+                    at.push(c);
+                    std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+                })
+            });
+        // a folder in the library named in another spelling that no link is part of (another letter
+        // case on a volume that ignores case) is compared where it resolves, like a folder named as
+        // the library is
+        let linked = || {
+            std::path::absolute(folder).is_ok_and(|f| f.ancestors().any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())))
         };
-        // a data folder reached through a link, or the library reached under another name: a link
-        // or alias to it or to a folder above it (issue #1077), whose photos the library knows by
-        // their own path; or a link named under the library that leads back to the library's own
-        // folder, whose photos the walk reaches under their own path already
-        let to_root = rest.as_os_str().is_empty() && by_name.as_deref().is_some_and(|n| !n.as_os_str().is_empty());
-        data(&rest) || by_name.is_none() || to_root
+        data(rest) || (by_name.is_none() && linked()) || alias
     }
 }
 
@@ -194,6 +218,7 @@ impl<'a> LibraryFolder<'a> {
 /// however it is reached, or the library reached under another name than `library` (a link to it
 /// or to a folder above it). The library's folder itself and the folders people keep their photos
 /// in there (a library made in a folder of photos) are walked like any other folder.
+/// Links to photo folders inside the library are excluded; their real folders are walked.
 pub fn keeps_out(folder: &Path, library: &Path) -> bool {
     LibraryFolder::new(library).keeps_out(folder)
 }
@@ -300,6 +325,9 @@ fn walk(
             }
             let Ok(ft) = ft else { continue };
             let dir = if ft.is_symlink() {
+                if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
+                    continue;
+                }
                 // a link (or a Windows junction): a folder is entered once, a file is a file
                 match std::fs::metadata(&p) {
                     Ok(m) if m.is_dir() => {
@@ -598,6 +626,131 @@ mod tests {
         let root = library.join("trip");
         let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
         assert_eq!(photos.files, [root.join("a.jpg")], "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn managed_folders_follow_the_volumes_case_behavior() {
+        let library = tmp("data-case");
+        let lower = library.join("originals");
+        let managed = library.join("Originals");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(lower.join("lower.jpg"), b"photo").unwrap();
+        std::fs::write(managed.join("managed.jpg"), b"copy").unwrap();
+        let same = std::fs::canonicalize(&lower).unwrap() == std::fs::canonicalize(&managed).unwrap();
+        assert_eq!(keeps_out(&lower, &library), same);
+        let photos = files_in(&library, Some(&library), Limits::default(), |_| true);
+        let expected = if same { Vec::new() } else { vec![lower.join("lower.jpg")] };
+        assert_eq!(photos.files, expected, "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_folders_are_excluded_by_their_resolved_location() {
+        let library = tmp("data-resolved");
+        let actual = library.join("copies");
+        std::fs::create_dir_all(actual.join("day")).unwrap();
+        std::fs::write(actual.join("day").join("a.jpg"), b"copy").unwrap();
+        std::os::unix::fs::symlink(&actual, library.join("Originals")).unwrap();
+        assert!(keeps_out(&actual, &library));
+        assert!(keeps_out(&actual.join("day"), &library));
+        let photos = files_in(&library, Some(&library), Limits::default(), |_| true);
+        assert!(photos.files.is_empty(), "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_files_in_managed_folders_are_not_discovered() {
+        let library = tmp("linked-managed-file");
+        let root = library.join("trip");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(library.join("thumbs")).unwrap();
+        std::fs::write(library.join("thumbs").join("x.jpg"), b"cache").unwrap();
+        let link = root.join("cover.jpg");
+        std::os::unix::fs::symlink(library.join("thumbs").join("x.jpg"), &link).unwrap();
+        let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
+        assert!(photos.files.is_empty(), "{photos:?}");
+        assert_eq!(photos.skipped, 0);
+        let paths = vec![link.to_string_lossy().to_string()];
+        assert_eq!(crate::import::expand(&paths, Some(&library)), paths);
+        std::fs::write(root.join("real.jpg"), b"photo").unwrap();
+        let ordinary = root.join("ordinary.jpg");
+        std::os::unix::fs::symlink(root.join("real.jpg"), &ordinary).unwrap();
+        let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
+        assert_eq!(photos.files, [ordinary, root.join("real.jpg")], "{photos:?}");
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_listings_exclude_linked_files_in_managed_folders() {
+        let library = tmp("local-linked-managed-file");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let root = library.join("trip");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(library.join("thumbs")).unwrap();
+        std::fs::write(library.join("thumbs").join("x.jpg"), b"cache").unwrap();
+        std::os::unix::fs::symlink(library.join("thumbs").join("x.jpg"), root.join("cover.jpg")).unwrap();
+        let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+        for subfolders in [false, true] {
+            let listed = crate::import::browse_files(&input, &root.to_string_lossy(), subfolders).unwrap();
+            assert!(listed.is_empty(), "{listed:?}");
+            let report = s.execute("library.browse", &serde_json::json!({"path": root, "subfolders": subfolders})).unwrap();
+            assert_eq!(report["new"], 0);
+            assert_eq!(report["failed"], 0);
+        }
+        std::fs::write(root.join("real.jpg"), b"photo").unwrap();
+        std::os::unix::fs::symlink(root.join("real.jpg"), root.join("ordinary.jpg")).unwrap();
+        let expected = vec![root.join("ordinary.jpg").to_string_lossy().to_string(), root.join("real.jpg").to_string_lossy().to_string()];
+        assert_eq!(crate::import::browse_files(&input, &root.to_string_lossy(), false).unwrap(), expected);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn local_command_skips_managed_folders() {
+        let library = tmp("local-managed-folders");
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let thumbs = library.join("thumbs");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::write(thumbs.join("x.jpg"), b"cache").unwrap();
+        for root in [&library, &thumbs] {
+            for subfolders in [false, true] {
+                let report = s.execute("library.browse", &serde_json::json!({"path": root, "subfolders": subfolders})).unwrap();
+                assert_eq!(report["new"], 0);
+                assert_eq!(report["failed"], 0);
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_photo_folder_inside_the_library_is_not_walked() {
+        let library = tmp("link-photo-folder");
+        let trip = library.join("trip");
+        std::fs::create_dir_all(&trip).unwrap();
+        std::fs::write(trip.join("a.jpg"), b"photo").unwrap();
+        for name in ["shortcut", "z-shortcut"] {
+            let alias = library.join(name);
+            std::os::unix::fs::symlink(&trip, &alias).unwrap();
+            assert!(keeps_out(&alias, &library));
+            assert!(files_in(&alias, Some(&library), Limits::default(), |_| true).files.is_empty());
+        }
+        for root in [library.clone(), library.join("."), trip.join("..")] {
+            let photos = files_in(&root, Some(&library), Limits::default(), |_| true);
+            assert_eq!(photos.files, [root.join("trip").join("a.jpg")], "{photos:?}");
+        }
+        for root in [trip.clone(), library.join(".").join("trip"), trip.join("..").join("trip")] {
+            assert!(!keeps_out(&root, &library));
+            assert_eq!(files_in(&root, Some(&library), Limits::default(), |_| true).files, [root.join("a.jpg")]);
+        }
         let _ = std::fs::remove_dir_all(&library);
     }
 

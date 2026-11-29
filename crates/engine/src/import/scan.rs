@@ -173,12 +173,16 @@ pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io:
         return Ok(expand(&[root], input.skip.as_deref()));
     }
     let mut v = Vec::new();
+    let library = input.skip.as_deref().map(crate::walk::LibraryFolder::new);
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
         if crate::walk::is_hidden_entry(&entry) {
             continue;
         }
         let f = entry.path();
+        if entry.file_type()?.is_symlink() && library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
+            continue;
+        }
         if f.is_file() && is_supported(&f) {
             v.push(f.to_string_lossy().to_string());
         }
