@@ -171,6 +171,36 @@ mod tests {
     }
 
     #[test]
+    fn nightly_profile_reopens_after_saving_settings_and_session_state() {
+        let tmp = TempDir::new("reopen");
+        let private = tmp.0.join("nightly-profile");
+        let spec = app_profile_spec();
+        assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), private);
+        for name in ["ui.json", "nightly-session.lock", "nightly-session.json"] {
+            std::fs::write(private.join(name), b"saved profile data").unwrap();
+        }
+        for name in PROFILE_FOLDERS {
+            std::fs::create_dir(private.join(name)).unwrap();
+        }
+        assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), private);
+        for name in ["ui.json", "nightly-session.lock", "nightly-session.json"] {
+            assert_eq!(std::fs::read(private.join(name)).unwrap(), b"saved profile data");
+        }
+        assert!(PROFILE_FOLDERS.iter().all(|name| private.join(name).is_dir()));
+    }
+
+    #[test]
+    fn failed_profile_preparation_does_not_start_with_stable() {
+        let tmp = TempDir::new("file-root");
+        let root = tmp.0.join("not-a-directory");
+        std::fs::write(&root, b"an ordinary file").unwrap();
+        let argv = craft_nightly::launch_arguments(&root, &[]);
+        let result = crate::launch_profile::prepare(craft_nightly::BuildFlavor::NightlyV1, argv);
+        assert!(matches!(result, Err(ProfileError::NotADirectory(_))));
+        assert_eq!(std::fs::read(&root).unwrap(), b"an ordinary file");
+    }
+
+    #[test]
     fn validate_and_prepare_root_enforces_folder_only_and_extra_forbidden_roots() {
         if std::env::var_os("LIGHTCRAFT_CONFIG_DIR").is_some() || std::env::var_os("LIGHTCRAFT_LIBRARY").is_some() {
             return;
