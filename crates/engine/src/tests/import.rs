@@ -812,6 +812,28 @@ fn browsing_with_subfolders_skips_the_librarys_data_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library opened under another spelling than the browsed folder's (through `..`, as a relative
+/// library folder is too): browsing with subfolders still lists the photos in the library's folder
+/// and still leaves out its data folders.
+#[test]
+fn browsing_with_subfolders_matches_a_library_named_through_dots() {
+    let dir = temp_dir("browse-lib-dots");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("other").join("..").join("lib"), false).unwrap();
+    write_png(&dir.join("a.png"), 1);
+    write_png(&dir.join("lib").join("inside.png"), 2);
+    write_png(&dir.join("lib").join("thumbs").join("cached.png"), 4);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let root = dir.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
+    let lib = dir.join("lib").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library made in a folder of photos (the Pictures folder itself): each folder of photos inside
 /// it lists its photos in Local, with and without subfolders, and its data folders stay empty
 /// (issue #4569).

@@ -125,20 +125,44 @@ pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
 struct LibraryFolder<'a> {
     named: &'a Path,
+    /// `named` as an absolute path with `.` and `..` taken out ([`spelled`]), compared with a
+    /// folder's own spelling when `named` is not a prefix of the folder as given.
+    spelled: PathBuf,
     resolved: Option<PathBuf>,
+}
+
+/// `path` as an absolute path. A path with `.` or `..` in it has them taken out as the disk resolves
+/// them ([`crate::import::browse_path`]); any other path is made absolute without reading the disk.
+/// `path` itself when that fails.
+fn spelled(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let dots = path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir));
+    let out = if dots { crate::import::browse_path(path) } else { std::path::absolute(path) };
+    out.unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl<'a> LibraryFolder<'a> {
     fn new(named: &'a Path) -> Self {
-        LibraryFolder { named, resolved: std::fs::canonicalize(named).ok() }
+        LibraryFolder { named, spelled: spelled(named), resolved: std::fs::canonicalize(named).ok() }
     }
 
     /// Whether a walk stays out of `folder` ([`keeps_out`]).
     fn keeps_out(&self, folder: &Path) -> bool {
         let data = |rest: &Path| rest.components().next().is_some_and(|c| crate::library::DATA_FOLDERS.iter().any(|d| c.as_os_str() == *d));
-        let by_name = folder.strip_prefix(self.named).ok();
+        // the folder under the library's name as given, else in the same absolute spelling (a
+        // relative library and an absolute folder, or a library named through `..`). The folder is
+        // spelled by name; when it has a `..` in it, the match counts only when the spelling with
+        // the links before each `..` resolved ([`crate::import::browse_path`]) is the same, so a
+        // link before a `..` is compared where it points
+        let by_name = folder.strip_prefix(self.named).map(Path::to_path_buf).ok().or_else(|| {
+            let spelling = crate::import::browse_spelling(folder).ok()?;
+            let rest = spelling.strip_prefix(&self.spelled).ok()?.to_path_buf();
+            let parent = folder.components().any(|c| c == std::path::Component::ParentDir);
+            let same = !parent || crate::import::browse_path(folder).is_ok_and(|resolved| resolved == spelling);
+            same.then_some(rest)
+        });
         // one of the library's data folders (or a folder in one), named as the library is
-        if by_name.is_some_and(data) {
+        if by_name.as_deref().is_some_and(data) {
             return true;
         }
         let Some(lib) = &self.resolved else { return false };
@@ -489,6 +513,68 @@ mod tests {
         // Scanning a subfolder already inside the excluded library is also forbidden.
         let inside = files_in(&library.join("Originals"), Some(&library), Limits::default(), |_| true);
         assert!(inside.files.is_empty(), "{inside:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A library named through `..`: a folder of photos inside it, walked by its absolute path (as
+    /// Synchronize Folder and folder imports do), lists its photos, and the data folders stay out.
+    #[test]
+    fn a_library_named_through_dots_keeps_its_photo_folders_walkable() {
+        let d = tmp("lib-dots");
+        let library = d.join("lib");
+        std::fs::create_dir_all(library.join("photos")).unwrap();
+        std::fs::create_dir_all(library.join("thumbs")).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        std::fs::write(library.join("photos").join("a.jpg"), b"photo").unwrap();
+        std::fs::write(library.join("thumbs").join("t.jpg"), b"cache").unwrap();
+        let dotted = d.join("other").join("..").join("lib");
+        let w = files_in(&library, Some(&dotted), Limits::default(), |_| true);
+        assert_eq!(w.files, vec![library.join("photos").join("a.jpg")], "{w:?}");
+        assert!(keeps_out(&library.join("thumbs"), &dotted));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder named through a link and `..` is compared where it points: a `thumbs` folder that
+    /// is spelled like the library's but lies elsewhere is walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_before_dots_is_compared_where_it_points() {
+        let d = tmp("link-dots");
+        let library = d.join("photos").join("library");
+        let elsewhere = d.join("external").join("library").join("thumbs");
+        std::fs::create_dir_all(library.join("thumbs")).unwrap();
+        std::fs::create_dir_all(d.join("external").join("album")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("a.jpg"), b"photo").unwrap();
+        std::os::unix::fs::symlink(d.join("external").join("album"), d.join("photos").join("link")).unwrap();
+        let through = d.join("photos").join("link").join("..").join("library").join("thumbs");
+        let w = files_in(&through, Some(&d.join("photos").join(".").join("library")), Limits::default(), |_| true);
+        assert_eq!(w.files.len(), 1, "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A library named relative to the current folder: a folder in it walked by its absolute path,
+    /// or by the same relative spelling, lists its photos, and the data folders stay out.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_library_keeps_its_photo_folders_walkable() {
+        let d = std::path::absolute(tmp("relative")).unwrap();
+        let absolute = d.join("lib");
+        std::fs::create_dir_all(absolute.join("photos")).unwrap();
+        std::fs::create_dir_all(absolute.join("thumbs")).unwrap();
+        std::fs::write(absolute.join("photos").join("a.jpg"), b"photo").unwrap();
+        std::fs::write(absolute.join("thumbs").join("t.jpg"), b"cache").unwrap();
+        // (the temporary folder named from the current folder: up to the root, then down)
+        let cwd = std::env::current_dir().unwrap();
+        let mut library = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            library.push("..");
+        }
+        library.push(absolute.strip_prefix("/").unwrap());
+        let w = files_in(&absolute, Some(&library), Limits::default(), |_| true);
+        assert_eq!(w.files, vec![absolute.join("photos").join("a.jpg")], "{w:?}");
+        let all = files_in(&library, Some(&library), Limits::default(), |_| true);
+        assert_eq!(all.files, vec![library.join("photos").join("a.jpg")], "{all:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
