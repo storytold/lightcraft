@@ -1150,10 +1150,20 @@ fn a_picture_written_again_while_a_clear_deletes_its_folder_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Runs its closure when dropped, also while a panic unwinds: a test's threads are told to stop whatever happens.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 /// Issue #4689 (CodeRabbit on #4919): while the first write after a clear replaces a picture of before, a reader
 /// gets either nothing or the new picture, never the one of before.
 #[test]
 fn a_read_during_the_first_write_after_a_clear_never_gets_the_picture_of_before() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let dir = temp_dir("clear-read-race");
     let d = DiskCache::new(&dir, 1 << 30);
     let keys: Vec<Hash128> = (0..200u32).map(|i| hash_bytes(&i.to_le_bytes())).collect();
@@ -1162,18 +1172,20 @@ fn a_read_during_the_first_write_after_a_clear_never_gets_the_picture_of_before(
     }
     assert!(d.begin_clear());
     for k in &keys {
-        let done = std::sync::atomic::AtomicBool::new(false);
+        let done = AtomicBool::new(false);
         std::thread::scope(|s| {
-            s.spawn(|| {
-                assert!(d.put(*k, &gradient(16, 16, 250)));
-                done.store(true, std::sync::atomic::Ordering::Release);
+            let writer = s.spawn(|| {
+                // (done also when the write panics: the reads stop, and the panic is the test's)
+                let _done = OnDrop(|| done.store(true, Ordering::Release));
+                d.put(*k, &gradient(16, 16, 250))
             });
-            while !done.load(std::sync::atomic::Ordering::Acquire) {
+            while !done.load(Ordering::Acquire) {
                 if let Some(img) = d.get(*k) {
                     // (stored with loss: the blue of before is near 0, the new one near 250)
                     assert!(img.data[0][2] > 125, "the picture of before was read back");
                 }
             }
+            assert!(writer.join().unwrap(), "written");
         });
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1194,21 +1206,28 @@ fn writes_that_fail_while_a_clear_deletes_never_keep_the_picture_of_before() {
         assert!(d.begin_clear());
         let (stop, writing) = (AtomicBool::new(false), AtomicBool::new(false));
         std::thread::scope(|s| {
-            s.spawn(|| {
+            // (the writer stops also when this side panics)
+            let _stop = OnDrop(|| stop.store(true, Ordering::Release));
+            let writer = s.spawn(|| {
+                // (ready also when the writer ends early, or panics: the deleting is not waited for forever)
+                let _ready = OnDrop(|| writing.store(true, Ordering::Release));
                 // (the write's temp file can't be made: a folder has its name)
                 let tmp = cache_file(&dir, key).with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
                 std::fs::create_dir(&tmp).unwrap();
+                let _tmp = OnDrop(|| {
+                    let _ = std::fs::remove_dir(&tmp);
+                });
                 while !stop.load(Ordering::Acquire) {
                     assert!(!d.put(key, &gradient(16, 16, 2)));
                     writing.store(true, Ordering::Release);
                 }
-                std::fs::remove_dir(&tmp).unwrap();
             });
             while !writing.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
             d.finish_clear(&|| false, &|_, _| {}).unwrap();
             stop.store(true, Ordering::Release);
+            writer.join().unwrap();
         });
         assert!(!cache_file(&dir, key).exists() && !d.clearing(), "round {round}: the picture of before was kept");
     }
@@ -1261,5 +1280,88 @@ fn a_clear_whose_mark_cant_be_removed_is_not_done() {
     }
     let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
     assert!(s.failed == 0 && !d.clearing() && !mark.exists(), "done once the mark can go: {s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): a picture of before kept under the name thumbnails had earlier goes with the
+/// clear, also when the same picture is written again since under the name of now.
+#[test]
+fn a_picture_of_before_under_its_old_name_goes_with_the_clear_when_written_again() {
+    let dir = temp_dir("clear-old-name");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"one picture");
+    assert!(d.put(key, &gradient(16, 16, 1)));
+    let old_name = cache_file(&dir, key).with_extension("jpg");
+    std::fs::copy(cache_file(&dir, key), &old_name).unwrap();
+    assert!(d.begin_clear());
+    assert!(d.put(key, &gradient(16, 16, 2)));
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(!old_name.exists(), "the file under the old name was one of before");
+    assert!(cache_file(&dir, key).exists() && d.get(key).is_some(), "the one written since stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): when the clear's mark says another line than this cache's (a clear begun from
+/// another session of the folder), the deleting is not done: that is a failure (the engine's deleting thread stops
+/// instead of going round again), and the next open goes on by the mark.
+#[test]
+fn a_clear_whose_mark_says_another_line_is_not_done() {
+    let dir = temp_dir("clear-mark-moved");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"a picture"), &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    let mark = dir.join(".lightcraft-clearing");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&mark).unwrap().set_modified(later).unwrap();
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed > 0, "{s:?}");
+    assert!(d.clearing() && mark.exists(), "not done");
+    drop(d);
+    let d = DiskCache::new(&dir, 1 << 30);
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed == 0 && !d.clearing() && !mark.exists(), "the next open finishes it: {s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): pruning while a clear's files are deleted counts only the files that are
+/// there, and leaves the clear's to its deleting: the size it keeps is that of the pictures that are there.
+#[test]
+fn a_prune_while_a_clear_deletes_counts_only_what_is_there() {
+    let dir = temp_dir("clear-prune");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let keys: Vec<Hash128> = (0..10u32).map(|i| hash_bytes(&i.to_le_bytes())).collect();
+    for k in &keys {
+        assert!(d.put(*k, &gradient(32, 32, 1)));
+    }
+    let each = d.size() / keys.len() as u64;
+    assert!(d.begin_clear());
+    let new = hash_bytes(b"written since");
+    assert!(d.put(new, &gradient(32, 32, 2)));
+    let there = std::fs::metadata(cache_file(&dir, new)).unwrap().len();
+    d.set_budget(each * 6);
+    d.prune();
+    assert_eq!(d.known_size(), Some(there), "only the picture written since is there");
+    assert_eq!(d.count(&|| false).map(|c| c.files), Some(1));
+    assert!(d.get(new).is_some());
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(keys.iter().all(|k| !cache_file(&dir, *k).exists()) && !d.clearing());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689: a picture written while a clear's files are deleted is dated after that clear's line; a second clear
+/// begun right after (before the clock reaches that date) still takes it.
+#[test]
+fn a_second_clear_right_after_the_first_takes_what_was_written_between() {
+    let dir = temp_dir("clear-twice");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"before"), &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    let between = hash_bytes(b"between the clears");
+    assert!(d.put(between, &gradient(16, 16, 2)));
+    assert!(d.get(between).is_some(), "written since the first clear");
+    assert!(d.begin_clear());
+    assert!(d.get(between).is_none(), "taken by the second");
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(!cache_file(&dir, between).exists() && !d.clearing());
     let _ = std::fs::remove_dir_all(&dir);
 }
