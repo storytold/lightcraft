@@ -563,9 +563,15 @@ impl DiskCache {
                 swept.unread += 1;
                 continue;
             };
-            // a shard that is a symlink (or junction) leads outside the cache: never walk it
-            if e.file_name().to_str().is_some_and(is_shard_name) && is_real_dir(&e.path()) {
-                shards.push(e.path());
+            if !e.file_name().to_str().is_some_and(is_shard_name) {
+                continue;
+            }
+            // (as `is_real_dir`, but a shard that could not be looked at is counted, not taken for a link)
+            match std::fs::symlink_metadata(e.path()) {
+                Ok(m) if m.is_dir() => shards.push(e.path()),
+                // a shard that is a symlink (or junction) leads outside the cache: never walk it
+                Ok(_) => {}
+                Err(_) => swept.unread += 1,
             }
         }
         shards.sort();
