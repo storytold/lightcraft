@@ -54,11 +54,14 @@ impl DcpProfile {
 
     /// `color` developed through `forward` (white-balanced camera RGB → XYZ D50) and this profile's look. White balance
     /// stays the file's: its colour matrices, illuminants and calibration say what a neutral is under each light, which
-    /// a matrix for white-balanced RGB doesn't. The calibration (`CameraCalibration`) is folded into the colour matrices
-    /// (`XYZtoCamera` = AB · CC · CM is unchanged): an ICC camera profile is made from white-balanced native camera RGB,
-    /// while a DNG forward matrix meets RGB after the inverse of the calibration, so with a non-diagonal one (red and
-    /// blue swapped, say) native red would reach the profile as blue. (With a different calibration per illuminant, the
-    /// products are interpolated between the two illuminants, not the two factors: slightly different in between.) A
+    /// a matrix for white-balanced RGB doesn't. An ICC camera profile is made from white-balanced native camera RGB,
+    /// while a DNG forward matrix meets RGB after the inverse of the calibration (`CameraCalibration`). A diagonal
+    /// calibration only scales channels, which white balance undoes, so it stays as it is. A non-diagonal one (red and
+    /// blue swapped, say) would make native red reach the profile as blue, so it is folded into the colour matrices:
+    /// `XYZtoCamera` = AB · CC · CM is unchanged at every weight between the illuminants when the file has one such
+    /// calibration (or the same for both illuminants). With two different calibrations, one of them non-diagonal, no
+    /// forward matrix meets native RGB at every weight; folding keeps the colour right and interpolates the products
+    /// instead of the factors, so white balance between the two illuminants differs slightly from the file's. A
     /// file without colour matrices gets the one `forward` implies at D50
     /// (the inverse: XYZ → white-balanced camera RGB), so its as-shot white still balances and white-balance changes
     /// move by the ratio between the two whites; its Kelvin scale is no more absolute than the neutral fallback's. A raw
@@ -67,16 +70,13 @@ impl DcpProfile {
         let look = crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() };
         let baseline_exposure = color.baseline_exposure + self.color.baseline_exposure;
         if crate::color::has_matrix(color) {
+            let kept = ColorData { forward_matrix: [Some(forward), None], profile: look, baseline_exposure, ..color.clone() };
+            if color.camera_calibration.iter().flatten().all(is_diagonal) {
+                return kept;
+            }
             let cc = |i: usize| color.camera_calibration[i].or(color.camera_calibration[1 - i]);
             let color_matrix = std::array::from_fn(|i| color.color_matrix[i].map(|cm| cc(i).map_or(cm, |c| c.mul(&cm))));
-            return ColorData {
-                color_matrix,
-                camera_calibration: [None, None],
-                forward_matrix: [Some(forward), None],
-                profile: look,
-                baseline_exposure,
-                ..color.clone()
-            };
+            return ColorData { color_matrix, camera_calibration: [None, None], ..kept };
         }
         ColorData {
             illuminant: [D50_ILLUMINANT, 0],
@@ -136,6 +136,11 @@ impl DcpProfile {
 
 /// D50 (DNG `CalibrationIlluminant` 23), the white a forward matrix is relative to.
 const D50_ILLUMINANT: u16 = 23;
+
+/// Whether `m` only scales each channel, without mixing them.
+fn is_diagonal(m: &Mat3) -> bool {
+    (0..3).all(|r| (0..3).all(|c| r == c || m.0[r][c] == 0.0))
+}
 
 /// The camera neutral white-balance `multipliers` balance (their reciprocals, the largest 1), when they are usable.
 fn neutral_of(multipliers: [f32; 3]) -> Option<[f64; 3]> {
@@ -381,27 +386,54 @@ mod tests {
         assert!(spread < 1e-3 * balanced[1].abs().max(1e-9), "{balanced:?}");
     }
 
+    /// A raw file's colour data on two illuminants (the D800's measured matrices, A and D65), shot under flash.
+    fn two_illuminant_file() -> ColorData {
+        let mut file = ColorData { as_shot_neutral: Some([1.0 / 2.155, 1.0, 1.0 / 1.149]), ..Default::default() };
+        assert!(crate::spectral::find(Some("NIKON CORPORATION"), "NIKON D800").expect("measured").fill(&mut file));
+        file
+    }
+
     /// CodeRabbit on #4884: a camera ICC profile is made from white-balanced native camera RGB, but a DNG's forward
     /// matrix meets RGB after the inverse of its `CameraCalibration`. With a calibration that swaps red and blue (white
-    /// stays neutral), native red reached the profile's matrix as blue. Folded into the colour matrices, the
-    /// calibration still decides the whites, and native red is the profile's first colorant.
+    /// stays neutral), native red reached the profile's matrix as blue. Folded into the colour matrices, one calibration
+    /// still decides the whites, at the illuminants and at every weight between them, and native red is the profile's
+    /// first colorant.
     #[test]
     fn a_forward_matrix_profile_meets_native_rgb_under_a_camera_calibration() {
         let (p, fm) = forward_only();
-        let own = parse_dcp(&synthetic_dcp(true, false)).unwrap().color;
         let swap = Mat3([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
-        let file = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), camera_calibration: [Some(swap), Some(swap)], ..own };
+        // the flash's neutral as this unit records it: red and blue swapped from the reference camera's
+        let shot = Some([1.0 / 1.149, 1.0, 1.0 / 2.155]);
+        let file = ColorData { camera_calibration: [Some(swap), Some(swap)], as_shot_neutral: shot, ..two_illuminant_file() };
         let c = p.applied_to(&file);
         assert_eq!(c.camera_calibration, [None, None]);
         let white = crate::color::as_shot_white_of(&file, None);
         assert!(close(crate::color::as_shot_white_of(&c, None), white, 1e-9), "the as-shot white is the file's");
-        let d65 = lightcraft_color::D65;
-        let (with, without) = (crate::color::camera_neutral(&c, d65), crate::color::camera_neutral(&file, d65));
-        assert!(with.iter().zip(without).all(|(a, b)| (a - b).abs() < 1e-9), "{with:?} vs {without:?}");
+        for w in [lightcraft_color::D65, lightcraft_color::cct::temp_tint_to_xy(4000.0, 0.0)] {
+            let (with, without) = (crate::color::camera_neutral(&c, w), crate::color::camera_neutral(&file, w));
+            assert!(with.iter().zip(without).all(|(a, b)| (a - b).abs() < 1e-9), "{w:?}: {with:?} vs {without:?}");
+        }
         let n = crate::color::camera_neutral(&c, white);
         let red = crate::color::camera_to_xyz_d50(&c, white).apply([n[0], 0.0, 0.0]);
         let want = fm.apply([1.0, 0.0, 0.0]);
         assert!(red.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "native red is the profile's red: {red:?} vs {want:?}");
+    }
+
+    /// CodeRabbit on #4884: calibrations that only scale channels (here a different one per illuminant) are not
+    /// folded, so the file's colour model is untouched at every weight between its illuminants, and native red still
+    /// meets the profile as its first colorant, since white balance undoes a channel scale.
+    #[test]
+    fn a_forward_matrix_profile_keeps_diagonal_calibrations() {
+        let (p, fm) = forward_only();
+        let calibration = [Some(Mat3::diag(2.0, 1.0, 1.0)), Some(Mat3::IDENTITY)];
+        let file = ColorData { camera_calibration: calibration, ..two_illuminant_file() };
+        let c = p.applied_to(&file);
+        assert_eq!((c.color_matrix, c.camera_calibration), (file.color_matrix, file.camera_calibration));
+        let mid = lightcraft_color::cct::temp_tint_to_xy(4000.0, 0.0);
+        let n = crate::color::camera_neutral(&c, mid);
+        let red = crate::color::camera_to_xyz_d50(&c, mid).apply([n[0], 0.0, 0.0]);
+        let want = fm.apply([1.0, 0.0, 0.0]);
+        assert!(red.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{red:?} vs {want:?}");
     }
 
     fn close(a: lightcraft_color::Xy, b: lightcraft_color::Xy, tolerance: f64) -> bool {
