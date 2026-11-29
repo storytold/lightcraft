@@ -989,3 +989,25 @@ fn a_gate_that_closes_during_the_takeover_stops_it() {
     assert!(d.needs_tidying() && !dir.join("CACHEDIR.TAG").exists(), "not finished, so not marked as done");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4690: a cache folder this cache made holds nothing unused, so it is not due for a sweep; one without the
+/// note (left by a build from before the sweep) or swept under another renderer is, until it is marked swept.
+#[test]
+fn a_sweep_is_due_for_a_cache_from_before_or_another_renderer() {
+    let dir = temp_dir("sweep-due");
+    let _ = std::fs::remove_dir_all(&dir);
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let made = DiskCache::new(&dir, 1 << 20);
+    made.set_sweep_note("render 1\n".into());
+    assert!(!made.sweep_due(week), "no folder: nothing to sweep");
+    assert!(made.put(hash_bytes(b"one"), &gradient(8, 8, 1)));
+    assert!(!made.sweep_due(week), "made by this cache");
+    let newer = DiskCache::new(&dir, 1 << 20);
+    newer.set_sweep_note("render 2\n".into());
+    assert!(newer.sweep_due(week), "swept under another renderer");
+    newer.mark_swept();
+    assert!(!newer.sweep_due(week) && newer.sweep_due(std::time::Duration::ZERO), "swept now");
+    std::fs::remove_file(dir.join(".lightcraft-swept")).unwrap();
+    assert!(newer.sweep_due(week), "a folder from before");
+    let _ = std::fs::remove_dir_all(&dir);
+}

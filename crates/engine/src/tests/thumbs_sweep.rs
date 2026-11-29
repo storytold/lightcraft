@@ -1,0 +1,110 @@
+//! Issue #4690: the thumbnail cache doesn't keep the pictures nothing will ask for again. A photo that leaves the
+//! library takes its pictures with it; the sweep removes earlier looks that were not used for a while. Neither
+//! removes a picture a photo of the library shows now, so nothing is rendered again.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use lightcraft_catalog::PhotoId;
+use serde_json::json;
+
+use crate::Session;
+use crate::thumbs_sweep::{UNUSED_FOR, sweep};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-thumbs-sweep-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A library on disk with `n` photos (600 × 400 PNGs, each its own picture) imported, in name order.
+fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
+    let root = temp_dir(tag);
+    let paths: Vec<String> = (0..n)
+        .map(|i| {
+            let p = root.join("shoot").join(format!("p{i:02}.png"));
+            let img = lightcraft_raster::Rgba8::from_fn(600, 400, |x, y| [(x % 251) as u8, (y % 241) as u8, (i * 40) as u8, 255]);
+            let opts = crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() };
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, crate::export::encode_image(&img, &opts).unwrap()).unwrap();
+            p.to_string_lossy().to_string()
+        })
+        .collect();
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let mut ids: Vec<(String, PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    (s, root, ids.into_iter().map(|(_, id)| id).collect())
+}
+
+/// The pictures in the cache folder `thumbs`.
+fn pictures(thumbs: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(thumbs)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten().map(|f| f.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == lightcraft_preview::disk::EXT))
+        .collect()
+}
+
+fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    s.execute("library.buildPreviews", &json!({"ids": ids, "edge": 1024, "wait": true})).unwrap()
+}
+
+/// Deleting photos permanently removes their pictures from the cache, except those a photo still in the library has
+/// too: a virtual copy, unedited, shows what its original shows, and the original's previews stay built.
+#[test]
+fn photos_that_leave_the_library_take_their_cached_pictures_with_them() {
+    let (mut s, root, ids) = library("leave", 4);
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap()["ids"][0].as_u64().unwrap());
+    build(&mut s, &[ids.clone(), vec![copy]].concat());
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let before = pictures(&thumbs).len();
+
+    s.execute("photo.deletePermanently", &json!({"ids": [copy.0, ids[1].0, ids[2].0]})).unwrap();
+    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    let after = pictures(&thumbs).len();
+    assert!(after < before, "the pictures of the deleted photos went ({before} → {after})");
+    // the photos left have all their previews still: nothing to build
+    let r = build(&mut s, &[ids[0], ids[3]]);
+    assert_eq!(r["skipped"], 2, "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The sweep leaves what was used lately, whatever it shows, and once that has not been used for a while removes
+/// the earlier looks of an edited photo, never a picture of what a photo looks like now.
+#[test]
+fn the_sweep_removes_earlier_looks_nobody_used_and_keeps_every_current_picture() {
+    let (mut s, root, ids) = library("sweep", 3);
+    build(&mut s, &ids);
+    for v in [0.4, 0.8] {
+        s.execute("develop.set", &json!({"ids": [ids[0].0], "control": "light.exposure", "value": v})).unwrap();
+        build(&mut s, &ids[..1]);
+    }
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let before = pictures(&thumbs);
+    let cache = s.media.rendered.clone();
+    let disk = cache.disk().unwrap();
+
+    let swept = sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    assert_eq!(pictures(&thumbs).len(), before.len(), "used lately: kept ({swept:?})");
+
+    // as if none was used for longer than the sweep keeps them
+    let long_ago = SystemTime::now() - UNUSED_FOR - Duration::from_secs(24 * 3600);
+    for p in &before {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
+    }
+    sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    let after = pictures(&thumbs).len();
+    assert!(after < before.len(), "the earlier looks went ({} → {after})", before.len());
+    // every photo's previews of its look now are still there: nothing to build
+    let r = build(&mut s, &ids);
+    assert_eq!(r["skipped"].as_u64(), Some(ids.len() as u64), "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}

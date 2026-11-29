@@ -78,25 +78,8 @@ impl crate::Session {
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43);
         let cache = thumb_bucket.map(|b| {
-            let mut k = Hasher128::new();
-            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
-            with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
-            // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
-            if salt != 0 {
-                k.u64(salt);
-            }
-            // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
-            if profile_salt != 0 {
-                k.str("dcp").u64(profile_salt);
-            }
-            // (likewise a database lens profile: thumbnails of every other photo keep their keys)
-            if lens != 0 {
-                k.u64(lens);
-            }
-            if decoder != 0 {
-                k.str("decoder").u64(decoder);
-            }
-            (self.media.rendered.clone(), k.finish())
+            let salts = KeySalts { salt, profile_salt, profiles: crate::camera_profiles::cache_key() };
+            (self.media.rendered.clone(), thumb_cache_key(&p, &settings, settings_hash, b, salts))
         });
         Some(RenderJob {
             request_id: 0,
@@ -315,30 +298,17 @@ impl crate::Session {
     /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
     /// not shown as the denoised one.
     pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
-        let salt = self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11);
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
-        let mut k = Hasher128::new();
-        k.str(&content_key(p))
-            .str("view")
-            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION);
-        with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
-        if salt != 0 {
-            k.u64(salt);
+        view_cache_key(p, apply_crop, self.key_salts(p))
+    }
+
+    /// What `p`'s cache keys take from the session besides the photo ([`KeySalts`]), for its own settings: its
+    /// denoised picture and AI Defringe correction, its imported camera profile, the camera profiles in use.
+    pub(crate) fn key_salts(&self, p: &Photo) -> KeySalts {
+        KeySalts {
+            salt: self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11),
+            profile_salt: self.media.camera_profile_salt(&p.develop.profile.id),
+            profiles: crate::camera_profiles::cache_key(),
         }
-        if profile_salt != 0 {
-            k.str("dcp").u64(profile_salt);
-        }
-        let lens = super::quick::lens_key(p);
-        if lens != 0 {
-            k.u64(lens);
-        }
-        let decoder = super::quick::decoder_key(p);
-        if decoder != 0 {
-            k.str("decoder").u64(decoder);
-        }
-        k.finish()
     }
 
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
@@ -692,4 +662,87 @@ impl crate::Session {
             })
             .collect()
     }
+}
+
+/// What a photo's cache keys take from the session rather than from the photo ([`crate::Session::key_salts`]), so
+/// that the keys can be worked out away from it (issue #4690: which cache files are still somebody's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeySalts {
+    /// The denoised picture and AI Defringe correction a render uses (0: none).
+    pub salt: u64,
+    /// The imported camera profile's file ([`super::MediaCache::camera_profile_salt`]; 0: none).
+    pub profile_salt: u64,
+    /// The camera profiles in use ([`crate::camera_profiles::cache_key`]).
+    pub profiles: u64,
+}
+
+/// The disk cache key of `p`'s grid thumbnail at `bucket` ([`THUMB_SIZES`]) developed with `settings`, whose hash
+/// is `settings_hash` ([`super::settings_hash::SettingsHashes`]).
+pub(crate) fn thumb_cache_key(p: &Photo, settings: &DevelopSettings, settings_hash: u64, bucket: usize, salts: KeySalts) -> Hash128 {
+    let mut k = Hasher128::new();
+    k.str(&content_key(p)).u64(settings_hash).u64(bucket as u64).u64(RENDER_CACHE_VERSION);
+    with_process(&mut k, settings).u64(salts.profiles);
+    // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
+    if salts.salt != 0 {
+        k.u64(salts.salt);
+    }
+    // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
+    if salts.profile_salt != 0 {
+        k.str("dcp").u64(salts.profile_salt);
+    }
+    // (likewise a database lens profile: thumbnails of every other photo keep their keys)
+    let lens = super::quick::lens_key(p);
+    if lens != 0 {
+        k.u64(lens);
+    }
+    let decoder = super::quick::decoder_key(p);
+    if decoder != 0 {
+        k.str("decoder").u64(decoder);
+    }
+    k.finish()
+}
+
+/// The size-independent disk cache key of `p`'s view render for its own settings ([`crate::Session::view_key`]).
+pub(crate) fn view_cache_key(p: &Photo, apply_crop: bool, salts: KeySalts) -> Hash128 {
+    let mut k = Hasher128::new();
+    k.str(&content_key(p))
+        .str("view")
+        .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+        .u64(apply_crop as u64)
+        .u64(RENDER_CACHE_VERSION);
+    with_process(&mut k, &p.develop).u64(salts.profiles);
+    if salts.salt != 0 {
+        k.u64(salts.salt);
+    }
+    if salts.profile_salt != 0 {
+        k.str("dcp").u64(salts.profile_salt);
+    }
+    let lens = super::quick::lens_key(p);
+    if lens != 0 {
+        k.u64(lens);
+    }
+    let decoder = super::quick::decoder_key(p);
+    if decoder != 0 {
+        k.str("decoder").u64(decoder);
+    }
+    k.finish()
+}
+
+/// Every key `p`'s pictures in the disk cache are under for its own settings, as far as they don't depend on what
+/// the screen asked for: its grid thumbnails at every bucket (and the camera JPEG standing for one of a raw), and
+/// its view renders with and without the crop. Pushed onto `out`. (Variant thumbnails, face tiles and earlier looks
+/// are not among them: the sweep keeps those while they are used, [`crate::thumbs_sweep`].)
+pub(crate) fn disk_keys(p: &Photo, salts: KeySalts, out: &mut Vec<Hash128>) {
+    if p.is_video() {
+        return;
+    }
+    let settings_hash = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
+    for b in THUMB_SIZES {
+        let k = thumb_cache_key(p, &p.develop, settings_hash, b, salts);
+        out.push(k);
+        if p.kind == MediaKind::Raw {
+            out.push(embedded_thumb_key(k));
+        }
+    }
+    out.extend([true, false].map(|crop| view_cache_key(p, crop, salts)));
 }

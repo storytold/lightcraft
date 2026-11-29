@@ -5,6 +5,11 @@
 //! exceeds the budget, the least recently used files (by modification time) are removed down to
 //! 80 % of the budget.
 //!
+//! A file is named after what it shows, not after a photo, so the cache can't tell by itself which files nothing
+//! will ask for again; the engine can (issue #4690, `lightcraft_engine::thumbs_sweep`): it removes a photo's files
+//! by name when the photo leaves the library ([`DiskCache::remove`]), and now and then sweeps the folder for files
+//! that no photo's current look is under and that were not used for a while ([`DiskCache::sweep`]).
+//!
 //! **The cache is nobody's pictures** (issues #610, #1066). A library is often in the person's
 //! Pictures folder, which photo galleries and backups look through, so:
 //! - its files are JPEG data under a name that is no picture's ([`EXT`]). They used to be
@@ -56,6 +61,10 @@ pub const STALE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3
 /// whatever else the folder holds, so that it is done once.
 const TIDIED: &str = ".lightcraft-thumbs";
 
+/// The file that says when the cache was last swept for files nothing uses ([`DiskCache::sweep`]): its date is
+/// when, its text what the engine noted then ([`DiskCache::swept`]).
+const SWEPT: &str = ".lightcraft-swept";
+
 /// Files an operating system leaves in a folder that was looked at: nobody's, and no reason
 /// to take a folder for more than a cache.
 const DROPPINGS: [&str; 3] = [".DS_Store", "desktop.ini", "Thumbs.db"];
@@ -87,6 +96,8 @@ pub struct DiskCache {
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
+    /// What a sweep notes in the folder ([`Self::set_sweep_note`]).
+    sweep_note: OnceLock<String>,
 }
 
 impl DiskCache {
@@ -100,6 +111,7 @@ impl DiskCache {
             writes: AtomicU64::new(0),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
+            sweep_note: OnceLock::new(),
         }
     }
 
@@ -251,6 +263,8 @@ impl DiskCache {
         }
         if made {
             let _ = std::fs::write(self.dir.join(TAG), TAG_TEXT);
+            // (a new cache holds nothing that nobody uses: it is as good as swept)
+            self.mark_swept();
         }
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
@@ -396,7 +410,7 @@ impl DiskCache {
         entries.flatten().all(|e| {
             let name = e.file_name();
             let Some(name) = name.to_str() else { return false };
-            if name == TAG || name == TIDIED || dropping(name) {
+            if name == TAG || name == TIDIED || name == SWEPT || dropping(name) {
                 return true;
             }
             // (a shard that is a symlink or junction leads somewhere else: not only the cache's)
@@ -445,6 +459,145 @@ impl DiskCache {
         *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(total);
     }
 
+    /// Remove the pictures kept under `keys` (under the name they have now or the one of before), for pictures that
+    /// nothing will ask for again: a photo that left the library (issue #4690). Returns how many files went. Only
+    /// the named files are touched: no listing, one removal for each name.
+    pub fn remove(&self, keys: &[Hash128]) -> usize {
+        if !self.writable() {
+            return 0;
+        }
+        let (mut files, mut bytes) = (0usize, 0u64);
+        for (done, key) in keys.iter().enumerate() {
+            // (the gate may close midway: a share mounted over the library)
+            if !self.may_go_on(done) {
+                break;
+            }
+            let p = self.path(*key);
+            // a shard that is a symlink (or junction) leads outside the cache: nothing is removed through it
+            if !p.parent().is_some_and(is_real_dir) {
+                continue;
+            }
+            for p in [p, self.named(*key, OLD_EXT)] {
+                // (`symlink_metadata`: a link planted under the name is not the cache's file, and is left alone)
+                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+                if m.is_file() && std::fs::remove_file(&p).is_ok() {
+                    files += 1;
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+        self.forget(bytes);
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            read.remove(&key.0);
+        }
+        files
+    }
+
+    /// Note `note` in the folder whenever it is swept: what the next look compares ([`Self::sweep_due`]), such as
+    /// the renderer's version, whose change leaves every file of before unused. Set once, where the cache is made (a
+    /// second note is ignored).
+    pub fn set_sweep_note(&self, note: String) {
+        let _ = self.sweep_note.set(note);
+    }
+
+    /// Whether the folder is there and was not swept ([`Self::mark_swept`]) within `every`, or the note it was
+    /// swept with is another one. Cheap: asked when a library opens.
+    pub fn sweep_due(&self, every: std::time::Duration) -> bool {
+        if !is_real_dir(&self.dir) {
+            return false;
+        }
+        let p = self.dir.join(SWEPT);
+        let Some(at) = std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()) else { return true };
+        let note = self.sweep_note.get().map_or("", String::as_str);
+        !std::fs::read_to_string(&p).is_ok_and(|text| text == note) || std::time::SystemTime::now().duration_since(at).is_ok_and(|ago| ago >= every)
+    }
+
+    /// Note that the whole cache was swept now ([`Self::sweep`]).
+    pub fn mark_swept(&self) {
+        if self.writable() && is_real_dir(&self.dir) {
+            let _ = std::fs::write(self.dir.join(SWEPT), self.sweep_note.get().map_or("", String::as_str));
+        }
+    }
+
+    /// Remove the pictures that nothing uses (issue #4690): every file of the cache's own shape whose key `keep`
+    /// does not want, that was not read in this session and whose date is before `unused_before` (a read brings the
+    /// date of a file unused for [`STALE`] forward, so this is a file that was not read for a while), and the temp
+    /// files a write left behind before then.
+    ///
+    /// One shard folder at a time (listed, then its files removed), so that what is held in memory stays small
+    /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files: it may wait
+    /// (for the photo on screen) and says whether to give up. `progress` is told (shards done, of). `None`: given up
+    /// or the gate is closed; what was removed until then stays removed.
+    ///
+    /// For a background thread: a big cache is hundreds of thousands of files.
+    pub fn sweep(
+        &self,
+        keep: &dyn Fn(u128) -> bool,
+        unused_before: std::time::SystemTime,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(usize, usize),
+    ) -> Option<Swept> {
+        if !self.writable() {
+            return None;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Some(Swept::default()) };
+        let mut shards: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(is_shard_name))
+            // a shard that is a symlink (or junction) leads outside the cache: never walk it
+            .filter(|e| is_real_dir(&e.path()))
+            .map(|e| e.path())
+            .collect();
+        shards.sort();
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut swept = Swept::default();
+        let mut looked = 0usize;
+        let give_up = |swept: &Swept| {
+            self.forget(swept.bytes);
+            None
+        };
+        for (i, shard) in shards.iter().enumerate() {
+            if stop() || !self.writable() {
+                return give_up(&swept);
+            }
+            progress(i, shards.len());
+            let Some(shard_name) = shard.file_name().and_then(|n| n.to_str()) else { continue };
+            let Ok(files) = std::fs::read_dir(shard) else { continue };
+            let mut gone: Vec<(PathBuf, u64)> = Vec::new();
+            for f in files.flatten() {
+                let name = f.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !is_cache_file(shard_name, name) {
+                    continue;
+                }
+                // `DirEntry::metadata` does not follow symlinks: a link is never a cache file
+                let Ok(m) = f.metadata() else { continue };
+                if !m.is_file() || m.modified().is_ok_and(|at| at >= unused_before) {
+                    continue;
+                }
+                let temp = name.split_once('.').is_some_and(|(_, ext)| ext.starts_with("tmp"));
+                let wanted = key_of(&f.path()).is_some_and(|k| keep(k) || read.contains(&k));
+                if temp || !wanted {
+                    gone.push((f.path(), m.len()));
+                }
+            }
+            for (p, len) in gone {
+                looked += 1;
+                if looked.is_multiple_of(TIDY_GATE_EVERY) && (stop() || !self.writable()) {
+                    return give_up(&swept);
+                }
+                if std::fs::remove_file(&p).is_ok() {
+                    swept.files += 1;
+                    swept.bytes = swept.bytes.saturating_add(len);
+                }
+            }
+        }
+        progress(shards.len(), shards.len());
+        self.forget(swept.bytes);
+        Some(swept)
+    }
+
     /// Bytes on disk (scans if not yet known).
     pub fn size(&self) -> u64 {
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,6 +624,13 @@ impl DiskCache {
         }
         *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     }
+}
+
+/// What a [`DiskCache::sweep`] removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    pub files: usize,
+    pub bytes: u64,
 }
 
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
