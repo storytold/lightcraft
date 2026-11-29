@@ -299,6 +299,8 @@
   "{skipped} catalog images were not imported because their records in the catalog are incomplete.": "{skipped} kataloogifotot jäi importimata, sest nende kataloogikirjed on puudulikud.",
   "{stage}… {:.0}%": "{stage}… {:.0}%",
   "{s} s of AV1 video": "AV1-videot: {s} s",
+  "{times}× faster than a ResNet-100 model": "{times} korda kiirem kui ResNet-100 mudel",
+  "{times}× slower than a ResNet-100 model": "{times} korda aeglasem kui ResNet-100 mudel",
   "{title}: {line}": "{title}: {line}",
   "{verb} {n} Photo{}": "{verb}: {n} fotot{:.0}",
   "{weekday}, {day}": "{weekday}, {day}",
