@@ -1009,6 +1009,7 @@ fn a_gesture_never_uses_the_previous_widget_registry() {
         app.logic(ui.ctx());
         app.ui(ui);
     });
+    app.drain_ui_completions(&ctx);
     let reply = rx.try_recv().expect("the resolution error answers once");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap_or_default().contains("no widget"), "{reply}");
@@ -1032,6 +1033,7 @@ fn a_gesture_cancels_when_the_view_changes_before_the_fresh_layout() {
         app.logic(ui.ctx());
         app.ui(ui);
     });
+    app.drain_ui_completions(&ctx);
     let reply = rx.try_recv().expect("the cancel error answers once");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap_or_default().contains("canceled"), "{reply}");
