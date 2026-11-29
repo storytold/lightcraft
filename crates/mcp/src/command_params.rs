@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Map, Value, json};
 
 /// Keys whose values are text: never turned into numbers or booleans (an album named `2008`, a
-/// title `true`), only into a list or object (`names`, `synonyms`), and typed `string` in the schema
+/// title `true`), and typed `string` in the schema and kept as written (an album named `[2026]`)
 /// unless the doc names a list there.
 const TEXT_KEYS: &[&str] = &[
     "addText",
@@ -149,6 +149,13 @@ fn is_text_description(desc: &str) -> bool {
     TEXT_DESCRIPTIONS.iter().any(|w| d.starts_with(w))
 }
 
+/// Whether the key takes text and nothing else: [`schema`] types it `string`, and [`repair_args`]
+/// keeps its value as written even when it parses as JSON (an album named `[2026]`). A text key
+/// whose doc names a list, and a text description that offers a list or object, aren't.
+fn string_only(key: &str, desc: &str) -> bool {
+    (is_text_key(key) && !desc.starts_with('[')) || (is_text_description(desc) && !desc.contains(['|', '{', '[']))
+}
+
 /// The params docs of the generated tools, by tool name, as `tools/list` last reported them.
 static DOCS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
@@ -168,10 +175,9 @@ pub fn schema(doc: &str) -> Value {
     let mut props = Map::new();
     for (key, desc) in doc_keys(doc) {
         let mut p = Map::new();
-        let plain_text = is_text_description(&desc) && !desc.contains(['|', '{', '[']);
         if desc.starts_with("bool") {
             p.insert("type".into(), json!("boolean"));
-        } else if (is_text_key(&key) && !desc.starts_with('[')) || plain_text {
+        } else if string_only(&key, &desc) {
             p.insert("type".into(), json!("string"));
         }
         if !desc.is_empty() {
@@ -183,10 +189,11 @@ pub fn schema(doc: &str) -> Value {
 }
 
 /// Undo a client's stringifying of top-level arguments, given the command's params `doc`: a string
-/// that is a JSON list or object becomes that value, and one that is a JSON number, boolean or null
-/// does too, unless the key holds text. A key holds text when it is one of [`TEXT_KEYS`] or the doc
-/// describes it as text ([`TEXT_DESCRIPTIONS`]); `"null"` still clears a text key whose doc offers
-/// `null`. Anything else (real text, nested values) is left alone.
+/// that is a JSON list or object becomes that value, unless the key takes only text ([`string_only`]),
+/// and one that is a JSON number, boolean or null does too, unless the key holds text. A key holds
+/// text when it is one of [`TEXT_KEYS`] or the doc describes it as text ([`TEXT_DESCRIPTIONS`]);
+/// `"null"` still clears a text key whose doc offers `null`. Anything else (real text, nested
+/// values) is left alone.
 pub fn repair_args(args: &Value, doc: &str) -> Value {
     let Some(map) = args.as_object() else { return args.clone() };
     let keys = doc_keys(doc);
@@ -195,8 +202,9 @@ pub fn repair_args(args: &Value, doc: &str) -> Value {
         .map(|(k, v)| {
             let desc = keys.iter().find(|(key, _)| key == k).map_or("", |(_, d)| d.as_str());
             let text = is_text_key(k) || is_text_description(desc);
+            let structured = !string_only(k, desc);
             let fixed = v.as_str().and_then(|s| serde_json::from_str::<Value>(s.trim()).ok()).filter(|parsed| match parsed {
-                Value::Array(_) | Value::Object(_) => true,
+                Value::Array(_) | Value::Object(_) => structured,
                 Value::Number(_) | Value::Bool(_) => !text,
                 Value::Null => !text || (!is_text_key(k) && desc.contains("null")),
                 Value::String(_) => false,
@@ -298,5 +306,20 @@ mod tests {
         let import = "{paths: [file or folder], album?: albumId}";
         assert_eq!(repair_args(&json!({"album": "11"}), import), json!({"album": 11}));
         assert_eq!(repair_args(&json!({"name": "null"}), "{name: name | null}"), json!({"name": "null"}), "a text key keeps its text");
+    }
+
+    /// Text that parses as a JSON list or object stays text where the key takes only text, as its
+    /// schema says (vangel76 on #4677); a key that takes a list or an object still decodes.
+    #[test]
+    fn repair_args_keeps_json_looking_text() {
+        let args = json!({"name": "[2026]", "title": "{\"a\": 1}", "photosAlbum": "[x]", "watermark": "[1]", "ids": "[1]"});
+        let doc = "{name, title?, photosAlbum?: top-level album name, watermark?: text | {text?}, ids?: [photoIds]}";
+        let fixed = repair_args(&args, doc);
+        assert_eq!(fixed["name"], "[2026]");
+        assert_eq!(fixed["title"], "{\"a\": 1}");
+        assert_eq!(fixed["photosAlbum"], "[x]");
+        assert_eq!(fixed["watermark"], json!([1]), "text or an object: decoded");
+        assert_eq!(fixed["ids"], json!([1]));
+        assert_eq!(repair_args(&json!({"name": "[\"a\"]"}), "{name: [name]}"), json!({"name": ["a"]}), "the doc names a list");
     }
 }

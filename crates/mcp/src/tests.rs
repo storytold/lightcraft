@@ -322,6 +322,9 @@ fn command_tools_accept_stringified_arguments() {
     assert!(!r.is_error, "{r:?}");
     let album = r.structured.as_ref().and_then(|v| v["id"].as_u64()).expect("album id");
     assert!(b.session.catalog.albums().any(|a| a.name == "2008"), "the name stays text");
+    let r = call_tool(&mut b, "cmd_album_create", &json!({"name": "[2026]"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(b.session.catalog.albums().any(|a| a.name == "[2026]"), "text that parses as a list stays text");
     let photos: Vec<u64> = b.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
     let r = call_tool(&mut b, "cmd_album_addPhotos", &json!({"id": album.to_string(), "ids": json!(photos).to_string()}));
     assert!(!r.is_error, "{r:?}");
