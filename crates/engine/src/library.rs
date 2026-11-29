@@ -704,11 +704,20 @@ impl Session {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
+            let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
+            let mut ids = listed.clone();
+            for mut u in f.user {
+                // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
+                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
+                // (a built-in) is skipped, as before
+                if listed.contains(&u.id) {
+                    continue;
                 }
+                if ids.contains(&u.id) {
+                    u.id = crate::presets::free_id(&u.id, |id| ids.contains(id));
+                }
+                ids.insert(u.id.clone());
+                self.presets.push(u);
             }
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()
