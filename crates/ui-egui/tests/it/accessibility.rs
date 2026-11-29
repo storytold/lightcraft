@@ -240,40 +240,44 @@ fn canvas_handles_are_named_with_their_position() {
     assert!(h.root().children_recursive().any(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("New spot"))));
 }
 
-/// Tab walks each right panel from top to bottom (rows left to right): the order a sighted user
-/// reads it in. Each step down may not jump back up by more than a row.
+/// Tab walks each right panel from top to bottom, and can leave Crop at its last row.
 #[test]
 fn tab_walks_the_right_panels_top_to_bottom() {
     for right in [RightPanel::Edit, RightPanel::Crop, RightPanel::Remove, RightPanel::Masking] {
         let mut h = harness(ViewMode::Detail, right);
-        let panel_left = 1500.0 - h.state().ui.right_width - 10.0;
-        // the tool strip beside the panel is a column of its own, walked before it
-        let strip = h
-            .root()
-            .children_recursive()
-            .map(|n| n.accesskit_node())
-            .find(|n| n.label().as_deref() == Some("Edit") && n.description().as_deref() == Some("E"))
-            .and_then(|n| n.bounding_box())
-            .map(|b| b.x0 as f32)
-            .unwrap_or(f32::INFINITY);
+        let mut visited = std::collections::HashSet::new();
         let mut seen: Vec<(String, f32)> = Vec::new();
+        let mut left_crop = false;
         for _ in 0..120 {
             h.key_press(egui::Key::Tab);
             h.run_steps(1);
-            let Some(n) = h.root().children_recursive().map(|n| n.accesskit_node()).find(|n| n.is_focused()) else { continue };
-            let Some(b) = n.bounding_box() else { continue };
-            if (b.x0 as f32) < panel_left || (b.x0 as f32) >= strip - 1.0 {
+            let Some(focused) = h.root().children_recursive().find(|n| n.is_focused()) else { continue };
+            // Filmstrip cells can extend beyond their clip and into the same x range as Tools.
+            let in_tools = std::iter::successors(focused.parent(), |n| n.parent()).any(|n| {
+                let n = n.accesskit_node();
+                n.role() == Role::Complementary && n.label().as_deref() == Some("Tools")
+            });
+            if !in_tools {
+                left_crop |= seen.last().is_some_and(|(name, _)| name == "Offset Y value");
                 continue;
             }
-            let name = n.label().unwrap_or_default();
-            if seen.iter().any(|(s, y)| *s == name && (*y - b.y0 as f32).abs() < 1.0) && !name.is_empty() {
+            let n = focused.accesskit_node();
+            let Some(b) = n.bounding_box() else { continue };
+            if !visited.insert(n.locate()) {
                 break;
             }
-            seen.push((name, b.y0 as f32));
+            seen.push((n.label().unwrap_or_default(), b.y0 as f32));
         }
         assert!(seen.len() > 3, "{right:?}: Tab reaches the panel: {seen:?}");
         for w in seen.windows(2) {
             assert!(w[1].1 >= w[0].1 - 30.0, "{right:?}: Tab jumps up from {:?} to {:?}\n{seen:?}", w[0], w[1]);
+        }
+        if right == RightPanel::Crop {
+            assert!(
+                seen.windows(2).any(|w| w[0].0 == "Offset X value" && w[1].0 == "Offset Y value"),
+                "Crop: Tab walks both offset rows in order: {seen:?}"
+            );
+            assert!(left_crop, "Crop: Tab leaves Tools after the last offset row: {seen:?}");
         }
     }
 }
