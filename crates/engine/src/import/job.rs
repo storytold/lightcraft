@@ -700,6 +700,7 @@ impl Session {
             request: lightcraft_pipeline::RenderRequest::fit(render_edge, render_edge),
             key,
             cache: None,
+            larger_thumbnail: None,
             stages: None,
             view_cache: None,
             display: None,

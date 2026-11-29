@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::activity::{Cancel, Lane, Request, TaskGuard};
-use crate::media::{RenderJob, THUMB_SIZES};
+use crate::media::{QuickJob, QuickSource, RenderJob, THUMB_SIZES};
 use crate::{Result, Session};
 
 /// The long edge of a standard-sized preview.
@@ -201,6 +201,7 @@ impl Drop for Building {
 /// preparation's build ([`PreviewBuild::background`]): its kind and its label.
 fn row_of(what: &str, background: bool) -> (&'static str, &'static str) {
     match what {
+        "thumbnails" => ("previews", "Building thumbnails"),
         "" if background => ("previews", "Preparing photos in the background"),
         "" => ("previews", "Building previews"),
         "smart previews" => ("smartPreviews", "Building smart previews"),
@@ -476,8 +477,21 @@ pub(crate) mod test_gate {
     }
 }
 
-/// One photo's work in a build: its id and its render jobs ([`jobs_for`]).
-type PhotoJobs = (u64, Vec<RenderJob>);
+/// One photo's work in a build. A thumbnail of an unedited raw can use its camera preview.
+struct PhotoJobs {
+    id: u64,
+    renders: Vec<RenderJob>,
+    quick_thumbnail: Option<QuickJob>,
+}
+
+fn run_quick_thumbnail(job: QuickJob, render: &RenderJob) -> bool {
+    let Some((cache, key)) = &render.cache else { return false };
+    let result = job.run();
+    if result.quick == Some(QuickSource::Embedded) {
+        return result.rendered.is_ok_and(|r| cache.put_at(render.cache_generation, *key, Arc::new(r.image)));
+    }
+    result.rendered.is_ok() && cache.stored_dims(*key).is_some()
+}
 
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
@@ -498,18 +512,18 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
             };
-            let Some((id, photo_jobs)) = next else { break };
+            let Some(PhotoJobs { id, renders, quick_thumbnail }) = next else { break };
             // A cancel accepted while this lane waited for the queue (or for another lane's
             // photo) stops before this photo's first render; a cancelled photo is not counted.
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !force && already_built(&photo_jobs) {
+            if !force && already_built(&renders) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
-            } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
+            } else if let Some((held, shared)) = Building::wait(id, &renders, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not
                 // for a forced build, which renders every photo itself)
-                if !force && shared && (held.is_none() || already_built(&photo_jobs)) {
+                if !force && shared && (held.is_none() || already_built(&renders)) {
                     state.shared.fetch_add(1, Ordering::Relaxed);
                     let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     if let Some(task) = task {
@@ -521,8 +535,14 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if let Some(gate) = &state.gate {
                     gate.enter();
                 }
-                let outcome =
-                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
+                let outcome = crate::guard::catch("building previews", || {
+                    if let (Some(quick), Some(render)) = (quick_thumbnail, renders.first()) {
+                        (!state.cancel.load(Ordering::Relaxed)).then(|| run_quick_thumbnail(quick, render))
+                    } else {
+                        run_photo_cancellable(renders, Some(&state.cancel), force)
+                    }
+                })
+                .unwrap_or(Some(false));
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -566,10 +586,13 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     // tests: this invocation's gate, consumed here so an early error cannot attach it to a later build
     #[cfg(test)]
     let gate = test_gate::take();
-    let edge = match str_param(p, "size").unwrap_or("standard") {
+    let size = str_param(p, "size").unwrap_or("standard");
+    let thumbnails = size == "thumbnail";
+    let what = if thumbnails { "thumbnails" } else { "" };
+    let edge = match size {
         "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| standard_edge(s), |e| e.clamp(256, 8192) as usize)),
-        "full" | "1:1" => None,
-        other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
+        "full" | "1:1" | "thumbnail" => None,
+        other => return Err(bad(C, format!("unknown size `{other}` (thumbnail|standard|full)"))),
     };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -603,16 +626,40 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.visible_cloned()
     };
-    if queue && let Some(queued) = wait_in_line(s, C, p, "", busy, &request_for(C, p, &ids)) {
+    if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;
     }
-    let jobs: Vec<PhotoJobs> = ids.iter().map(|id| (id.0, jobs_for(s, *id, edge))).filter(|j| !j.1.is_empty()).collect();
+    let jobs: Vec<PhotoJobs> = ids
+        .iter()
+        .map(|id| {
+            let renders = if thumbnails {
+                if s.catalog.photo(*id).is_some_and(|p| !p.deleted) {
+                    s.thumb_job(*id, THUMB_SIZES[THUMB_SIZES.len() - 1]).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                jobs_for(s, *id, edge)
+            };
+            let quick_thumbnail = if thumbnails && !force {
+                renders.first().and_then(|render| s.quick_thumb_job(render)).map(|mut quick| {
+                    // The result goes under the regular thumbnail key, so smaller cells can use it too.
+                    quick.embedded_cache = None;
+                    quick
+                })
+            } else {
+                None
+            };
+            PhotoJobs { id: id.0, renders, quick_thumbnail }
+        })
+        .filter(|j| !j.renders.is_empty())
+        .collect();
     // the background build stays the session's until this one has started (a worker that can't
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
-    let order = jobs.iter().map(|j| j.0).collect();
+    let order = jobs.iter().map(|j| j.id).collect();
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), background, order, what, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = gate;
@@ -624,7 +671,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     set_current(s, state.clone());
     let run = Running { task: row.then(|| task_for(s, &state)), state: state.clone() };
     // the background preparation leaves most of the machine to the photo on screen and the user
-    let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
+    let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), !thumbnails && edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
     if wait {
         if let Some(cancel) = gives_way {
@@ -1106,7 +1153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Previews",
             [],
             None,
-            "{size?: standard (2048 px, or the loupe's size when bigger, or `edge`) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
+            "{size?: thumbnail (grid and filmstrip) | standard (2048 px, or the loupe's size when bigger, or `edge`) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail (and, for standard or full, the loupe view) of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
             always,
             build
         ),

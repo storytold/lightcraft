@@ -351,6 +351,27 @@ impl Session {
         self.prep.settings()
     }
 
+    /// Prepare the grid and filmstrip for the photos committed by a desktop import.
+    pub fn prepare_imported_thumbnails(&mut self, imported: &[u64]) -> crate::Result<()> {
+        let settings = self.prep_settings().library;
+        if cfg!(target_arch = "wasm32") || !settings.previews || settings.scope == Scope::OnScreen || self.library.as_ref().is_none_or(|l| !l.on_disk)
+        {
+            return Ok(());
+        }
+        let ids: Vec<_> = imported
+            .iter()
+            .copied()
+            .filter(|id| {
+                let id = PhotoId(*id);
+                self.catalog.photo(id).is_some_and(|p| !p.deleted && !p.is_video()) && (settings.scope != Scope::Marked || marked(self, id))
+            })
+            .collect();
+        if !ids.is_empty() {
+            self.execute("library.buildPreviews", &json!({"ids": ids, "size": "thumbnail", "background": true, "queue": true}))?;
+        }
+        Ok(())
+    }
+
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {

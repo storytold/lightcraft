@@ -49,6 +49,54 @@ fn ids_json(ids: &[PhotoId]) -> Vec<u64> {
     ids.iter().map(|i| i.0).collect()
 }
 
+#[test]
+fn a_built_thumbnail_serves_smaller_cells_without_the_original() {
+    let (mut s, root, ids) = library("thumb-smaller", 1);
+    let id = ids[0];
+    let r = s.execute("library.buildPreviews", &json!({"ids": [id.0], "size": "thumbnail", "wait": true})).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    drop(s);
+    std::fs::remove_file(root.join("shoot/p00.png")).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    let result = s.thumb_job(id, 128).unwrap().run();
+    let image = result.rendered.expect("the thumbnail is available without the photo's file").image;
+    assert!(image.width <= 128 && image.width > image.height);
+    assert!(result.loaded.is_none(), "the source was not decoded again");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn building_raw_thumbnails_can_use_the_camera_preview_without_decoding_the_source() {
+    let root = temp_dir("raw-thumbnails");
+    let file = root.join("photo.cr3");
+    std::fs::write(&file, crate::files::tests::cr3_with_preview(640, 480)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = attempts.clone();
+    s.media.reduced_loader = None;
+    s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Err("source unavailable".into())
+    }));
+
+    let result = s.execute("library.buildPreviews", &json!({"ids": [id.0], "size": "thumbnail", "wait": true})).unwrap();
+    assert_eq!(result["done"], 1, "{result}");
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    let job = s.thumb_job(id, 128).unwrap();
+    let quick = s.quick_thumb_job(&job).unwrap().run();
+    assert_eq!(quick.quick, Some(QuickSource::Cached));
+    assert!(quick.rendered.is_ok());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// FredApps on #3077: building previews (asked for, and the background preparation while culling)
 /// writes only into the library's own cache, never next to the photos: the shoot folder holds the
 /// same files afterwards, byte for byte.
