@@ -1092,6 +1092,13 @@ fn blocking_window(
                 .opened(Bind::given(true))
                 .closable(false)
                 .backdrop(Backdrop::Scrim)
+                .overlay(|mut overlay| {
+                    // Arrow keys and Return act on the chooser's selection until a button takes focus.
+                    if id == CHOOSER_WINDOW_ID {
+                        overlay.focus = overlay.focus.initial(craft::ui::runtime::focus::Initial::Keep);
+                    }
+                    overlay
+                })
                 .footer(|ui, _| footer(ui))
                 .show(ui, |ui, _| {
                     // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
