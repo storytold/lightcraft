@@ -382,9 +382,17 @@ mod tests {
             &lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() },
         )
         .unwrap();
-        std::fs::write(path, png).unwrap();
+        std::fs::write(&path, png).unwrap();
         let inspected = h.request("ui.inspect", json!({}), timeout);
         println!("Incomplete face-selection perf: {}", inspected["result"]["perf"]);
+        // Keep the same synthetic window's AccessKit output beside the image, so a visual
+        // inspection also checks the names, roles and states exposed to assistive technology.
+        let ctx = h.view.ctx.clone();
+        ctx.enable_accesskit();
+        let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), Vec::new());
+        let output = ctx.run_ui(raw, |ui| h.app.ui(ui));
+        let tree = output.platform_output.accesskit_update.expect("AccessKit was enabled for the captured window");
+        std::fs::write(std::path::PathBuf::from(path).with_extension("accessibility.txt"), format!("{tree:#?}")).unwrap();
     }
 
     #[test]

@@ -11,7 +11,7 @@ No model weights are part of LightCraft. Each one is a file you choose to get, f
 - **Face detection:** [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (232 KB, MIT).
   It runs in LightCraft's own code, with no extra runtime. It was trained on the WIDER FACE dataset; an MIT licence on
   weights does not settle that dataset's terms, so this is flagged for the maintainer. It finds faces; it does not
-  identify anyone. **Photo ▸ Detect Faces** offers the download the first time you use it.
+  identify anyone. **Photo ▸ Metadata ▸ Detect Faces** offers the download the first time you use it.
 - **Face recognition models** are large (AuraFace is 261 MB), and their licences and training data deserve a decision by
   the person installing them. Everything works without one: names from XMP, the People view, the face boxes.
 - **Recognition runs in LightCraft's own pure-Rust CPU interpreter**, shared with the detector. Dense
@@ -39,7 +39,7 @@ does check is listed under "Agreement and regression coverage".
 
 ## Downloading a model
 
-**Settings ▸ Faces ▸ Download** (or Photo ▸ Detect Faces, which offers it for the detector):
+**Settings ▸ Faces ▸ Download** (or Photo ▸ Metadata ▸ Detect Faces, which offers it for the detector):
 
 1. A dialog shows the model's licence, whether commercial use is allowed, what it was trained on (or that this is not
    known) and which site the file comes from. **Download stays disabled until you tick "I have read these terms and
@@ -226,7 +226,7 @@ a ResNet-100 (so it is not the accuracy choice its size suggests). InsightFace's
 
 ## Finding faces yourself
 
-**Photo ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
+**Photo ▸ Metadata ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
 unnamed face boxes, in one undo step. A new run replaces earlier detections; boxes that came from XMP, or that you drew or
 named, are never touched (and a face that already has one is not boxed a second time), and no sidecar is written. It looks at the photo upright and uncropped with default settings,
 so your edits and crops do not matter. `apply: false` only reports. It finds faces of about 10 pixels and up in a
@@ -248,9 +248,13 @@ suggest names for the ones you have not:
 - **Nothing is ever named for you.** A suggestion is only a label until you confirm it, and a suggestion appears only when
   the match is strong *and* clearly ahead of the next person: it is better to leave a face unnamed than to name it wrongly.
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
-- Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Detect Faces, or both. A face is
+- Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Metadata ▸ Detect Faces, or both. A face is
   aligned using the detector's five landmarks (eyes, nose, mouth corners) when it finds the same face, and cut out by its box
-  otherwise.
+  otherwise. Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
+  (issue #1920): the same person then matches more often. On 1,800 LFW pairs with AuraFace v1, at its match bar of 0.40,
+  94.3 % of a person's pairs matched instead of 93.1 % (92.9 % instead of 89.3 % for faces 37 pixels wide, 82.4 % instead
+  of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
+  face. Faces scanned before this are embedded again, once, by the next scan.
 - Everything stays on your computer. The embeddings (one short list of numbers per face) are cached in the library folder in
   `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; they are
   not part of the catalog and not written to XMP.
@@ -361,6 +365,8 @@ a recognition model installed. Controls and review counts follow the selected in
   stable cursor across removal/reordering. After restoring a page, refetch the **same offset**
   (do not advance past entries shifted into it); clamp to `floor((total - 1) / limit) * limit`,
   or zero for an empty list. Restore large libraries in page-sized batches until no entries remain.
+- After rereading sidecars, reload face lists before submitting or retrying ignore/restore
+  selections: region indices may have changed, so do not reuse the old `(photo, index, rect)` tuples.
 - Validation failures have distinct codes: `invalidInput`, `missingPhoto` (including a photo
   outside the library), `missingFace`, and `staleSelection`. Engine callers match
   `ErrorKind::FaceRequest`; control replies preserve the existing string `error` and add
@@ -368,7 +374,7 @@ a recognition model installed. Controls and review counts follow the selected in
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
   details in `structuredContent`, including per-step failures in `command_batch`.
 
-These commands require a build supporting catalog format 14 (discover them through
+These commands require a build supporting catalog format 15 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
 
 Select all in ignored-face review selects the current page only. On a person's page it selects the displayed confirmed faces (up to 5,000), not hidden results.
@@ -379,9 +385,11 @@ Face naming, ignore/restore, and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
 or add develop-history entries. Manual Detect Faces uses the same catalog-only commit/history policy. The ignored-face review refreshes for metadata/membership changes (including direct-session commands and deletion/restoration) and indexed-crop changes; unrelated ratings do not refetch the page. Unrelated changes preserve the page and selection; changed review entries clear selections so stale region indices cannot be reused. Reading XMP retains local ignored regions, even when the foreign region list omits them; matching boxes keep their original ignored data. Mixed commands and merged Undo/Redo write XMP only for photos with ordinary metadata or develop changes; photos with face-only changes keep their sidecars untouched. If both kinds of changes affect the same photo, its ordinary change still triggers the normal metadata write.
 
-Ignored faces require **catalog format 14**, following main's format 13 for Lens Blur. Opening an
-existing library (format 13 or earlier) upgrades its catalog automatically, preserving Lens Blur
-settings, existing face assignments and boxes, and ignore decisions from earlier feature builds. Older builds then
+Ignored faces require **catalog format 15**, following main's format 14 for manually arranged
+culling bursts. Opening an existing library (format 14 or earlier) upgrades its catalog automatically,
+preserving burst ranks, Lens Blur settings, existing face assignments and boxes, and ignore
+decisions from earlier feature builds. The replaced snapshot and log are kept beside the catalog
+as described in [catalog persistence](catalog-persistence.md). Older builds then
 refuse the newer format instead of trying to decode it as an older catalog.
 
 The catalog keeps its own region kind for ignored faces. Conversion to shared metadata for
