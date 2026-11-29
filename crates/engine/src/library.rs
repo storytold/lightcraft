@@ -705,7 +705,9 @@ impl Session {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
             let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            let mut ids = listed.clone();
+            // every id in the file is reserved, so a replacement never takes the id of a later preset
+            let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(f.user.iter().map(|u| u.id.clone())).collect();
+            let mut seen = std::collections::HashSet::new();
             for mut u in f.user {
                 // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
                 // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
@@ -713,10 +715,10 @@ impl Session {
                 if listed.contains(&u.id) {
                     continue;
                 }
-                if ids.contains(&u.id) {
-                    u.id = crate::presets::free_id(&u.id, |id| ids.contains(id));
+                if !seen.insert(u.id.clone()) {
+                    u.id = crate::presets::free_id(&u.id, |id| taken.contains(id));
+                    taken.insert(u.id.clone());
                 }
-                ids.insert(u.id.clone());
                 self.presets.push(u);
             }
             let known = |id: &String| {

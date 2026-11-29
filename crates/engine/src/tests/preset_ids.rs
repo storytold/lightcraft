@@ -65,8 +65,8 @@ fn a_preset_created_after_a_delete_gets_an_id_of_its_own() {
 }
 
 /// A preset file written before the fix, with two user presets under one id: opening the library
-/// keeps both, the first under its id and the second under a free one. A user preset with a
-/// built-in preset's id is still left out.
+/// keeps both, the first under its id and the second under a free one, which is not the id of a
+/// later preset in the file. A user preset with a built-in preset's id is still left out.
 #[test]
 fn presets_that_share_an_id_in_the_file_are_both_kept() {
     let lib = temp_dir("load");
@@ -74,6 +74,7 @@ fn presets_that_share_an_id_in_the_file_are_both_kept() {
     s.open_library(&lib.0, true).unwrap();
     let a = create(&mut s, "Y", 2.0);
     create(&mut s, "Z", -2.0);
+    create(&mut s, "W", 1.5);
     create(&mut s, "Builtin clash", 0.5);
     s.persist().unwrap();
     s.close_library().unwrap();
@@ -81,16 +82,20 @@ fn presets_that_share_an_id_in_the_file_are_both_kept() {
     let file = lib.0.join("presets.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let builtin = crate::presets::builtin().first().map(|p| p.id.clone()).unwrap();
+    // the id a replacement for `a` would take first, already used by a later preset
+    let later = format!("{a}-2");
     v["user"][1]["id"] = json!(a);
-    v["user"][2]["id"] = json!(builtin);
+    v["user"][2]["id"] = json!(later);
+    v["user"][3]["id"] = json!(builtin);
     std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
 
     let mut t = Session::new();
     t.open_library(&lib.0, false).unwrap();
     let got = user_presets(&t);
-    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got.len(), 3, "{got:?}");
     assert_eq!(got[0], (a.clone(), 2.0), "the first keeps its id");
-    assert_ne!(got[1].0, a, "the second gets a free id");
+    assert!(got[1].0 != a && got[1].0 != later, "the second gets an id no other preset has: {got:?}");
     assert_eq!(got[1].1, -2.0, "and keeps its settings");
+    assert_eq!(got[2], (later, 1.5), "a later preset keeps its own id");
     assert!(t.presets.iter().filter(|p| p.id == builtin).all(|p| p.builtin), "the built-in preset's id stays the built-in's");
 }
