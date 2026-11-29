@@ -194,6 +194,8 @@ pub(crate) struct KeywordIndex {
     entries: Vec<Entry>,
     /// `entries[..used]` are on photos.
     used: usize,
+    /// A group's total usage across its spellings, by group row.
+    total: Vec<usize>,
     /// Exact keyword spelling → its row.
     by_name: HashMap<String, usize>,
     /// Lower-case keyword → the row of the first spelling (by name) that folds to it; a keyword
@@ -242,7 +244,13 @@ impl KeywordIndex {
             by_lower.insert(key.clone(), group);
             entries.push(Entry { name, lower: key.clone(), count: 0, group });
         }
-        KeywordIndex { entries, used, by_name, by_lower, photos }
+        let mut total = vec![0usize; entries.len()];
+        for e in &entries {
+            if let Some(t) = total.get_mut(e.group) {
+                *t += e.count;
+            }
+        }
+        KeywordIndex { entries, used, by_name, by_lower, total, photos }
     }
 
     /// Every keyword a photo has, as it was first written, with its application count; sorted by name.
@@ -268,6 +276,11 @@ impl KeywordIndex {
     /// The group row of `keyword`, however capitalized.
     pub(crate) fn group_of(&self, keyword: &str) -> Option<usize> {
         self.by_lower.get(&keyword.to_lowercase()).copied()
+    }
+
+    /// The total usage of `group`'s spellings.
+    pub(crate) fn total_of(&self, group: usize) -> usize {
+        self.total.get(group).copied().unwrap_or(0)
     }
 }
 

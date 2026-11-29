@@ -914,14 +914,6 @@ impl Catalog {
             }
         }
         let q = prefix.trim().to_lowercase();
-        // a keyword's photos are every spelling's together: rank it by that total, and within
-        // its spellings by the count of the one that carries it
-        let mut total = vec![0usize; index.entries().len()];
-        for e in index.entries() {
-            if let Some(t) = total.get_mut(e.group) {
-                *t += e.count;
-            }
-        }
         let mut scored: Vec<(usize, usize, usize, usize)> = if !q.is_empty() {
             index
                 .entries()
@@ -939,7 +931,7 @@ impl Catalog {
                     } else {
                         return None;
                     };
-                    Some((rank, total.get(e.group).copied().unwrap_or(0), e.count, i))
+                    Some((rank, index.total_of(e.group), e.count, i))
                 })
                 .collect()
         } else {
@@ -978,7 +970,7 @@ impl Catalog {
                 .filter_map(|(i, e)| {
                     // a row carries the count its whole spelling group collected
                     let co_count = co.get(e.group).copied().unwrap_or(0);
-                    (!excluded[e.group]).then_some((co_count, total.get(e.group).copied().unwrap_or(0), e.count, i))
+                    (!excluded[e.group]).then_some((co_count, index.total_of(e.group), e.count, i))
                 })
                 .collect()
         };
