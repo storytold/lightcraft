@@ -113,19 +113,6 @@ pub(super) fn set_tree_open_with(ui: &egui::Ui, key: egui::Id, open: bool, with_
     say(ui, key, open, with_inside);
 }
 
-/// What a click on a triangle with Option (Alt) held does to the rows inside its row.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Inside {
-    /// Nothing: they have no rows inside them, so there is nothing to say of them (a month's
-    /// days, keywords that hold none).
-    Alone,
-    /// They open and fold with it.
-    OpensAndFolds,
-    /// They fold with it; opened, it opens alone (Local: opening every folder inside would read
-    /// them all from the disk, down to the last).
-    Folds,
-}
-
 /// The row (its widget id, lower-case) the sidebar is asked to scroll to this frame
 /// ([`SCROLL_TO_ROW`]).
 fn scroll_target(ui: &egui::Ui) -> Option<String> {

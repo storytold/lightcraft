@@ -2274,29 +2274,33 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.75}]));
     assert_eq!(develop(&h).masks.len(), 1, "every stroke went into the one mask");
 
-    // a hidden mask isn't in the all-masks overlay: nor is the stroke being painted into it
-    let id = develop(&h).masks[0].id;
-    exec(&mut h, "mask.visible", json!({"id": id, "visible": false}));
-    let _ = hold_fast_stroke(&mut h, 0.9);
+    assert_hidden_brush_stays_untinted_in_all_masks(&mut h);
+}
+
+// A hidden mask and the stroke being painted into it stay absent from the all-masks overlay.
+fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
+    let id = develop(h).masks[0].id;
+    exec(h, "mask.visible", json!({"id": id, "visible": false}));
+    let _ = hold_fast_stroke(h, 0.9);
     // Compare the same settled, held stroke. A before-stroke image can use a different render.
     h.settle(SETTLE);
-    let settings = develop(&h);
+    let settings = develop(h);
     assert_eq!(h.app.session.active_mask, Some(id));
     assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
     assert!(h.app.brush_live.is_none(), "the hidden mask paints no live tint");
     assert_eq!(crate::panels::detail::view_overlay(&h.app, &settings), lightcraft_pipeline::Overlay::None);
-    let with_all = stroke_centreline(&h, 0.9);
+    let with_all = stroke_centreline(h, 0.9);
     let image_rect = h.app.image_rect;
-    exec(&mut h, "view.maskOverlayAll", json!({}));
+    exec(h, "view.maskOverlayAll", json!({}));
     assert!(!h.app.ui.mask_overlay_all);
     h.settle(SETTLE);
     assert_eq!(h.app.image_rect, image_rect);
-    assert_eq!(develop(&h), settings, "the comparison didn't change the stroke");
+    assert_eq!(develop(h), settings, "the comparison didn't change the stroke");
     assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "both samples are still painting");
-    let without_all = stroke_centreline(&h, 0.9);
+    let without_all = stroke_centreline(h, 0.9);
     let t = tinted(&without_all, &with_all);
     assert!(t.is_empty(), "All Masks changes a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
-    pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
+    pointer(h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
 }
 
 #[test]

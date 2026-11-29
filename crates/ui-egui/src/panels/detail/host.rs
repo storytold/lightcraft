@@ -29,8 +29,6 @@ struct TargetStyle {
 pub(crate) enum Mode {
     /// A control: it activates, takes the keyboard focus (a Tab stop) and shows the focus ring.
     Control,
-    /// A pointer handle over a canvas (a minimap): it clicks and drags but leaves the keyboard focus where it is.
-    Handle,
     /// A pointer-only control (a cell or a caption that resets on a double click): it activates from the pointer but is
     /// no Tab stop.
     Pointer,
@@ -59,7 +57,7 @@ impl Component for HostTarget {
         TargetStyle { focus: cx.focus_look(), metrics: Metrics::new() }
     }
 
-    const ALT_ROLES: &'static [Role] = &[Role::LABEL, Role::CANVAS];
+    const ALT_ROLES: &'static [Role] = &[Role::LABEL];
 
     fn sense(&self) -> Sense {
         match self.mode {
@@ -67,7 +65,6 @@ impl Component for HostTarget {
             Mode::Pointer => Sense::CLICK,
             Mode::Control if self.drag => Sense::CLICK | Sense::DRAG | Sense::FOCUS,
             Mode::Control => Sense::CLICK | Sense::FOCUS,
-            Mode::Handle => Sense::CLICK | Sense::DRAG | Sense::KEEP_FOCUS,
             Mode::Hover => Sense::HOVER,
         }
     }
@@ -75,9 +72,6 @@ impl Component for HostTarget {
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
         match self.mode {
             Mode::Control | Mode::Pointer => {}
-            Mode::Handle => {
-                access.role(Role::CANVAS);
-            }
             Mode::Hover => {
                 access.role(Role::LABEL);
             }
@@ -117,13 +111,6 @@ impl HostOutput {
     /// Activated this pass, by pointer release or keyboard.
     pub fn clicked(&self) -> bool {
         craft::ui::contract::clicked(&self.response)
-    }
-
-    /// A secondary-button click landed on the target this pass. The SDK rewrites the response's own click flags
-    /// (`Response::clicked` is the primary activation), so this reads egui's raw verdict for the same widget.
-    pub fn secondary_clicked(&self) -> bool {
-        self.response.secondary_clicked()
-            || self.response.ctx.read_response(self.response.id).is_some_and(|raw| raw.enabled() && raw.secondary_clicked())
     }
 
     /// The activation was the second press of a double click.
@@ -180,13 +167,6 @@ impl<'a> Target<'a> {
     }
 
     pub fn drag(mut self) -> Self {
-        self.drag = true;
-        self
-    }
-
-    /// A pointer handle over a canvas: clicks and drags, never takes the keyboard focus.
-    pub fn handle(mut self) -> Self {
-        self.mode = Mode::Handle;
         self.drag = true;
         self
     }
