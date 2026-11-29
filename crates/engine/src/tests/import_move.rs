@@ -701,3 +701,32 @@ fn a_backup_inside_a_destination_that_does_not_exist_yet_is_refused() {
     let beside = dest.join("..").join("bk");
     assert!(backup_folder_error(ImportMode::Copy, true, Some(&dest), &beside).is_none(), "{}", beside.display());
 }
+
+/// A Move looks at the backup again before it removes the original: a backup made with the copy
+/// and gone by the time the library is saved (a backup drive unplugged meanwhile) keeps the
+/// original, as a backup that failed does.
+#[test]
+fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let base = temp_dir("backup-gone");
+    let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("bk"));
+    write_png(&card.join("a.png"), 11);
+    let mut s = session();
+    let opts = ImportOptions {
+        mode: ImportMode::Move,
+        destination: Some(dest.to_string_lossy().to_string()),
+        backup: Some(backup.to_string_lossy().to_string()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(backup.join("a.png").is_file(), "the backup was made with the copy");
+    std::fs::remove_file(backup.join("a.png")).unwrap();
+    let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("no backup copy"), "{r}");
+    assert!(card.join("a.png").is_file(), "the original stays: {r}");
+    let _ = std::fs::remove_dir_all(&base);
+}

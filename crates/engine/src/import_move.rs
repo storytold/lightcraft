@@ -309,6 +309,26 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
 }
 
+/// A Move's backup ([`backup_copy`] of a placed photo, at `backup`) is still there before the
+/// original is removed: the photo with the same bytes as its placed copy, and each placed sidecar
+/// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
+/// folder there too). `Err`: what is missing or changed.
+pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
+    let check = |placed: &Path, copy: &Path| match same_bytes(placed, copy) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
+        Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
+    };
+    check(&p.dst, backup)?;
+    let dir = backup.parent().unwrap_or(backup);
+    for sc in &p.sidecars {
+        if let Some(name) = sc.dst.file_name() {
+            check(&sc.dst, &dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
 pub(crate) fn rollback(p: &Placed) {
     for sc in p.sidecars.iter().filter(|s| s.created) {

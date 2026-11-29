@@ -246,8 +246,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
-    // (with why its source stays: its backup copy failed)
-    let mut placed: Vec<(crate::import_move::Placed, Option<String>)> = Vec::new();
+    // (with its backup: where it was made, or why it wasn't, so the source stays)
+    let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
@@ -320,8 +320,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
-                let no_backup = note_backup(&mut report, &path, &stored, backup);
-                placed.extend(pl.map(|p| (p, no_backup)));
+                let backed_up = note_backup(&mut report, &path, &stored, backup);
+                placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 if let Some(h) = &info.content_hash {
                     new_hash.insert(h.clone(), id);
@@ -411,18 +411,19 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     Ok(report)
 }
 
-/// A file's backup outcome into the report; why it has none, if it has none.
-fn note_backup(report: &mut ImportReport, path: &str, stored: &str, backup: Option<Result<String, String>>) -> Option<String> {
-    match backup? {
+/// A file's backup outcome into the report; the outcome again, for a Move to check before it removes
+/// the original (`None`: no backup was asked for).
+fn note_backup(report: &mut ImportReport, path: &str, stored: &str, backup: Option<Result<String, String>>) -> Option<Result<PathBuf, String>> {
+    Some(match backup? {
         Ok(to) => {
-            report.backups.push(BackupCopy { path: stored.to_string(), to });
-            None
+            report.backups.push(BackupCopy { path: stored.to_string(), to: to.clone() });
+            Ok(PathBuf::from(to))
         }
         Err(reason) => {
             report.backup_failed.push(Kept { path: path.to_string(), reason: reason.clone() });
-            Some(reason)
+            Err(reason)
         }
-    }
+    })
 }
 
 /// A photo browsed in Local joins the library where it is, even in a Copy or Move import: with a
@@ -441,7 +442,7 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<String>)>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -452,9 +453,15 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
-    for (p, no_backup) in placed {
+    for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
-        // a card is never wiped while the photo has one copy only
+        // a card is never wiped while the photo has one copy only: the backup is looked at again now,
+        // as the destination is (a backup drive can be unplugged while the library is saved)
+        let no_backup = match &backup {
+            Some(Err(why)) => Some(why.clone()),
+            Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
+            None => None,
+        };
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
