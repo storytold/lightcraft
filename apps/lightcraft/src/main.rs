@@ -326,6 +326,12 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         print!("{HELP}");
         return None;
     }
+    // A bare nightly version query needs no profile directory or home environment.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
+        return None;
+    }
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
