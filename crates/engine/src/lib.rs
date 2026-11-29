@@ -797,6 +797,7 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut pending = vec![&op];
@@ -829,8 +830,14 @@ impl Session {
                 | Op::SetAsShotWb { id, .. }
                 | Op::SetSourceWb { id, .. }
                 | Op::SetEmbeddedLens { id, .. } => invalidated.push(*id),
-                Op::SetMeta { id, meta } if self.catalog.photo(*id).is_some_and(|p| cmd::convert::source_metadata_changed(&p.meta, meta)) => {
-                    invalidated.push(*id);
+                Op::SetMeta { id, meta } => {
+                    if let Some(photo) = self.catalog.photo(*id) {
+                        if cmd::convert::render_metadata_changed(&photo.meta, meta) {
+                            invalidated.push(*id);
+                        } else if invalidate_reads && photo.meta.gps != meta.gps {
+                            reads_only.push(*id);
+                        }
+                    }
                 }
                 Op::SetCaptured { id, captured } if self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
                     invalidated.push(*id);
@@ -847,6 +854,9 @@ impl Session {
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in reads_only {
+            self.reload_tickets.invalidate(id);
         }
         for id in invalidated {
             if invalidate_reads {

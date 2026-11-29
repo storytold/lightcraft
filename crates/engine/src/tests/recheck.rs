@@ -571,6 +571,25 @@ fn undo_and_redo_only_invalidate_pending_reloads_for_source_names() {
 }
 
 #[test]
+fn editing_gps_rejects_a_pending_reload_and_keeps_the_decoded_source() {
+    use crate::cmd::reload;
+    use crate::media::SourceLevel;
+    let mut x = library("gps-edit-pending-reload");
+    let id = x.id;
+    x.s.render_now(id, 96, 64).unwrap();
+    let decoded = x.s.media.get(id, SourceLevel::Thumb).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+    let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+
+    x.s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [45.0, 7.0]})).unwrap();
+
+    let cached = x.s.media.get(id, SourceLevel::Thumb).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&decoded, &cached));
+    assert!(reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap().checked.is_empty());
+    assert_eq!(x.s.catalog.photo(id).unwrap().meta.gps, Some((45.0, 7.0)));
+}
+
+#[test]
 fn undo_of_exposure_metadata_rejects_a_pending_reload() {
     use crate::cmd::reload;
     let mut x = checked_orf("undo-exposure");

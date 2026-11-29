@@ -300,7 +300,7 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
 }
 
 /// A change to any metadata field a pending file probe could write back.
-pub(crate) fn source_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
     old.camera != new.camera
         || old.make != new.make
         || old.lens != new.lens
@@ -313,7 +313,6 @@ pub(crate) fn source_metadata_changed(old: &lightcraft_catalog::Meta, new: &ligh
         || old.flash != new.flash
         || old.exposure_bias != new.exposure_bias
         || old.serial_number != new.serial_number
-        || old.gps != new.gps
         || old.focus != new.focus
 }
 
