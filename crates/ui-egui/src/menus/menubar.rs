@@ -131,6 +131,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.addFolder",
             "@Import from Device",
             "file.importLightroom",
+            "file.importCaptureOne",
             "---",
             "app.newLibrary",
             "app.openLibrary",
