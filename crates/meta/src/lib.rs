@@ -322,6 +322,47 @@ pub fn extract(bytes: &[u8]) -> Metadata {
     extract_embedded(e, exif, xmp)
 }
 
+/// [`extract`], also keeping the XMP's regions as they were written ([`RegionsAsDrawn`]), from the same read.
+pub fn extract_with_regions(bytes: &[u8]) -> (Metadata, Option<RegionsAsDrawn>) {
+    let e = embedded(bytes);
+    let exif = e.exif.as_deref().map(read_exif).unwrap_or_default();
+    let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
+    let drawn = xmp.as_ref().and_then(RegionsAsDrawn::of);
+    (extract_embedded(e, exif, xmp), drawn)
+}
+
+/// Regions an XMP packet gives with the size they were drawn on, before [`extract`] turned any by the size the Exif
+/// states: a caller that knows the size the pixels are stored at (from the image header) places them by that instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionsAsDrawn {
+    /// The boxes as written.
+    pub regions: Vec<Region>,
+    /// [`XmpData::regions_drawn_on`].
+    pub drawn_on: (f64, f64),
+    /// [`XmpData::regions_turn`].
+    pub turn: Orientation,
+}
+
+impl RegionsAsDrawn {
+    fn of(xmp: &XmpData) -> Option<Self> {
+        let drawn_on = xmp.regions_drawn_on()?;
+        (!xmp.metadata.regions.is_empty()).then(|| Self { regions: xmp.metadata.regions.clone(), drawn_on, turn: xmp.regions_turn() })
+    }
+
+    /// The regions on pixels stored at `stored` and shown with `orientation`: boxes drawn on the stored frame are turned
+    /// upright ([`upright_regions`]), and with no quarter turn, boxes drawn before the pixels were turned are turned
+    /// onto them ([`regions_onto_turned_pixels`]).
+    pub fn placed(&self, orientation: Orientation, stored: (u32, u32)) -> Vec<Region> {
+        let mut regions = self.regions.clone();
+        if orientation.swaps_axes() {
+            upright_regions(&mut regions, self.drawn_on, orientation, stored);
+        } else {
+            regions_onto_turned_pixels(&mut regions, self.drawn_on, stored, self.turn);
+        }
+        regions
+    }
+}
+
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
