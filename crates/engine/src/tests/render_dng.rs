@@ -1,0 +1,131 @@
+//! Render to DNG on the selected photos (`photo.renderDng`, #4893): the edit baked into a linear
+//! DNG next to the original, added to the library and stacked on top of it.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use lightcraft_catalog::PhotoId;
+use serde_json::json;
+
+use crate::Session;
+use crate::cmd::render_dng;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-render-dng-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn png(path: &Path, seed: u8) {
+    let img = lightcraft_raster::Rgba8::from_fn(40, 24, |x, y| [(x * 6) as u8, (y * 9) as u8, seed, 255]);
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The mean of a DNG's developed pixels.
+fn brightness(path: &str) -> f32 {
+    let raw = lightcraft_raw::decode(&std::fs::read(path).unwrap()).unwrap();
+    let dev = raw.develop(lightcraft_raw::Method::Ahd).unwrap();
+    dev.data.iter().map(|p| p.iter().sum::<f32>()).sum::<f32>() / dev.data.len().max(1) as f32
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+fn library_with(dir: &Path, names: &[&str]) -> (Session, Vec<PhotoId>) {
+    let paths: Vec<String> = names
+        .iter()
+        .zip(3u8..)
+        .map(|(n, seed)| {
+            let p = dir.join(n);
+            png(&p, seed);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({ "paths": paths })).unwrap();
+    let ids = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).map(PhotoId).collect();
+    (s, ids)
+}
+
+/// Each selected photo gets a DNG of its edit next to it, added to the library on top of an
+/// expanded stack with its original, and the DNGs end up selected.
+#[test]
+fn each_photo_gets_a_dng_of_its_edit_stacked_on_its_original() {
+    let dir = temp_dir("stack");
+    let (mut s, originals) = library_with(&dir, &["a.png", "b.png"]);
+    s.execute("library.select", &json!({"ids": [originals[0].0, originals[1].0]})).unwrap();
+    let r = s.execute("photo.renderDng", &json!({})).unwrap();
+    let rendered = r["rendered"].as_array().unwrap();
+    assert_eq!((rendered.len(), r["failed"].as_array().unwrap().len()), (2, 0), "{r}");
+    for (v, orig) in rendered.iter().zip(&originals) {
+        let path = v["path"].as_str().unwrap();
+        assert!(path.ends_with(&format!("{}.dng", render_dng::SUFFIX)), "{path}");
+        assert_eq!(Path::new(path).parent(), Some(dir.as_path()), "next to the original");
+        let new = PhotoId(v["id"].as_u64().unwrap());
+        assert_eq!(v["original"].as_u64(), Some(orig.0));
+        let st = s.catalog.stack_of(new).expect("stacked");
+        assert_eq!((st.top(), st.photos.contains(orig), st.collapsed), (new, true, false), "on top of its original, expanded");
+        assert!(s.selection.contains(new), "the DNGs are selected");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The edit is baked in: a brighter edit renders a brighter DNG. A second render never replaces
+/// the first file, and the same edit rendered again isn't added twice (nor left on disk).
+#[test]
+fn the_edit_is_baked_in_and_a_render_never_replaces_a_file() {
+    let dir = temp_dir("edit");
+    let (mut s, originals) = library_with(&dir, &["beach.png"]);
+    let id = originals[0].0;
+    let first = s.execute("photo.renderDng", &json!({"ids": [id]})).unwrap();
+    let first_path = first["rendered"][0]["path"].as_str().unwrap().to_string();
+    let first_bytes = std::fs::read(&first_path).unwrap();
+    let again = s.execute("photo.renderDng", &json!({"ids": [id]})).unwrap();
+    assert_eq!(again["rendered"][0]["reused"], true, "{again}");
+    assert_eq!(again["rendered"][0]["id"], first["rendered"][0]["id"], "{again}");
+    assert_eq!(files(&dir), ["beach-Rendered.dng", "beach.png"], "no second copy of the same render");
+    s.execute("develop.set", &json!({"ids": [id], "control": "light.exposure", "value": 1.0})).unwrap();
+    let brighter = s.execute("photo.renderDng", &json!({"ids": [id]})).unwrap();
+    let brighter_path = brighter["rendered"][0]["path"].as_str().unwrap().to_string();
+    assert_ne!(brighter_path, first_path, "{brighter}");
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the first DNG is untouched");
+    assert!(brightness(&brighter_path) > 1.3 * brightness(&first_path), "+1 EV is baked into the DNG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo with no folder of its own (a demo photo) is reported, not skipped silently, and nothing
+/// is written for it.
+#[test]
+fn a_photo_without_a_folder_is_reported() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let r = s.execute("photo.renderDng", &json!({"ids": [id.0]})).unwrap();
+    assert!(r["rendered"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["failed"][0]["photo"].as_u64(), Some(id.0), "{r}");
+    assert!(r["failed"][0]["error"].as_str().unwrap().contains("folder"), "{r}");
+}
+
+/// Stopped before it starts, a render writes nothing and adds nothing.
+#[test]
+fn a_cancelled_render_writes_and_adds_nothing() {
+    let dir = temp_dir("cancel");
+    let (mut s, originals) = library_with(&dir, &["a.png", "b.png"]);
+    let photos = s.catalog.photos().count();
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0, originals[1].0]})).unwrap();
+    let mut written = Vec::new();
+    let mut write = |path: &str, _: &[u8]| {
+        written.push(path.to_string());
+        Ok(())
+    };
+    let rendered = plan.render(&mut write, &AtomicBool::new(true), &mut |_, _| {});
+    assert!(rendered.cancelled && written.is_empty(), "{written:?}");
+    let r = render_dng::apply(&mut s, rendered).unwrap();
+    assert_eq!((r["rendered"].as_array().unwrap().len(), r["cancelled"].as_bool()), (0, Some(true)), "{r}");
+    assert_eq!(s.catalog.photos().count(), photos);
+    let _ = std::fs::remove_dir_all(&dir);
+}

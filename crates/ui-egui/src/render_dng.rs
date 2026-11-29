@@ -1,0 +1,73 @@
+//! Render to DNG in the app: the photos are rendered on a worker thread (a full-size float render
+//! takes seconds per photo), with a row in the activity stack that counts them and can stop. The
+//! DNGs are then added to the library here, stacked on their originals, unless another library was
+//! opened meanwhile. Agents get the same with `wait: true`, which runs the engine's command in place.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use lightcraft_engine::cmd::render_dng;
+use serde_json::{Value, json};
+
+use crate::LightcraftApp;
+
+/// The activity stack's label while the photos render (the menu item's name).
+pub const LABEL: &str = "Render to DNG";
+
+/// `photo.renderDng` from the app: start rendering the targeted photos in the background →
+/// `{background: true, count}`. `None` hands the command to the engine: with `wait: true`, in the
+/// browser build (no folders to write next to), or when no targeted photo can be rendered (it then
+/// answers at once with what it refused).
+pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
+    if cfg!(target_arch = "wasm32") || p.get("wait").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let plan = match render_dng::plan(&mut app.session, p) {
+        Ok(plan) => plan,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    if plan.is_empty() {
+        return None;
+    }
+    let (count, asked) = (plan.len(), plan.asked());
+    let library = app.session.library_generation();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let work = move |task: lightcraft_engine::activity::TaskHandle| {
+        let total = count as u64;
+        task.progress(0, total);
+        let mut write = |path: &str, bytes: &[u8]| lightcraft_engine::export::write_file_durable(path, bytes);
+        plan.render(&mut write, &flag, &mut |done, name| {
+            task.progress(done as u64, total);
+            task.detail(name);
+        })
+    };
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, rendered: render_dng::Rendered| {
+        if app.session.library_generation() != library {
+            return app.toast(ctx, crate::i18n::tr("Render to DNG: the files were written, but another library is open now, so they weren't added"));
+        }
+        match app.session.execute_fn("photo.renderDng", |s| render_dng::apply(s, rendered)) {
+            Ok(r) => app.toast(ctx, summary(&r, asked)),
+            Err(e) => app.toast_error(ctx, e.to_string()),
+        }
+    };
+    if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "export", cancel, work, done) {
+        return Some(Err(e));
+    }
+    Some(Ok(json!({"background": true, "count": count})))
+}
+
+/// What a finished Render to DNG says: how many of the `count` photos asked were rendered, the first
+/// failure and whether it was stopped.
+fn summary(r: &Value, count: usize) -> String {
+    let n = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+    let (ok, failed) = (n("rendered"), n("failed"));
+    let mut m = crate::i18n::tr_format!("Rendered {ok} of {count} to DNG", ok = ok, count = count);
+    if let Some(first) = r["failed"].get(0) {
+        m += &crate::i18n::tr_format!(" · {} failed: {}", failed, first["error"].as_str().unwrap_or("error"));
+    }
+    if r["cancelled"] == true {
+        m += &format!(" · {}", crate::i18n::tr("stopped"));
+    }
+    m
+}
