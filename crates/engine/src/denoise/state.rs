@@ -103,7 +103,12 @@ pub(crate) struct State {
     pub(crate) install: Option<crate::cmd::denoise::InstallJob>,
     /// How a model is loaded (tests put another in).
     pub loader: Loader,
+    pub(super) warm_model: Arc<super::model::WarmModel>,
+    /// Effective default, sharing its loaded model with the registry.
     pub(crate) active: Option<Active>,
+    pub(super) registry: std::collections::BTreeMap<String, Active>,
+    /// Product names in this library, including those used only by a saved version.
+    pub(super) products: super::HashSet<String>,
     pub(super) active_seen: Option<web_time::Instant>,
     /// `settings.json` as last read (with the model choice).
     pub(crate) settings: Settings,
@@ -129,7 +134,10 @@ impl Default for State {
             downloads: Downloads::default(),
             install: None,
             loader: default_loader(),
+            warm_model: Default::default(),
             active: None,
+            registry: Default::default(),
+            products: Default::default(),
             active_seen: None,
             settings: Settings::default(),
             dirty: true,
@@ -160,6 +168,7 @@ impl State {
             r.progress.cancel_now();
         }
         self.queue.clear();
+        self.products.clear();
         self.failed.clear();
         self.dirty = true;
         self.generation += 1;

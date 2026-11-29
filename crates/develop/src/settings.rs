@@ -1488,12 +1488,23 @@ impl Default for LensBlur {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The model identity saved with a photo's denoise settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DenoiseModelPin {
+    pub id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Enhance {
     pub denoise: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise_model: Option<DenoiseModelPin>,
     pub raw_details: bool,
     pub super_resolution: bool,
 }

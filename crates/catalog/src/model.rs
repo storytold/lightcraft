@@ -577,8 +577,8 @@ impl Photo {
             .chain(self.history.iter().map(|h| &h.settings))
             .chain(self.import_look.iter())
     }
-    /// [`Photo::settings_holders`] with mutable access (resolving a snapshot's grid references).
-    pub(crate) fn settings_holders_mut(&mut self) -> impl Iterator<Item = &mut Arc<DevelopSettings>> {
+    /// Every stored develop state, including the import look, history and versions.
+    pub fn settings_holders_mut(&mut self) -> impl Iterator<Item = &mut Arc<DevelopSettings>> {
         let Photo { develop, versions, history, import_look, .. } = self;
         std::iter::once(develop)
             .chain(versions.iter_mut().map(|v| &mut v.settings))
