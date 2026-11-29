@@ -89,9 +89,18 @@ impl DcpProfile {
     /// grey patch read as tint +150, the end of the scale, and the white-balance picker could not neutralise it. So a
     /// file without colour matrices of its own first takes its camera's measured ones ([`crate::spectral::find`]): As
     /// Shot, the presets and the picker then read the Kelvin and tint they read without the profile. For a camera with
-    /// none, the inverse is anchored at the file's as-shot neutral (which then reads as D50), so other whites are
-    /// reached by their ratio to it and stay near the locus. Any other file or profile: `applied_to`.
-    pub fn applied_to_shot(&self, color: &ColorData, make: Option<&str>, model: Option<&str>, multipliers: Option<[f32; 3]>) -> ColorData {
+    /// none, the inverse is anchored at the file's as-shot neutral, which then reads as `as_shot_white` (the white the
+    /// file's own scale reads at As Shot, such as its Kelvin presets'; D50 when there is none), so As Shot keeps its
+    /// Kelvin and tint, and other whites are reached by their ratio to it and stay near the locus. Any other file or
+    /// profile: `applied_to`.
+    pub fn applied_to_shot(
+        &self,
+        color: &ColorData,
+        make: Option<&str>,
+        model: Option<&str>,
+        multipliers: Option<[f32; 3]>,
+        as_shot_white: Option<lightcraft_color::Xy>,
+    ) -> ColorData {
         let Some(forward) = self.forward_only().filter(|_| !crate::color::has_matrix(color)) else {
             return self.applied_to(color);
         };
@@ -99,7 +108,9 @@ impl DcpProfile {
         let measured = model.and_then(|m| crate::spectral::find(make, m)).is_some_and(|camera| camera.fill(&mut base));
         if !measured && let (Some(n), Some(inverse)) = (color.as_shot_neutral.or_else(|| multipliers.and_then(neutral_of)), forward.inverse()) {
             base.illuminant = [D50_ILLUMINANT, 0];
-            base.color_matrix = [Some(Mat3::diag(n[0], n[1], n[2]).mul(&inverse)), None];
+            // XYZ of the as-shot white, adapted to D50, gives (1, 1, 1) through the inverse: the as-shot neutral `n`
+            let adapt = as_shot_white.map_or(Mat3::IDENTITY, |w| lightcraft_color::bradford(w, lightcraft_color::D50));
+            base.color_matrix = [Some(Mat3::diag(n[0], n[1], n[2]).mul(&inverse).mul(&adapt)), None];
             base.forward_matrix = [None, None];
             base.camera_calibration = [None, None];
         }
@@ -371,7 +382,7 @@ mod tests {
         let file = ColorData::default();
         let mut own = file.clone();
         assert!(crate::spectral::find(make, model).expect("the D800 has measured matrices").fill(&mut own));
-        let c = p.applied_to_shot(&file, make, Some(model), multipliers);
+        let c = p.applied_to_shot(&file, make, Some(model), multipliers, None);
         assert_eq!((c.illuminant, c.color_matrix), (own.illuminant, own.color_matrix), "white balance is the camera's");
         assert_eq!(c.forward_matrix, [Some(fm), None], "colour is the profile's");
         let as_shot = crate::color::as_shot_white_of(&c, multipliers);
@@ -383,7 +394,7 @@ mod tests {
         let spread = balanced.iter().fold(0.0f64, |m, v| m.max((v - balanced[1]).abs()));
         assert!(spread < 1e-3 * balanced[1].abs(), "the picked grey develops neutral: {balanced:?}");
         // without the camera's make and model it is the anchored fallback below, on another scale
-        let anchored = p.applied_to_shot(&file, None, None, multipliers);
+        let anchored = p.applied_to_shot(&file, None, None, multipliers, None);
         assert_ne!(anchored.color_matrix, own.color_matrix);
     }
 
@@ -397,7 +408,7 @@ mod tests {
         let shot = [2.0f32, 1.0, 1.5];
         let multipliers = Some(shot);
         let file = ColorData::default();
-        let c = p.applied_to_shot(&file, Some("Nobody"), Some("Unmeasured One"), multipliers);
+        let c = p.applied_to_shot(&file, Some("Nobody"), Some("Unmeasured One"), multipliers, None);
         assert_eq!(c.forward_matrix, [Some(fm), None]);
         assert!(close(crate::color::as_shot_white_of(&c, multipliers), lightcraft_color::D50, 1e-3));
         let d65 = lightcraft_color::D65;
@@ -410,10 +421,14 @@ mod tests {
         assert!(!close(plain, lightcraft_color::D50, 0.03), "the inverse alone: {plain:?}");
         // a file stating its own as-shot neutral is anchored at that, and a file with matrices keeps them
         let stated = ColorData { as_shot_neutral: Some([0.6, 1.0, 0.8]), ..Default::default() };
-        let c = p.applied_to_shot(&stated, None, None, None);
+        let c = p.applied_to_shot(&stated, None, None, None, None);
         assert!(close(crate::color::as_shot_white_of(&c, None), lightcraft_color::D50, 1e-3));
+        // given the white the file's own scale reads at As Shot (its Kelvin presets'), the anchor reads that instead
+        let presets_white = lightcraft_color::Xy { x: 0.362, y: 0.371 };
+        let c = p.applied_to_shot(&file, None, None, multipliers, Some(presets_white));
+        assert!(close(crate::color::as_shot_white_of(&c, multipliers), presets_white, 1e-4));
         let own = parse_dcp(&synthetic_dcp(true, false)).unwrap().color;
-        assert_eq!(p.applied_to_shot(&own, None, None, multipliers), p.applied_to(&own));
+        assert_eq!(p.applied_to_shot(&own, None, None, multipliers, None), p.applied_to(&own));
     }
 }
 

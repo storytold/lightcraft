@@ -2242,12 +2242,12 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
         .collect();
     let mut news = ImportNews::default();
     let profiles = if lut_paths.is_empty() { Value::Null } else { import_luts(app, &lut_paths, &mut news) };
-    // (camera profiles went to profile.import above)
+    // (camera profiles went to profile.import above; a folder goes to both, whatever its name ends with)
     let preset_paths: Vec<&String> = paths
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            !l.ends_with(".cube") && !camera_profile_path(&l)
+            std::path::Path::new(p.as_str()).is_dir() || (!l.ends_with(".cube") && !camera_profile_path(&l))
         })
         .collect();
     let r = import_preset_files(app, &preset_paths, &mut news);

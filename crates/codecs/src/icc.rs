@@ -144,6 +144,25 @@ pub fn write_named(n: NamedSpace) -> Vec<u8> {
 /// taken as linear: half an 8-bit step.
 const CAMERA_LINEAR_TOLERANCE: f32 = 0.002;
 
+/// Whether an ICC tone curve is the identity to within [`CAMERA_LINEAR_TOLERANCE`]. A sampled table is checked at
+/// every node, since it is interpolated linearly between them and a 65-entry table can match the identity on a coarse
+/// grid while stepping between its points; any other curve on a grid of 1025 points.
+fn is_linear_curve(c: &Curve) -> bool {
+    match c {
+        Curve::Table(v) if v.len() >= 2 => {
+            let last = (v.len() - 1) as f32;
+            v.iter().enumerate().all(|(i, &y)| (y - i as f32 / last).abs() <= CAMERA_LINEAR_TOLERANCE)
+        }
+        c => {
+            let t = trc_from_icc(c);
+            (0..=1024).all(|i| {
+                let x = i as f32 / 1024.0;
+                (t.to_linear(x) - x).abs() <= CAMERA_LINEAR_TOLERANCE
+            })
+        }
+    }
+}
+
 /// A camera's ICC profile (device class "input", `scnr`) reduced to what a raw photo's colour model takes from it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraInput {
@@ -209,7 +228,7 @@ pub fn camera_input(bytes: &[u8]) -> Result<CameraInput, CameraIccError> {
     let (Some(matrix), Some(trc)) = (p.matrix, p.trc.as_ref()) else {
         return Err(CameraIccError::NeedsLut);
     };
-    if !trc.iter().all(|c| trc_from_icc(c).approx_eq(&Trc::Linear, CAMERA_LINEAR_TOLERANCE)) {
+    if !trc.iter().all(is_linear_curve) {
         return Err(CameraIccError::NonLinear);
     }
     let forward_matrix = forward_matrix(Mat3(matrix)).ok_or(CameraIccError::BadMatrix)?;
@@ -403,6 +422,19 @@ mod tests {
         assert_eq!(camera_input(&camera_icc(&camera, &Trc::Srgb)), Err(CameraIccError::NonLinear));
         // a curve within half an 8-bit step of linear still counts as linear
         assert!(camera_input(&camera_icc(&camera, &Trc::Gamma(1.0005))).is_ok());
+    }
+
+    /// A sampled tone curve counts as linear only if every node is: a 65-entry table that holds each value for two
+    /// nodes matches the identity at the 33 points of `Trc::approx_eq`'s grid, but is off by 1/64 between them.
+    #[test]
+    fn a_sampled_camera_curve_is_checked_at_every_node() {
+        let camera = RgbSpace { name: "Test camera", r: Xy::new(0.70, 0.29), g: Xy::new(0.25, 0.72), b: Xy::new(0.14, 0.05), white: D65 };
+        let u16_of = |v: f32| (v * 65535.0).round() as u16;
+        let identity: Vec<u16> = (0..65).map(|i| u16_of(i as f32 / 64.0)).collect();
+        assert!(camera_input(&camera_icc(&camera, &Trc::Table(identity))).is_ok());
+        let stepped: Vec<u16> = (0..65).map(|i: usize| u16_of(if i == 64 { 1.0 } else { (i / 2) as f32 / 32.0 })).collect();
+        assert!(Trc::Table(stepped.clone()).approx_eq(&Trc::Linear, CAMERA_LINEAR_TOLERANCE), "the coarse grid misses it");
+        assert_eq!(camera_input(&camera_icc(&camera, &Trc::Table(stepped))), Err(CameraIccError::NonLinear));
     }
 
     #[test]
