@@ -546,7 +546,11 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
 }
 
 fn xmp_warnings_text(warnings: &[ImportWarning]) -> String {
-    let groups = grouped_warnings(warnings);
+    let mut groups = grouped_warnings(warnings);
+    // render-affecting warnings outrank bookkeeping before the cap bites, or six early
+    // metadata groups can push a lost adjustment into "+N more" (#4338 review); the sort is
+    // stable, so first-seen import order holds inside each class
+    groups.sort_by_key(|(w, _)| matches!(w.code, ImportWarningCode::SkippedXmpMetadata));
     let mut lines: Vec<String> = groups.iter().take(MAX_WARNING_LINES).map(|(w, n)| warning_line(w, *n)).collect();
     if groups.len() > MAX_WARNING_LINES {
         lines.push(crate::i18n::tr_format!("+{n} more", n = groups.len() - MAX_WARNING_LINES));

@@ -132,18 +132,27 @@ fn the_toast_is_capped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One photo with many fields is capped like every other line: the singleton path listed them
-/// all (#4831 review).
+/// Render-affecting warnings stay inside the cap even when bookkeeping came first (#4338
+/// review): six early metadata groups must not crowd a late lost adjustment into the
+/// "+N more" line.
 #[test]
-fn a_singleton_line_is_capped_too() {
+fn adjustments_outrank_bookkeeping_when_the_cap_bites() {
     let (_, dir, text) = import_with(
-        "solo",
-        &["crs:F1=\"0\" crs:F2=\"0\" crs:F3=\"0\" crs:F4=\"0\" crs:F5=\"0\" crs:F6=\"0\" crs:F7=\"0\" crs:F8=\"0\" crs:F9=\"0\""],
+        "late",
+        &[
+            "crs:AutoToneDigest=\"a\"",
+            "crs:AutoToneDigestNoSat=\"b\"",
+            "crs:InputDigestVersion=\"1\"",
+            "crs:LocalInputDigestVersion=\"1\"",
+            "crs:AutoToneDigest=\"a\" crs:AutoToneDigestNoSat=\"b\"",
+            "crs:AutoToneDigestNoSat=\"b\" crs:InputDigestVersion=\"1\"",
+            "crs:Highlight2012=\"1\"",
+        ],
     );
-    assert!(text.contains("Import warnings (1):"), "{text}");
-    assert!(text.contains("+1 more"), "the ninth field is behind the cap: {text}");
-    assert!(text.contains("img0.png"), "the singleton keeps its path: {text}");
-    assert!(!text.contains("F9"), "the overflow is not listed: {text}");
+    assert!(text.contains("Import warnings (7):"), "{text}");
+    assert!(text.contains("were not imported"), "the late lost adjustment is inside the six shown lines: {text}");
+    assert!(text.contains("was skipped"), "bookkeeping keeps its own lines: {text}");
+    assert!(text.contains("+1 more"), "one group is behind the cap: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
