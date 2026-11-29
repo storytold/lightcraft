@@ -217,9 +217,12 @@ pub fn merge_hdr(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress)
         _ => None,
     };
     if let Some(curve) = &response {
-        for f in frames.iter_mut() {
+        // each frame is a full-resolution pass: a cancel is seen before the next one and before the ratios
+        for (i, f) in frames.iter_mut().enumerate() {
+            check(progress, 0.45 + 0.08 * i as f32 / n as f32, "Normalising exposures")?;
             curve.linearise(f);
         }
+        check(progress, 0.53, "Normalising exposures")?;
     }
 
     // 3. exposure ratios between brightness neighbours, chained to the reference (ln units)

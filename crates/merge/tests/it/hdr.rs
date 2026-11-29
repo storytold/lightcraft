@@ -347,3 +347,23 @@ fn a_bracket_of_a_few_flat_levels_recovers_no_curve() {
     let r = merge_hdr(frames, &NO_ALIGN, &no_progress).unwrap();
     assert!(r.response.is_none(), "residual ratio {:?}", r.response.as_ref().map(|c| c.residual_ratio));
 }
+
+/// Undoing a recovered curve is a full-resolution pass per frame, so a cancel there is seen before the ratio pass and
+/// the deghost stage rather than after every frame is done (vangel76 on #4854).
+#[test]
+fn a_cancel_while_a_jpeg_bracket_is_linearised_stops_before_the_ratio_pass() {
+    let t = truth();
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&t, *k, camera_curve)).collect();
+    let calls = std::sync::Mutex::new(Vec::<f32>::new());
+    // cancel at the first check after the one that opens the stage (0.45)
+    let progress = |f: f32, _: &str| {
+        let Ok(mut c) = calls.lock() else { return false };
+        let opened = c.iter().any(|&g| g >= 0.45);
+        c.push(f);
+        !(opened && f >= 0.45)
+    };
+    let r = merge_hdr(frames, &NO_ALIGN, &progress);
+    assert!(matches!(r, Err(lightcraft_merge::MergeError::Cancelled)), "the merge stops");
+    let last = calls.lock().map(|c| c.last().copied()).ok().flatten();
+    assert!(last.is_some_and(|f| f < 0.55), "cancel seen at {last:?}, before the deghost stage (0.55)");
+}
