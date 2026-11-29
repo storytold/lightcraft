@@ -591,10 +591,21 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         let carry = on.then(|| json!({"enhance": {"denoise": amount}}));
         s.set_develop_carrying(id, d, "AI Denoise", carry.as_ref())?;
     }
+    // The photos this toggle switched: the one named, plus the other selected photos when Auto
+    // Sync carried the switch. Only raws can have a denoised picture made.
+    let mut affected = vec![id];
+    if s.auto_sync && s.active() == Some(id) && s.selection.ids.len() >= 2 {
+        affected.extend(s.selection.ids.iter().copied().filter(|x| *x != id));
+    }
+    affected.retain(|x| s.catalog.photo(*x).is_some_and(|p| crate::denoise::eligible(p)));
     if on {
         s.denoise_enqueue(&[id], true, false);
+        let rest: Vec<PhotoId> = affected.iter().copied().filter(|x| *x != id).collect();
+        s.denoise_enqueue(&rest, false, false);
     } else {
-        s.denoise_cancel(Some(id), false);
+        for x in &affected {
+            s.denoise_cancel(Some(*x), false);
+        }
     }
     Ok(json!({"id": id.0, "enabled": on, "amount": amount}))
 }

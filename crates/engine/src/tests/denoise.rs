@@ -873,11 +873,24 @@ fn auto_sync_carries_the_denoise_switch_to_the_other_selected_photos() {
     }
     x.s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
     x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let r = x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    assert_eq!(r["auto"], false);
     x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": true})).unwrap();
     let other = x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
     assert!(other.enhance.denoise_enabled(), "{:?}", other.enhance);
     assert_eq!(other.enhance.denoise, 80.0);
     assert_eq!(other.enhance.denoise_on, Some(true));
+    // the photo the switch was turned on for is queued first, the carried photo next, with no pump
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[0])), PhotoState::Queued { ahead: 0 });
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[1])), PhotoState::Queued { ahead: 1 });
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": false})).unwrap();
+    for id in &ids {
+        assert!(
+            matches!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id)), PhotoState::Idle),
+            "{:?}",
+            x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id))
+        );
+    }
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
