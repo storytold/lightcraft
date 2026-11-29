@@ -258,7 +258,7 @@ fn tab_walks_the_right_panels_top_to_bottom() {
                 n.role() == Role::Complementary && n.label().as_deref() == Some("Tools")
             });
             if !in_tools {
-                left_crop |= seen.last().is_some_and(|(name, _)| name == "Offset Y value");
+                left_crop |= seen.last().is_some_and(|(name, _)| name == "Offset Y");
                 continue;
             }
             let n = focused.accesskit_node();
@@ -274,8 +274,8 @@ fn tab_walks_the_right_panels_top_to_bottom() {
         }
         if right == RightPanel::Crop {
             assert!(
-                seen.windows(2).any(|w| w[0].0 == "Offset X value" && w[1].0 == "Offset Y value"),
-                "Crop: Tab walks both offset rows in order: {seen:?}"
+                seen.windows(4).any(|w| w.iter().map(|(name, _)| name.as_str()).eq(["Offset X value", "Offset X", "Offset Y value", "Offset Y"])),
+                "Crop: Tab walks both offset rows and their sliders in order: {seen:?}"
             );
             assert!(left_crop, "Crop: Tab leaves Tools after the last offset row: {seen:?}");
         }
