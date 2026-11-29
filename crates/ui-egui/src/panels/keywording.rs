@@ -205,14 +205,13 @@ pub fn chip_row(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId
 }
 
 /// The whole-name box: a chip per keyword, side by side, and "+N more" where a long list stops.
-/// Only the chips a shortened list can show are measured and drawn.
+/// A shortened list measures and plans only the chips that can reach its lines.
 fn chip_paths(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[Chip], selection: u64) {
     let avail = ui.available_width();
     let all = app.ui.keyword_chips_all == Some(selection);
-    let limit = measured(avail);
-    let widths: Vec<f32> =
-        chips.iter().enumerate().map(|(i, c)| if all || i < limit { chip_size(ui, &c.path, !c.on_all(), true, avail).1 } else { avail }).collect();
-    for (i, line) in lines(&[(false, widths)], avail, GAP, all).into_iter().enumerate() {
+    let planned = if all { chips.len() } else { chips.len().min(measured(avail)) };
+    let widths: Vec<f32> = chips.iter().take(planned).map(|c| chip_size(ui, &c.path, !c.on_all(), true, avail).1).collect();
+    for (i, line) in path_lines(widths, chips.len(), avail, GAP, all).into_iter().enumerate() {
         match line {
             Line::Chips(_, row) => {
                 ui.add_space(if i == 0 { 0.0 } else { 4.0 });
@@ -228,6 +227,21 @@ fn chip_paths(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[Chip], select
             other => more_or_fewer(app, ui, &other, selection),
         }
     }
+}
+
+/// The lines of the whole-name box, planned from the `widths` of its first chips (all of them when
+/// `all` is asked for), of `total` chips in all. "+N more" counts every chip not shown, planned or
+/// not. A shortened list is given at least [`measured`] chips, more than its lines can hold.
+pub(crate) fn path_lines(widths: Vec<f32>, total: usize, avail: f32, gap: f32, all: bool) -> Vec<Line> {
+    let mut out = lines(&[(false, widths)], avail, gap, all);
+    let shown: usize = out.iter().map(|l| if let Line::Chips(_, row) = l { row.len() } else { 0 }).sum();
+    match out.last_mut() {
+        Some(Line::More(left)) => *left = total.saturating_sub(shown),
+        // (chips left out of the plan are never dropped unsaid)
+        _ if shown < total && !all => out.push(Line::More(total - shown)),
+        _ => {}
+    }
+    out
 }
 
 /// "+N more" under a shortened list (it shows the whole list, for this selection), or "Show fewer"
@@ -1176,6 +1190,26 @@ mod tests {
         assert!(rows_of(&[], 100.0, 6.0).is_empty());
         assert_eq!(rows_of(&[f32::NAN, f32::INFINITY, 10.0], 100.0, 6.0).iter().map(|r| r.len()).sum::<usize>(), 3);
         assert_eq!(rows_of(&[10.0, 10.0], 0.0, 6.0), [0..1, 1..2], "no room at all");
+    }
+
+    /// Given a whole-name list of 15,000 chips planned from only the first ones it can show, when
+    /// it is shortened, then "+N more" counts every chip not shown, planned or not; and a plan
+    /// that fits its lines still says what was left out of it.
+    #[test]
+    fn a_shortened_whole_name_list_counts_the_chips_it_did_not_plan() {
+        let total = 15_000;
+        let (avail, narrow) = (300.0, 40.0);
+        let planned = measured(avail);
+        assert!(planned < total);
+        let plan = path_lines(vec![narrow; planned], total, avail, GAP, false);
+        let shown: usize = plan.iter().map(|l| if let Line::Chips(_, row) = l { row.len() } else { 0 }).sum();
+        assert!(shown > 0 && shown < planned, "{shown} of {planned}");
+        assert_eq!(plan.last(), Some(&Line::More(total - shown)), "{plan:?}");
+        // a plan that would fit its lines (here: one chip) still counts the rest
+        assert_eq!(path_lines(vec![narrow], 3, avail, GAP, false).last(), Some(&Line::More(2)));
+        // asked for whole, every chip is planned and nothing is counted
+        let whole = path_lines(vec![narrow; 200], 200, avail, GAP, true);
+        assert!(!whole.iter().any(|l| matches!(l, Line::More(_))));
     }
 
     /// Given a list of more than LINES + SLACK lines, when it isn't asked for whole, then LINES
