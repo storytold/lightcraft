@@ -43,11 +43,15 @@ pub(crate) fn explorer_select_command(path: &str) -> std::process::Command {
 
 /// `file://` URI for `org.freedesktop.FileManager1.ShowItems` (issue #4652). Percent-encodes
 /// every byte outside the unreserved set, so spaces and non-ASCII names survive the D-Bus call.
-/// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`.
+/// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`; a relative path is
+/// resolved against the working directory first, so Help ▸ Open Log Folder with a relative
+/// `LIGHTCRAFT_CONFIG_DIR` (`settings/logs/lightcraft.log`) never mints `file://settings/...`
+/// with `settings` as the URI authority.
 pub(crate) fn file_uri(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 7);
+    let absolute = absolute_for_reveal(path);
+    let mut out = String::with_capacity(absolute.len() + 7);
     out.push_str("file://");
-    for byte in path.as_bytes() {
+    for byte in absolute.as_bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*byte as char),
             _ => {
@@ -58,6 +62,18 @@ pub(crate) fn file_uri(path: &str) -> String {
         }
     }
     out
+}
+
+/// The path a reveal works with (review on #4653): a relative path joined onto the working
+/// directory, so the `file://` URI's authority is never a directory name. No `canonicalize`
+/// and no existence check, so a deleted file still reveals its parent folder; the working
+/// directory is read fresh on every call (no cache). Absolute paths pass through untouched.
+fn absolute_for_reveal(path: &str) -> String {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        return path.to_string();
+    }
+    std::env::current_dir().map(|cwd| cwd.join(candidate).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
 }
 
 /// `ShowItems` on the running file manager via D-Bus (Linux only: `zbus` is a Linux dependency).
@@ -105,14 +121,15 @@ pub(crate) fn reveal_one_with(
     show_items: impl Fn(&[String]) -> Result<(), String>,
     open_dir: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if std::path::Path::new(path).is_dir() {
-        return open_dir(path);
+    let resolved = absolute_for_reveal(path);
+    if std::path::Path::new(&resolved).is_dir() {
+        return open_dir(&resolved);
     }
-    let uri = file_uri(path);
+    let uri = file_uri(&resolved);
     if show_items(std::slice::from_ref(&uri)).is_ok() {
         return Ok(());
     }
-    open_dir(&parent_dir_for(path))
+    open_dir(&parent_dir_for(&resolved))
 }
 
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
@@ -130,14 +147,15 @@ pub(crate) fn reveal_files_with(
     if paths.len() == 1 {
         return reveal_one_with(&paths[0], show_items, open_dir);
     }
-    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+    let resolved: Vec<String> = paths.iter().map(|path| absolute_for_reveal(path)).collect();
+    let uris: Vec<String> = resolved.iter().map(|path| file_uri(path)).collect();
     if show_items(&uris).is_ok() {
         return Ok(());
     }
-    if std::path::Path::new(&paths[0]).is_dir() {
-        return open_dir(&paths[0]);
+    if std::path::Path::new(&resolved[0]).is_dir() {
+        return open_dir(&resolved[0]);
     }
-    open_dir(&parent_dir_for(&paths[0]))
+    open_dir(&parent_dir_for(&resolved[0]))
 }
 
 /// Reveal one path on Linux/FreeBSD (issue #4652): a folder opens as before, a file is selected
