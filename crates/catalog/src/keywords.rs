@@ -1060,6 +1060,8 @@ impl Catalog {
             if !current.is_empty() {
                 let mut seen: std::collections::HashSet<PhotoId> = Default::default();
                 let mut walked: std::collections::HashSet<usize> = Default::default();
+                // a group counts once per photo, regardless of spelling variants
+                let mut counted: std::collections::HashSet<usize> = Default::default();
                 for c in current {
                     if let Some(group) = index.group_of(c)
                         && walked.insert(group)
@@ -1068,10 +1070,12 @@ impl Catalog {
                             if seen.insert(*id)
                                 && let Some(p) = self.photo(*id)
                             {
+                                counted.clear();
                                 for k in &p.meta.keywords {
                                     if let Some(row) = index.row_of(k)
                                         && let Some(e) = index.entries().get(row)
                                         && !excluded[e.group]
+                                        && counted.insert(e.group)
                                         && let Some(count) = co.get_mut(e.group)
                                     {
                                         *count += 1;

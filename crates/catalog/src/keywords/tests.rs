@@ -956,3 +956,12 @@ fn a_keyword_ranks_by_every_spelling_together() {
     let s = c.keyword_suggestions(&["solo".into()], "s", 1);
     assert!(s.first().is_some_and(|k| k.eq_ignore_ascii_case("sunset")), "{s:?}: the prefix ranks by every spelling too");
 }
+
+/// A photo counts a group once, however many keywords it carries of it and in whatever
+/// spellings: a keyword one photo carries in two spellings ranks with one two photos carry.
+#[test]
+fn suggestions_count_a_photo_once_in_whatever_spellings() {
+    let (c, _) = lib(&[&["solo"], &["solo", "sunset", "Sunset"], &["solo", "beach"], &["beach"]]);
+    let s = c.keyword_suggestions(&["solo".into()], "", 2);
+    assert_eq!(s.first().map(String::as_str), Some("beach"), "{s:?}: one photo carrying two spellings counts its group once");
+}
