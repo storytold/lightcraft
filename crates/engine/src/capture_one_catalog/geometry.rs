@@ -517,7 +517,8 @@ fn lens(shown: &Layer, def: &Layer, adj: &Layer, corrected: bool, p: &mut Map<St
         }
         p.insert("optics".into(), Value::Object(optics));
     }
-    if changed(&al.chromatic_aberration, &dl.chromatic_aberration)
+    // like the profile: once the photo brings other changes, as Capture One showed it
+    if (changed(&al.chromatic_aberration, &dl.chromatic_aberration) || (!p.is_empty() && l.chromatic_aberration.is_some()))
         && let Value::Object(o) = p.entry("optics").or_insert_with(|| Value::Object(Map::new()))
     {
         o.insert("remove_ca".into(), json!(l.chromatic_aberration == Some(true)));

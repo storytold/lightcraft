@@ -110,7 +110,8 @@ by itself. Each variant comes in on its own, not as a copy of its master's edits
 | Chromatic aberration switched on or off | Remove Chromatic Aberration |
 | Keystone tilts (`TILTX`, `TILTY`) and aspect | Transform's Vertical, Horizontal, Rotate and Aspect, fitted to Capture One's result, with Scale and a crop that show the part of the photo Capture One shows |
 
-A photo that brings any of these changes gets its lens correction as Capture One showed it: the crop was drawn on
+A photo that brings any of these changes gets its lens and chromatic aberration corrections as Capture One showed
+them: the crop was drawn on
 the corrected photo, and LightCraft switches a correction on by itself later only for a photo that is still as
 imported. A profile LightCraft doesn't have yet (no lens database, an offline original) applies once it finds one;
 the import says how many photos wait for one. Capture One's working area after a lens correction that hides the

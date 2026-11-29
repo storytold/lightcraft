@@ -1924,6 +1924,8 @@ fn lens_corrections_are_set_as_capture_one_showed_them_once_a_photo_brings_other
     // Capture One's own correction and a crop: the correction is switched on, at its amount
     let s = developed(&photo(corrected.clone(), geometry::Layer { crop, ..Default::default() }));
     assert!(s.optics.lens_profile && (s.optics.profile_distortion - 100.0).abs() < 1e-9);
+    // and so is its chromatic aberration correction, though only the default layer switched it on
+    assert!(s.optics.remove_ca, "{:?}", s.optics);
     // the crop is taken on the working area the correction leaves (LightCraft's fills its frame)
     assert!((s.crop.geometry.rect.width() - 3000.0 / 5700.0).abs() < 1e-6, "{:?}", s.crop.geometry.rect);
     // no other change: LightCraft's own lens defaults stand
@@ -1949,7 +1951,7 @@ fn lens_corrections_are_set_as_capture_one_showed_them_once_a_photo_brings_other
         ..Default::default()
     };
     let d = geometry::develop(&photo(corrected, softer)).unwrap();
-    assert_eq!(d.partial["optics"], serde_json::json!({"lens_profile": true, "profile_distortion": 60.0}));
+    assert_eq!(d.partial["optics"], serde_json::json!({"lens_profile": true, "profile_distortion": 60.0, "remove_ca": true}));
     assert_eq!(d.left_out, [notice::SHARPNESS_FALLOFF, notice::DIFFRACTION, notice::LENS_MOVEMENT, notice::LCC]);
 }
 
