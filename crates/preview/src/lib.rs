@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use disk::{DiskCache, Swept, WriteGate, decode_jpeg, encode_jpeg, jpeg_dims};
+pub use disk::{Counted, DiskCache, Swept, WriteGate, decode_jpeg, encode_jpeg, jpeg_dims};
 pub use hash::{Hash128, Hasher128, hash_bytes};
 use lightcraft_raster::Rgba8;
 pub use lru::{Lru, next_tick};
@@ -334,6 +334,18 @@ impl PreviewCache {
         if let Some(d) = &self.disk {
             d.clear();
         }
+    }
+
+    /// [`Self::clear`] without the wait: memory is dropped and the disk files count as gone at once
+    /// ([`DiskCache::begin_clear`]), and deleting them is left to [`DiskCache::finish_clear`], on a background thread
+    /// (issue #4689). Returns whether there are files left to delete. Does nothing once [`Self::retire`]d.
+    pub fn begin_clear(&self) -> bool {
+        let mut generation = self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(g) = generation.as_mut() else { return false };
+        *g = g.wrapping_add(1) % u64::MAX;
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (under the guard, like a clear: a write in progress is done before the mark is made, so it is caught by it)
+        self.disk.as_ref().is_some_and(DiskCache::begin_clear)
     }
 
     /// Stop this cache object for good, leaving its disk files alone: called when another cache

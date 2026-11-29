@@ -407,8 +407,9 @@ const HIDDEN: &[&str] = &[
     "album.create",
     "library.import",
     "preset.create",
-    // File ▸ Previews ▸ Discard Preview Cache
+    // File ▸ Previews ▸ Discard Preview Cache, Remove Unused Previews
     "library.clearPreviews",
+    "library.prunePreviews",
     // View ▸ Loupe Overlay
     "view.chooseLayoutImage",
     "view.layoutImage",
@@ -596,6 +597,14 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                     "Discard Preview Cache",
                     crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "library.clearPreviews"),
                     true,
+                    None,
+                ),
+                item(
+                    "library.prunePreviews",
+                    Value::Null,
+                    "Remove Unused Previews",
+                    crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "library.prunePreviews"),
+                    app.session.media.rendered.disk().is_some() && !app.session.preview_cache_busy(),
                     None,
                 ),
             ]

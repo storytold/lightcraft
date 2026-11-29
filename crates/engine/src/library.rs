@@ -475,11 +475,16 @@ impl Session {
     /// can stop it (a large cache is some 100 000 files):
     /// - take over what it wrote under its name of before (`.jpg` files, which photo galleries took for the
     ///   person's photos: issues #610, #1066), once for a cache folder that was not made or tidied by this build yet;
-    /// - sweep it for the files nothing uses ([`crate::thumbs_sweep`], issue #4690), when that is due.
+    /// - sweep it for the files nothing uses ([`crate::thumbs_sweep`], issue #4690), when that is due;
+    /// - finish deleting what a clear left when the app quit in the middle of it ([`crate::thumbs_cache`], issue #4689),
+    ///   with its own row.
     fn tidy_thumbnail_cache(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
+            if self.media.rendered.disk().is_some_and(lightcraft_preview::DiskCache::clearing) {
+                self.finish_clear_in_background("Clearing the preview cache");
+            }
             let cache = self.media.rendered.clone();
             let take_over = cache.disk().is_some_and(|d| d.needs_tidying());
             let sweep = self.sweep_input();
@@ -759,6 +764,8 @@ impl Session {
         let presets_saved = PresetsSaved::state_of(self);
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
+        // (the count and the jobs were the cache of before: its jobs stop on their own, as it is retired)
+        self.cache_state = Default::default();
         if on_disk {
             self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref()));
             self.tidy_thumbnail_cache();

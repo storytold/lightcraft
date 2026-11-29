@@ -65,6 +65,12 @@ const TIDIED: &str = ".lightcraft-thumbs";
 /// when, its text what the engine noted then ([`DiskCache::swept`]).
 const SWEPT: &str = ".lightcraft-swept";
 
+/// The file that says the cache was cleared while its files are still being deleted ([`DiskCache::begin_clear`],
+/// issue #4689): every cache file dated up to it is gone as far as the cache is concerned, and is deleted in the
+/// background ([`DiskCache::finish_clear`]), also at a later open when the app quit first. Its own date is the line,
+/// taken on the folder's clock: a network drive dates files by the server's clock, not this computer's.
+const CLEARING: &str = ".lightcraft-clearing";
+
 /// Files an operating system leaves in a folder that was looked at: nobody's, and no reason
 /// to take a folder for more than a cache.
 const DROPPINGS: [&str; 3] = [".DS_Store", "desktop.ini", "Thumbs.db"];
@@ -98,10 +104,19 @@ pub struct DiskCache {
     gate: OnceLock<WriteGate>,
     /// What a sweep notes in the folder ([`Self::set_sweep_note`]).
     sweep_note: OnceLock<String>,
+    /// While a clear's files are being deleted ([`CLEARING`]): the date up to which a cache file counts as gone.
+    cleared_before: Mutex<Option<std::time::SystemTime>>,
+    /// The keys written since that clear began: theirs are new files, whatever their date says (a file clock may tick
+    /// only every few milliseconds, or every 2 s, so one written just after the mark can have its date).
+    fresh: Mutex<std::collections::HashSet<u128>>,
+    /// When this cache object was made (the library opened).
+    opened: std::time::SystemTime,
 }
 
 impl DiskCache {
     pub fn new(dir: &Path, budget: u64) -> DiskCache {
+        // (a clear that a quit cut short: its files are still gone, and the rest is deleted when the engine says)
+        let cleared_before = std::fs::symlink_metadata(dir.join(CLEARING)).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
         DiskCache {
             dir: dir.to_path_buf(),
             budget: AtomicU64::new(budget),
@@ -112,7 +127,39 @@ impl DiskCache {
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
             sweep_note: OnceLock::new(),
+            cleared_before: Mutex::new(cleared_before),
+            fresh: Mutex::new(Default::default()),
+            opened: std::time::SystemTime::now(),
         }
+    }
+
+    /// When this cache object was made: the files written or read since are this session's.
+    pub fn opened(&self) -> std::time::SystemTime {
+        self.opened
+    }
+
+    /// The date up to which a cache file counts as cleared, while a clear's files are being deleted.
+    fn cleared_line(&self) -> Option<std::time::SystemTime> {
+        *self.cleared_before.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a file under `key` dated `at` counts as cleared ([`Self::begin_clear`]): while there is a line, one
+    /// dated up to it (a file written in the same tick of the clock as the mark, before it, is gone too) that was not
+    /// written since in this session. (One written since in a session before, in the tick of the mark, is deleted with
+    /// the others: it is only made again.)
+    fn gone(&self, key: Option<u128>, at: Option<std::time::SystemTime>) -> bool {
+        let Some(line) = self.cleared_line() else { return false };
+        at.is_some_and(|at| at <= line) && !key.is_some_and(|k| self.fresh.lock().unwrap_or_else(|e| e.into_inner()).contains(&k))
+    }
+
+    /// Whether the file of `key` at `p` counts as cleared (one `stat`, only while a clear's files are being deleted).
+    fn cleared_at(&self, key: u128, p: &Path) -> bool {
+        self.cleared_line().is_some() && self.gone(Some(key), std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    }
+
+    /// Whether a clear's files are still being deleted ([`Self::begin_clear`]), in this session or one before.
+    pub fn clearing(&self) -> bool {
+        self.cleared_line().is_some()
     }
 
     pub fn dir(&self) -> &Path {
@@ -172,9 +219,13 @@ impl DiskCache {
             return None;
         }
         if let Ok(bytes) = std::fs::read(&p) {
-            return Some((p, bytes));
+            // (one a clear left to delete is not there any more)
+            return (!self.cleared_at(key.0, &p)).then_some((p, bytes));
         }
         let old = self.named(key, OLD_EXT);
+        if self.cleared_at(key.0, &old) {
+            return None;
+        }
         let Ok(bytes) = std::fs::read(&old) else {
             // (taken over by the tidying between the two looks: it is under the new name now)
             return std::fs::read(&p).ok().map(|bytes| (p, bytes));
@@ -230,6 +281,9 @@ impl DiskCache {
             return None;
         }
         let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
+        if self.cleared_line().is_some() && self.gone(Some(key.0), f.metadata().and_then(|m| m.modified()).ok()) {
+            return None;
+        }
         // the size is normally in the first few KiB: more is read only when that is not enough
         let mut head = Vec::new();
         for limit in [FIRST_HEADER_BYTES, HEADER_BYTES] {
@@ -269,8 +323,13 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
-        let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
+        let used = total.get_or_insert_with(|| self.live_bytes());
+        // (a file a clear left to delete was not counted)
+        let old_len = std::fs::metadata(&p).ok().filter(|m| !self.gone(Some(key.0), m.modified().ok())).map_or(0, |m| m.len());
+        // (written while a clear's files are deleted: this one is new, whatever its date; noted before it is there)
+        if self.cleared_line().is_some() {
+            self.fresh.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
+        }
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
         // a new temp file: an entry already under the name (a link planted in the cache would be
         // written through) is removed, never opened
@@ -296,6 +355,73 @@ impl DiskCache {
     /// (path, size, modified).
     fn scan(&self) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
         self.scan_until(&|| false).unwrap_or_default()
+    }
+
+    /// Bytes of the cache files that are there: listed in full, without those a clear left to delete.
+    fn live_bytes(&self) -> u64 {
+        self.scan().iter().filter(|f| !self.gone(key_of(&f.0), Some(f.2))).map(|f| f.1).sum()
+    }
+
+    /// Count the cache's files and their bytes (without those a clear left to delete), and keep the bytes as the
+    /// cache's size. `stop` is asked for each shard folder; `None`: given up.
+    ///
+    /// This lists the whole folder (a big cache is hundreds of thousands of files, longer on a network drive): it is
+    /// for a background thread, never for the interface.
+    pub fn count(&self, stop: &dyn Fn() -> bool) -> Option<Counted> {
+        let listed = self.scan_until(stop)?;
+        let live = listed.iter().filter(|f| !self.gone(key_of(&f.0), Some(f.2)));
+        let counted = live.fold(Counted::default(), |c, f| Counted { files: c.files + 1, bytes: c.bytes.saturating_add(f.1) });
+        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted.bytes);
+        Some(counted)
+    }
+
+    /// Clear the cache at once and leave deleting its files for later ([`Self::finish_clear`], issue #4689): a mark
+    /// is written in the folder, and from then on every cache file dated up to it counts as gone (it is not read,
+    /// counted or reported as there), while new files are written as usual. Deleting a big cache is hundreds of
+    /// thousands of removals, which must not hold up the interface or the writes that come meanwhile, and a file
+    /// written after the mark can't be caught by them. Returns whether there are files left to delete: `false` when
+    /// there is no folder, or it can't be written now (the gate, a read-only drive), and nothing changed on disk.
+    pub fn begin_clear(&self) -> bool {
+        if !self.writable() || !is_real_dir(&self.dir) {
+            return false;
+        }
+        let mark = self.dir.join(CLEARING);
+        // (a link planted under the name is not written through)
+        if std::fs::symlink_metadata(&mark).is_ok_and(|m| !m.is_file()) {
+            return false;
+        }
+        let Some(line) = std::fs::write(&mark, b"").and_then(|()| std::fs::metadata(&mark)).and_then(|m| m.modified()).ok() else {
+            let _ = std::fs::remove_file(&mark);
+            return false;
+        };
+        // (what an earlier clear saw written is before this one's mark)
+        self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.cleared_before.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        true
+    }
+
+    /// Delete the files a clear left ([`Self::begin_clear`]): every cache file dated up to its mark and not written since, one shard folder
+    /// at a time, then the mark. Files written since stay. `stop` is asked before each shard and every
+    /// [`TIDY_GATE_EVERY`] files: it may wait (for the photo on screen) and says whether to give up. `progress` is told
+    /// (shards done, of). `None`: given up, or the gate closed; the rest is deleted next time (the mark stays, and the
+    /// files under it still count as gone). Nothing to do: `Some` with nothing removed.
+    ///
+    /// For a background thread, like [`Self::sweep`].
+    pub fn finish_clear(&self, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Option<Swept> {
+        let Some(line) = self.cleared_line() else { return Some(Swept::default()) };
+        // (none of them is counted in the size: nothing is taken off it)
+        let swept = self.remove_where(&|_, key, m| self.gone(key, m.modified().ok()), false, stop, progress)?;
+        // (a clear begun meanwhile has a later mark: its files are not all gone yet)
+        let mark = self.dir.join(CLEARING);
+        let marked = std::fs::symlink_metadata(&mark).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+        let mut cleared = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
+        if *cleared == Some(line) && (marked.is_none() || (marked == Some(line) && self.writable() && std::fs::remove_file(&mark).is_ok())) {
+            *cleared = None;
+            self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        Some(swept)
     }
 
     /// [`Self::scan`], given up (`None`) when `stop` says so, which is asked for each shard.
@@ -410,7 +536,7 @@ impl DiskCache {
         entries.flatten().all(|e| {
             let name = e.file_name();
             let Some(name) = name.to_str() else { return false };
-            if name == TAG || name == TIDIED || name == SWEPT || dropping(name) {
+            if name == TAG || name == TIDIED || name == SWEPT || name == CLEARING || dropping(name) {
                 return true;
             }
             // (a shard that is a symlink or junction leads somewhere else: not only the cache's)
@@ -538,6 +664,30 @@ impl DiskCache {
         stop: &dyn Fn() -> bool,
         progress: &dyn Fn(usize, usize),
     ) -> Option<Swept> {
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let gone = |name: &str, key: Option<u128>, m: &std::fs::Metadata| {
+            if m.modified().is_ok_and(|at| at >= unused_before) {
+                return false;
+            }
+            let temp = name.split_once('.').is_some_and(|(_, ext)| ext.starts_with("tmp"));
+            let wanted = key.is_some_and(|k| keep(k) || read.contains(&k));
+            temp || !wanted
+        };
+        self.remove_where(&gone, true, stop, progress)
+    }
+
+    /// Remove the cache's own files (by name shape, [`is_cache_file`]) that `gone` picks, given the file's name, its
+    /// key and its metadata, one shard folder at a time (listed, then its files removed): what [`Self::sweep`] and
+    /// [`Self::finish_clear`] do. `counted`: the removed bytes are taken off the cache's size. `stop` is asked before
+    /// each shard and every [`TIDY_GATE_EVERY`] files; `progress` is told (shards done, of). `None`: given up or the
+    /// gate is closed; what was removed until then stays removed.
+    fn remove_where(
+        &self,
+        gone: &dyn Fn(&str, Option<u128>, &std::fs::Metadata) -> bool,
+        counted: bool,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(usize, usize),
+    ) -> Option<Swept> {
         if !self.writable() {
             return None;
         }
@@ -550,11 +700,15 @@ impl DiskCache {
             .map(|e| e.path())
             .collect();
         shards.sort();
-        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut swept = Swept::default();
         let mut looked = 0usize;
+        let forget = |swept: &Swept| {
+            if counted {
+                self.forget(swept.bytes);
+            }
+        };
         let give_up = |swept: &Swept| {
-            self.forget(swept.bytes);
+            forget(swept);
             None
         };
         for (i, shard) in shards.iter().enumerate() {
@@ -564,7 +718,7 @@ impl DiskCache {
             progress(i, shards.len());
             let Some(shard_name) = shard.file_name().and_then(|n| n.to_str()) else { continue };
             let Ok(files) = std::fs::read_dir(shard) else { continue };
-            let mut gone: Vec<(PathBuf, u64)> = Vec::new();
+            let mut out: Vec<(PathBuf, u64)> = Vec::new();
             for f in files.flatten() {
                 let name = f.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -573,16 +727,11 @@ impl DiskCache {
                 }
                 // `DirEntry::metadata` does not follow symlinks: a link is never a cache file
                 let Ok(m) = f.metadata() else { continue };
-                if !m.is_file() || m.modified().is_ok_and(|at| at >= unused_before) {
-                    continue;
-                }
-                let temp = name.split_once('.').is_some_and(|(_, ext)| ext.starts_with("tmp"));
-                let wanted = key_of(&f.path()).is_some_and(|k| keep(k) || read.contains(&k));
-                if temp || !wanted {
-                    gone.push((f.path(), m.len()));
+                if m.is_file() && gone(name, key_of(&f.path()), &m) {
+                    out.push((f.path(), m.len()));
                 }
             }
-            for (p, len) in gone {
+            for (p, len) in out {
                 looked += 1;
                 if looked.is_multiple_of(TIDY_GATE_EVERY) && (stop() || !self.writable()) {
                     return give_up(&swept);
@@ -594,14 +743,14 @@ impl DiskCache {
             }
         }
         progress(shards.len(), shards.len());
-        self.forget(swept.bytes);
+        forget(&swept);
         Some(swept)
     }
 
     /// Bytes on disk (scans if not yet known).
     pub fn size(&self) -> u64 {
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        *t.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum())
+        *t.get_or_insert_with(|| self.live_bytes())
     }
 
     /// Bytes on disk when already known, without reading the folder (`None` until [`Self::size`],
@@ -623,7 +772,21 @@ impl DiskCache {
             let _ = std::fs::remove_file(p);
         }
         *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
+        // (a clear still deleting in the background has nothing left to delete)
+        let mut cleared = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
+        if cleared.is_some() && std::fs::symlink_metadata(self.dir.join(CLEARING)).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(self.dir.join(CLEARING));
+        }
+        *cleared = None;
+        self.fresh.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+/// How many files the cache holds, and their bytes ([`DiskCache::count`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    pub files: u64,
+    pub bytes: u64,
 }
 
 /// What a [`DiskCache::sweep`] removed.

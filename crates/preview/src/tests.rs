@@ -1011,3 +1011,38 @@ fn a_sweep_is_due_for_a_cache_from_before_or_another_renderer() {
     assert!(newer.sweep_due(week), "a folder from before");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4689: a clear left to the background makes every file of before count as gone at once (not read, measured
+/// or counted), also one written in the same tick of the file clock just before it, while what is written after it is
+/// kept, also in the same tick. When the app quits before the files are deleted, the next cache object of the folder
+/// still has them gone, and deletes them.
+#[test]
+fn a_clear_left_to_the_background_hides_its_files_at_once_and_the_next_open_finishes_it() {
+    let dir = temp_dir("clear-later");
+    let path = |k: Hash128| {
+        let hex = k.to_string();
+        dir.join(&hex[..2]).join(format!("{hex}.lcthumb"))
+    };
+    let d = DiskCache::new(&dir, 1 << 30);
+    let (old, just, new) = (hash_bytes(b"before the clear"), hash_bytes(b"just before"), hash_bytes(b"after the clear"));
+    assert!(d.put(old, &gradient(16, 16, 1)));
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(path(old)).unwrap().set_modified(earlier).unwrap();
+    assert!(d.put(just, &gradient(16, 16, 2)));
+    assert!(d.begin_clear(), "there are files to delete");
+    assert!(d.get(old).is_none() && d.dims(old).is_none() && d.get(just).is_none(), "gone at once");
+    assert!(d.put(new, &gradient(16, 16, 3)));
+    assert_eq!(d.count(&|| false).map(|c| c.files), Some(1), "only what was written since counts");
+    assert!(path(old).exists(), "not deleted yet");
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(!path(old).exists() && !path(just).exists(), "deleted");
+    assert!(!d.clearing() && d.get(new).is_some(), "done, and what was written since stays");
+
+    assert!(d.begin_clear());
+    drop(d);
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.clearing() && d.get(new).is_none(), "still gone for the cache of the next open");
+    d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(!path(new).exists() && !d.clearing(), "deleted then");
+    let _ = std::fs::remove_dir_all(&dir);
+}

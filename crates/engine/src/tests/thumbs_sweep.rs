@@ -19,7 +19,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A library on disk with `n` photos (600 × 400 PNGs, each its own picture) imported, in name order.
-fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
+pub(super) fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
     let root = temp_dir(tag);
     let paths: Vec<String> = (0..n)
         .map(|i| {
@@ -40,7 +40,7 @@ fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
 }
 
 /// The pictures in the cache folder `thumbs`.
-fn pictures(thumbs: &Path) -> Vec<PathBuf> {
+pub(super) fn pictures(thumbs: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(thumbs)
         .unwrap()
         .flatten()
@@ -50,7 +50,7 @@ fn pictures(thumbs: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
+pub(super) fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
     s.execute("library.buildPreviews", &json!({"ids": ids, "edge": 1024, "wait": true})).unwrap()
 }
