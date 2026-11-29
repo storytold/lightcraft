@@ -313,9 +313,15 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
+/// Convert a prepared launch's arguments for [`app_command`], keeping the Launcher's `--`
+/// separator ahead of forwarded file arguments so names like `--library` or `--memory` stay paths.
+fn launch_app_args(launch: &launch_profile::Launch) -> Vec<String> {
+    launch.passthrough_args_with_launcher_separator().into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
 /// Select the immutable launch profile and its data root before any startup service or side effect.
 /// Returns the arguments the app itself parses (`None`: a version or help query answered; we are done).
-fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+fn prepare_launch() -> Option<Vec<String>> {
     let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
     // The trusted Launcher protocol is decided before logger/crash/update/prefs access, so a
     // headless query never creates a folder, a log file, a window or a dialog.
@@ -370,7 +376,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.passthrough_args)
+    Some(launch_app_args(&early))
 }
 
 /// What the app's own arguments ask for, once the launch profile's tokens are gone.
@@ -393,8 +399,9 @@ enum AppCommand {
 }
 
 /// Parse the app's own arguments. Pure (no printing, no exit, no environment) so the loop — and the
-/// launch profile's `--` hand-off — is testable. Nightly's arguments arrive as `-- files…`, so the
-/// first `--` ends the options and every later word is a file, even one spelled like an option.
+/// launch profile's `--` hand-off — is testable. Launcher-forwarded Nightly arguments arrive as
+/// `-- files…`, so the first `--` ends the options and every later word is a file, even one spelled
+/// like an option.
 fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
     let mut options = AppOptions { seed_demo: true, ..AppOptions::default() };
     let mut args = args.iter();
@@ -423,7 +430,7 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 }
 
 fn main() -> eframe::Result {
-    let Some(arguments) = prepare_launch() else { return Ok(()) };
+    let Some(args) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]
     if !launch_profile::current().is_nightly()
@@ -453,7 +460,6 @@ fn main() -> eframe::Result {
         control_port_from("LIGHTCRAFT_CONTROL_PORT", std::env::var("LIGHTCRAFT_CONTROL_PORT").ok().filter(|v| !v.is_empty()))
     };
     // The selected profile's arguments (Stable's are the same ones the process was started with).
-    let args = arguments.into_iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
     let (files, control, library_dir, seed_demo, in_memory) = match app_command(&args, nightly) {
         Ok(AppCommand::Start(options)) => (options.files, options.control, options.library, options.seed_demo, options.in_memory),
         Ok(AppCommand::Version) => {

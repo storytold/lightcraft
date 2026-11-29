@@ -52,6 +52,7 @@ mod tests {
             let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert_eq!(launch.profile, Profile::NightlyV1(canonical.clone()));
             assert_eq!(launch.passthrough_args, argv);
+            assert_eq!(launch.passthrough_args_with_launcher_separator(), argv);
         }
     }
 
@@ -63,6 +64,7 @@ mod tests {
         let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
         assert_eq!(launch.profile, Profile::NightlyV1(PathBuf::from(absolute())));
         assert_eq!(launch.passthrough_args, args(&["--profile-root", "image with spaces.dng"]));
+        assert_eq!(launch.passthrough_args_with_launcher_separator(), args(&["--", "--profile-root", "image with spaces.dng"]));
     }
 
     #[test]
