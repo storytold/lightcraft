@@ -1149,3 +1149,117 @@ fn a_picture_written_again_while_a_clear_deletes_its_folder_stays() {
     assert_eq!(kept, keys.len(), "every picture written again stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4689 (CodeRabbit on #4919): while the first write after a clear replaces a picture of before, a reader
+/// gets either nothing or the new picture, never the one of before.
+#[test]
+fn a_read_during_the_first_write_after_a_clear_never_gets_the_picture_of_before() {
+    let dir = temp_dir("clear-read-race");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let keys: Vec<Hash128> = (0..200u32).map(|i| hash_bytes(&i.to_le_bytes())).collect();
+    for k in &keys {
+        assert!(d.put(*k, &gradient(16, 16, 0)));
+    }
+    assert!(d.begin_clear());
+    for k in &keys {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(d.put(*k, &gradient(16, 16, 250)));
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(img) = d.get(*k) {
+                    // (stored with loss: the blue of before is near 0, the new one near 250)
+                    assert!(img.data[0][2] > 125, "the picture of before was read back");
+                }
+            }
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): writes that fail while a clear's files are deleted never make the deleting
+/// keep the picture of before.
+#[test]
+fn writes_that_fail_while_a_clear_deletes_never_keep_the_picture_of_before() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = temp_dir("clear-failed-write-race");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"one picture");
+    for round in 0..300 {
+        assert!(d.put(key, &gradient(16, 16, 1)));
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(cache_file(&dir, key)).unwrap().set_modified(earlier).unwrap();
+        assert!(d.begin_clear());
+        let (stop, writing) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // (the write's temp file can't be made: a folder has its name)
+                let tmp = cache_file(&dir, key).with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+                std::fs::create_dir(&tmp).unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    assert!(!d.put(key, &gradient(16, 16, 2)));
+                    writing.store(true, Ordering::Release);
+                }
+                std::fs::remove_dir(&tmp).unwrap();
+            });
+            while !writing.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            d.finish_clear(&|| false, &|_, _| {}).unwrap();
+            stop.store(true, Ordering::Release);
+        });
+        assert!(!cache_file(&dir, key).exists() && !d.clearing(), "round {round}: the picture of before was kept");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): when the clear's mark can't be removed once its files are deleted, that is a
+/// failure (the engine's deleting thread stops instead of going round again), and the clear stays in force.
+#[test]
+fn a_clear_whose_mark_cant_be_removed_is_not_done() {
+    let dir = temp_dir("clear-mark-held");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"a picture"), &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    let mark = dir.join(".lightcraft-clearing");
+    assert!(mark.is_file());
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // (shared with nobody: it can't be deleted while this is open)
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&mark).unwrap()
+    };
+    #[cfg(unix)]
+    let held = {
+        use std::os::unix::fs::PermissionsExt;
+        // (the picture's folder is deleted by hand first; then the cache folder can't be changed)
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            if e.path().is_dir() {
+                std::fs::remove_dir_all(e.path()).unwrap();
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            lightcraft_testkit::skip!(System, "a read-only folder can be written here (running as root)");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        dir.clone()
+    };
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed > 0, "{s:?}");
+    assert!(d.clearing() && mark.exists(), "the clear is still in force");
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let s = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(s.failed == 0 && !d.clearing() && !mark.exists(), "done once the mark can go: {s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
