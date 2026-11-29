@@ -190,6 +190,18 @@ pub(super) fn source_metadata_key(p: &Photo) -> u64 {
     (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
 }
 
+/// The lens database correction affects AI Defringe's input. File-provided corrections
+/// are already covered by the file content key.
+pub fn lens_key(p: &Photo) -> u64 {
+    match &p.embedded_lens {
+        Some(lens) if lens.source == lightcraft_develop::LensSource::Database => {
+            let k = Hasher128::new().str("lens").str(&format!("{lens:?}")).finish();
+            (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
+        }
+        _ => 0,
+    }
+}
+
 pub fn source_info(p: &Photo) -> SourceInfo {
     // Procedural demo scenes are scene-referred HDR (like raw files): use the filmic tone map.
     // (They are drawn afresh at every size, so they have no original size.)
