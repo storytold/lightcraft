@@ -1,11 +1,15 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 88: use eligible external lens profiles for camera-preview colour alignment (#2675).
+/// 87: a lens database's vignetting correction reaches the look fit only in the share the camera JPEG shows
+/// (#3943, which had reserved 83: taken after 86, so a later bump counting up from here can't meet an older cache).
+/// 86: pushed shadows keep the camera profile's colour and tone (#2092).
+/// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-/// 83 is reserved by open #3943.
-/// 85: the conditional-median tone fallback is refused when its pooling spans more than half a stop (#3618).
-/// 86: a quantile tone curve is refused when it is flat where the camera JPEG keeps texture (#3635).
-pub const RENDER_CACHE_VERSION: u64 = 86;
+/// 89: refuse conditional-median tone blocks pooled over more than half a stop (#3618).
+/// 90: refuse quantile tone curves that flatten texture visible in the camera JPEG (#3635).
+pub const RENDER_CACHE_VERSION: u64 = 90;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
