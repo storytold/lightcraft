@@ -1255,7 +1255,7 @@ fn decoding_keeps_negative_channels_and_zeroes_non_finite_ones() {
 #[test]
 fn dark_noise_through_a_saturating_matrix_stays_neutral() {
     let matrix = lightcraft_color::Mat3([[3.48, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]]);
-    let colour = CameraColourModel { wb: [1.0; 3], matrix, gain: 1.0, tables: None, hue_sat: None };
+    let colour = CameraColourModel { wb: [1.0; 3], matrix, gain: 1.0, tables: None, hue_sat: None, bands: None };
     // a grey 0.002 above black with ±0.004 of noise per channel (a deterministic sequence)
     let mut state = 12345u32;
     let mut noise = || {

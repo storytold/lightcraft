@@ -4130,7 +4130,7 @@ fn only_a_look_with_the_profiles_colour_continues_along_its_pooled_curve() {
     let profile = Mat3([[1.2, -0.1, -0.1], [-0.1, 1.1, 0.0], [0.0, -0.2, 1.2]]);
     let pooled = sampled(camera_curve, 0.0005, 0.9);
     let dark = sampled(|x| 0.9 * camera_curve(x), 0.0005, 0.02);
-    let with = |matrix| CameraLook { matrix, tone: dark, hue_sat: None };
+    let with = |matrix| CameraLook { matrix, tone: dark, hue_sat: None, bands: None };
     // the profile's colour: the curve goes on along the pooled one
     assert_eq!(with_pooled_tone(with(profile), Some(profile), Some(pooled)).tone, extend_tone(&dark, &pooled));
     // the photo's own matrix (the profile's colour rejected): its curve as fitted

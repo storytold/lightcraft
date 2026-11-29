@@ -67,6 +67,7 @@ impl CameraColourModel<'_> {
     /// ([`lightcraft_raw::RawImage::develop_binned_masked`]) or demosaiced at full size
     /// ([`lightcraft_raw::RawImage::develop_balanced_masked`]).
     pub fn rebuild_highlights_masked(&self, img: &mut Rgb32f, mask: &[u8]) -> Vec<u64> {
+        let clipped = self.offset_clip_mask(img, Some(mask));
         lightcraft_raw::highlight::reconstruct_masked(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix), mask);
         clipped
     }

@@ -80,7 +80,12 @@ pub(super) fn with_profile_colour(
     }
     let colour = colour?;
     tone_only(colour.clone()).or_else(|| {
-        Some(CameraLook { matrix: colour.0, tone: pooled.or_else(lightcraft_pipeline::tone::default_raw_camera_tone)?, hue_sat: colour.1 })
+        Some(CameraLook {
+            matrix: colour.0,
+            tone: pooled.or_else(lightcraft_pipeline::tone::default_raw_camera_tone)?,
+            hue_sat: colour.1,
+            bands: None,
+        })
     })
 }
 
