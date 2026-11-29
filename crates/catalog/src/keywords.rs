@@ -1113,8 +1113,8 @@ impl Catalog {
             .collect()
     }
 
-    /// [`Self::keyword_suggestions`] from the photos' keywords and their counts as
-    /// [`Self::keywords`] gives them, for a caller that asks more than once of the same library.
+    /// Keyword suggestions from a given vocabulary and its counts, for a caller that asks
+    /// more than once of the same library; each spelling is its own suggestion.
     pub fn keyword_suggestions_among(&self, keywords: Vec<(String, usize)>, current: &[String], prefix: &str, n: usize) -> Vec<String> {
         // the photos' keywords with their counts, and those only the list has (none)
         let mut all = keywords;
