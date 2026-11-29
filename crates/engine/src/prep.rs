@@ -370,6 +370,9 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
+                } else if b.cancel.load(Ordering::Relaxed) {
+                    // stopping already (from its row, say): the view it was for is kept until it has, so
+                    // a stop still holds for that view when the size changes meanwhile (CodeRabbit on #4096)
                 } else if self
                     .prep
                     .started_for

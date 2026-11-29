@@ -339,6 +339,32 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// CodeRabbit on #4096: a size that changes while a stopped build is still finishing its photos
+/// doesn't undo the stop: the view it was stopped in isn't prepared again at the new size.
+#[test]
+fn a_stop_holds_when_the_size_changes_while_the_build_winds_down() {
+    let (mut s, root, ids) = library("prep-edge-stop", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    // the build's lanes wait at their foreground check, so it is still running when stopped
+    let hold = crate::prep::TestHold::new();
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    b.cancel.store(true, Ordering::Relaxed);
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    drop(hold);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "not started again at the new size in the view it was stopped in");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// While editing, the whole view's build follows the Library row (its switch and "which photos");
 /// the Editing row's scope is only for the photos kept ready ahead.
 #[test]
