@@ -69,15 +69,16 @@ pub(crate) fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
 
 fn read_settings_checked(dir: &Path) -> Result<Settings, String> {
     use std::io::{ErrorKind, Read};
+    const MAX_BYTES: usize = 4096;
     let path = dir.join("settings.json");
     let file = match std::fs::File::open(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
         other => other.map_err(|e| format!("could not open {}: {e}", path.display()))?,
     };
     let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    if bytes.len() > 4096 {
-        return Err(format!("{} exceeds the denoise settings size limit", path.display()));
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!("{} exceeds the denoise settings limit of {MAX_BYTES} bytes", path.display()));
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("could not read {}: {e}", path.display()))
 }
@@ -103,7 +104,13 @@ pub(super) fn configured_pin(dir: &Path, settings: &Settings) -> Result<DenoiseM
 
 /// Capture the pre-feature model before migrating a library or changing the installed models/default.
 pub(crate) fn ensure_legacy_settings(dir: &Path) -> Result<Settings, String> {
-    let mut settings = read_settings_checked(dir)?;
+    let mut settings = read_settings_checked(dir).map_err(|e| {
+        format!(
+            "{e}. Check read permissions or restore this file from a backup, then retry. \
+             To reset denoise settings, rename only settings.json and retry. \
+             Older edits without a saved model will then use the built-in denoiser."
+        )
+    })?;
     if settings.legacy_model.is_none() {
         settings.legacy_model = Some(configured_pin(dir, &settings)?);
         write_settings(dir, &settings)?;

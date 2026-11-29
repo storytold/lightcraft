@@ -227,11 +227,21 @@ fn set_amount(s: &mut Session, amount: f64) {
 fn capturing_the_legacy_model_leaves_unreadable_settings_intact() {
     let dir = temp_dir("denoise-invalid-settings");
     let path = dir.join("settings.json");
+    let check_error = || {
+        let error = crate::denoise::capture_legacy_pin(Some(&dir)).unwrap_err();
+        assert!(error.contains(path.to_string_lossy().as_ref()), "{error}");
+        assert!(error.contains("backup") && error.contains("rename") && error.contains("built-in denoiser"), "{error}");
+    };
     for bytes in [b"{broken".to_vec(), b"{\"model\":7}".to_vec(), vec![b' '; 4097]] {
         std::fs::write(&path, &bytes).unwrap();
-        assert!(crate::denoise::capture_legacy_pin(Some(&dir)).is_err());
+        check_error();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+    // A directory in place of the file causes an I/O error even when the test runs as root.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    check_error();
+    assert!(path.is_dir());
     let _ = std::fs::remove_dir_all(dir);
 }
 
