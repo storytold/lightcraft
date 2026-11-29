@@ -3,11 +3,15 @@
 
 /// `file://` URI for `org.freedesktop.FileManager1.ShowItems` (issue #4652). Percent-encodes
 /// every byte outside the unreserved set, so spaces and non-ASCII names survive the D-Bus call.
-/// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`.
+/// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`; a relative path is
+/// resolved against the working directory first, so Help ▸ Open Log Folder with a relative
+/// `LIGHTCRAFT_CONFIG_DIR` (`settings/logs/lightcraft.log`) never mints `file://settings/...`
+/// with `settings` as the URI authority.
 fn file_uri(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 7);
+    let absolute = absolute_for_reveal(path);
+    let mut out = String::with_capacity(absolute.len() + 7);
     out.push_str("file://");
-    for byte in path.as_bytes() {
+    for byte in absolute.as_bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*byte as char),
             _ => {
@@ -18,6 +22,18 @@ fn file_uri(path: &str) -> String {
         }
     }
     out
+}
+
+/// The path a reveal works with (review on #4653): a relative path joined onto the working
+/// directory, so the `file://` URI's authority is never a directory name. No `canonicalize`
+/// and no existence check, so a deleted file still reveals its parent folder; the working
+/// directory is read fresh on every call (no cache). Absolute paths pass through untouched.
+fn absolute_for_reveal(path: &str) -> String {
+    let candidate = std::path::Path::new(path);
+    if candidate.is_absolute() {
+        return path.to_string();
+    }
+    std::env::current_dir().map(|cwd| cwd.join(candidate).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
 }
 
 /// `ShowItems` on the running file manager via D-Bus (`zbus` is a Linux dependency). Managers
@@ -61,14 +77,15 @@ pub(crate) fn reveal_one_with(
     show_items: impl Fn(&[String]) -> Result<(), String>,
     open_dir: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if std::path::Path::new(path).is_dir() {
-        return open_dir(path);
+    let resolved = absolute_for_reveal(path);
+    if std::path::Path::new(&resolved).is_dir() {
+        return open_dir(&resolved);
     }
-    let uri = file_uri(path);
+    let uri = file_uri(&resolved);
     if show_items(std::slice::from_ref(&uri)).is_ok() {
         return Ok(());
     }
-    open_dir(&parent_dir_for(path))
+    open_dir(&parent_dir_for(&resolved))
 }
 
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
@@ -86,14 +103,15 @@ pub(crate) fn reveal_files_with(
     if paths.len() == 1 {
         return reveal_one_with(&paths[0], show_items, open_dir);
     }
-    let uris: Vec<String> = paths.iter().map(|path| file_uri(path)).collect();
+    let resolved: Vec<String> = paths.iter().map(|path| absolute_for_reveal(path)).collect();
+    let uris: Vec<String> = resolved.iter().map(|path| file_uri(path)).collect();
     if show_items(&uris).is_ok() {
         return Ok(());
     }
-    if std::path::Path::new(&paths[0]).is_dir() {
-        return open_dir(&paths[0]);
+    if std::path::Path::new(&resolved[0]).is_dir() {
+        return open_dir(&resolved[0]);
     }
-    open_dir(&parent_dir_for(&paths[0]))
+    open_dir(&parent_dir_for(&resolved[0]))
 }
 
 /// Reveal one path: a folder opens as before, a file is selected in the file manager and only
@@ -125,6 +143,51 @@ mod tests {
         assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
         assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
         assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+    }
+
+    /// Review on #4653: a relative path resolves against the working directory before encoding,
+    /// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+    /// `file://settings/...` (`settings` as the URI authority). Absolute paths stay byte-identical,
+    /// and a missing file still resolves (no `canonicalize`, no existence check).
+    #[test]
+    fn relative_paths_resolve_against_the_working_directory() {
+        let uri = file_uri("settings/logs/lightcraft.log");
+        assert!(uri.starts_with("file:///"), "relative path must not mint a URI authority, got {uri}");
+        assert!(uri.ends_with("/settings/logs/lightcraft.log"), "suffix must survive, got {uri}");
+        // a deleted file still resolves: nothing may require it to exist
+        let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+        assert!(missing.starts_with("file:///"), "missing file must still resolve, got {missing}");
+        assert!(missing.ends_with("/nowhere-lightcraft-relative/a%20b.jpg"), "got {missing}");
+        assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+    }
+
+    /// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+    /// Open Log Folder fallback keeps working when the log is gone.
+    #[test]
+    fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+        use std::cell::RefCell;
+        let failed = |_: &[String]| Err("no service".to_string());
+        // single reveal opens the resolved parent, not the relative one
+        let opened = RefCell::new(Vec::new());
+        let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(opened.borrow().len(), 1);
+        assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+        assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
+        // batch reveal does the same for the first file's folder
+        let opened = RefCell::new(Vec::new());
+        let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+        let ok = reveal_files_with(&paths, failed, |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(opened.borrow().len(), 1);
+        assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+        assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
     }
 
     /// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
