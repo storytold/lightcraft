@@ -148,11 +148,14 @@ pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
 /// Import the DNG at `path` rendered from `orig` and stack it on top of it.
 fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value, String> {
     let report = crate::import::import(s, &[path.to_string()], crate::import::ImportMode::Add).map_err(|e| e.to_string())?;
+    let mut warning = None;
     let (id, path, reused) = if let Some(id) = report.imported.first() {
         (*id, path.to_string(), false)
     } else if let Some(existing) = report.duplicates.first().and_then(|d| d.existing) {
-        // written moments ago by this render, so it is ours to remove
-        let _ = std::fs::remove_file(path);
+        // written moments ago by this render, so it is ours to remove; one that stays is said
+        if let Err(e) = std::fs::remove_file(path) {
+            warning = Some(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
+        }
         let at = match s.catalog.photo(PhotoId(existing)).map(|p| &p.source) {
             Some(Source::File { path }) => path.clone(),
             _ => String::new(),
@@ -162,10 +165,16 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
         let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_else(|| "it could not be added to the library".into());
         return Err(format!("the DNG was written but not added to the library: {why}"));
     };
-    if !reused {
-        s.execute("stack.group", &json!({"ids": [id, orig.0], "top": id, "collapsed": false})).map_err(|e| e.to_string())?;
+    // as Group into Stack does, without its command's selection check: the app finishes a render
+    // whatever is selected by then, and `ids` may name photos that aren't selected
+    if !reused && let Some(op) = s.catalog.group_ops(PhotoId(id), &[PhotoId(id), orig], false) {
+        s.commit("Group into Stack", op).map_err(|e| e.to_string())?;
     }
-    Ok(json!({"id": id, "path": path, "original": orig.0, "reused": reused}))
+    let mut v = json!({"id": id, "path": path, "original": orig.0, "reused": reused});
+    if let Some(w) = warning {
+        v["warning"] = json!(w);
+    }
+    Ok(v)
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
@@ -176,13 +185,17 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!(
-        "photo.renderDng",
-        "Render to DNG",
-        ["Photo"],
-        None,
-        "{ids?, wait?} — render each photo with its edit as a linear DNG (16-bit float, the edit baked in) next to its original as <name>-Rendered.dng, add it to the library and stack it on top of the original; the app renders in the background unless wait is true → {rendered: [{id, path, original, reused}], failed: [{photo, file, error}], cancelled}",
-        has_selection,
-        run
-    )]
+    // `ids` names the photos itself: an empty selection doesn't hold the call back
+    vec![CommandSpec {
+        explicit_targets: true,
+        ..cmd!(
+            "photo.renderDng",
+            "Render to DNG",
+            ["Photo"],
+            None,
+            "{ids?, wait?} — render each photo with its edit as a linear DNG (16-bit float, the edit baked in) next to its original as <name>-Rendered.dng, add it to the library and stack it on top of the original; the app renders in the background unless wait is true → {rendered: [{id, path, original, reused, warning?}], failed: [{photo, file, error}], cancelled}",
+            has_selection,
+            run
+        )
+    }]
 }

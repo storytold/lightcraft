@@ -8,9 +8,20 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 
+/// The test's folder, removed when the test ends, also when an assertion fails.
+struct Dir(std::path::PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn render_to_dng_runs_in_the_background_and_adds_a_stacked_dng() {
-    let dir = std::env::temp_dir().join(format!("lc-ui-render-dng-{}", std::process::id()));
+    // declared first, so the app and its session are gone before the folder is removed
+    let guard = Dir(std::env::temp_dir().join(format!("lc-ui-render-dng-{}", std::process::id())));
+    let dir = guard.0.clone();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let img = lightcraft_raster::Rgba8::from_fn(32, 20, |x, y| [(x * 7) as u8, (y * 11) as u8, 90, 255]);
@@ -38,5 +49,4 @@ fn render_to_dng_runs_in_the_background_and_adds_a_stacked_dng() {
     assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
     assert!(dir.join("pier-Rendered.dng").exists());
     assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t == "Rendered 1 of 1 to DNG"), "{:?}", app.ui.toast);
-    let _ = std::fs::remove_dir_all(&dir);
 }
