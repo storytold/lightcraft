@@ -374,8 +374,11 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // An older process version's raw sharpening default (25) is an untouched photo's, like its
     // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
     // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
+    // An explicit process version decides (2012 is 6.6 and later); a packet without one is older
+    // when it has no `…2012` fields.
     let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
-    if !(raw && !pv2012 && num(props, "crs:Sharpness") == Some(25.0)) {
+    let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
+    if !(raw && older && num(props, "crs:Sharpness") == Some(25.0)) {
         n(o, "Sharpness", "detail.sharpen_amount");
     }
     n(o, "SharpenRadius", "detail.sharpen_radius");

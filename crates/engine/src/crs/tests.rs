@@ -360,6 +360,10 @@ fn the_older_process_defaults_are_no_edit() {
     assert_eq!(sharpening(old_process_packet("Medium Contrast", "50", ""), &raw, Target::RawAbsolute), 50.0, "a changed amount is read");
     let current = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0" crs:Contrast2012="0""#);
     assert_eq!(sharpening(current, &raw, Target::RawAbsolute), 25.0, "25 under the 2012 process is a choice");
+    let sparse = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0""#);
+    assert_eq!(sharpening(sparse, &raw, Target::RawAbsolute), 25.0, "an explicit 2012 process version decides");
+    let older = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="5.7""#);
+    assert_eq!(sharpening(older, &raw, Target::RawAbsolute), raw.detail.sharpen_amount, "and so does an older one");
     let rendered = DevelopSettings::default();
     assert_eq!(sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered), 25.0, "a rendered file's old default was 0");
 }
