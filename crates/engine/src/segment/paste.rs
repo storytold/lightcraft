@@ -97,7 +97,7 @@ impl Session {
 
 #[cfg(feature = "sam")]
 use {
-    super::{Polled, Tag, worker},
+    super::{Polled, RunOn, Tag, worker},
     crate::activity::{Cancel, TaskGuard},
     std::{collections::VecDeque, sync::Arc, sync::mpsc, time::Instant},
 };
@@ -135,6 +135,9 @@ pub(super) struct Pending {
     total: u64,
     done: u64,
     library: Arc<()>,
+    validated_revision: Option<u64>,
+    #[cfg(test)]
+    targets_checked: std::cell::Cell<usize>,
 }
 
 #[cfg(feature = "sam")]
@@ -187,22 +190,36 @@ impl Pending {
         }
         let total = queue.len() as u64;
         task.progress(0, total);
-        Ok(Self { targets, queue, flight: None, label: label.into(), task, total, done: 0, library: s.library_identity.clone() })
+        Ok(Self {
+            targets,
+            queue,
+            flight: None,
+            label: label.into(),
+            task,
+            total,
+            done: 0,
+            library: s.library_identity.clone(),
+            validated_revision: None,
+            #[cfg(test)]
+            targets_checked: std::cell::Cell::new(0),
+        })
     }
 
     fn submit_next(&mut self, s: &mut Session) -> std::result::Result<(), String> {
         if self.task.is_cancelled() {
             return Err("AI mask paste cancelled; no settings were changed.".into());
         }
-        // A queued request keeps the settings/photo snapshot from its click, not later edits.
-        if !self.queue.is_empty() {
-            self.check_current(s).map_err(|e| e.to_string())?;
-        }
         let Some(selection) = self.queue.pop_front() else { return Ok(()) };
+        let target = self.targets.get(selection.target).ok_or("no such paste target")?;
+        // A queued paste keeps the snapshot from its click. Recheck the batch at activation
+        // and after a catalog change. Between changes, only rebuild the next photo's key.
+        let revision = s.catalog.revision;
+        let targets = if self.validated_revision == Some(revision) { std::slice::from_ref(target) } else { &self.targets };
+        self.check_current(s, targets).map_err(|e| e.to_string())?;
+        self.validated_revision = Some(revision);
         if self.done == 0 {
             self.task.label("Recomputing AI masks");
         }
-        let target = self.targets.get(selection.target).ok_or("no such paste target")?;
         let shape = target.settings.masks.get(selection.mask).and_then(|m| m.components.get(selection.component)).ok_or("no such mask")?;
         let kind = match &shape.shape {
             MaskShape::Object { hint, exclude, .. } => worker::Kind::Clicks(Session::model_clicks(&super::clicks_of(hint, exclude))),
@@ -218,7 +235,8 @@ impl Pending {
             _ => None,
         };
         let (tx, rx) = mpsc::channel();
-        let job = worker::Job { dir: s.segmenter.model_dir()?, key, render: Some(render), missing, kind, tag: Tag::Wait, reply: tx };
+        let cpu = s.segmenter.run_on == RunOn::Cpu;
+        let job = worker::Job { dir: s.segmenter.model_dir()?, cpu, key, render: Some(render), missing, kind, tag: Tag::Wait, reply: tx };
         s.segmenter.worker.submit(job)?;
         self.flight = Some(Flight { selection, rx, started: Instant::now() });
         Ok(())
@@ -252,16 +270,19 @@ impl Pending {
                 "A destination photo has an open edit interaction. No settings were pasted; finish or cancel the edit and try again.".into(),
             ));
         }
-        self.check_current(s)?;
+        // Always revalidate the whole batch just before changing any settings.
+        self.check_current(s, &self.targets)?;
         let ops = self.targets.into_iter().filter_map(|t| s.develop_op(t.id, t.settings, &self.label)).collect();
         s.commit(&self.label, Op::Batch { ops })
     }
 
-    fn check_current(&self, s: &Session) -> Result<()> {
+    fn check_current(&self, s: &Session, targets: &[Target]) -> Result<()> {
         // A user edit, deletion, file replacement or library switch while waiting or computing
-        // must not be overwritten. Check the whole batch before starting work or committing it.
+        // must not be overwritten.
         if !Arc::ptr_eq(&self.library, &s.library_identity)
-            || !self.targets.iter().all(|t| {
+            || !targets.iter().all(|t| {
+                #[cfg(test)]
+                self.targets_checked.set(self.targets_checked.get() + 1);
                 s.catalog.photo(t.id).is_some_and(|p| !p.deleted && Arc::ptr_eq(&p.develop, &t.before) && crate::media::content_key(p) == t.content)
             })
         {

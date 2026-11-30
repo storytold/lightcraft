@@ -177,8 +177,11 @@ fn recompute_keeps_adjustments_and_manual_components_but_replaces_every_cached_s
 #[cfg(feature = "sam")]
 #[test]
 fn background_results_finish_after_navigation_but_never_overwrite_edits_or_cancellation() {
-    for mode in ["success", "edited", "library", "cancelled", "failed"] {
+    for mode in ["success", "edited", "undone", "library", "cancelled", "failed"] {
         let (mut s, _, target) = copied();
+        if mode == "undone" {
+            s.set_develop(target, settings(), "Earlier edit").unwrap();
+        }
         let mut d = settings();
         d.masks[0].components.truncate(1);
         let mut pending = Pending::new(&s, vec![(target, d)], "Paste Settings").unwrap();
@@ -189,7 +192,11 @@ fn background_results_finish_after_navigation_but_never_overwrite_edits_or_cance
         s.segmenter.paste = Some(pending);
         assert!(s.segmenter.busy());
         if mode == "edited" {
-            s.set_develop(target, DevelopSettings::default(), "New edit").unwrap();
+            let mut edit = (*s.develop_of(target).unwrap()).clone();
+            edit.light.exposure += 1.0;
+            s.set_develop(target, edit, "New edit").unwrap();
+        } else if mode == "undone" {
+            assert_eq!(s.undo_step().unwrap(), "Earlier edit");
         } else if mode == "library" {
             s.library_identity = Arc::new(());
         } else if mode == "cancelled" {
@@ -198,8 +205,9 @@ fn background_results_finish_after_navigation_but_never_overwrite_edits_or_cance
         let before = s.develop_of(target).unwrap();
         let result = if mode == "failed" { Err("test inference failed".into()) } else { Ok(Some(SegMask::from_logits(1, &[7.0]))) };
         tx.send(outcome(result)).unwrap();
-        // Active photo is still the source, not the destination.
-        assert_ne!(s.active(), Some(target));
+        if mode == "success" {
+            assert_ne!(s.active(), Some(target), "background results can finish on an inactive photo");
+        }
         let polled = s.segment_poll();
         assert_eq!(polled.changed, mode == "success", "{mode}");
         if mode == "success" {
@@ -252,6 +260,34 @@ impl Drop for DamagedModel {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn active_paste_checks_only_the_next_target_until_the_catalog_changes() {
+    let model = DamagedModel::new();
+    let (mut s, source, _) = copied();
+    s.segmenter.dir = Some(model.0.clone());
+    let ids: Vec<_> = s.catalog.photos().filter(|p| p.id != source).take(3).map(|p| p.id).collect();
+    let mut d = settings();
+    d.masks[0].components.truncate(1);
+    let mut pending = Pending::new(&s, ids.iter().map(|id| (*id, d.clone())).collect(), "Paste Settings").unwrap();
+    for checks in [3, 4] {
+        pending.submit_next(&mut s).unwrap();
+        assert_eq!(pending.targets_checked.get(), checks);
+        let flight = pending.flight.take().unwrap();
+        pending.accept(flight.selection, outcome(Ok(None))).unwrap();
+    }
+
+    // The first target has no jobs left. An edit there should still stop the batch early.
+    s.set_develop(ids[0], d, "New edit").unwrap();
+    let before: Vec<_> = ids.iter().map(|id| s.develop_of(*id).unwrap()).collect();
+    let history = (s.commits(), s.undo.len(), s.redo.len());
+    let err = pending.submit_next(&mut s).unwrap_err();
+    assert!(err.contains("destination photo changed"), "{err}");
+    assert!(pending.flight.is_none());
+    assert_eq!(ids.iter().map(|id| s.develop_of(*id).unwrap()).collect::<Vec<_>>(), before);
+    assert_eq!((s.commits(), s.undo.len(), s.redo.len()), history);
 }
 
 #[cfg(feature = "sam")]
