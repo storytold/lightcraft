@@ -40,6 +40,8 @@ mod exit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod faces;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
+pub mod nlmf;
+#[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
 mod params;

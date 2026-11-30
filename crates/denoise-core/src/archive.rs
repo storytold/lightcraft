@@ -115,7 +115,42 @@ fn find(f: &mut (impl Read + Seek), name: &str) -> Result<Entry, ArchiveError> {
 /// to it); `max_bytes` bounds its size. Returns the number of bytes written.
 pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Result<u64, ArchiveError> {
     let mut f = std::io::BufReader::new(std::fs::File::open(archive)?);
-    let e = find(&mut f, name)?;
+    let data = read_entry(&mut f, name, max_bytes)?;
+    let tmp = dest.with_extension("part");
+    let written = (|| -> std::io::Result<()> {
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(&data)?;
+        out.flush()?;
+        drop(out);
+        std::fs::rename(&tmp, dest)
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(data.len() as u64)
+}
+
+/// Read the files called `names` out of the archive at `archive`, in that order: each at most `max_bytes`, all of them
+/// together at most `max_total`.
+pub fn read_many(archive: &Path, names: &[&str], max_bytes: u64, max_total: u64) -> Result<Vec<Vec<u8>>, ArchiveError> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(archive)?);
+    let mut total = 0u64;
+    let mut out = Vec::new();
+    for name in names {
+        let data = read_entry(&mut f, name, max_bytes)?;
+        total = total.saturating_add(data.len() as u64);
+        if total > max_total {
+            return format("the files in the archive are larger than allowed");
+        }
+        out.push(data);
+    }
+    Ok(out)
+}
+
+/// The file called `name`, checked against `max_bytes` and its CRC-32.
+fn read_entry(f: &mut (impl Read + Seek), name: &str, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+    let e = find(f, name)?;
     if e.size > max_bytes || e.compressed > max_bytes {
         return format("the file in the archive is larger than allowed");
     }
@@ -126,7 +161,7 @@ pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Resul
         return format("the file's header is not where it says");
     }
     let skip = u64::from(u16_at(&head, 26).unwrap_or(0)) + u64::from(u16_at(&head, 28).unwrap_or(0));
-    f.seek_relative(i64::try_from(skip).map_err(|_| ArchiveError::Format("a header is too long".into()))?)?;
+    f.seek(SeekFrom::Current(i64::try_from(skip).map_err(|_| ArchiveError::Format("a header is too long".into()))?))?;
     let len = usize::try_from(e.compressed)
         .ok()
         .filter(|&n| n <= 256 * 1024 * 1024)
@@ -147,19 +182,7 @@ pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Resul
     if data.len() as u64 != e.size || crc32(&data) != e.crc {
         return format("the file in the archive is damaged");
     }
-    let tmp = dest.with_extension("part");
-    let written = (|| -> std::io::Result<()> {
-        let mut out = std::fs::File::create(&tmp)?;
-        out.write_all(&data)?;
-        out.flush()?;
-        drop(out);
-        std::fs::rename(&tmp, dest)
-    })();
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(data.len() as u64)
+    Ok(data)
 }
 
 #[cfg(test)]

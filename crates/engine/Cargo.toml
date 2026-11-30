@@ -62,6 +62,7 @@ fs4 = { workspace = true }
 sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]
 rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-denoise-core/rawnind-model"]
+nlmf-model = ["denoise", "lightcraft-denoise/nlmf-model", "lightcraft-denoise-core/nlmf-model"]
 
 [dev-dependencies]
 # Construct RAW errors using the same TIFF package as craft-raw.

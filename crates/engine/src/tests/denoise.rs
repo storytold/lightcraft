@@ -70,6 +70,7 @@ fn manifest(id: &str) -> DenoiserManifest {
         tile: 64,
         overlap: 16,
         gain: Gain::None,
+        format: Default::default(),
     }
 }
 

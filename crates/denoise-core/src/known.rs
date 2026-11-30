@@ -3,12 +3,12 @@
 //! None is part of LightCraft. A model with an address here can be downloaded when the user asks and has accepted
 //! its terms; anything else is brought by the user as an `.onnx` file with a `denoise-model.json` beside it.
 
-#[cfg(any(feature = "rawnind-model", test))]
+#[cfg(any(feature = "rawnind-model", feature = "nlmf-model", test))]
 use crate::licence::{Commercial, Licence};
 
 use crate::manifest::DenoiserManifest;
-#[cfg(any(feature = "rawnind-model", test))]
-use crate::manifest::{Domain, Gain};
+#[cfg(any(feature = "rawnind-model", feature = "nlmf-model", test))]
+use crate::manifest::{Domain, Gain, ModelFormat};
 
 /// A known model, and how to get it.
 pub struct Known {
@@ -46,6 +46,7 @@ fn rawnind_bayer() -> Known {
         tile: 512,
         overlap: 64,
         gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
+        format: ModelFormat::Onnx,
     };
     let download = Download {
         id: manifest.id.clone(),
@@ -57,16 +58,60 @@ fn rawnind_bayer() -> Known {
     Known { manifest, download: Some(download), entry: Some("model_bayer.onnx") }
 }
 
+/// The nonlocal matching-and-filtering raw denoiser (Sánchez-Beeckman and Buades, arXiv 2604.17453), its "rawnoise" model
+/// with 25 / 15 / 9 neighbours, as the authors publish it: a PyTorch checkpoint in release v1.0.0 of their MIT-licensed
+/// repository. The release states no separate terms for the weights, and they were trained on clean images taken
+/// from several research datasets, some of which have terms of their own.
+#[cfg(any(feature = "nlmf-model", test))]
+fn nlmf_raw() -> Known {
+    let sha256 = "b31bc8e21022389b0b209a9d1e6649485ed4dacc552b7ea04612df5f7515fcf2";
+    let size = 183_578_760;
+    let manifest = DenoiserManifest {
+        id: "nlmf-raw".into(),
+        name: "Nonlocal Match-Filter (raw)".into(),
+        version: "1.0.0".into(),
+        licence: Licence {
+            name: "MIT (code); no separate terms stated for the weights".into(),
+            commercial: Commercial::Unknown,
+            url: Some("https://github.com/MIA-UIB/nonlocal-matchfilter/blob/main/LICENSE".into()),
+            notice: "The weights are published by the University of the Balearic Islands' authors in their MIT-licensed \
+                     repository, which states no separate terms for them. They were trained on clean raw images taken from \
+                     the research datasets SID, ELD, SIDD, RawNIND, CRVD, ReCRVD and a Nikon set, with noise added by a \
+                     model; some of those datasets have terms of their own, so whether commercial use of the weights is \
+                     allowed is unclear. LightCraft does not include them: they are downloaded to your computer at your \
+                     request and used by it only."
+                .into(),
+        },
+        source: Some("https://github.com/MIA-UIB/nonlocal-matchfilter".into()),
+        sha256: Some(sha256.into()),
+        size_bytes: Some(size),
+        provenance: "Clean raw images curated from SID, ELD, SIDD, RawNIND, Nikon, CRVD and ReCRVD (460 for training), with \
+                     shot and read noise of seven phone and camera sensors added. Paper: arXiv 2604.17453."
+            .into(),
+        domain: Domain::BayerToRgb,
+        tile: 128,
+        overlap: 16,
+        gain: Gain::None,
+        format: ModelFormat::NonlocalMatchFilter,
+    };
+    let download = Download {
+        id: manifest.id.clone(),
+        url: "https://github.com/MIA-UIB/nonlocal-matchfilter/releases/download/v1.0.0/rawnoise_25_15_9nbr.ckpt".into(),
+        file_name: "rawnoise_25_15_9nbr.ckpt".into(),
+        size_bytes: size,
+        sha256: sha256.into(),
+    };
+    Known { manifest, download: Some(download), entry: None }
+}
+
 /// Every model LightCraft knows.
 pub fn all() -> Vec<Known> {
-    #[cfg(feature = "rawnind-model")]
-    {
-        vec![rawnind_bayer()]
-    }
-    #[cfg(not(feature = "rawnind-model"))]
-    {
-        Vec::new()
-    }
+    vec![
+        #[cfg(feature = "rawnind-model")]
+        rawnind_bayer(),
+        #[cfg(feature = "nlmf-model")]
+        nlmf_raw(),
+    ]
 }
 
 /// The known model with this id.
@@ -87,8 +132,9 @@ mod tests {
     #[test]
     fn known_models_are_valid_unique_and_downloaded_over_https() {
         let all = all();
-        assert_eq!(all.is_empty(), !cfg!(feature = "rawnind-model"));
+        assert_eq!(all.is_empty(), !cfg!(feature = "rawnind-model") && !cfg!(feature = "nlmf-model"));
         validate(&rawnind_bayer().manifest).unwrap();
+        validate(&nlmf_raw().manifest).unwrap();
         for (i, k) in all.iter().enumerate() {
             validate(&k.manifest).unwrap();
             assert!(all.iter().skip(i + 1).all(|o| o.manifest.id != k.manifest.id), "unique ids");

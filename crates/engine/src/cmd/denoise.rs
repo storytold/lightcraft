@@ -154,12 +154,13 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
         ));
     }
     let home = dir.join(&m.id);
-    if home.join("model.onnx").exists() {
+    let file = m.format.file_name();
+    if home.join(file).exists() {
         return Err(bad(c, "that model is already installed; remove it before installing a replacement"));
     }
     std::fs::create_dir_all(&home).map_err(|e| fail("could not create the model's folder", e))?;
     let mut cleanup = InstallCleanup { home: home.clone(), armed: true };
-    let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
+    let (part, final_path) = (home.join(format!("{file}.part")), home.join(file));
     let _ = std::fs::remove_file(&part);
     let placed: Result<()> = match ident.entry {
         Some(entry) => {
@@ -216,7 +217,7 @@ struct InstallCleanup {
 impl Drop for InstallCleanup {
     fn drop(&mut self) {
         if self.armed {
-            for name in ["model.onnx.part", "model.onnx", "denoise-model.json", "installed.json"] {
+            for name in ["model.onnx.part", "model.onnx", "model.ckpt.part", "model.ckpt", "denoise-model.json", "installed.json"] {
                 let _ = std::fs::remove_file(self.home.join(name));
             }
             let _ = std::fs::remove_dir(&self.home);
@@ -335,7 +336,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let m = manifest::parse(&bytes).map_err(|e| bad(C, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
     let dir = models_dir(s, C)?;
     Ok(json!({"kind": "model", "domain": "denoise", "path": path, "fileName": src.file_name().map(|n| n.to_string_lossy()), "model": m,
-        "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": dir.join(&m.id).join("model.onnx").is_file()}))
+        "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": dir.join(&m.id).join(m.format.file_name()).is_file()}))
 }
 
 /// What an error says, without the command it came from (for a line shown to the user).

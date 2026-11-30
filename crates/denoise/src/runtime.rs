@@ -285,6 +285,7 @@ mod tests {
             tile,
             overlap: 16,
             gain: Gain::MatchMean { nominal, max_deviation: 0.05 },
+            format: Default::default(),
         }
     }
 
@@ -421,6 +422,7 @@ mod cpu_tests {
             tile: 64,
             overlap: 16,
             gain: Gain::None,
+            format: Default::default(),
         };
         let r = CpuRunner::load(&path, &m).unwrap();
         let x = check_tile(64);

@@ -53,6 +53,11 @@ pub(crate) trait Model: Send + Sync {
     fn runner(&self, run_on: RunOn, threads: usize) -> (&dyn TileRunner, usize);
     /// Called once per photo with its whole mosaic before the tiles run, for a model that adapts to the photo.
     fn prepare(&self, _mosaic: &[f32], _width: usize, _height: usize) {}
+    /// For a model that is told each photo's noise: what runs this photo's tiles and how many at once, made from its whole
+    /// mosaic (normalised, white = 1). `None`: the tiles run on [`Model::runner`].
+    fn for_photo(&self, _mosaic: &[f32], _width: usize, _height: usize, _run_on: RunOn) -> Option<(Box<dyn TileRunner + '_>, usize)> {
+        None
+    }
     /// Check it does something sensible: the test's result, or why not. Unless `run_on` is the processor the graphics
     /// card is set up and checked too, and the result says where the work will run.
     fn self_test(&self, run_on: RunOn) -> Result<Value, String>;
@@ -359,6 +364,9 @@ pub(crate) fn default_loader() -> Loader {
     #[cfg(feature = "denoise")]
     {
         Arc::new(|path, manifest| {
+            if manifest.format == lightcraft_denoise::manifest::ModelFormat::NonlocalMatchFilter {
+                return Ok(Arc::new(super::nlmf::NlmfModel::load(path, manifest.tile as usize)?) as Arc<dyn Model>);
+            }
             // the server must run this very file: identified by the manifest's hash, else the file's
             let sha256 = match &manifest.sha256 {
                 Some(h) => Some(h.clone()),
@@ -420,6 +428,9 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
         .find(|m| m.manifest.id == want)
         .ok_or_else(|| format!("no installed denoise model `{want}` in {}", dir.display()))?;
     let m = &installed.manifest;
+    if m.format != lightcraft_denoise::manifest::ModelFormat::Onnx {
+        return Err(format!("`{}` cannot be served to other computers: only ONNX models can be", m.id));
+    }
     // the same identity a client derives (see `default_loader`)
     let sha256 = match &m.sha256 {
         Some(h) => h.clone(),
