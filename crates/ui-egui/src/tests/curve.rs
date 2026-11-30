@@ -729,3 +729,50 @@ fn an_over_budget_brush_mask_leaves_the_input_histogram_unavailable() {
     assert!(h.painted_text().iter().any(|t| t == "Input histogram unavailable"));
     assert!(!h.painted_text().iter().any(|t| t == "Sampled input"));
 }
+
+// Review of #987: the backdrop follows the selected channel, so a screen reader hears which channel
+// is selected. The caption, which a background sample changes away from focus, stays one live node
+// whose text changes in place: that change is what the platform adapters read out.
+#[test]
+fn curve_channels_report_the_selection_and_the_input_caption_is_a_live_region() {
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    use egui::accesskit::{Live, NodeId, Toggled, TreeUpdate};
+    use std::{cell::Cell, rc::Rc};
+    fn tree(h: &Headless) -> &TreeUpdate {
+        h.view.accesskit.as_ref().expect("AccessKit is on")
+    }
+    fn channel(h: &Headless, ch: &str) -> Option<Toggled> {
+        let name = format!("Curve channel {ch}");
+        let node = tree(h).nodes.iter().find(|(_, n)| n.label() == Some(name.as_str()));
+        node.unwrap_or_else(|| panic!("{name} has no node")).1.toggled()
+    }
+    // the caption's node, its text and live setting, and the focused node
+    fn caption(h: &Headless) -> (NodeId, String, Option<Live>, NodeId) {
+        const STATUSES: [&str; 3] = ["Sampled input", "Loading input histogram...", "Input histogram unavailable"];
+        let tree = tree(h);
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.value().is_some_and(|v| STATUSES.contains(&v))).expect("the caption has a node");
+        (*id, node.value().unwrap_or_default().to_string(), node.live(), tree.focus)
+    }
+    let mut h = curve_input_open();
+    h.view.ctx.enable_accesskit();
+    assert!(h.settle(T), "curve fixture still pending: {:?}", h.app.renderer.pending_slots());
+    assert_eq!((channel(&h, "master"), channel(&h, "red")), (Some(Toggled::True), Some(Toggled::False)));
+    click_widget(&mut h, "curveChannel:red", 1);
+    assert!(h.settle(T));
+    assert_eq!((channel(&h, "master"), channel(&h, "red")), (Some(Toggled::False), Some(Toggled::True)), "the selection follows the click");
+    let sampled = caption(&h);
+    assert_eq!(sampled.2, Some(Live::Polite), "the caption is a live region");
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(open.clone(), |s| s == Slot::CurveHistogram)));
+    exec(&mut h, "develop.set", json!({"control":"light.exposure", "value":1}));
+    h.step();
+    let loading = caption(&h);
+    open.set(true);
+    assert!(h.settle(T));
+    let unavailable = caption(&h);
+    for (before, after) in [(&sampled, &loading), (&loading, &unavailable)] {
+        assert_eq!((after.0, after.2, after.3), (before.0, before.2, before.3), "the same live node, and the focus stays: {before:?} then {after:?}");
+        assert_ne!(after.1, before.1, "its text changes, which is what a screen reader hears");
+    }
+}

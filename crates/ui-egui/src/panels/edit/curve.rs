@@ -195,9 +195,9 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 ("blue", hex("#3377ee")),
             ] {
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                crate::widgets::announce(&resp, format!("{} {ch}", crate::i18n::tr("Curve channel")));
-                register(ui, format!("curveChannel:{ch}"), r);
                 let sel = app.ui.curve_channel == ch;
+                crate::widgets::announce_selected(&resp, format!("{} {ch}", crate::i18n::tr("Curve channel")), sel);
+                register(ui, format!("curveChannel:{ch}"), r);
                 if ch == "parametric" {
                     paint(ui.painter(), r.shrink(4.0), Icon::Curve, if sel { t.text } else { t.icon });
                 } else {
@@ -245,6 +245,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         })
         .inner;
     register(ui, "curve:inputHistogram", label.rect);
+    crate::widgets::announce_live(&label);
     label.on_hover_text(crate::i18n::tr("Sampled tones entering the selected curve, across the whole crop. Parametric comes first, then Point, then Red, Green and Blue. Point and Parametric show a luminance summary. HDR edits use the SDR preview rendition."));
     let w = ui.available_width();
     let side = (w - 48.0).max(80.0);
