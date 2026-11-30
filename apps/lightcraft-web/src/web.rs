@@ -249,6 +249,7 @@ fn services(
         picker: None,
         pick_display_profile: None,
         screen_profile: None,
+        system_reduce_motion: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
             if let Some(why) = crate::backup::unsaved_refusal(session.unsaved()) {
@@ -450,7 +451,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             if !granted {
                 notice(
                     "This browser may delete LightCraft's library when it runs short of space (persistent storage wasn't granted). \
-                     Keep your original photos elsewhere and use File ▸ Back Up Library… now and then.",
+                     Keep your original photos elsewhere and use File → Back Up Library… now and then.",
                 );
             }
         });
@@ -586,7 +587,7 @@ impl WebApp {
         if backend.is_some() {
             notice(
                 "LightCraft in the browser is experimental. Your library is kept in this browser's storage: keep your original photos \
-                 elsewhere and back up with File ▸ Back Up Library….",
+                 elsewhere and back up with File → Back Up Library….",
             );
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
@@ -600,6 +601,9 @@ impl WebApp {
         let mut saved = serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_default();
         if let Some(fields) = saved.as_object_mut() {
             lightcraft_ui_egui::docking::drop_outdated(fields);
+            // a stored ui.json means an installation that has been run: due What's New, never
+            // the first-run tour (the same migration the desktop settings loader runs)
+            lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
         }
         if let Ok(ui) = serde_json::from_value::<UiState>(saved) {
             app.ui = ui;
