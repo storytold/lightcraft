@@ -280,9 +280,7 @@ fn batch_source(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.allocate_ui_with_layout(egui::vec2(100.0, height), egui::Layout::top_down(egui::Align::Center), |ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 64.0), egui::Sense::hover());
         if ui.is_rect_visible(rect) {
-            if app.renderer.thumb(id).is_none() {
-                crate::panels::grid::request_thumb(app, id, 192, 10);
-            }
+            crate::panels::grid::request_thumb(app, id, 192, 10);
             if let Some(texture) = app.renderer.thumb(id) {
                 let size = egui::vec2(texture.size[0] as f32, texture.size[1] as f32);
                 let fit = (rect.width() / size.x).min(rect.height() / size.y);
