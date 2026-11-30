@@ -1515,4 +1515,4 @@ fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

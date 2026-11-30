@@ -85,6 +85,9 @@ pub struct PreparedLightroom {
     pub(crate) archive_path: Option<PathBuf>,
     pub(crate) token: LightroomLibraryToken,
     pub(crate) missing_sources: HashSet<String>,
+    /// Originals that are online-only placeholders of a cloud folder ([`crate::cloud_files`]): not
+    /// read, so not downloaded; added from the catalog's record like missing ones, but not missing.
+    pub(crate) cloud_only: HashSet<String>,
     pub(crate) update_existing: bool,
     pub(crate) now: String,
     cancelled: bool,
@@ -211,6 +214,8 @@ pub struct LightroomJob {
     token: LightroomLibraryToken,
     archive_dir: Option<PathBuf>,
     progress: LightroomProgress,
+    /// Whether an original is an online-only placeholder ([`crate::cloud_files::path_is_placeholder`]).
+    placeholder: fn(&Path) -> bool,
 }
 
 impl LightroomJob {
@@ -229,7 +234,22 @@ impl LightroomJob {
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
-        Ok(Self { path, update_existing, import, token: LightroomLibraryToken::capture(s), archive_dir, progress })
+        Ok(Self {
+            path,
+            update_existing,
+            import,
+            token: LightroomLibraryToken::capture(s),
+            archive_dir,
+            progress,
+            placeholder: crate::cloud_files::path_is_placeholder,
+        })
+    }
+
+    /// Tests: tell online-only placeholders by `placeholder` (a test can't make a real one).
+    #[cfg(test)]
+    pub(crate) fn with_placeholder_check(mut self, placeholder: fn(&Path) -> bool) -> Self {
+        self.placeholder = placeholder;
+        self
     }
 
     /// The job's progress, to watch from another thread while [`LightroomJob::prepare`] runs.
@@ -264,7 +284,7 @@ impl LightroomJob {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let (paths, missing_sources) = original_paths(&data, cancel)?;
+        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, self.placeholder, cancel)?;
         // Catalog entries name files, never folders. Missing originals already have enough
         // catalog metadata for placeholders; probing them again only adds failed I/O and errors.
         // Complete the catalog step before the separate read/add photo progress starts.
@@ -286,6 +306,7 @@ impl LightroomJob {
             archive_path,
             token: self.token.clone(),
             missing_sources,
+            cloud_only,
             update_existing: self.update_existing,
             now: self.import.now().to_string(),
             cancelled: cancel.load(Ordering::Relaxed),
@@ -326,14 +347,29 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             undo0,
         },
     )?;
+    let mut report = applied.report;
+    if let Some(o) = report.as_object_mut() {
+        o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
+    }
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
     let bytes = if path.is_some() { Some(serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?) } else { None };
-    Ok(LightroomCompletion { report: applied.report, finalization: LightroomArchiveFinalization { path, bytes } })
+    Ok(LightroomCompletion { report, finalization: LightroomArchiveFinalization { path, bytes } })
 }
 
-fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(Vec<String>, HashSet<String>)> {
+/// The catalog's originals by what the import does with them.
+struct Originals {
+    /// Read (probed) as a file import reads them.
+    read: Vec<String>,
+    /// Not there: offline records.
+    missing: HashSet<String>,
+    /// There, but online-only placeholders: not read, so a cloud client downloads nothing.
+    cloud_only: HashSet<String>,
+}
+
+fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
+    let mut cloud_only = HashSet::new();
     let mut seen = HashSet::new();
     for photo in &data.photos {
         if cancel.load(Ordering::Relaxed) {
@@ -346,13 +382,15 @@ fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(V
         if !seen.insert(key.clone()) {
             continue;
         }
-        if photo.original_is_file() {
-            paths.push(photo.path.clone());
-        } else {
+        if !photo.original_is_file() {
             missing.insert(key);
+        } else if placeholder(Path::new(&photo.path)) {
+            cloud_only.insert(key);
+        } else {
+            paths.push(photo.path.clone());
         }
     }
-    Ok((paths, missing))
+    Ok(Originals { read: paths, missing, cloud_only })
 }
 
 fn normalize(path: &str) -> String {
@@ -386,6 +424,7 @@ mod tests {
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
+            cloud_only: HashSet::new(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: true,
@@ -428,6 +467,7 @@ mod tests {
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
+            cloud_only: HashSet::new(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -578,6 +618,7 @@ mod tests {
                 archive_path,
                 token,
                 missing_sources: HashSet::new(),
+                cloud_only: HashSet::new(),
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
                 cancelled: false,
@@ -612,5 +653,53 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(std::fs::read(&sidecar).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A catalog whose one photo has `Photos/test.ARW` as its original, in a folder removed when the guard drops
+    /// (after a failed assertion as well).
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn catalog_with_original(name: &str) -> (Fixture, PathBuf) {
+        use crate::lightroom_catalog::tests::{native_catalog, photo_tables};
+        let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let guard = Fixture(dir.clone());
+        std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
+        let source = dir.join("source.lrcat");
+        std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
+        (guard, source)
+    }
+
+    /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
+    /// the catalog's record and is not reported missing, and the report counts it. A file that is here is read.
+    #[test]
+    fn an_online_only_original_is_not_read_and_not_missing() {
+        use std::sync::atomic::AtomicUsize;
+        for (online_only, probes) in [(true, 0), (false, 1)] {
+            let (_dir, source) = catalog_with_original(if online_only { "online-only" } else { "local" });
+            let mut s = crate::Session::new();
+            let probed = Arc::new(AtomicUsize::new(0));
+            let count = probed.clone();
+            s.media.file_probe = Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })
+            }));
+            let check: fn(&Path) -> bool = if online_only { |_| true } else { |_| false };
+            let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(check);
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let report = commit_prepared(&mut s, prepared).unwrap().report;
+            assert_eq!(probed.load(Ordering::Relaxed), probes, "online only {online_only}: {report}");
+            assert_eq!(report["cloudOnly"].as_u64(), Some(u64::from(online_only)), "{report}");
+            assert_eq!(report["missing"].as_array().map(Vec::len), Some(0), "not missing: {report}");
+            let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
+            assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {report}");
+        }
     }
 }

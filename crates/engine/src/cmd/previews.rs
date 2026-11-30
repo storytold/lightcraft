@@ -110,7 +110,7 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
     let thumb = THUMB_SIZES[THUMB_SIZES.len() - 1];
     // (a build renders an online-only original too: it was asked for, or the background preparation, which leaves
     // those photos alone, decided so; the grid's own thumbnail jobs only read the cache)
-    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: false, ..j });
+    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: None, ..j });
     let view = s.loupe_job(id, e, e, true);
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
@@ -482,6 +482,16 @@ pub(crate) mod test_gate {
 /// One photo's work in a build: its id and its render jobs ([`jobs_for`]).
 type PhotoJobs = (u64, Vec<RenderJob>);
 
+/// The photo's original is an online-only placeholder of a cloud folder ([`crate::cloud_files`]):
+/// the background preparation leaves it alone, since reading it downloads it. It is rendered when
+/// it is shown, or by a build asked for.
+fn online_only(jobs: &[RenderJob]) -> bool {
+    jobs.first().is_some_and(|j| match &j.origin {
+        lightcraft_catalog::Source::File { path } => crate::cloud_files::path_is_placeholder(std::path::Path::new(path)),
+        _ => false,
+    })
+}
+
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
 /// Getting photos ready).
@@ -507,7 +517,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !force && already_built(&photo_jobs) {
+            if (!force && already_built(&photo_jobs)) || (state.background && online_only(&photo_jobs)) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
             } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not
