@@ -81,7 +81,7 @@ impl Session {
                 let outcome =
                     flight.rx.recv_timeout(super::WAIT).map_err(|_| crate::EngineError::Other("the AI model took too long; try again".into()))?;
                 self.segmenter.messages.extend(outcome.notice.clone());
-                pending.accept(flight.selection, outcome).map_err(crate::EngineError::Other)?;
+                pending.answer(self, flight, outcome).map_err(crate::EngineError::Other)?;
                 pending.submit_next(self).map_err(crate::EngineError::Other)?;
             }
             pending.finish(self)?;
@@ -143,6 +143,55 @@ struct Flight {
     selection: Selection,
     rx: mpsc::Receiver<worker::Outcome>,
     started: Instant,
+    /// Where the result is remembered for later identical selections.
+    memo: Option<MemoKey>,
+}
+
+/// What the model is asked for: the same request on the same model input gives the same selection.
+#[cfg(feature = "sam")]
+#[derive(Clone, PartialEq, Eq)]
+enum Request {
+    /// Object include/exclude points, by their exact coordinates.
+    Clicks(Vec<(u64, u64, bool)>),
+    Text(String),
+}
+
+/// A photo's model input ([`Session::segment_key_for`]: photo, file and look) and the request.
+#[cfg(feature = "sam")]
+type MemoKey = (u64, Request);
+
+/// How many pasted selections are remembered (each holds a compressed 288² grid, ~10–30 KB).
+#[cfg(feature = "sam")]
+const MEMO_ENTRIES: usize = 256;
+
+/// Selections recomputed by pastes, so a duplicated component (an inverted copy of a mask, the
+/// same description in several masks) and pasting the same masks to a photo again with the same
+/// look reuse them instead of running the model again. Results depend only on the key, never on
+/// the settings around them, so a hit is exactly what the model would return.
+#[cfg(feature = "sam")]
+#[derive(Default)]
+pub(super) struct Memo {
+    entries: VecDeque<(MemoKey, lightcraft_develop::SegMask)>,
+}
+
+#[cfg(feature = "sam")]
+impl Memo {
+    fn get(&mut self, key: &MemoKey) -> Option<lightcraft_develop::SegMask> {
+        let at = self.entries.iter().position(|(k, _)| k == key)?;
+        // Most recently used last, so it is the last to be evicted.
+        let entry = self.entries.remove(at)?;
+        let seg = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(seg)
+    }
+
+    fn insert(&mut self, key: MemoKey, seg: lightcraft_develop::SegMask) {
+        self.entries.retain(|(k, _)| *k != key);
+        if self.entries.len() >= MEMO_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, seg));
+    }
 }
 
 #[cfg(feature = "sam")]
@@ -228,50 +277,82 @@ impl Pending {
     }
 
     fn submit_next(&mut self, s: &mut Session) -> std::result::Result<(), String> {
-        if self.task.is_cancelled() {
-            return Err("AI mask paste cancelled; no settings were changed.".into());
+        // Selections the memo already holds are filled in without the worker; the first that
+        // needs the model is submitted.
+        loop {
+            if self.task.is_cancelled() {
+                return Err("AI mask paste cancelled; no settings were changed.".into());
+            }
+            let Some(selection) = self.queue.pop_front() else { return Ok(()) };
+            let target = self.targets.get(selection.target).ok_or("no such paste target")?;
+            // A queued paste keeps the snapshot from its click. Recheck the batch at activation
+            // and after a catalog change. Between changes, only rebuild the next photo's key.
+            let revision = s.catalog.revision;
+            let targets = if self.validated_revision == Some(revision) { std::slice::from_ref(target) } else { &self.targets };
+            self.check_current(s, targets).map_err(|e| e.to_string())?;
+            self.validated_revision = Some(revision);
+            if self.done == 0 {
+                self.task.label("Recomputing AI masks");
+            }
+            let shape = target.settings.masks.get(selection.mask).and_then(|m| m.components.get(selection.component)).ok_or("no such mask")?;
+            let (request, kind) = match &shape.shape {
+                MaskShape::Object { hint, exclude, .. } => (
+                    Request::Clicks(
+                        hint.iter()
+                            .map(|p| (p, true))
+                            .chain(exclude.iter().map(|p| (p, false)))
+                            .map(|(p, i)| (p.x.to_bits(), p.y.to_bits(), i))
+                            .collect(),
+                    ),
+                    worker::Kind::Clicks(Session::model_clicks(&super::clicks_of(hint, exclude))),
+                ),
+                MaskShape::Prompt { text, .. } => (Request::Text(text.clone()), worker::Kind::Text(text.clone())),
+                _ => return Err("not an AI selection".into()),
+            };
+            let id = target.id;
+            let (key, settings) = s.segment_key_for(id, &target.settings).ok_or("no such photo")?;
+            let memo = (key, request);
+            if let Some(seg) = s.segmenter.memo.get(&memo) {
+                self.store(selection, seg)?;
+                continue;
+            }
+            let render = s.preview_job(id, super::INPUT_EDGE, super::INPUT_EDGE, false, &settings).ok_or("no such photo")?;
+            let photo = s.catalog.photo(id).ok_or("no such photo")?;
+            self.task.detail(&photo.file_name);
+            let missing = match &photo.source {
+                lightcraft_catalog::Source::File { path } if !std::path::Path::new(path).exists() => Some(path.clone()),
+                _ => None,
+            };
+            let (tx, rx) = mpsc::channel();
+            let cpu = s.segmenter.run_on == RunOn::Cpu;
+            let job = worker::Job { dir: s.segmenter.model_dir()?, cpu, key, render: Some(render), missing, kind, tag: Tag::Wait, reply: tx };
+            s.segmenter.worker.submit(job)?;
+            self.flight = Some(Flight { selection, rx, started: Instant::now(), memo: Some(memo) });
+            return Ok(());
         }
-        let Some(selection) = self.queue.pop_front() else { return Ok(()) };
-        let target = self.targets.get(selection.target).ok_or("no such paste target")?;
-        // A queued paste keeps the snapshot from its click. Recheck the batch at activation
-        // and after a catalog change. Between changes, only rebuild the next photo's key.
-        let revision = s.catalog.revision;
-        let targets = if self.validated_revision == Some(revision) { std::slice::from_ref(target) } else { &self.targets };
-        self.check_current(s, targets).map_err(|e| e.to_string())?;
-        self.validated_revision = Some(revision);
-        if self.done == 0 {
-            self.task.label("Recomputing AI masks");
+    }
+
+    /// Fill in a worker's answer and remember it for identical selections.
+    fn answer(&mut self, s: &mut Session, flight: Flight, outcome: worker::Outcome) -> std::result::Result<(), String> {
+        let seg = self.accept(flight.selection, outcome)?;
+        if let Some(key) = flight.memo {
+            s.segmenter.memo.insert(key, seg);
         }
-        let shape = target.settings.masks.get(selection.mask).and_then(|m| m.components.get(selection.component)).ok_or("no such mask")?;
-        let kind = match &shape.shape {
-            MaskShape::Object { hint, exclude, .. } => worker::Kind::Clicks(Session::model_clicks(&super::clicks_of(hint, exclude))),
-            MaskShape::Prompt { text, .. } => worker::Kind::Text(text.clone()),
-            _ => return Err("not an AI selection".into()),
-        };
-        let (key, settings) = s.segment_key_for(target.id, &target.settings).ok_or("no such photo")?;
-        let render = s.preview_job(target.id, super::INPUT_EDGE, super::INPUT_EDGE, false, &settings).ok_or("no such photo")?;
-        let photo = s.catalog.photo(target.id).ok_or("no such photo")?;
-        self.task.detail(&photo.file_name);
-        let missing = match &photo.source {
-            lightcraft_catalog::Source::File { path } if !std::path::Path::new(path).exists() => Some(path.clone()),
-            _ => None,
-        };
-        let (tx, rx) = mpsc::channel();
-        let cpu = s.segmenter.run_on == RunOn::Cpu;
-        let job = worker::Job { dir: s.segmenter.model_dir()?, cpu, key, render: Some(render), missing, kind, tag: Tag::Wait, reply: tx };
-        s.segmenter.worker.submit(job)?;
-        self.flight = Some(Flight { selection, rx, started: Instant::now() });
         Ok(())
     }
 
-    fn accept(&mut self, selection: Selection, outcome: worker::Outcome) -> std::result::Result<(), String> {
-        let result = outcome.result?;
+    fn accept(&mut self, selection: Selection, outcome: worker::Outcome) -> std::result::Result<lightcraft_develop::SegMask, String> {
+        // No match is an empty selection, never the source photo's selection or Object's fallback.
+        let result = outcome.result?.unwrap_or_else(|| lightcraft_develop::SegMask::from_logits(1, &[-16.0]));
+        self.store(selection, result.clone())?;
+        Ok(result)
+    }
+
+    fn store(&mut self, selection: Selection, result: lightcraft_develop::SegMask) -> std::result::Result<(), String> {
         let target = self.targets.get_mut(selection.target).ok_or("no such paste target")?;
         let c = target.settings.masks.get_mut(selection.mask).and_then(|m| m.components.get_mut(selection.component)).ok_or("no such mask")?;
-        // No match is an empty selection, never the source photo's selection or Object's fallback.
-        let result = Some(result.unwrap_or_else(|| lightcraft_develop::SegMask::from_logits(1, &[-16.0])));
         match &mut c.shape {
-            MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => *seg = result,
+            MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => *seg = Some(result),
             _ => return Err("not an AI selection".into()),
         }
         self.done = self.done.saturating_add(1);
@@ -344,7 +425,7 @@ impl Session {
             match flight.rx.try_recv() {
                 Ok(outcome) => {
                     polled.messages.extend(outcome.notice.clone());
-                    pending.accept(flight.selection, outcome)
+                    pending.answer(self, flight, outcome)
                 }
                 Err(mpsc::TryRecvError::Empty) if flight.started.elapsed() < super::WAIT => {
                     pending.flight = Some(flight);

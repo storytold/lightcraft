@@ -75,6 +75,14 @@ segmentation and detail patches are not reused. Object masks reuse their normali
 points; check the result if the subject moved far from those points. An Object without include
 points must be selected on the source photo before copying.
 
+Each destination photo is analyzed once per paste, and identical selections are computed once:
+the same description or the same Object points on the same destination and pasted look reuse the
+first result. This covers a mask duplicated and inverted, the same description in several masks,
+and pasting the same masks to a photo again (from the same or another source photo) while the
+pasted look leaves that photo's model input unchanged. A paste that changes the look, a replaced
+file or a different photo computes again. The latest 256 pasted selections are kept until
+LightCraft quits.
+
 The app stays responsive and shows **Recomputing AI masks** in Activity. You can move to another
 photo and paste again before the first paste finishes: each click captures its destination
 photos and copied settings, then runs in order. Waiting operations show **Queued AI mask paste**

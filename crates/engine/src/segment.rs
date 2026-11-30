@@ -181,6 +181,9 @@ pub struct Segmenter {
     paste: Option<paste::Pending>,
     #[cfg(feature = "sam")]
     paste_queue: std::collections::VecDeque<paste::Pending>,
+    /// Selections pastes computed, reused by identical ones.
+    #[cfg(feature = "sam")]
+    memo: paste::Memo,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -205,6 +208,8 @@ impl Default for Segmenter {
             paste: None,
             #[cfg(feature = "sam")]
             paste_queue: std::collections::VecDeque::new(),
+            #[cfg(feature = "sam")]
+            memo: paste::Memo::default(),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]

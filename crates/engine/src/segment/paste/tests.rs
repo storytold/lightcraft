@@ -215,7 +215,7 @@ fn background_results_finish_after_navigation_but_never_overwrite_edits_or_cance
         let mut pending = Pending::new(&s, vec![(target, d)], "Paste Settings").unwrap();
         let selection = pending.queue.pop_front().unwrap();
         let (tx, rx) = mpsc::channel();
-        pending.flight = Some(Flight { selection, rx, started: Instant::now() });
+        pending.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
         let task = pending.task.id();
         s.segmenter.paste = Some(pending);
         assert!(s.segmenter.busy());
@@ -401,7 +401,7 @@ fn queued_cancellation_does_not_wait_for_or_cancel_the_active_paste() {
     let mut active = Pending::new(&s, vec![(first, settings())], "First").unwrap();
     let selection = active.queue.pop_front().unwrap();
     let (tx, rx) = mpsc::channel();
-    active.flight = Some(Flight { selection, rx, started: Instant::now() });
+    active.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
     let active_id = active.task.id();
     s.segmenter.paste = Some(active);
     let cancelled = completed_paste(&s, &[second]);
@@ -432,7 +432,7 @@ fn active_cancellation_releases_an_unanswered_flight_and_preserves_later_pastes(
     let mut active = Pending::new(&s, vec![(first, settings())], "First").unwrap();
     let selection = active.queue.pop_front().unwrap();
     let (tx, rx) = mpsc::channel();
-    active.flight = Some(Flight { selection, rx, started: Instant::now() });
+    active.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
     let active_id = active.task.id();
     s.segmenter.paste = Some(active);
     let later = completed_paste(&s, &[second]);
@@ -473,7 +473,7 @@ fn a_failed_paste_does_not_discard_the_next_queued_paste() {
     let mut active = Pending::new(&s, vec![(first, settings())], "First").unwrap();
     let selection = active.queue.pop_front().unwrap();
     let (tx, rx) = mpsc::channel();
-    active.flight = Some(Flight { selection, rx, started: Instant::now() });
+    active.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
     s.segmenter.paste = Some(active);
     s.segmenter.paste_queue.push_back(completed_paste(&s, &[second]));
     tx.send(outcome(Err("synthetic inference failure".into()))).unwrap();
@@ -494,7 +494,7 @@ fn an_unanswered_paste_does_not_keep_lost_object_clicks_pending() {
     let mut pending = Pending::new(&s, vec![(target, settings())], "Paste Settings").unwrap();
     let selection = pending.queue.pop_front().unwrap();
     let (_reply, rx) = mpsc::channel();
-    pending.flight = Some(Flight { selection, rx, started: Instant::now() });
+    pending.flight = Some(Flight { selection, rx, started: Instant::now(), memo: None });
     s.segmenter.paste = Some(pending);
     s.segmenter.pending = Some(super::super::PendingClicks { photo: target, mask: 7, comp: 0, hint: vec![Point::new(0.2, 0.3)], exclude: vec![] });
     assert!(s.segmenter.busy());
@@ -765,4 +765,60 @@ fn object_masks_without_points_or_with_too_many_points_are_actionable_errors() {
         assert!(err.contains(if count == 0 { "include point" } else { "at most" }), "{err}");
         assert!(s.activity.list().is_empty());
     }
+}
+
+/// An inverted duplicate of a mask, and pasting the same masks again onto the same look, reuse the
+/// computed selections; a different look still asks the model.
+#[cfg(feature = "sam")]
+#[test]
+fn identical_selections_on_the_same_look_ask_the_model_once() {
+    let model = DamagedModel::new();
+    let (mut s, _, target) = copied();
+    s.segmenter.dir = Some(model.0.clone());
+    let mut d = settings();
+    let mut copy = d.masks[0].clone();
+    copy.id = 8;
+    for c in &mut copy.components {
+        c.invert = !c.invert;
+    }
+    d.masks.push(copy);
+    // Runs a paste to completion, answering each worker request with a distinct selection.
+    let run = |s: &mut Session, d: &DevelopSettings| {
+        let mut pending = Pending::new(s, vec![(target, d.clone())], "Paste Settings").unwrap();
+        let mut asked = 0;
+        loop {
+            pending.submit_next(s).unwrap();
+            let Some(flight) = pending.flight.take() else { break };
+            asked += 1;
+            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+        }
+        assert!(pending.queue.is_empty());
+        assert_eq!(pending.done, pending.total);
+        (asked, pending.targets.remove(0).settings)
+    };
+    let segs = |d: &DevelopSettings| -> Vec<_> {
+        d.masks
+            .iter()
+            .flat_map(|m| &m.components)
+            .filter_map(|c| match &c.shape {
+                MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => seg.clone(),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (asked, first) = run(&mut s, &d);
+    let got = segs(&first);
+    assert_eq!(got.len(), 4);
+    assert!(asked < got.len(), "the duplicated mask asked the model again");
+    assert_eq!(got[..2], got[2..], "the duplicate got different selections");
+    assert_ne!(got[0], got[1]);
+
+    let (again, second) = run(&mut s, &d);
+    assert_eq!(again, 0, "pasting again onto the same look asked the model");
+    assert_eq!(segs(&second), got);
+
+    d.light.exposure += 1.0;
+    let (relit, _) = run(&mut s, &d);
+    assert!(relit > 0, "a different look reused selections computed for another model input");
 }
