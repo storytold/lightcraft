@@ -47,7 +47,7 @@ rfd = { workspace = true }
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-dispatch2 = { workspace = true }
+dispatch2 = "0.3.1"
 muda = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
