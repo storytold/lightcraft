@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
-use crate::theme::Tokens;
 use crate::tests_fixtures::SyntheticLibrary;
+use crate::theme::Tokens;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
