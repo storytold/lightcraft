@@ -108,7 +108,10 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
     let full = p.width.max(p.height) as usize;
     let e = edge.unwrap_or(full).min(full.max(1)).max(1);
     let thumb = THUMB_SIZES[THUMB_SIZES.len() - 1];
-    let (view, grid) = (s.loupe_job(id, e, e, true), s.thumb_job(id, thumb));
+    // (a build renders an online-only original too: it was asked for, or the background preparation, which leaves
+    // those photos alone, decided so; the grid's own thumbnail jobs only read the cache)
+    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: false, ..j });
+    let view = s.loupe_job(id, e, e, true);
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
     if e >= thumb { view.into_iter().chain(grid).collect() } else { grid.into_iter().chain(view).collect() }

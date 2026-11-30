@@ -50,7 +50,14 @@ pub struct RenderJob {
     pub ai_defringe: Option<crate::aidefringe::ForRender>,
     /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
     pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
+    /// Only a picture already kept may answer this job (the thumbnail cache): the original is never read. Set for a
+    /// grid thumbnail whose original is online only ([`crate::cloud_files`]), since reading it makes the cloud client
+    /// download it ([`crate::Session::thumb_job`]).
+    pub cache_only: bool,
 }
+
+/// Why a [`RenderJob::cache_only`] job without a kept picture has none.
+pub const ONLINE_ONLY: &str = "the original is online only; it isn't downloaded for a thumbnail";
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
 pub fn fit_for_display(img: &Rgba8, max_w: usize, max_h: usize) -> Rgba8 {
@@ -343,6 +350,9 @@ impl RenderJob {
                 frame: None,
                 slide_photo: None,
             };
+        }
+        if self.cache_only {
+            return self.failed(ONLINE_ONLY.to_string());
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below

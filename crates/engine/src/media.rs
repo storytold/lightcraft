@@ -71,6 +71,9 @@ pub struct MediaCache {
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
+    /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
+    pub online_only: fn(&std::path::Path) -> bool,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
