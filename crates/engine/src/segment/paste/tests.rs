@@ -54,6 +54,20 @@ fn copied() -> (Session, PhotoId, PhotoId) {
 /// These commands formerly succeeded by installing the source photo's cached segmentation.
 #[test]
 fn paste_ai_masks_requires_a_model_without_changing_any_destination() {
+    #[cfg(feature = "sam")]
+    if lightcraft_segment::remote::configured().is_some() {
+        // Change only the child's environment so other tests can run in parallel.
+        let test = concat!(module_path!(), "::paste_ai_masks_requires_a_model_without_changing_any_destination");
+        let test = test.split_once("::").unwrap().1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env_remove(lightcraft_segment::remote::ENV)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
     for background in [false, true] {
         for command in ["develop.paste", "develop.pastePrevious"] {
             let (mut s, _, target) = copied();
@@ -107,10 +121,24 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     let before = s.develop_of(target).unwrap();
     let partial = s.clipboard.clone().unwrap();
     let ids = vec![target; MAX_SELECTIONS];
-    let err = s.paste_settings(&ids, &partial, "Paste Settings").unwrap_err();
+    let err = s.paste_settings(&ids, partial, "Paste Settings").unwrap_err();
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(s.activity.list().is_empty());
+}
+
+#[test]
+fn paste_expands_only_mask_structure_and_prompts() {
+    let source = settings();
+    let mut partial = json!({"masks": source.masks, "light": {"exposure": 0.7}});
+    let mut expected = partial.clone();
+    for i in 0..2 {
+        let shape = expected["masks"][0]["components"][i]["shape"].as_object_mut().unwrap();
+        shape.remove("seg").unwrap();
+        shape.remove("detail").unwrap();
+    }
+    assert_eq!(prepare_paste_partial(&mut partial).unwrap(), 2);
+    assert_eq!(partial, expected, "only the cached grids and detail should be removed");
 }
 
 #[cfg(feature = "sam")]
@@ -461,6 +489,25 @@ fn a_failed_paste_does_not_discard_the_next_queued_paste() {
 
 #[cfg(feature = "sam")]
 #[test]
+fn an_unanswered_paste_does_not_keep_lost_object_clicks_pending() {
+    let (mut s, _, target) = copied();
+    let mut pending = Pending::new(&s, vec![(target, settings())], "Paste Settings").unwrap();
+    let selection = pending.queue.pop_front().unwrap();
+    let (_reply, rx) = mpsc::channel();
+    pending.flight = Some(Flight { selection, rx, started: Instant::now() });
+    s.segmenter.paste = Some(pending);
+    s.segmenter.pending = Some(super::super::PendingClicks { photo: target, mask: 7, comp: 0, hint: vec![Point::new(0.2, 0.3)], exclude: vec![] });
+    assert!(s.segmenter.busy());
+    assert_eq!(s.segmenter.worker.pending(), 0);
+
+    s.segment_poll();
+
+    assert!(s.segmenter.pending_clicks().is_none(), "an idle worker has no click reply left to send");
+    assert!(s.segmenter.busy(), "the unanswered paste still has work pending");
+}
+
+#[cfg(feature = "sam")]
+#[test]
 fn edited_queued_destinations_are_not_started_and_later_jobs_still_finish() {
     let (mut s, source, first) = copied();
     let second = s.catalog.photos().find(|p| p.id != source && p.id != first).unwrap().id;
@@ -542,7 +589,7 @@ fn pastes_excluding_masking_are_allowed_on_pending_ai_paste_destinations() {
 
 #[cfg(feature = "sam")]
 #[test]
-fn the_queue_bounds_all_requests_before_cloning_more_settings() {
+fn paste_queue_bounds_all_requests_before_cloning_more_settings() {
     let model = DamagedModel::new();
     let (mut s, source, first) = copied();
     let second = s.catalog.photos().find(|p| p.id != source && p.id != first).unwrap().id;
@@ -560,6 +607,10 @@ fn the_queue_bounds_all_requests_before_cloning_more_settings() {
     }
     let err = s.execute("develop.paste", &json!({"ids": [second.0]})).unwrap_err();
     assert!(err.to_string().contains("64"), "{err}");
+    let commits = s.commits();
+    let empty = s.execute("develop.pastePrevious", &json!({"ids": [source.0], "groups": ["masks"]})).unwrap();
+    assert_eq!(empty, json!({"changed": 0, "from": source.0}));
+    assert_eq!(s.commits(), commits, "a request without destinations does not create an undo step");
     assert_eq!(s.segmenter.paste_queue.len(), MAX_PASTES);
     assert_eq!(s.activity.list().len(), MAX_PASTES);
 }

@@ -770,7 +770,7 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
-            let idle = !self.segmenter.busy();
+            let idle = self.segmenter.worker.pending() == 0;
             let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
             for o in done {
                 self.apply_outcome(o, &mut polled);

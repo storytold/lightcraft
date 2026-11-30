@@ -1174,7 +1174,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let mut out = s.paste_settings(&ids, &partial, "Paste from Previous")?;
+                let mut out = s.paste_settings(&ids, partial, "Paste from Previous")?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1196,7 +1196,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                s.paste_settings(&ids, &clip, "Paste Settings")
+                s.paste_settings(&ids, clip, "Paste Settings")
             }
         ),
         cmd!(

@@ -18,6 +18,8 @@ impl LightcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightcraft_develop::Mask;
+    use lightcraft_engine::segment::Polled;
     use serde_json::json;
 
     fn app() -> LightcraftApp {
@@ -31,6 +33,26 @@ mod tests {
             app.paste_feedback(&Ok(json!({"pending": true, "changed": changed, "targets": 2})));
             assert!(app.ui.toast.is_none(), "progress belongs in Activity, not a success toast");
         }
+    }
+
+    #[test]
+    fn queued_paste_completion_forgets_only_removed_mask_overlays() {
+        let mut s = crate::Session::with_demo();
+        let photo = s.active().unwrap();
+        let mut settings = (*s.develop_of(photo).unwrap()).clone();
+        settings.masks = vec![Mask { id: 7, ..Default::default() }, Mask { id: 8, ..Default::default() }];
+        s.set_develop(photo, settings.clone(), "Old masks").unwrap();
+        let mut app = LightcraftApp::new(s, crate::Services::default());
+        app.ui.mask_overlay_hidden = vec![(photo, 7), (photo, 8)];
+        let ctx = egui::Context::default();
+        app.apply_ai_mask_results(&ctx, 0.0, Polled::default());
+        assert_eq!(app.ui.mask_overlay_hidden, [(photo, 7), (photo, 8)]);
+
+        // The engine's async paste applies its settings before it reports the result to the UI.
+        settings.masks.retain(|mask| mask.id == 8);
+        app.session.set_develop(photo, settings, "Paste Settings").unwrap();
+        app.apply_ai_mask_results(&ctx, 1.0, Polled { changed: true, ..Default::default() });
+        assert_eq!(app.ui.mask_overlay_hidden, [(photo, 8)]);
     }
 
     #[test]

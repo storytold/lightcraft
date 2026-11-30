@@ -13,15 +13,35 @@ const TOO_MANY: &str = "AI mask pastes can queue at most 10,000 selections. Past
 #[cfg(feature = "sam")]
 const MAX_PASTES: usize = 64;
 
-fn count_ai(d: &DevelopSettings) -> usize {
-    d.masks.iter().flat_map(|m| &m.components).filter(|c| matches!(c.shape, MaskShape::Object { .. } | MaskShape::Prompt { .. })).count()
+fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
+    if partial.get("masks").is_none() {
+        return Ok(0);
+    }
+    let Ok(mut copied) = DevelopSettings::default().merged(partial) else { return Ok(0) };
+    let mut count = 0;
+    for component in copied.masks.iter_mut().flat_map(|mask| &mut mask.components) {
+        if let MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } = &mut component.shape {
+            *seg = None;
+            detail.clear();
+            count += 1;
+        }
+    }
+    // Keep the prompts and mask structure, without copying discarded grids and patches to every photo.
+    if count > 0
+        && let Some(masks) = partial.get_mut("masks")
+    {
+        *masks = serde_json::to_value(copied.masks).map_err(|e| crate::EngineError::Other(format!("could not prepare pasted masks: {e}")))?;
+    }
+    Ok(count)
 }
 
 impl Session {
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], partial: &Value, label: &str) -> Result<Value> {
-        let copied_ai =
-            if partial.get("masks").is_some() { count_ai(&lightcraft_develop::apply_partial(&DevelopSettings::default(), partial, 1.0)) } else { 0 };
-        // Bound the work before cloning the clipboard's segmentation grids for every target.
+    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], mut partial: Value, label: &str) -> Result<Value> {
+        if ids.is_empty() {
+            return Ok(json!({"changed": 0}));
+        }
+        let copied_ai = prepare_paste_partial(&mut partial)?;
+        // Bound inference work before expanding the settings to every target.
         if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
         }
@@ -30,7 +50,7 @@ impl Session {
             self.check_paste_queue(ids, copied_ai)?;
         }
         let targets: Vec<_> =
-            ids.iter().filter_map(|id| self.develop_of(*id).map(|before| (*id, lightcraft_develop::apply_partial(&before, partial, 1.0)))).collect();
+            ids.iter().filter_map(|id| self.develop_of(*id).map(|before| (*id, lightcraft_develop::apply_partial(&before, &partial, 1.0)))).collect();
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || targets.is_empty() {
             let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op(id, d, label)).collect();
@@ -147,9 +167,6 @@ impl Pending {
         let mut queue = VecDeque::new();
         for (id, mut settings) in proposed {
             let photo = s.catalog.photo(id).ok_or("no such photo")?;
-            // Legacy mask clicks must be moved onto the photo before being sent to the model.
-            let drawn = settings.clone();
-            s.attach_masks(id, &drawn, &mut settings);
             for (mask, m) in settings.masks.iter_mut().enumerate() {
                 for (component, c) in m.components.iter_mut().enumerate() {
                     match &mut c.shape {
@@ -181,6 +198,11 @@ impl Pending {
                     }
                     queue.push_back(Selection { target: targets.len(), mask, component });
                 }
+            }
+            // Move legacy click coordinates onto the photo after clearing any grids we would resample and discard.
+            if settings.masks.iter().any(|mask| !mask.on_photo) {
+                let drawn = settings.clone();
+                s.attach_masks(id, &drawn, &mut settings);
             }
             targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings });
         }

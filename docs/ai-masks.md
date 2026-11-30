@@ -85,8 +85,10 @@ clicks remain separate undo steps. Cancelling or failing one operation does not 
 At most 64 operations and 10,000 AI selections can be pending across all pastes. A new paste
 requiring AI-mask recomputation is refused as a whole if any destination already has a pending
 AI-mask paste; wait for that paste to finish, or cancel it in Activity before trying that photo
-again. Pastes excluding Masking still apply immediately; if they change a pending destination,
-that older AI-mask paste is discarded.
+again. Pastes excluding Masking still apply immediately. A change to a pending destination
+invalidates its older AI-mask paste. The older paste stays pending until it checks the destination
+before its next job or commit. A new AI-mask paste may still be refused for overlap until then,
+or you can cancel the older paste in Activity.
 
 Cancel, a missing or damaged model, a destination edited while waiting or computing, or an edit
 interaction still open on any destination when computation finishes leaves the entire paste
@@ -97,8 +99,8 @@ A description with no match produces an empty selection. SAM 3 must already be i
 
 Immediate refusals are shown as errors from every paste entry point. Paste Selected Settings
 keeps the chosen groups open on refusal so they can be corrected and retried. A queued paste
-shows progress in Activity, not a premature “Settings pasted” message; that message is only
-shown when a synchronous paste has actually changed settings.
+shows progress in Activity. “Settings pasted” appears after a synchronous paste applies settings
+to at least one destination, including destinations that already had those settings.
 
 Subject, Sky and Background already evaluate on each photo during rendering; their current
 heuristic/model limitations are unchanged. Sync Settings, Auto Sync and presets are not covered
