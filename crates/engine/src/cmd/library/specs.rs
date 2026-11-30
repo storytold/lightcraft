@@ -1285,7 +1285,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "album.moveEarlier",
             "Move Earlier in Album",
-            ["Photo"],
+            ["View", "Sort"],
             Some("Cmd+Alt+Left"),
             "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
             in_custom_album,
@@ -1294,7 +1294,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "album.moveLater",
             "Move Later in Album",
-            ["Photo"],
+            ["View", "Sort"],
             Some("Cmd+Alt+Right"),
             "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
             in_custom_album,
