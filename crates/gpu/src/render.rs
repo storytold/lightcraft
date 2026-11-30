@@ -1064,6 +1064,7 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         let m = local::wb_matrix_for(info, s);
         let mut p = vec![m.is_some() as u32];
         p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        p.push(u32::from(plan.signed_nr));
         let out = cx.gpu.buffer(n * 3);
         map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
         let out = defringe(cx, out, plan);
@@ -1079,6 +1080,13 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         }
     };
     let img = denoise(cx, img, plan, colour_noise);
+    let img = if plan.signed_nr {
+        let out = cx.gpu.buffer(n * 3);
+        map(cx, "clamp_rgb_k", n, &[], [Some(&img), None, None], &out);
+        out
+    } else {
+        img
+    };
     if !lightcraft_pipeline::lens_blur::renders(s) {
         return img;
     }

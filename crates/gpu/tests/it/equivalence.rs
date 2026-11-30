@@ -97,6 +97,40 @@ fn warm_green_wb_zero_crossing_gpu_matches_cpu_on_v10() {
 }
 
 #[test]
+fn signed_raw_colour_noise_reduction_matches_cpu_and_window() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(192, 160, |x, y| {
+        let n = if (x + y) % 2 == 0 { 1.0 } else { -1.0 };
+        [0.008 + 0.022 * n, 0.008 - 0.007 * n, 0.008 + 0.012 * n]
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    s.detail.nr_color = 100.0;
+    s.detail.sharpen_amount = 0.0;
+    let fit = RenderRequest::fit(192, 160);
+    let window = lightcraft_pipeline::PixelWindow { x: 48, y: 40, w: 96, h: 80 };
+    let full = render(&src, &info, &s, &fit).image;
+    for req in [fit, RenderRequest { window: Some(window), ..fit }] {
+        assert!(lightcraft_pipeline::plan(&src, &info, &s, &req).signed_nr);
+        let cpu = render(&src, &info, &s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without fallback").image;
+        let (mean, max, _) = diff(&cpu, &gpu);
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "mean {mean:.3}, max {max}");
+        if req.window.is_some() {
+            for y in 16..window.h - 16 {
+                for x in 16..window.w - 16 {
+                    let a = full.data[(window.y + y) * full.width + window.x + x];
+                    let b = gpu.data[y * window.w + x];
+                    assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= MAX_LSB), "{x},{y}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn tone_curves_1024_lut_gpu_matches_cpu_without_fallback() {
     if !gpu() {
         return;
