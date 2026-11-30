@@ -236,6 +236,11 @@ fn keyboard_moves_step_over_photos_a_filter_hides() {
     let r = s.execute("album.moveEarlier", &json!({"ids": [o[2]]})).unwrap();
     assert_eq!(r["moved"], true);
     assert_eq!(shown(&mut s), vec![o[2], o[0], o[3], o[4]], "past the hidden photo, to the left of the shown neighbour");
+    // the first shown photo, named with the hidden one: already first in the grid, so nothing moves
+    let before = shown(&mut s);
+    let r = s.execute("album.moveEarlier", &json!({"ids": [before[0], o[1]]})).unwrap();
+    assert_eq!(r["moved"], false);
+    assert_eq!(shown(&mut s), before);
     s.execute("library.filter", &json!({"rating": 0})).unwrap();
     assert!(shown(&mut s).contains(&o[1]), "the hidden photo is still in the album");
 }

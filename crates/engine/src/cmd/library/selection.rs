@@ -372,9 +372,10 @@ pub(super) fn move_step(s: &mut Session, p: &Value, later: bool) -> Result<Value
     let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
     let first = grid.iter().position(|x| moving.contains(x));
     let last = grid.iter().rposition(|x| moving.contains(x));
-    let (Some(first), Some(last)) = (first, last) else { return Err(bad(c, "none of these photos is in the album")) };
-    // already at that end, side by side: nothing to move
-    let together = last - first + 1 == moving.len();
+    let (Some(first), Some(last)) = (first, last) else { return Err(bad(c, "none of these photos is shown in the album")) };
+    // already at that end, side by side: nothing to move (a target a filter hides isn't in the grid to count)
+    let shown = grid.iter().filter(|x| moving.contains(x)).count();
+    let together = last - first + 1 == shown;
     let at_end = if later { last + 1 == grid.len() } else { first == 0 };
     if together && at_end {
         let order = s.catalog.album_photo_order(a);
