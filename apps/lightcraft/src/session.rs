@@ -60,7 +60,8 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                     let _ = tx.send(result);
                     repaint.request_repaint();
                 })
-                .map_err(|e| format!("could not start the file dialog: {e}"))?;
+                // only the system's reason: the UI says what failed, in its language (`pick::poll`)
+                .map_err(|e| e.to_string())?;
             Ok(rx)
         })),
         log_file: log_file.map(|p| p.display().to_string()),

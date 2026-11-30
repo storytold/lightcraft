@@ -10,7 +10,7 @@
 //! web, where browser pickers are asynchronous already; tests) answer through the synchronous
 //! services as before.
 
-use crate::{LightcraftApp, Services};
+use crate::{LightcraftApp, Services, i18n::Locale};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -66,8 +66,9 @@ pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 pub type PickResult = Result<Vec<String>, String>;
 
 /// The host's dialog starter: shows the request without blocking and answers through the
-/// channel. The outer `Err` means no dialog could be started; the channel can report failures
-/// that happen after it starts.
+/// channel. The outer `Err` means no dialog could be started and carries only the system's
+/// reason: [`poll`] says in the UI language what failed. The channel can report failures that
+/// happen after it starts.
 pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<PickResult>, String>>;
 
 /// A command's pending dialog response, including a failed start. A successful choice runs the
@@ -131,13 +132,37 @@ pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) 
     Value::Object(p)
 }
 
-fn failed(app: &mut LightcraftApp, ctx: &egui::Context, error: &str) {
-    log::error!("File chooser: {error}");
+/// Why a command's file chooser gave no answer.
+enum Failure<'a> {
+    /// The dialog's own report (from the system, or a caught panic).
+    Reported(&'a str),
+    /// The host could not start the dialog, for the system's reason given.
+    NotStarted(&'a str),
+    /// The dialog's thread ended without answering.
+    NoAnswer,
+}
+
+impl Failure<'_> {
+    /// The failure in `language`. Only LightCraft's own words are translated: a report from the
+    /// system stays as it came, since no catalog can know it.
+    fn text(&self, language: Locale) -> String {
+        match self {
+            Self::Reported(error) => (*error).to_string(),
+            Self::NotStarted(error) => format!("{} {error}", language.tr("could not start the file dialog:")),
+            Self::NoAnswer => language.tr("the file dialog ended without an answer").to_string(),
+        }
+    }
+}
+
+fn failed(app: &mut LightcraftApp, ctx: &egui::Context, failure: Failure<'_>) {
+    // the log stays in English whatever the UI language
+    log::error!("File chooser: {}", failure.text(Locale::En));
     app.toast_error(
         ctx,
         format!(
-            "{} {error}\n{}",
+            "{} {}\n{}",
             crate::i18n::tr("Couldn't open the file chooser:"),
+            failure.text(crate::i18n::language()),
             crate::i18n::tr("Try starting LightCraft from your desktop or terminal.")
         ),
     );
@@ -148,7 +173,7 @@ fn failed(app: &mut LightcraftApp, ctx: &egui::Context, error: &str) {
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let errors: Vec<_> = app.services.dialog_errors.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
     for error in errors {
-        failed(app, ctx, &error);
+        failed(app, ctx, Failure::Reported(&error));
     }
     if app.pending_picks.is_empty() {
         return;
@@ -159,16 +184,16 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         let result = match &p.rx {
             Ok(rx) => rx.try_recv(),
             Err(error) => {
-                failed(app, ctx, error);
+                failed(app, ctx, Failure::NotStarted(error));
                 continue;
             }
         };
         match result {
             Ok(Ok(paths)) if paths.is_empty() => {}
             Ok(Ok(paths)) => answered.push((p, paths)),
-            Ok(Err(error)) => failed(app, ctx, &error),
+            Ok(Err(error)) => failed(app, ctx, Failure::Reported(&error)),
             Err(TryRecvError::Empty) => waiting.push(p),
-            Err(TryRecvError::Disconnected) => failed(app, ctx, "the file dialog ended without an answer"),
+            Err(TryRecvError::Disconnected) => failed(app, ctx, Failure::NoAnswer),
         }
     }
     if !waiting.is_empty() {
@@ -347,6 +372,45 @@ mod tests {
         assert!(h.painted_text().iter().any(|text| text.contains("worker unavailable")));
         assert!(!matches!(h.app.ui.dialog, Some(Dialog::Import { .. })));
         assert!(h.app.run("view.squareGrid", json!({})).is_ok());
+    }
+
+    /// In another language, the failure toast says in that language that the dialog could not
+    /// start or ended without an answer, and shows the system's reason exactly as it came.
+    #[test]
+    fn a_failure_toast_translates_our_words_and_keeps_the_system_reason() {
+        struct English;
+        impl Drop for English {
+            fn drop(&mut self) {
+                crate::i18n::set_language(Locale::En);
+            }
+        }
+        let _english = English;
+        // craft-i18n has not translated these yet: stand-ins show that the toast looks them up
+        let _not_started = crate::i18n::TestTranslation::new(Locale::De, "could not start the file dialog:", "Dateiauswahl startet nicht:");
+        let _no_answer =
+            crate::i18n::TestTranslation::new(Locale::De, "the file dialog ended without an answer", "Dateiauswahl ohne Antwort beendet");
+        const SYSTEM: &str = "Resource temporarily unavailable (os error 11)";
+        let shown = |h: &Headless, part: &str| h.painted_text().iter().any(|text| text.contains(part));
+
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        app.ui.language = Locale::De;
+        app.services.picker = Some(Box::new(|_| Err(SYSTEM.into())));
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.settle(SETTLE);
+        h.app.run("file.addPhotos", json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(shown(&h, &format!("Dateiauswahl startet nicht: {SYSTEM}")), "{:?}", h.painted_text());
+        assert!(!shown(&h, "could not start"));
+
+        let (mut h, asked) = app_with_picker();
+        h.app.ui.language = Locale::De;
+        h.app.run("file.addFolder", json!({})).unwrap();
+        asked.lock().unwrap().pop();
+        h.step();
+        h.step();
+        assert!(shown(&h, "Dateiauswahl ohne Antwort beendet"), "{:?}", h.painted_text());
+        assert!(!shown(&h, "ended without an answer"));
     }
 
     fn screenshot(h: &mut Headless, name: &str) {

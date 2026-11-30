@@ -245,6 +245,10 @@ fn tr_ctx_in<'a>(language: Locale, context: &str, source: &'a str) -> &'a str {
 /// Catalog values are `'static` (they live in the embedded file), so a translation can be handed
 /// out for as long as the `'static` key it was looked up by.
 fn tr_in(language: Locale, source: &str) -> &str {
+    #[cfg(test)]
+    if let Some(translation) = TestTranslation::find(language, source) {
+        return translation;
+    }
     if language.catalog().is_empty() {
         return source;
     }
@@ -255,6 +259,40 @@ fn tr_in(language: Locale, source: &str) -> &str {
         let verbatim = cache.entry(language).or_insert_with(|| catalog_verbatim(language));
         verbatim.get(source).copied().unwrap_or(source)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRANSLATIONS: RefCell<Vec<(Locale, &'static str, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Test only: a translation of one message that [`tr`] gives on this thread until it is dropped.
+/// A feature PR adds English only (translations come from storytold/craft-i18n), so this is how a
+/// test shows that a new message is looked up where it is displayed.
+#[cfg(test)]
+pub(crate) struct TestTranslation(Locale, &'static str);
+
+#[cfg(test)]
+impl TestTranslation {
+    pub(crate) fn new(language: Locale, source: &'static str, translation: &'static str) -> Self {
+        TEST_TRANSLATIONS.with_borrow_mut(|list| list.push((language, source, translation)));
+        Self(language, source)
+    }
+
+    fn find(language: Locale, source: &str) -> Option<&'static str> {
+        TEST_TRANSLATIONS.with_borrow(|list| list.iter().rev().find(|(l, s, _)| *l == language && *s == source).map(|entry| entry.2))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTranslation {
+    fn drop(&mut self) {
+        TEST_TRANSLATIONS.with_borrow_mut(|list| {
+            if let Some(at) = list.iter().rposition(|(l, s, _)| (*l, *s) == (self.0, self.1)) {
+                list.remove(at);
+            }
+        });
+    }
 }
 
 /// One language's catalog keyed for lookup, with values that outlive the catalog's own borrow.
