@@ -1767,8 +1767,8 @@ fn cube_profiles_follow_a_moved_library() {
     s.close_library().unwrap();
     drop(s);
 
-    // the copy is gone: the entry stays, but choosing it is refused rather than rendering as no profile
-    lightcraft_pipeline::lut::unregister(&id);
+    // the copy is gone, and the library is opened again in the same process (the LUT loaded above is still in the
+    // registry): the entry stays, but choosing it is refused rather than rendering with what was loaded before
     std::fs::remove_file(&file).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&new, false).unwrap();
