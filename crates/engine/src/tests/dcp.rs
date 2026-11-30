@@ -590,6 +590,14 @@ fn camera_profiles_from_a_folder_are_grouped_by_its_name() {
         assert_eq!(r["imported"][0]["id"], id.as_str(), "the same profile, not a second copy: {r}");
         assert_eq!(group_of(&s, &id).as_deref(), Some("Film Looks"));
         assert_eq!(s.profile_info(&id).map(|(_, g)| g), Some("Film Looks"));
+        // a folder named only for what it holds adds no group of its own
+        let generic = dir.join("Lightroom Camera Profiles");
+        std::fs::create_dir_all(&generic).unwrap();
+        std::fs::write(generic.join("Other.dcp"), write_dcp(&swapping_profile("Other")).unwrap()).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [generic.to_string_lossy()]})).unwrap();
+        let other_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(group_of(&s, &other_id).as_deref(), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+        s.execute("profile.deleteImported", &json!({"id": other_id})).unwrap();
         s.close_library().unwrap();
     }
     let mut s = Session::new().with_fs();
