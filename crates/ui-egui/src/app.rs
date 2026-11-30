@@ -237,7 +237,21 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -709,14 +723,8 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
-        // the way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any
-        // other view forgets it (People does so itself), so a later Escape doesn't jump to People
-        if !matches!(
-            self.ui.view,
-            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
-        ) {
-            self.ui.person_from = None;
-        }
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }

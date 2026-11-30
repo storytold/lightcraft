@@ -138,7 +138,7 @@ fn rename_person_asks_before_merging() {
 }
 
 /// Escape goes back to the person page also after stepping to other photos in the loupe; once the loupe is left
-/// some other way, Escape from a photo opened later goes to the grid.
+/// some other way, also within one frame (a script), Escape from a photo opened later goes to the grid.
 #[test]
 fn escape_returns_to_the_person_page_until_the_loupe_is_left() {
     let mut h = demo();
@@ -174,4 +174,16 @@ fn escape_returns_to_the_person_page_until_the_loupe_is_left() {
     h.step();
     escape(&mut h);
     assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+
+    // the same, as one script: commands run in one frame, with no pass in between
+    open(&mut h);
+    for (command, params) in [
+        ("view.photoGrid", json!({})),
+        ("library.select", json!({"ids": [ids[1].0], "active": ids[1].0})),
+        ("view.detail", json!({})),
+        ("view.back", json!({})),
+    ] {
+        h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "a script that left the loupe doesn't go back to People");
 }
