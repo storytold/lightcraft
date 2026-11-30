@@ -1420,3 +1420,35 @@ fn a_sweep_stops_while_it_lists_a_big_shard() {
     assert!(swept.is_none(), "stopped while listing: {swept:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4689 (CodeRabbit on #4919): a read that opened a cleared file just before the clear's deleting removed it
+/// and finished never gets the picture of before, though there is no clear by the time it looks at the file's date.
+#[test]
+fn a_read_while_a_clear_finishes_never_gets_the_picture_of_before() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let dir = temp_dir("clear-finish-read-race");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"one picture");
+    let got = AtomicUsize::new(0);
+    for _ in 0..1000 {
+        assert!(d.put(key, &gradient(16, 16, 1)));
+        assert!(d.begin_clear());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let _stop = OnDrop(|| stop.store(true, Ordering::Release));
+            let reader = s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if d.get(key).is_some() || d.dims(key).is_some() {
+                        got.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            d.finish_clear(&|| false, &|_, _| {}).unwrap();
+            stop.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
+        assert!(!d.clearing());
+    }
+    assert_eq!(got.load(Ordering::Relaxed), 0, "a cleared picture was read back");
+    let _ = std::fs::remove_dir_all(&dir);
+}

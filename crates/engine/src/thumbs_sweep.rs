@@ -172,8 +172,9 @@ pub(crate) fn sweep(
     let keyed = t0.elapsed();
     let before = std::time::SystemTime::now().checked_sub(unused_for).unwrap_or(std::time::UNIX_EPOCH);
     let swept = disk.sweep(&|k| live.binary_search(&k).is_ok(), before, stopped, progress)?;
-    // (a folder that could not be read is swept at the next open, not a week later)
-    if swept.unread == 0 {
+    // (a folder that could not be read is swept at the next open, not a week later; and a pass that kept files
+    // unused for longer than the weekly sweep would, Remove Unused in a library open for weeks, is not one)
+    if swept.unread == 0 && unused_for <= UNUSED_FOR {
         disk.mark_swept();
     }
     log::info!(

@@ -80,3 +80,67 @@ fn a_clear_takes_every_picture_at_once_and_deletes_only_the_files_of_before() {
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #4689 (CodeRabbit on #4919): a clear begun while the deleting of the one before runs leaves its files to
+/// that deleting, which goes on to them: none is left for the next open. (A clear stops a removal of unused previews,
+/// not that deleting.)
+#[test]
+fn a_clear_while_the_one_before_is_deleted_is_deleted_too() {
+    let (mut s, root, ids) = library("clear-twice", 2);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    // (enough files that the first deleting still runs when the second clear comes)
+    let shard = thumbs.join("ab");
+    std::fs::create_dir_all(&shard).unwrap();
+    for i in 0..3000u32 {
+        std::fs::write(shard.join(format!("ab{i:030x}.{}", lightcraft_preview::disk::EXT)), b"x").unwrap();
+    }
+    let mut files = pictures(&thumbs);
+    files.extend(std::fs::read_dir(&shard).unwrap().map(|e| e.unwrap().path()));
+    age(&files, Duration::from_secs(60));
+
+    let r = s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(r["deleting"], true, "{r}");
+    assert!(s.preview_cache_busy(), "the first deleting runs");
+    build(&mut s, &ids[..1]);
+    let r = s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(r["deleting"], true, "{r}");
+    wait_idle(&s);
+    let info = s.execute("library.previewCacheInfo", &json!({"wait": true})).unwrap();
+    assert_eq!(info["clearing"], false, "both clears' files were deleted: {info}");
+    assert!(pictures(&thumbs).is_empty(), "nothing of before either clear is left");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): Remove Unused Previews says what it could not read or remove (nothing here).
+#[test]
+fn removing_unused_previews_reports_what_it_could_not_do() {
+    let (mut s, root, ids) = library("prune-report", 1);
+    build(&mut s, &ids);
+    let r = s.execute("library.prunePreviews", &json!({"wait": true})).unwrap();
+    assert_eq!((r["unread"].as_u64(), r["failed"].as_u64()), (Some(0), Some(0)), "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (CodeRabbit on #4919): a removal that kept files unused for longer than the weekly sweep does (Remove
+/// Unused in a library open for more than a month) doesn't count as that sweep: the weekly one still runs.
+#[test]
+fn only_a_removal_as_thorough_as_the_weekly_sweep_counts_as_it() {
+    let (mut s, root, ids) = library("prune-marks", 1);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let week = Duration::from_secs(7 * 24 * 3600);
+    let cache = s.media.rendered.clone();
+    let disk = cache.disk().unwrap();
+    let sweep = |unused_for| {
+        let _ = std::fs::remove_file(thumbs.join(".lightcraft-swept"));
+        crate::thumbs_sweep::sweep(disk, s.sweep_photos(), unused_for, &|| false, &|_, _| {}).unwrap();
+        disk.sweep_due(week)
+    };
+    assert!(sweep(crate::thumbs_sweep::UNUSED_FOR + Duration::from_secs(3600)), "a narrower pass: the weekly sweep is still due");
+    assert!(!sweep(crate::thumbs_sweep::UNUSED_FOR), "the weekly sweep's own pass marks it done");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -45,6 +45,8 @@ pub(crate) struct CacheState {
     counted: Option<(Counted, web_time::Instant)>,
     /// A count runs.
     counting: bool,
+    /// Moves on whenever the files change by hand (a removal ended, a clear): a count begun before is not kept.
+    revision: u64,
     /// Remove unused or a clear's deleting runs (by its activity kind's label), with the flag that stops it.
     job: Option<(&'static str, Arc<AtomicBool>)>,
 }
@@ -57,7 +59,24 @@ fn lock(state: &SharedCacheState) -> std::sync::MutexGuard<'_, CacheState> {
 
 /// Forget the last count, so the next look counts again (after files went, or a clear).
 fn recount(state: &SharedCacheState) {
-    lock(state).counted = None;
+    forget_count(&mut lock(state));
+}
+
+/// [`recount`], with the state already locked: a count running now is not kept either.
+fn forget_count(s: &mut CacheState) {
+    s.counted = None;
+    s.revision = s.revision.wrapping_add(1);
+}
+
+/// Keep `counted`, made by a count begun at `revision`: not when the files changed by hand since (a count that
+/// listed the folder before a clear would be taken for one made after it).
+fn keep_count(s: &mut CacheState, revision: u64, counted: Option<Counted>) {
+    s.counting = false;
+    if let Some(c) = counted
+        && s.revision == revision
+    {
+        s.counted = Some((c, web_time::Instant::now()));
+    }
 }
 
 impl Session {
@@ -71,19 +90,16 @@ impl Session {
         {
             let state = self.cache_state.clone();
             let due = {
-                let s = lock(&state);
-                !s.counting && s.counted.is_none_or(|(_, at)| at.elapsed() >= COUNT_KEPT)
+                let mut s = lock(&state);
+                let due = !s.counting && s.counted.is_none_or(|(_, at)| at.elapsed() >= COUNT_KEPT);
+                s.counting |= due;
+                due.then_some(s.revision)
             };
-            if due {
-                lock(&state).counting = true;
+            if let Some(revision) = due {
                 let count = move |cache: &lightcraft_preview::PreviewCache, state: &SharedCacheState| {
                     // (given up when the library is closed or another is opened: its cache is retired then)
                     let counted = cache.disk().and_then(|d| d.count(&|| cache.generation() == u64::MAX));
-                    let mut s = lock(state);
-                    s.counting = false;
-                    if let Some(c) = counted {
-                        s.counted = Some((c, web_time::Instant::now()));
-                    }
+                    keep_count(&mut lock(state), revision, counted);
                 };
                 if wait {
                     count(&cache, &state);
@@ -146,12 +162,24 @@ impl Session {
             };
             if wait {
                 let swept = run(None).ok_or_else(|| bad(C, "stopped before every file was looked at"))?;
-                return Ok(json!({"files": swept.files, "bytes": swept.bytes}));
+                // (`unread` and `failed` not 0: some of the cache could not be read or removed, and stays)
+                return Ok(json!({"files": swept.files, "bytes": swept.bytes, "unread": swept.unread, "failed": swept.failed}));
             }
             let row = self.activity.start("cache", "Removing unused previews", crate::activity::Cancel::Flag(stop_row));
-            self.spawn_cache_job("lc-thumbs-prune", &stop_spawn, move || {
-                let _ = run(Some(&row));
+            let started = self.spawn_cache_job("lc-thumbs-prune", &stop_spawn, move || {
+                if let Some(s) = run(Some(&row))
+                    && (s.unread > 0 || s.failed > 0)
+                {
+                    log::warn!(
+                        "thumbnail cache: removing unused previews, {} folders or files could not be read and {} could not be removed",
+                        s.unread,
+                        s.failed
+                    );
+                }
             });
+            if !started {
+                return Err(bad(C, "the removal could not be started"));
+            }
             Ok(json!({"started": true}))
         }
     }
@@ -169,14 +197,12 @@ impl Session {
         };
         self.media.clear_sources();
         recount(&self.cache_state);
-        // (a removal under way has nothing left to look at)
-        if let Some((_, stop)) = &lock(&self.cache_state).job {
+        // (a removal under way has nothing left to look at; a clear's deleting under way goes on to this clear's files)
+        if let Some((_, stop)) = lock(&self.cache_state).job.as_ref().filter(|(what, _)| *what == "prune") {
             stop.store(true, Ordering::Relaxed);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if deleting {
-            self.finish_clear_in_background("Clearing the preview cache");
-        }
+        let deleting = deleting && self.finish_clear_in_background("Clearing the preview cache");
         let mut out = json!({"cleared": true, "deleting": deleting});
         if rebuild {
             if let Some(b) = self.preview_build.as_ref().filter(|b| b.running()) {
@@ -189,16 +215,17 @@ impl Session {
 
     /// Delete the files a clear left ([`lightcraft_preview::DiskCache::finish_clear`]) on a thread of its own with a
     /// row in the activity stack labelled `label`, giving way to the photo on screen. Stopped, the rest is deleted at
-    /// the next open (the files still count as gone meanwhile).
+    /// the next open (the files still count as gone meanwhile). Returns whether the files are being deleted: by a
+    /// thread started now or the one deleting already.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn finish_clear_in_background(&mut self, label: &'static str) {
+    pub(crate) fn finish_clear_in_background(&mut self, label: &'static str) -> bool {
         let cache = self.media.rendered.clone();
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut s = lock(&self.cache_state);
             if s.job.as_ref().is_some_and(|(what, _)| *what == "clear") {
-                // (the one running goes on to the newer mark: it deletes by the mark it finds when it ends)
-                return;
+                // (the one running goes on to the newer mark: it looks for one, under this lock, before it ends)
+                return true;
             }
             s.job = Some(("clear", stop.clone()));
         }
@@ -207,15 +234,20 @@ impl Session {
         let spawned = stop.clone();
         self.spawn_cache_job("lc-thumbs-clear", &spawned, move || {
             let row = row;
-            if let Some(disk) = cache.disk() {
-                let waiting = || crate::prep::wait_for_foreground(&stop) || cache.generation() == u64::MAX;
+            let Some(disk) = cache.disk() else {
+                job_done(&state, &stop);
+                return;
+            };
+            let waiting = || crate::prep::wait_for_foreground(&stop) || cache.generation() == u64::MAX;
+            loop {
                 // (a clear begun while this deleted has a later mark: this goes on until none is left)
                 while disk.clearing() {
                     let report = |done: usize, of: usize| row.progress(done as u64, of as u64);
                     match disk.finish_clear(&waiting, &report) {
                         None => {
                             log::info!("thumbnail cache: deleting the cleared files stopped; it goes on at a later open");
-                            break;
+                            job_done(&state, &stop);
+                            return;
                         }
                         // (a file that can't be removed now, say one another program holds open: tried again at the
                         // next open, and the files still count as gone meanwhile)
@@ -225,14 +257,23 @@ impl Session {
                                 s.unread,
                                 s.failed
                             );
-                            break;
+                            job_done(&state, &stop);
+                            return;
                         }
                         Some(_) => {}
                     }
                 }
+                // Done, unless a clear was begun since the last look: its caller found this job running and left its
+                // files to it. Looked at under the lock that caller looks at the job under, so one or the other
+                // deletes them.
+                let mut s = lock(&state);
+                if disk.clearing() {
+                    continue;
+                }
+                end_job(&mut s, &stop);
+                return;
             }
-            job_done(&state, &stop);
-        });
+        })
     }
 
     /// Take the cache's one job for `what` → the flag that stops it; refused while one runs.
@@ -248,13 +289,17 @@ impl Session {
         Ok(stop)
     }
 
-    /// Run `work`, the job stopped by `stop`, on a thread named `name`; when it can't start, the job is over (and
-    /// logged).
+    /// Run `work`, the job stopped by `stop`, on a thread named `name`. Returns whether it started; when it can't, the
+    /// job is over (and logged).
     #[cfg(not(target_arch = "wasm32"))]
-    fn spawn_cache_job(&self, name: &str, stop: &Arc<AtomicBool>, work: impl FnOnce() + Send + 'static) {
-        if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
-            log::warn!("thumbnail cache: {name} could not start: {e}");
-            job_done(&self.cache_state, stop);
+    fn spawn_cache_job(&self, name: &str, stop: &Arc<AtomicBool>, work: impl FnOnce() + Send + 'static) -> bool {
+        match std::thread::Builder::new().name(name.into()).spawn(work) {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("thumbnail cache: {name} could not start: {e}");
+                job_done(&self.cache_state, stop);
+                false
+            }
         }
     }
 }
@@ -263,9 +308,41 @@ impl Session {
 /// are counted again at the next look.
 #[cfg(not(target_arch = "wasm32"))]
 fn job_done(state: &SharedCacheState, stop: &Arc<AtomicBool>) {
-    let mut s = lock(state);
+    end_job(&mut lock(state), stop);
+}
+
+/// [`job_done`], with the state already locked.
+#[cfg(not(target_arch = "wasm32"))]
+fn end_job(s: &mut CacheState, stop: &Arc<AtomicBool>) {
     if s.job.as_ref().is_some_and(|(_, own)| Arc::ptr_eq(own, stop)) {
         s.job = None;
     }
-    s.counted = None;
+    forget_count(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #4689 (CodeRabbit on #4919): a count that listed the folder before a clear, and ends after it, is not
+    /// kept as the count of now (it would be shown for [`COUNT_KEPT`]).
+    #[test]
+    fn a_count_begun_before_a_clear_is_not_kept() {
+        let state = SharedCacheState::default();
+        let revision = {
+            let mut s = lock(&state);
+            s.counting = true;
+            s.revision
+        };
+        // (the clear, while the count lists the folder)
+        recount(&state);
+        keep_count(&mut lock(&state), revision, Some(Counted { files: 7, bytes: 700 }));
+        let s = lock(&state);
+        assert!(!s.counting && s.counted.is_none(), "the count of before was kept");
+        drop(s);
+
+        let revision = lock(&state).revision;
+        keep_count(&mut lock(&state), revision, Some(Counted { files: 0, bytes: 0 }));
+        assert!(lock(&state).counted.is_some(), "a count of now is kept");
+    }
 }

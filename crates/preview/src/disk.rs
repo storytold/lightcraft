@@ -164,12 +164,19 @@ impl DiskCache {
     /// put another file under the name meanwhile). `None`: no file there, or it can't be read.
     fn read_file(&self, p: &Path) -> Option<(Vec<u8>, bool)> {
         use std::io::Read;
+        let before = self.cleared_line();
         let mut f = std::fs::File::open(p).ok()?;
         let at = f.metadata().and_then(|m| m.modified()).ok();
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).ok()?;
-        // (looked at once the bytes are read: a clear begun meanwhile counts)
-        Some((bytes, self.gone(at)))
+        Some((bytes, self.gone_since(before, at)))
+    }
+
+    /// Whether a file dated `at`, opened while the line was `before`, counts as cleared: by that line (a clear whose
+    /// deleting removed the file and finished since it was opened has no line any more, but the file was one of
+    /// before), or by the line now (a clear begun since it was opened).
+    fn gone_since(&self, before: Option<std::time::SystemTime>, at: Option<std::time::SystemTime>) -> bool {
+        before.is_some_and(|line| at.is_some_and(|at| at <= line)) || self.gone(at)
     }
 
     /// Whether a clear's files are still being deleted ([`Self::begin_clear`]), in this session or one before.
@@ -303,18 +310,18 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
+        let before = self.cleared_line();
         let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
         // (the date of the file opened: a write may put another under the name meanwhile)
-        if self.gone(f.metadata().and_then(|m| m.modified()).ok()) {
-            return None;
-        }
+        let at = f.metadata().and_then(|m| m.modified()).ok();
         // the size is normally in the first few KiB: more is read only when that is not enough
         let mut head = Vec::new();
         for limit in [FIRST_HEADER_BYTES, HEADER_BYTES] {
             let more = limit.saturating_sub(head.len() as u64);
             (&mut f).take(more).read_to_end(&mut head).ok()?;
             if let Some(dims) = jpeg_dims(&head) {
-                return Some(dims);
+                // (looked at once the header is read, as in `read_file`)
+                return (!self.gone_since(before, at)).then_some(dims);
             }
             if (head.len() as u64) < limit {
                 // the whole file was read
