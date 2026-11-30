@@ -102,11 +102,17 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
     let ppp = ui.ctx().pixels_per_point();
-    // what Fit and Fill come to here, as percentages (for the bar, and for stepping from them)
-    let fit = super::detail::fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
+    // the texture's own aspect where it really differs from the frame's (a photo whose recorded size
+    // is not the shape it renders at, an embedded preview with another crop), as in the loupe
+    let display_aspect = shown_texture(app, id)
+        .map(|t| t.size[0].max(1) as f32 / t.size[1].max(1) as f32)
+        .filter(|a| (a / aspect - 1.0).abs() > 0.02)
+        .unwrap_or(aspect);
+    // what Fit and Fill come to here, as drawn, as percentages (for the bar, and for stepping from them)
+    let fit = super::detail::fit_rect(area, display_aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
     let percent = |r: Rect| r.width() * ppp * 100.0 / native[0].max(1) as f32;
     let fit_pct = percent(fit);
-    let fill_pct = percent(super::detail::fit_rect(area, aspect, Zoom::Fill, native, ppp, (0.5, 0.5)));
+    let fill_pct = percent(super::detail::fit_rect(area, display_aspect, Zoom::Fill, native, ppp, (0.5, 0.5)));
     if fit_pct.is_finite() && fit_pct > 0.0 && fill_pct.is_finite() {
         app.second_scale = Some((fit_pct, fill_pct));
     }
@@ -116,13 +122,6 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
         zoom_keys(app, ui);
     }
 
-    // the texture's own aspect where it really differs from the frame's (an embedded preview with
-    // another crop), as in the loupe
-    let display_aspect = shown_texture(app, id)
-        .map(|t| t.tex.size())
-        .map(|[tw, th]| tw as f32 / th.max(1) as f32)
-        .filter(|a| (a / aspect - 1.0).abs() > 0.02)
-        .unwrap_or(aspect);
     // where the photo is drawn: eased toward its zoom after a click-zoom or Toggle Zoom
     let anim = egui::Id::new("second-window-anim");
     let drawn = |app: &mut LightcraftApp, ctx: &egui::Context| {
@@ -171,10 +170,12 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     {
         app.renderer.request(Slot::Second, job, 95);
     }
-    // zoomed past it: the part on screen, as a window of a frame at the zoom's scale
+    // zoomed past it: the part on screen, as a window of a frame at the zoom's scale. A window is a
+    // part of the frame, so only over a picture that is the frame (as the loupe and Compare): one of
+    // another shape is shown whole, magnified.
     let whole_edge = ((fit.width().max(fit.height()) * ppp) as usize).min(side);
     let view = View { id, img, visible: area, aspect, native_long: native[0].max(native[1]), whole_edge, ppp, texture_side, now };
-    let window = request_window(app, &view);
+    let window = if crate::region::same_aspect(display_aspect, aspect) { request_window(app, &view) } else { None };
     app.second_region = window;
     if window.is_none() {
         app.second_tiles.clear();

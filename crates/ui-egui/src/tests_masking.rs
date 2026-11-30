@@ -1368,6 +1368,30 @@ fn second_window_zooms_on_its_own() {
     h.settle(SETTLE);
 }
 
+/// Zoomed in over a picture whose shape is not the photo's frame (a photo whose recorded size is
+/// not the shape it renders at), the second window shows that picture whole and asks for no window
+/// render: a window is a part of the frame, and was drawn in the wrong place (strips of the photo
+/// shown twice), as the loupe and Compare already avoid.
+#[test]
+fn second_window_asks_for_no_window_over_a_picture_of_another_shape() {
+    use crate::render::Slot;
+    let mut h = detail("panel.edit");
+    exec(&mut h, "view.photoGrid", json!({}));
+    exec(&mut h, "view.secondWindow", json!({"show": true}));
+    h.settle(SETTLE);
+    // the window's render, turned to another shape than the frame it was made for
+    let tex = h.app.renderer.textures.get_mut(&Slot::Second).expect("the second window's render");
+    let [w, ht] = tex.size;
+    assert_ne!(w, ht, "a demo photo that is not square");
+    tex.size = [ht, w];
+    exec(&mut h, "view.secondZoom", json!({"zoom": {"percent": 100.0}}));
+    h.settle(SETTLE);
+    assert!(h.app.second_region.is_none(), "no window over a picture of another shape");
+    assert!(!h.app.renderer.textures.contains_key(&Slot::SecondRegion), "no window render");
+    let widgets = h.request("ui.widgets", json!({}), T).to_string();
+    assert!(widgets.contains("\"second:image\""), "the picture is still shown");
+}
+
 #[test]
 fn menu_zoom_items_zoom_the_second_window_while_it_has_the_keyboard() {
     use crate::state::Zoom;
