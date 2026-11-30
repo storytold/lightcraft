@@ -324,11 +324,9 @@ pub(crate) struct AppliedImport {
     pub(crate) index: ImportIndex,
     /// Each catalog image (`Adobe_images.id_local`) and the library photo it became or matched.
     pub(crate) ids: HashMap<i64, PhotoId>,
-    /// The catalog images whose library photo kept its LightCraft edit (`update_existing` off): Lightroom's
-    /// rendering of them is not the edit the photo has.
-    pub(crate) preserved: HashSet<i64>,
-    /// Those of [`Self::preserved`] edited in LightCraft since they were imported: Lightroom's rendering of them is
-    /// not what the photo looks like. (The others still have the settings an import gave them, Lightroom's.)
+    /// The catalog images whose library photo kept an edit made in LightCraft since it was imported (`update_existing`
+    /// off): Lightroom's rendering of them is not what the photo looks like. (A photo that kept the settings its
+    /// import gave it, Lightroom's, is not one of them.)
     pub(crate) edited_here: HashSet<i64>,
 }
 
@@ -1510,7 +1508,6 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
         ids,
-        preserved,
         edited_here,
     })
 }
