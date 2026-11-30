@@ -479,6 +479,12 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     assert!(db.find_built_in_lens("", &body).is_none(), "any lens of the mount could be on a body");
     assert!(db.find_built_in_lens("100mm f/2", &body).is_none());
     assert!(db.find_built_in_lens("", &mountless).is_none());
+    let mut cased = db.clone();
+    cased.lenses[0].mounts = vec!["TestcamC1".into()];
+    assert!(cased.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none(), "mount identity is case sensitive");
+    // nor does such a profile make the camera's own ambiguous
+    cased.lenses.push(db.lenses[0].clone());
+    assert_eq!(cased.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().mounts, ["testcamC1"]);
     // a second profile on the compact's mount (the lens with a converter): the focal range picks, and nothing does without it
     let mut converter = db.lenses[0].clone();
     converter.models = vec!["Testcam Compact C1 with tele converter".into()];
