@@ -118,6 +118,7 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
         && let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES)
     {
         let m = manifest::parse(&bytes).map_err(|e| bad(c, format!("{}: {e}", sibling.display())))?;
+        local_format(&m, c)?;
         if m.id == lightcraft_denoise::builtin::ID {
             return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
         }
@@ -127,6 +128,18 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
         c,
         "LightCraft does not know this file. A denoise model is an .onnx file with a denoise-model.json beside it that says how to use it \
          (see docs/denoise.md), or an archive LightCraft can fetch itself (`denoise.models.download`)",
+    ))
+}
+
+/// A model chosen as a local file is an ONNX network: its `.onnx` is what the file pickers and `inspect` ask for. Other
+/// formats (the nonlocal match-filter checkpoint) come only from the catalog's download, whose file LightCraft knows.
+fn local_format(m: &DenoiserManifest, c: &str) -> Result<()> {
+    if m.format == ModelFormat::Onnx {
+        return Ok(());
+    }
+    Err(bad(
+        c,
+        "this denoise-model.json describes a model that is not ONNX: a local model must be an .onnx file. Models in other          formats are installed from LightCraft's own list (`denoise.models.download`)",
     ))
 }
 
@@ -342,6 +355,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     };
     let m = manifest::parse(&bytes).map_err(|e| bad(C, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
+    local_format(&m, C)?;
     let dir = models_dir(s, C)?;
     Ok(json!({"kind": "model", "domain": "denoise", "path": path, "fileName": src.file_name().map(|n| n.to_string_lossy()), "model": m,
         "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": occupied(&dir.join(&m.id))}))

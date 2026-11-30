@@ -178,7 +178,9 @@ The file is a PyTorch checkpoint, not ONNX (its nonlocal block samples learned o
 ONNX subset cannot express). `lightcraft_denoise::torch` reads its tensors without running its
 pickle, and `lightcraft_denoise::nlmf` is our own description of the network, written from the
 paper and the shapes of the published weights. The manifest says `"format": "nonlocalMatchFilter"`,
-and the installed file is `model.ckpt`.
+and the installed file is `model.ckpt`. It installs only from the catalog's download: the local file paths
+(`denoise.models.inspect`, and `denoise.models.install` with an `.onnx` and its `denoise-model.json`) take ONNX models
+and refuse a manifest that declares another format.
 
 It is a raw-to-raw denoiser. Each tile's four planes go in with a map of the noise's standard
 deviation, `sqrt(a·v + b)`, from the photo's own measured noise (the built-in denoiser's
