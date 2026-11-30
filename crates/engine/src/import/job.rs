@@ -659,6 +659,7 @@ impl Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe: None,
+            cache_only: false,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -675,6 +676,7 @@ impl Session {
             embedded_on_disk: false,
             minimum_embedded_edge,
             small: Some(Box::new(small)),
+            cache_only: false,
         })
     }
 

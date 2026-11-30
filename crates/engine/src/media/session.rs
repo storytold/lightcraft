@@ -20,8 +20,11 @@ impl crate::Session {
         let b = thumb_bucket(long_edge);
         let mut job = self.build_job(id, b, b, false, true, Some(b))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps)
-        if let SourceRef::File { reduced, .. } = &mut job.source {
+        if let SourceRef::File { reduced, path, .. } = &mut job.source {
             reduced.clone_from(&self.media.reduced_loader);
+            // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled
+            // through a synced library would download it photo by photo (Build Previews still renders it)
+            job.cache_only = (self.media.online_only)(std::path::Path::new(path.as_str()));
         }
         Some(job)
     }
@@ -119,6 +122,7 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            cache_only: false,
         })
     }
 
@@ -228,6 +232,7 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            cache_only: false,
         })
     }
 
@@ -291,6 +296,7 @@ impl crate::Session {
             preview_cut,
             display_fit: None,
             ai_defringe,
+            cache_only: false,
         })
     }
 
@@ -483,6 +489,7 @@ impl crate::Session {
             embedded_on_disk: false,
             minimum_embedded_edge: None,
             small: apply_crop.then(|| Box::new(small)),
+            cache_only: false,
         })
     }
 
@@ -504,6 +511,7 @@ impl crate::Session {
             embedded_on_disk: false,
             minimum_embedded_edge: None,
             small: None,
+            cache_only: false,
         })
     }
 
@@ -529,6 +537,7 @@ impl crate::Session {
             embedded_on_disk: true,
             minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
+            cache_only: job.cache_only,
         })
     }
 

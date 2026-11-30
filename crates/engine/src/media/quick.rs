@@ -40,6 +40,9 @@ pub struct QuickJob {
     pub minimum_embedded_edge: Option<usize>,
     /// Last resort: run this thumbnail job.
     pub small: Option<Box<RenderJob>>,
+    /// Only kept pictures answer (the cached renders and a kept embedded preview): the file is never read, as for
+    /// an online-only original ([`RenderJob::cache_only`]).
+    pub cache_only: bool,
 }
 
 impl QuickJob {
@@ -89,12 +92,14 @@ impl QuickJob {
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Cached));
             }
         }
+        let cache_only = self.cache_only;
         let mut embedded_fallback = None;
         if let Some((path, loader, edge)) = &self.embedded {
             let kept =
                 self.embedded_cache.as_ref().and_then(|(cache, k, _)| if self.embedded_on_disk { cache.get(*k) } else { cache.get_memory(*k) });
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
+                None if self.cache_only => None,
                 None => {
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
@@ -115,7 +120,7 @@ impl QuickJob {
                 embedded_fallback = Some(image);
             }
         }
-        if let Some(job) = self.small {
+        if let Some(job) = self.small.filter(|_| !self.cache_only) {
             let r = job.run();
             if r.rendered.is_ok() || embedded_fallback.is_none() {
                 return RenderResult { request_id, key, quick: Some(QuickSource::Small), ..r };
@@ -124,7 +129,7 @@ impl QuickJob {
         if let Some(image) = embedded_fallback {
             return done(rendered(image), Some(QuickSource::Embedded));
         }
-        done(Err("no quick preview".into()), None)
+        done(Err(if cache_only { super::render::ONLINE_ONLY } else { "no quick preview" }.into()), None)
     }
 }
 
