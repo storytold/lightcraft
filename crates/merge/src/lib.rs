@@ -40,6 +40,9 @@ pub enum MergeError {
     Mismatch(String),
     #[error("could not read a photo: {0}")]
     Decode(String),
+    /// The caller's own error for one input of [`hdr::merge_hdr_iter`], returned with its text unchanged.
+    #[error("{0}")]
+    Input(String),
     #[error("{0}")]
     NoOverlap(String),
     #[error("cancelled")]

@@ -276,6 +276,14 @@ including the first. The engine maps those checks to the number of completed
 reads, keeping loading in 0..30% and merging in 30..90%. An input decode error
 propagates unchanged and stops all further requests.
 
+At the engine entry point, `MergeJob::run`, a failed read or decode returns the
+same text as before streaming: the reader's message, or `<path>: <decode error>`.
+The engine wraps that text in `MergeError::Input`, which displays it as given,
+so no "could not read a photo" prefix is added. The engine test
+`hdr_read_and_decode_errors_keep_the_engine_text` checks both errors at full
+size and at preview size; it passes at the PR's merge base and failed before
+this fix.
+
 Generated regression tests cover cancellation before loading and after 1, 3
 or 6 successful inputs of a seven-frame bracket. Without the new check, both
 cancellation tests requested all seven frames and failed. With it, later
@@ -492,7 +500,11 @@ local `scratch/hdr-3797` report beside the draft review reply.
 ## Limits of this checkpoint
 
 The memory measurement covers the merge core with generated decoded frames, not raw decode,
-catalog caches, DNG output, GPU rendering, or an end-to-end app merge. It does
+catalog caches, DNG output, GPU rendering, or an end-to-end app merge. The heap numbers
+are merge-core allocations only. They say nothing about preview decode time: HDR
+previews now decode their frames one at a time, as full-size merges already did,
+where the original path decoded preview frames in parallel. Preview decode time
+was not measured. It does
 not validate camera noise or colour on real files. The fixture is a 24 MP
 upsample of a smaller procedural scene, sufficient to exercise full-size
 allocations and actual warps; it does not measure camera detail or real-file merge speed.
@@ -505,6 +517,7 @@ frame storage has been shipped.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-30 | patch | LR-MERGE-HDR: engine read and decode errors keep their earlier text; an engine-level test covers full-size and preview merges; the heap numbers cover merge-core allocations, not preview decode time |
 | 2026-11-07 | patch | LR-MERGE-HDR: reproduce x86 signed-zero max ties under Rosetta; compare saturation maxima exactly without imposing a zero sign, and extend strict output and Lanczos regression coverage |
 | 2026-11-07 | patch | LR-MERGE-HDR: release comparisons and A/B checks; checked row/tile views and parallel finite scans remove the measured slowdown, with unchanged large-case heap maxima; safe no-zero warp rejected |
 | 2026-11-05 | patch | LR-MERGE-HDR: check cancellation before each lazy input request; regressions cover loading cancellation, decode errors, two-frame merges and mixed orientations; merge current main before PR |

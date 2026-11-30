@@ -106,15 +106,16 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl MergeJob {
-    /// HDR keeps each decoded image at its logical size before reading the next source.
+    /// HDR keeps each decoded image at its logical size before reading the next source. A failed read or decode returns
+    /// the same text as [`Self::load`]: the reader's message, or `<path>: <decode error>`.
     fn run_hdr(&self, hdr: &HdrOptions, progress: &ProgressFn) -> std::result::Result<lightcraft_merge::HdrResult, String> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let n = self.sources.len().max(1);
         let loaded = AtomicUsize::new(0);
         let frames = self.sources.iter().enumerate().map(|(i, (_, path))| {
-            let bytes = (self.read)(path).map_err(lightcraft_merge::MergeError::Decode)?;
+            let bytes = (self.read)(path).map_err(lightcraft_merge::MergeError::Input)?;
             let frame = lightcraft_merge::load_frame_with(&bytes, self.preview, false, &crate::camera_preview::starting_colour_tags)
-                .map_err(|e| lightcraft_merge::MergeError::Decode(format!("{path}: {e}")))?;
+                .map_err(|e| lightcraft_merge::MergeError::Input(format!("{path}: {e}")))?;
             loaded.store(i.saturating_add(1), Ordering::Relaxed);
             Ok(frame)
         });
