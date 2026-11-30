@@ -219,3 +219,55 @@ fn keyboard_moves_step_through_the_grid_order() {
     assert!(s.execute("album.moveLater", &json!({"ids": [o[0]]})).is_err());
     assert!(s.catalog.album(AlbumId(a)).is_some());
 }
+
+/// A photo a filter hides is stepped over by the keyboard moves, so each move changes what the grid
+/// shows (CodeRabbit on #4937), and `ids` works with nothing selected.
+#[test]
+fn keyboard_moves_step_over_photos_a_filter_hides() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 3, "ids": o})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 1, "ids": [o[1]]})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3, "ratingOp": "atLeast"})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[3], o[4]]);
+    s.selection = Selection::default();
+    let r = s.execute("album.moveEarlier", &json!({"ids": [o[2]]})).unwrap();
+    assert_eq!(r["moved"], true);
+    assert_eq!(shown(&mut s), vec![o[2], o[0], o[3], o[4]], "past the hidden photo, to the left of the shown neighbour");
+    s.execute("library.filter", &json!({"rating": 0})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "the hidden photo is still in the album");
+}
+
+/// With the view held (photos edited out of a filter stay until it is refreshed), an edit to another photo
+/// doesn't drop the photos the view held before (CodeRabbit on #4937).
+#[test]
+fn a_held_custom_order_view_keeps_what_it_held() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 3, "ids": o})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3, "ratingOp": "atLeast"})).unwrap();
+    s.hold_view = true;
+    shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 1, "ids": [o[1]]})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "held after it stopped matching");
+    s.execute("photo.rate", &json!({"rating": 4, "ids": [o[3]]})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "still held after an edit to another photo");
+}
+
+/// New Album from photos shown in a descending Custom Order keeps the order they were shown in, also in
+/// that descending view (CodeRabbit on #4937).
+#[test]
+fn new_album_from_a_descending_custom_order_keeps_the_shown_order() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let g = shown(&mut s);
+    s.selection = Selection { ids: g.iter().map(|x| PhotoId(*x)).collect(), active: Some(PhotoId(g[0])) };
+    let n = s.execute("album.create", &json!({"name": "Copy", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": n})).unwrap();
+    assert_eq!(shown(&mut s), g);
+}

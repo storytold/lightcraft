@@ -359,13 +359,16 @@ fn move_targets(s: &Session, p: &Value, c: &str) -> Result<(AlbumId, Vec<PhotoId
 }
 
 /// Moves the photos one place earlier (`later` false) or later in the album's Custom Order, as the grid
-/// shows it: before the photo left of the first one, or after the photo right of the last one. Photos
+/// shows it: before the photo left of the first one, or after the photo right of the last one (photos a
+/// filter hides keep their place among the others). Photos
 /// that weren't side by side end up together. → {order, moved}; `moved` is false when they were already
 /// first (or last), and nothing changes.
 pub(super) fn move_step(s: &mut Session, p: &Value, later: bool) -> Result<Value> {
     let c = if later { "album.moveLater" } else { "album.moveEarlier" };
     let (a, moved) = move_targets(s, p, c)?;
-    let grid = grid_order(s, a);
+    // the neighbours are the photos the grid shows: one a filter hides is stepped over, not swapped with
+    let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
+    let grid: Vec<PhotoId> = s.visible_cloned().into_iter().filter(|x| members.contains(x)).collect();
     let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
     let first = grid.iter().position(|x| moving.contains(x));
     let last = grid.iter().rposition(|x| moving.contains(x));

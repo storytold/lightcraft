@@ -963,11 +963,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
+                // a descending Custom Order is shown reversed: the new album keeps the shown order by saving it forward
+                let photo_order = if s.sort.key == SortKey::Custom && !s.sort.ascending && photos.len() > 1 {
+                    photos.iter().rev().copied().collect()
+                } else {
+                    vec![]
+                };
                 s.commit(
                     if folder { "New Folder" } else { "New Album" },
-                    Op::AddAlbum {
-                        album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None, photo_order: vec![] },
-                    },
+                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None, photo_order } },
                 )?;
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
@@ -1282,24 +1286,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 move_before(s, a, &moved, before, "Move in Custom Order")
             }
         ),
-        cmd!(
-            "album.moveEarlier",
-            "Move Earlier in Album",
-            ["View", "Sort"],
-            Some("Cmd+Alt+Left"),
-            "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
-            in_custom_album,
-            |s, p| move_step(s, p, false)
-        ),
-        cmd!(
-            "album.moveLater",
-            "Move Later in Album",
-            ["View", "Sort"],
-            Some("Cmd+Alt+Right"),
-            "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
-            in_custom_album,
-            |s, p| move_step(s, p, true)
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveEarlier",
+                "Move Earlier in Album",
+                ["View", "Sort"],
+                Some("Cmd+Alt+Left"),
+                "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
+                in_custom_album,
+                |s, p| move_step(s, p, false)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveLater",
+                "Move Later in Album",
+                ["View", "Sort"],
+                Some("Cmd+Alt+Right"),
+                "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
+                in_custom_album,
+                |s, p| move_step(s, p, true)
+            )
+        },
         cmd!(
             "album.setPhotoOrder",
             "Set Custom Order",

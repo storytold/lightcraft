@@ -601,8 +601,10 @@ impl Catalog {
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
         if self.custom_rank(filter, sort).is_some() {
-            // a Custom Order isn't a property of each photo: ask the album again
-            return self.query_keeping(filter, sort, &listed, within.unwrap_or(filter));
+            // a Custom Order isn't a property of each photo: ask the album again, keeping every photo listed
+            // before while `within` still holds (as the incremental path keeps the untouched ones)
+            let kept: std::collections::HashSet<PhotoId> = was.iter().copied().collect();
+            return self.query_keeping(filter, sort, &kept, within.unwrap_or(filter));
         }
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
