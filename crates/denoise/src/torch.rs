@@ -105,15 +105,17 @@ struct Machine<'a> {
     copied: usize,
 }
 
-/// About how many bytes a copy of `v` takes (dictionaries and lists are shared, not copied).
+/// About how many bytes a copy of `v` takes: the value itself, and what it holds on the heap (dictionaries and lists are
+/// shared, not copied).
 fn cost(v: &Value) -> usize {
-    match v {
-        Value::Str(s) => 24 + s.len(),
-        Value::Global(m, n) => 48 + m.len() + n.len(),
-        Value::Tuple(items, _) => 24 + items.iter().map(cost).sum::<usize>(),
-        Value::Storage { key, .. } => 48 + key.len(),
-        Value::TensorRef { storage, size, stride, .. } => 64 + cost(storage) + 8 * (size.len() + stride.len()),
-        _ => 16,
+    let base = std::mem::size_of::<Value>();
+    base + match v {
+        Value::Str(s) => s.len(),
+        Value::Global(m, n) => m.len() + n.len(),
+        Value::Tuple(items, _) => items.iter().map(cost).sum::<usize>(),
+        Value::Storage { key, .. } => key.len(),
+        Value::TensorRef { storage, size, stride, .. } => cost(storage) + 8 * (size.len() + stride.len()),
+        _ => 0,
     }
 }
 

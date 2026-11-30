@@ -9,7 +9,7 @@ use lightcraft_denoise::nlmf::{Forward, Net, NlmfRunner, self_check};
 use lightcraft_denoise::run::Error as RunError;
 use lightcraft_gpu::nlmf::NlmfGpu;
 
-use super::model::{Model, RunOn};
+use super::model::{Model, PhotoRunner, RunOn};
 use super::{Arc, Mutex, OnceLock, Path, PoisonError, TileRunner, Value, json};
 
 /// Working memory of one 128-cell tile on the processor: the largest block keeps about four tensors of 25 × 32 channels.
@@ -139,16 +139,18 @@ impl Model for NlmfModel {
         (&self.fallback, CPU_AT_ONCE)
     }
 
-    fn for_photo(&self, mosaic: &[f32], width: usize, height: usize, run_on: RunOn) -> Option<(Box<dyn TileRunner + '_>, usize)> {
+    fn for_photo(&self, mosaic: &[f32], width: usize, height: usize, run_on: RunOn) -> Option<PhotoRunner<'_>> {
         let noise = lightcraft_denoise::builtin::measure_noise(mosaic, width, height);
-        let (net, at_once): (Arc<dyn Forward>, usize) = match self.card(run_on, true) {
+        // the memory a tile needs follows where this photo's tiles run: the card, or (chosen, or the card unusable) the processor
+        let (net, at_once, bytes): (Arc<dyn Forward>, usize, usize) = match self.card(run_on, true) {
             Ok(c) => (
                 Arc::new(CardFirst { card: c.gpu.clone(), cpu: self.cpu.clone(), fell_back: self.fell_back.clone(), on_cpu: Mutex::new(()) }),
                 CARD_AT_ONCE,
+                CARD_BYTES_PER_TILE,
             ),
-            Err(_) => (self.cpu.clone(), CPU_AT_ONCE),
+            Err(_) => (self.cpu.clone(), CPU_AT_ONCE, BYTES_PER_TILE),
         };
-        Some((Box::new(NlmfRunner { net, noise }), at_once))
+        Some((Box::new(NlmfRunner { net, noise }), at_once, bytes))
     }
 
     fn self_test(&self, run_on: RunOn) -> Result<Value, String> {
@@ -165,9 +167,10 @@ impl Model for NlmfModel {
             "device": self.device(run_on)}))
     }
 
+    /// The processor's bound: what setting the card up (a check tile on the processor) and a photo on the processor need. A
+    /// photo on the card says its own, smaller bound through [`Model::for_photo`].
     fn bytes_per_tile(&self) -> usize {
-        // the card's bound only when the tiles may go to the card (a card slower than the processor may not, under Auto)
-        if matches!(self.card.get(), Some(Ok(c)) if !c.slower()) { CARD_BYTES_PER_TILE } else { BYTES_PER_TILE }
+        BYTES_PER_TILE
     }
 
     fn device(&self, run_on: RunOn) -> Value {

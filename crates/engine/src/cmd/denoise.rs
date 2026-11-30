@@ -192,6 +192,8 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     };
     // An installed id is immutable: installing again must never destroy a usable model.
     if occupied(&home) {
+        // another installation finished first: its files are not this one's to clean up
+        cleanup.armed = false;
         let _ = std::fs::remove_file(&part);
         return Err(bad(c, "that model is already installed; remove it before installing a replacement"));
     }

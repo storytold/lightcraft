@@ -53,9 +53,10 @@ pub(crate) trait Model: Send + Sync {
     fn runner(&self, run_on: RunOn, threads: usize) -> (&dyn TileRunner, usize);
     /// Called once per photo with its whole mosaic before the tiles run, for a model that adapts to the photo.
     fn prepare(&self, _mosaic: &[f32], _width: usize, _height: usize) {}
-    /// For a model that is told each photo's noise: what runs this photo's tiles and how many at once, made from its whole
-    /// mosaic (normalised, white = 1). `None`: the tiles run on [`Model::runner`].
-    fn for_photo(&self, _mosaic: &[f32], _width: usize, _height: usize, _run_on: RunOn) -> Option<(Box<dyn TileRunner + '_>, usize)> {
+    /// For a model that is told each photo's noise: what runs this photo's tiles, how many at once, and the main memory
+    /// one of them needs (bytes), made from its whole mosaic (normalised, white = 1). `None`: the tiles run on
+    /// [`Model::runner`], each needing [`Model::bytes_per_tile`].
+    fn for_photo(&self, _mosaic: &[f32], _width: usize, _height: usize, _run_on: RunOn) -> Option<PhotoRunner<'_>> {
         None
     }
     /// Check it does something sensible: the test's result, or why not. Unless `run_on` is the processor the graphics
@@ -72,6 +73,9 @@ pub(crate) trait Model: Send + Sync {
         json!({"kind": "cpu"})
     }
 }
+
+/// What runs one photo's tiles ([`Model::for_photo`]): the runner, tiles at once, and the main memory of one tile.
+pub(crate) type PhotoRunner<'a> = (Box<dyn TileRunner + 'a>, usize, usize);
 
 /// Loads the model at a path as its manifest describes it.
 pub(crate) type Loader = Arc<dyn Fn(&Path, &DenoiserManifest) -> Result<Arc<dyn Model>, String> + Send + Sync>;
