@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::RightPanel;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 use lightcraft_catalog::Rule;
 
@@ -15,7 +16,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), panel)
+}
+
+fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -1797,7 +1801,8 @@ fn grid_info_cycles_caption() {
 
 #[test]
 fn reference_view_pins_a_photo_beside_the_active_one() {
-    let mut h = detail("panel.edit");
+    let library = SyntheticLibrary::with_dimensions("masking-reference-panes", 2, [768, 512]);
+    let mut h = detail_with_app(library.app(), "panel.edit");
     let first = h.app.session.active().unwrap();
     exec(&mut h, "photo.setReference", json!({}));
     let r = h.request("ui.key", json!({"key": "r", "shift": true}), T);
