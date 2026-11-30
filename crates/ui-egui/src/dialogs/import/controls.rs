@@ -61,7 +61,7 @@ pub(super) fn choice(ui: &mut egui::Ui, id: &str, label: &str, on: bool) -> Butt
     use craft::ui::buttons::ToggleButton;
     let shown = ToggleButton::new(crate::i18n::tr(label).to_owned(), Bind::given(on)).id_salt(id).show(ui);
     response(ui, format!("button:{id}"), &shown.response);
-    ButtonHit { activated: !measuring(ui) && shown.events.committed().is_some(), response: shown.response }
+    ButtonHit { activated: !measuring(ui) && shown.events.committed().is_some(), response: shown.edit.response }
 }
 
 pub(super) fn button(ui: &mut egui::Ui, id: &str, label: &str, active: bool) -> ButtonHit {

@@ -300,7 +300,7 @@ fn text_row_button(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str, 
     let (response, clicked) = if let Some(selected) = selected {
         let out = ToggleButton::new(crate::i18n::tr(label).to_owned(), Bind::given(selected)).id(owner).enabled(enabled).show(ui);
         let clicked = out.events.committed().is_some();
-        (out.response, clicked)
+        (out.edit.response, clicked)
     } else {
         let out = Button::new(crate::i18n::tr(label).to_owned()).id(owner).enabled(enabled).show(ui);
         let clicked = out.clicked();
