@@ -267,6 +267,10 @@ fn bit_length(v: u32) -> u32 {
 ///
 /// See `docs/olympus-lossless-derivation.md` for full derivation and empirical verification.
 fn decode_compressed_strip(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
+    decode_compressed_strip_with_len(src, w, h).map(|(img, _)| img)
+}
+
+fn decode_compressed_strip_with_len(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, usize)> {
     if src.len() < 7 || src.get(..7) != Some(&[0, 0, 0, 0, 1, 0, 0]) {
         return Err(RawError::Corrupt("invalid ORF compressed strip header".into()));
     }
@@ -291,7 +295,7 @@ fn decode_compressed_strip(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
                 pre_range[c].max(k1.min(k2)).min(5)
             };
 
-            let q = reader.read_unary0(64)?;
+            let q = reader.read_unary0(8192)?;
             let rem = reader.read_bits(k)?;
             let code = (q << k) | rem;
 
@@ -337,7 +341,7 @@ fn decode_compressed_strip(src: &[u8], w: usize, h: usize) -> Result<Vec<u16>> {
         prev_row = curr;
     }
 
-    Ok(image)
+    Ok((image, reader.pos.div_ceil(8)))
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -350,8 +354,22 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let total: u64 = chunks.iter().map(|c| c.len).sum();
     let stated = cfa_from_exif(&tiff);
     let mut two_field = false;
+    let single_strip = if chunks.len() == 1 { chunk_bytes(bytes, &chunks[0]) } else { None };
+    let has_compressed_header = single_strip.is_some_and(|src| src.len() >= 7 && src.get(..7) == Some(&[0, 0, 0, 0, 1, 0, 0]));
+    let ambiguous_uncompressed_size =
+        total >= (n as u64) * 2 || is_block16(w, n, total, chunks.len()) || (total * 8 >= (n as u64) * 12 && total * 8 < (n as u64) * 13 && chunks.len() == 1);
+    let dense_compressed = if has_compressed_header && ambiguous_uncompressed_size {
+        single_strip
+            .and_then(|src| decode_compressed_strip_with_len(src, w, h).ok().filter(|(_, consumed)| src.len().saturating_sub(*consumed) <= 32))
+            .map(|(d, _)| d)
+    } else {
+        None
+    };
+
     let (mut data, bits) = if info.compression != 1 {
         return Err(RawError::Unsupported(format!("ORF compression {}", info.compression)));
+    } else if let Some(d) = dense_compressed {
+        (RawData::U16(if mode == Mode::Full || stated.is_none() { d } else { Vec::new() }), 12)
     } else if total >= (n as u64) * 2 {
         let d = read_image(bytes, &info, tiff.order, Packing::Word16)?;
         (d, 16)
@@ -1105,5 +1123,39 @@ mod tests {
         assert_eq!(probe.width, w);
         assert_eq!(probe.height, h);
         assert_eq!(probe.bits, 12);
+    }
+
+    #[test]
+    fn dense_compressed_strip_uses_the_lossless_decoder() {
+        let (w, h) = (64, 8);
+        for range in [1024u32, 2048, 4096] {
+            let mut seed = 12345u32;
+            let samples: Vec<u16> = (0..w * h)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 8) % range) as u16
+                })
+                .collect();
+            let strip = pack_test_compressed(&samples, w, h);
+            assert!(strip.len() >= w * h * 12 / 8, "strip len {} should test packed12/word16 overlap", strip.len());
+            assert_eq!(decode_compressed_strip(&strip, w, h).unwrap(), samples);
+            let bytes = orf_with(w as u32, h as u32, 16, strip, Some(RGGB));
+            assert_eq!(crate::decode(&bytes).unwrap().data, RawData::U16(samples));
+            assert_eq!(crate::probe_info(&bytes).unwrap().bits, 12);
+        }
+    }
+
+    #[test]
+    fn uncompressed_word16_with_compressed_prefix_stays_uncompressed() {
+        let (w, h) = (16usize, 4usize);
+        let mut samples: Vec<u16> = (0..w * h).map(|i| ((i * 53 + 100) % 4096) as u16).collect();
+        // First 4 samples produce LE bytes [0, 0, 0, 0, 1, 0, 0, 0] -> starts with compressed 7-byte header
+        samples[0] = 0;
+        samples[1] = 0;
+        samples[2] = 1;
+        samples[3] = 0;
+        let words: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = orf_with(w as u32, h as u32, 16, words, Some(RGGB));
+        assert_eq!(crate::decode(&bytes).unwrap().data, RawData::U16(samples));
     }
 }
