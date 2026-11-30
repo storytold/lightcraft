@@ -382,11 +382,12 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         },
     )?;
     let mut report = applied.report;
-    // (a photo that kept its LightCraft edit is not shown as Lightroom rendered it)
+    // (a photo edited in LightCraft since its import is not shown as Lightroom rendered it; one that kept the
+    // settings its import gave it, Lightroom's, is)
     let stand_ins: Vec<_> = prepared
         .stand_ins
         .into_iter()
-        .filter(|(image, _)| !applied.preserved.contains(image))
+        .filter(|(image, _)| !applied.edited_here.contains(image))
         .filter_map(|(image, stand_in)| applied.ids.get(&image).map(|id| (*id, stand_in)))
         .collect();
     let previews = PreviewSeed::plan(s, stand_ins);

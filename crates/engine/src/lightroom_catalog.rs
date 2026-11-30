@@ -327,6 +327,9 @@ pub(crate) struct AppliedImport {
     /// The catalog images whose library photo kept its LightCraft edit (`update_existing` off): Lightroom's
     /// rendering of them is not the edit the photo has.
     pub(crate) preserved: HashSet<i64>,
+    /// Those of [`Self::preserved`] edited in LightCraft since they were imported: Lightroom's rendering of them is
+    /// not what the photo looks like. (The others still have the settings an import gave them, Lightroom's.)
+    pub(crate) edited_here: HashSet<i64>,
 }
 
 fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
@@ -1286,6 +1289,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = HashSet::new();
+    let mut edited_here = HashSet::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1406,6 +1410,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
             preserved.insert(src.source_id);
+            // (an import stamps the photo imported and, with Lightroom's settings, edited at the same moment; an edit
+            // in LightCraft afterwards moves `edited` on)
+            if p.edited.as_deref().is_some_and(|edited| edited != p.imported) {
+                edited_here.insert(src.source_id);
+            }
         }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
@@ -1502,6 +1511,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         index: index.clone(),
         ids,
         preserved,
+        edited_here,
     })
 }
 

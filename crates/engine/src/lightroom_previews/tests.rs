@@ -211,8 +211,8 @@ fn a_missing_original_gets_the_preview_and_a_local_one_is_read() {
 }
 
 /// A photo that kept its LightCraft edit on a re-import (Update existing off) is not shown as Lightroom
-/// rendered it: its thumbnails are of the edit it has (CodeRabbit on #4552). With Update existing on,
-/// it takes Lightroom's edit, and Lightroom's preview with it.
+/// rendered it: its thumbnails are of the edit it has (CodeRabbit on #4552). One whose edit is still the settings its
+/// import gave it (Lightroom's) is. With Update existing on, it takes Lightroom's edit, and Lightroom's preview with it.
 #[test]
 fn a_photo_that_kept_its_edit_gets_no_preview() {
     let (_dir, source) = catalog_with_preview("kept-edit", true);
@@ -225,9 +225,24 @@ fn a_photo_that_kept_its_edit_gets_no_preview() {
     };
     let first = import(&mut s, false);
     let id = PhotoId(first.report["mapping"]["1"].as_u64().unwrap());
+    // the settings an import gives a photo from its catalog are stamped edited when it is imported
+    let (imported, lightroom) = s.catalog.photo(id).map(|p| (p.imported.clone(), p.develop.clone())).unwrap();
+    let op = lightcraft_catalog::Op::SetDevelop { id, settings: lightroom, label: "Import".into(), edited: Some(imported) };
+    s.catalog.apply(op).unwrap();
+    let untouched = import(&mut s, false);
+    assert_eq!(untouched.report["preservedExistingEdits"], 1, "{}", untouched.report);
+    assert_eq!(untouched.report["lightroomPreviews"], 1, "its edit is Lightroom's: {}", untouched.report);
+
+    // an edit in LightCraft afterwards (times are kept to the second: stamped later than the import explicitly)
     let mut settings = lightcraft_develop::DevelopSettings::default();
     settings.light.exposure = 0.75;
-    s.set_develop(id, settings, "Personal edit").unwrap();
+    let op = lightcraft_catalog::Op::SetDevelop {
+        id,
+        settings: Arc::new(settings),
+        label: "Personal edit".into(),
+        edited: Some("2999-01-01T00:00:00".into()),
+    };
+    s.catalog.apply(op).unwrap();
 
     let again = import(&mut s, false);
     let r = &again.report;
