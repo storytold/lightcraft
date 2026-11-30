@@ -177,8 +177,10 @@ online-only: a placeholder that the sync client downloads when it is read. The i
 file's metadata whether it is one (`crates/engine/src/cloud_files.rs`: `SF_DATALESS` on macOS, the
 Cloud Files recall attributes on Windows; nothing on other systems), and does not read it: the photo is
 added from the catalog's record, like a missing original, but is not reported missing (the report
-counts these as `cloudOnly`). "Preparing photos in the background" skips them too; a photo's original
-is downloaded when it is opened.
+counts these as `cloudOnly`). "Preparing photos in the background" skips them too, and so do grid and
+filmstrip thumbnails: a thumbnail job for an online-only original only takes a thumbnail already in the
+cache (`RenderJob::cache_only`), and without one the cell shows a cloud ("Online only · no preview kept").
+A photo's original is downloaded when it is opened, or when a preview build is asked for.
 
 For the photos whose originals were not read (online-only or missing), Lightroom's own standard
 previews become their grid thumbnails (`crates/engine/src/lightroom_previews.rs`, issues #2613 and
@@ -190,9 +192,10 @@ image's orientation (`ImageCacheEntry.orientation`) and in the colour space `Pyr
 names (`AdobeRGB` or `sRGB`). The largest size on disk is decoded to sRGB, turned upright and kept
 under every grid thumbnail size's cache key, after the import, on a worker of its own ("Using
 Lightroom previews" in the activity stack; the report's `lightroomPreviews`). A thumbnail LightCraft
-rendered itself is never replaced, and an edit renders the photo afresh. A photo that keeps its
-LightCraft edit on a re-import (Update existing off) gets no Lightroom preview, which shows Lightroom's
-edit, not the one it has. The report's `lightroomPreviewsUsed` counts only photos whose thumbnails
+rendered itself is never replaced, and an edit renders the photo afresh. A photo edited in LightCraft
+since its import keeps that edit on a re-import (Update existing off) and gets no Lightroom preview, which
+shows Lightroom's edit, not the one it has; a photo whose settings are still the ones its import gave it
+(Lightroom's: an import stamps the photo edited at the moment it is imported) does. The report's `lightroomPreviewsUsed` counts only photos whose thumbnails
 the disk cache stored. The loupe is not seeded: the
 standard previews (mostly 1024 px) are smaller than it draws. A store that is missing, unreadable or
 laid out otherwise gives no thumbnails and changes nothing else.
