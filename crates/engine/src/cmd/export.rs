@@ -77,7 +77,9 @@ fn list(s: &Session) -> Value {
 /// `export.plan`: the paths `app.export` with these params would write, without writing anything.
 fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.plan";
-    let p = &s.export_params(p).map_err(|e| bad(ID, e))?;
+    // `path` may name the format written, so judge a preset's bitDepth against it (#1952).
+    let fallback = crate::export::ExportOptions::export_format(p, crate::export::ExportFormat::default());
+    let p = &s.export_params_or(p, fallback).map_err(|e| bad(ID, e))?;
     let opts = crate::export::ExportOptions::from_params(p).map_err(|e| bad(ID, e.to_string()))?;
     // An explicit `id` takes precedence over the ambient selection, as in headless
     // `app.export`; without it, a multi-photo selection is planned as before.
