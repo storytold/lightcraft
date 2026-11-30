@@ -142,8 +142,8 @@ fn spelled(path: &Path) -> PathBuf {
     out.unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether `a` and `b` name the same entry in the same canonical parent folder. Names must match exactly on non-Unix platforms.
-/// On Unix, names may differ in case if the device and inode match.
+/// Returns whether `a` and `b` have equal or case-equivalent names in the same canonical parent folder
+/// and identify the same entry without following its link target ([`same_entry`]).
 fn same_link(a: &Path, b: &Path) -> bool {
     let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
     let folder = |p: &Path| p.parent().and_then(|p| std::fs::canonicalize(p).ok());
@@ -151,18 +151,42 @@ fn same_link(a: &Path, b: &Path) -> bool {
     if folder(b).as_ref() != Some(&holder) {
         return false;
     }
+    // Windows folds case with its own table, so there the entry identity alone decides.
+    #[cfg(not(windows))]
     if x != y && !x.to_str().zip(y.to_str()).is_some_and(|(x, y)| x.to_lowercase() == y.to_lowercase()) {
         return false;
     }
+    #[cfg(windows)]
+    let _ = (x, y);
+    same_entry(a, b)
+}
+
+/// Returns whether `a` and `b` identify the same entry without following the final symbolic link or reparse point.
+/// Unix compares device and inode; Windows compares volume serial number and nonzero file index while both
+/// entries are open. Unavailable identities and unsupported platforms return false.
+fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let (Ok(x), Ok(y)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else { return false };
         x.dev() == y.dev() && x.ino() == y.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        x == y
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi_util::file::information;
+
+        let mut options = std::fs::OpenOptions::new();
+        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS opens links and directories themselves.
+        options.access_mode(0).custom_flags(0x0020_0000 | 0x0200_0000);
+        let (Ok(ha), Ok(hb)) = (options.open(a), options.open(b)) else { return false };
+        let (Ok(x), Ok(y)) = (information(&ha), information(&hb)) else { return false };
+        x.file_index() != 0 && y.file_index() != 0 && (x.volume_serial_number(), x.file_index()) == (y.volume_serial_number(), y.file_index())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
     }
 }
 
@@ -415,6 +439,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Given a folder holding `Pictures` and `Other`, when two paths are compared, then [`same_entry`] matches another
+    /// spelling of the same path and keeps different entries and missing ones apart.
+    #[test]
+    fn same_entry_matches_one_entry_and_keeps_others_apart() {
+        let root = tmp("same-entry");
+        std::fs::create_dir_all(root.join("Pictures")).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        assert!(same_entry(&root.join("Pictures"), &root.join(".").join("Pictures")));
+        assert!(!same_entry(&root.join("Pictures"), &root.join("Other")));
+        assert!(!same_entry(&root.join("Pictures"), &root.join("Missing")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two links with the same target compare as different entries. One link matches another spelling of its own path.
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_keeps_two_links_with_one_target_apart() {
+        let root = tmp("same-entry-links");
+        std::fs::create_dir_all(root.join("photos")).unwrap();
+        std::os::unix::fs::symlink(root.join("photos"), root.join("Shortcut")).unwrap();
+        std::os::unix::fs::symlink(root.join("photos"), root.join("OtherShortcut")).unwrap();
+        assert!(!same_entry(&root.join("Shortcut"), &root.join("OtherShortcut")));
+        assert!(same_entry(&root.join("Shortcut"), &root.join(".").join("Shortcut")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Given a folder on Windows holding `Pictures`, when it is named as `pictures`, then [`same_link`] takes the two
+    /// names as one entry where the folder ignores case, and as separate names where it does not.
+    #[cfg(windows)]
+    #[test]
+    fn same_link_takes_another_case_of_one_entry_as_the_same_entry() {
+        let root = tmp("same-link-case");
+        std::fs::create_dir_all(root.join("Pictures")).unwrap();
+        let ignores_case = root.join("pictures").exists();
+        assert_eq!(same_link(&root.join("Pictures"), &root.join("pictures")), ignores_case);
+        assert!(!same_link(&root.join("Pictures"), &root.join("Other")));
+        assert!(!same_entry(&root.join("Pictures"), &root.join("Other")));
+        assert!(!same_entry(&root.join("Other"), &root.join("Pictures")));
+        assert!(!same_link(&root.join("Other"), &root.join("Other")));
+        if !ignores_case {
+            std::fs::create_dir(root.join("pictures")).unwrap();
+            assert!(!same_link(&root.join("Pictures"), &root.join("pictures")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Given two junctions `Shortcut` and `Other` to one folder on Windows, when they are compared, then [`same_link`]
+    /// takes another case of `Shortcut` as `Shortcut` where the folder ignores case, and keeps `Other` apart.
+    #[cfg(windows)]
+    #[test]
+    fn same_link_matches_a_junction_in_another_case_and_keeps_a_second_junction_apart() {
+        let root = tmp("same-link-junctions");
+        std::fs::create_dir_all(root.join("photos")).unwrap();
+        let junction = |name: &str| {
+            use std::os::windows::process::CommandExt;
+            let quoted = |p: std::path::PathBuf| format!("\"{}\"", p.display());
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(format!("mklink /J {} {}", quoted(root.join(name)), quoted(root.join("photos"))))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !(junction("Shortcut") && junction("Other")) {
+            std::fs::remove_dir_all(root).unwrap();
+            lightcraft_testkit::skip!(System, "the temporary folder's volume does not accept junctions");
+            return;
+        }
+        let ignores_case = root.join("shortcut").exists();
+        assert_eq!(same_link(&root.join("Shortcut"), &root.join("shortcut")), ignores_case);
+        assert!(!same_link(&root.join("Shortcut"), &root.join("Other")));
+        assert!(!same_entry(&root.join("Shortcut"), &root.join("Other")));
+        std::fs::remove_dir(root.join("Shortcut")).unwrap();
+        std::fs::remove_dir(root.join("Other")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
