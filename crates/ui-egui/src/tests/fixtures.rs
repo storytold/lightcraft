@@ -2,7 +2,7 @@
 //!
 //! The demo library generates 24 MP procedural scenes, which Nextest regenerates in every
 //! process. The library/lifecycle tests only need an active detail photo whose file really
-//! decodes, so this fixture writes 64×48 gradient PNGs and imports them as the only photos.
+//! decodes, so by default this fixture writes 64×48 gradient PNGs and imports them as the only photos.
 
 use std::path::PathBuf;
 
