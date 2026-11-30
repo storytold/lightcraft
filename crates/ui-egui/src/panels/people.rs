@@ -100,7 +100,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let ppp = ui.ctx().pixels_per_point();
     let active = app.session.filter.person.clone();
     let (edge, tile) = (card_edge(thumb), tile_edge(thumb));
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    // its own id: a person page scrolls apart from this, so coming back finds the overview where it was left
+    egui::ScrollArea::vertical().id_salt("people-scroll").auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = columns(width, edge);
         let row_h = edge + NAME_H + GAP;

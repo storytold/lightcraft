@@ -136,3 +136,42 @@ fn rename_person_asks_before_merging() {
     assert_eq!(stored(&h, ids[0])[0].as_deref(), Some("Jane Doe"));
     assert_eq!(stored(&h, ids[1])[0].as_deref(), Some("John Roe"));
 }
+
+/// The People overview and a person's page scroll apart: back from a person opened lower down the overview, past one of
+/// their photos, the overview is still scrolled to them, not back at its top.
+#[test]
+fn people_keeps_its_scroll_past_a_person_page() {
+    let mut h = demo();
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).collect();
+    for (k, id) in ids.iter().enumerate() {
+        name_faces(&mut h, *id, vec![face(0.1, &format!("P{k:02}"))]);
+    }
+    h.request("ui.resize", json!({"width": 1000, "height": 500}), T);
+    open_people(&mut h);
+    let shown = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("person:P")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    assert!(shown(&h).contains(&"person:P00".to_string()), "the overview starts at its top");
+    let c = widget(&h, "person:P00").center();
+    h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
+    for _ in 0..10 {
+        h.request("ui.scroll", json!({"dy": -300.0}), T);
+        h.step();
+    }
+    h.settle(T);
+    h.step();
+    let before = shown(&h);
+    assert!(!before.contains(&"person:P00".to_string()), "scrolled down: {before:?}");
+    click(&mut h, &before[before.len() / 2]);
+    let face = h.app.widgets.iter().map(|(w, _)| w.clone()).find(|w| w.starts_with("person-face:")).expect("their page shows a face");
+    click(&mut h, &face);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    for _ in 0..2 {
+        let r = h.request("ui.key", json!({"key": "Escape"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        h.step();
+    }
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (crate::state::ViewMode::People, None));
+    let after = shown(&h);
+    assert!(after.contains(&before[0]) && !after.contains(&"person:P00".to_string()), "still scrolled: {before:?} then {after:?}");
+}
