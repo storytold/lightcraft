@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::theme::Tokens;
-use crate::{LightcraftApp, Services};
+use crate::tests_fixtures::SyntheticLibrary;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
@@ -27,9 +27,8 @@ fn colour_at(h: &mut Headless, at: egui::Pos2) -> Option<egui::Color32> {
     found
 }
 
-fn demo() -> Headless {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+fn painted_fixture(library: &SyntheticLibrary) -> Headless {
+    let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
     assert!(h.settle(SETTLE));
     h
 }
@@ -38,7 +37,8 @@ fn demo() -> Headless {
 /// panel in main, drawn with the chrome colour, so a window showing through is the bug Skylar saw.
 #[test]
 fn every_ported_bar_paints_its_own_fill() {
-    let mut h = demo();
+    let library = SyntheticLibrary::new("fills-bars");
+    let mut h = painted_fixture(&library);
     let t = Tokens::get(&h.view.ctx);
     // the sidebar sits at the window's left edge, the filmstrip along the bottom
     let size = h.view.ctx.content_rect();
@@ -62,7 +62,8 @@ fn every_ported_bar_paints_its_own_fill() {
 /// port replaced with framework panel parts.
 #[test]
 fn the_detail_view_bars_paint_their_fill() {
-    let mut h = demo();
+    let library = SyntheticLibrary::new("fills-detail");
+    let mut h = painted_fixture(&library);
     let first = h.app.session.visible_cloned()[0].0;
     let r = h.request("ui.set", json!({"view": "detail", "photo": first}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -77,7 +78,8 @@ fn the_detail_view_bars_paint_their_fill() {
 /// like (DesignCraft's black tools rail and its tab bar were exactly this).
 #[test]
 fn the_whole_window_is_covered_by_painted_shapes() {
-    let h = demo();
+    let library = SyntheticLibrary::new("fills-window");
+    let h = painted_fixture(&library);
     let size = h.view.ctx.content_rect();
     let covered = |at: egui::Pos2| {
         h.view.painted_shapes().iter().any(|shape| match shape {
