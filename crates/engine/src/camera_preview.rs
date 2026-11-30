@@ -95,7 +95,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// (`camera_vignetting_amount`, ranked within chromaticity classes), not whole: JPEGs that show less of it fitted looks too
 /// dark, with skewed colour. The same for a DNG's tone fit; a CR3 proxy gets the gain where its framed pixels come from.
 /// 27: geometry-gated external lens and camera framing for JPEG calibration correspondences.
-pub const LOOK_VERSION: u32 = 27;
+/// 29: refuse conditional-median tone blocks pooled over more than half a stop.
+pub const LOOK_VERSION: u32 = 29;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
