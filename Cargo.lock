@@ -2044,6 +2044,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=8945bdb09b36245a1d442438ce8876377ef430d0#8945bdb09b36245a1d442438ce8876377ef430d0"
+dependencies = [
+ "uds_windows",
+ "winsafe",
+]
+
+[[package]]
 name = "craft-pages"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=efc8d34f09b76063ba2f64f76516df2ef3bf6204#efc8d34f09b76063ba2f64f76516df2ef3bf6204"
@@ -5665,6 +5674,7 @@ name = "lightcraft"
 version = "0.22.0"
 dependencies = [
  "chrono",
+ "craft-nightly",
  "craft-update 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "eframe",
  "egui",
