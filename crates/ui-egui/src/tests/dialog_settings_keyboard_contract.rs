@@ -18,8 +18,9 @@ fn steps(h: &mut Headless) {
     }
 }
 
-fn demo() -> Headless {
-    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1400.0, 1100.0], 1.0);
+fn fixture() -> Headless {
+    // Use a real in-memory session without rendering demo photos.
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [1400.0, 1100.0], 1.0);
     assert!(h.settle(T));
     h
 }
@@ -77,7 +78,7 @@ fn clear_focus(h: &mut Headless) {
 
 #[test]
 fn escape_with_no_focus_closes_real_settings() {
-    let mut h = demo();
+    let mut h = fixture();
     show(&mut h, "import");
     clear_focus(&mut h);
     key(&mut h, "Escape");
@@ -86,7 +87,7 @@ fn escape_with_no_focus_closes_real_settings() {
 
 #[test]
 fn escape_cancels_a_focused_library_text_draft_before_closing_settings() {
-    let mut h = demo();
+    let mut h = fixture();
     show(&mut h, "import");
     let before = copyright(&mut h);
     replace(&mut h, "field:settings.copyright", "Uncommitted Settings Contract");
@@ -103,7 +104,7 @@ fn escape_cancels_a_focused_library_text_draft_before_closing_settings() {
 
 #[test]
 fn return_applies_text_and_close_is_not_a_transaction_cancel() {
-    let mut h = demo();
+    let mut h = fixture();
     show(&mut h, "import");
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:dialogCancel"), "Settings has Close, not Cancel");
     replace(&mut h, "field:settings.copyright", "Committed Settings Contract");
@@ -126,7 +127,7 @@ fn return_applies_text_and_close_is_not_a_transaction_cancel() {
 
 #[test]
 fn tab_and_shift_tab_reach_real_import_controls_and_the_close_footer() {
-    let mut h = demo();
+    let mut h = fixture();
     show(&mut h, "import");
     clear_focus(&mut h);
     let mut order = Vec::new();
@@ -174,7 +175,7 @@ fn tab_and_shift_tab_reach_real_import_controls_and_the_close_footer() {
 
 #[test]
 fn escape_after_a_keyboard_reached_checkbox_closes_settings() {
-    let mut h = demo();
+    let mut h = fixture();
     show(&mut h, "import");
     clear_focus(&mut h);
     for _ in 0..64 {

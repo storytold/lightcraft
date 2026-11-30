@@ -36,7 +36,8 @@ fn snapshot(h: &Headless) -> Value {
     json!({"focusId":id.map(|id|format!("{id:?}")),"focusNames":names,"response":response.map(|r|json!({"id":format!("{:?}",r.id),"layer":format!("{:?}",r.layer_id),"sense":format!("{:?}",r.sense),"enabled":r.enabled(),"rect":[r.rect.min.x,r.rect.min.y,r.rect.max.x,r.rect.max.y]})),"popupOpen":popup_open(h),"dialog":format!("{:?}",h.app.ui.dialog),"rawPreset":h.app.session.import_defaults.raw_preset,"otherPreset":h.app.session.import_defaults.other_preset,"perCamera":h.app.session.import_defaults.per_camera})
 }
 fn probe(key: &str, tab_first: bool) {
-    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1400.0, 1100.0], 1.0);
+    // Use a real in-memory session without rendering demo photos.
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [1400.0, 1100.0], 1.0);
     assert!(h.settle(T));
     ask(&mut h, "engine.execute", json!({"command":"app.settings","params":{"tab":"import"}}));
     let before = snapshot(&h);
