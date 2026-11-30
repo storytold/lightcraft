@@ -582,7 +582,8 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     // The switch is its own setting: the Amount stays where it is (0 included) when it is flipped, so flipping compares
     // with and without. A photo that never had an Amount starts at 50 the first time.
     let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { 50.0 } else { d.enhance.denoise };
-    if d.enhance.denoise != amount || d.enhance.denoise_on != Some(on) {
+    let changed = d.enhance.denoise != amount || d.enhance.denoise_on != Some(on);
+    if changed {
         s.end_interaction()?;
         d.enhance.denoise = amount;
         d.enhance.denoise_on = Some(on);
@@ -591,10 +592,10 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         let carry = on.then(|| json!({"enhance": {"denoise": amount}}));
         s.set_develop_carrying(id, d, "AI Denoise", carry.as_ref())?;
     }
-    // The photos this toggle switched: the one named, plus the other selected photos when Auto
-    // Sync carried the switch. Only raws can have a denoised picture made.
+    // The photos whose work this toggle should start or stop: the one named, plus the other
+    // selected photos when Auto Sync carried a change. Only raws can have a denoised picture made.
     let mut affected = vec![id];
-    if s.auto_sync && s.active() == Some(id) && s.selection.ids.len() >= 2 {
+    if changed && s.auto_sync && s.active() == Some(id) && s.selection.ids.len() >= 2 {
         affected.extend(s.selection.ids.iter().copied().filter(|x| *x != id));
     }
     affected.retain(|x| s.catalog.photo(*x).is_some_and(|p| crate::denoise::eligible(p)));
