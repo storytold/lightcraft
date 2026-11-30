@@ -179,3 +179,43 @@ fn dropping_in_a_descending_custom_order_lands_where_the_grid_shows_it() {
     assert_eq!(order(&r), want.iter().rev().copied().collect::<Vec<_>>(), "saved in forward order");
     assert!(!s.sort.ascending, "the view stays descending");
 }
+
+/// The keyboard moves (`album.moveEarlier` / `album.moveLater`, the drag's alternative): one place at a
+/// time as the grid shows it, spread-out photos gathered, nothing to move at an end (and no undo step).
+#[test]
+fn keyboard_moves_step_through_the_grid_order() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.selection = Selection::single(PhotoId(o[2]));
+    let r = s.execute("album.moveEarlier", &json!({})).unwrap();
+    assert_eq!(r["moved"], true);
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[1], o[3], o[4]]);
+    s.execute("album.moveLater", &json!({})).unwrap();
+    s.execute("album.moveLater", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[1], o[3], o[2], o[4]]);
+
+    // at an end, side by side: nothing moves and no undo step is added
+    let r = s.execute("album.moveEarlier", &json!({"ids": [o[0]]})).unwrap();
+    assert_eq!(r["moved"], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[1], o[2], o[3], o[4]], "the undo took back the last real move");
+
+    // photos that weren't side by side end up together, left of the first one's neighbour
+    s.execute("album.moveEarlier", &json!({"ids": [o[2], o[4]]})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[4], o[1], o[3]]);
+
+    // a descending Custom Order: "earlier" is still to the left in the grid
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let g = shown(&mut s);
+    s.execute("album.moveEarlier", &json!({"ids": [g[3]]})).unwrap();
+    assert_eq!(shown(&mut s), vec![g[0], g[1], g[3], g[2], g[4]], "one place left in the grid");
+
+    // only regular albums: photos outside it are refused, and so is a view without an album
+    let other = s.catalog.photos().map(|p| p.id.0).find(|id| !o.contains(id)).unwrap();
+    assert!(s.execute("album.moveLater", &json!({"ids": [other]})).is_err());
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    assert!(s.execute("album.moveLater", &json!({"ids": [o[0]]})).is_err());
+    assert!(s.catalog.album(AlbumId(a)).is_some());
+}

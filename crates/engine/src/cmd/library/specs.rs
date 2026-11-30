@@ -2,8 +2,9 @@ use super::filters::{covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
 use super::import::{import_batch_done, import_params, list_auto_import_folder};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library, mark_deleted,
-    opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by, set_custom_order, shown_order, step, strs,
+    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
+    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
+    set_custom_order, shown_order, step, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -1263,13 +1264,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !s.catalog.has_custom_order(a) {
                     return Err(bad(C, "only regular albums have a custom order"));
                 }
-                // `before` means "left of it in the grid": a descending Custom Order shows the saved order
-                // reversed, so the drop is worked out on the shown list and saved back in forward order
-                let reversed = custom_album(s) == Some(a) && s.sort.key == SortKey::Custom && !s.sort.ascending;
-                let mut base = shown_order(s, a);
-                if reversed {
-                    base.reverse();
-                }
                 let moved = order_ids(s, a, p, C)?;
                 if moved.is_empty() {
                     return Err(bad(C, "missing `ids`"));
@@ -1278,25 +1272,33 @@ pub fn specs() -> Vec<CommandSpec> {
                     None | Some(Value::Null) => None,
                     Some(v) => {
                         let b = v.as_u64().map(PhotoId).ok_or_else(|| bad(C, "`before` must be a photo id or null"))?;
-                        if !base.contains(&b) {
+                        if !s.catalog.album(a).is_some_and(|al| al.photos.contains(&b)) {
                             return Err(bad(C, format!("photo {} is not in the album", b.0)));
                         }
                         Some(b)
                     }
                 };
-                // the moved photos keep their order among themselves
-                let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
-                let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
-                // dropping before one of the moved photos: before the first photo after it that stays
-                let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
-                let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();
-                let at = anchor.and_then(|b| order.iter().position(|x| *x == b)).unwrap_or(order.len());
-                order.splice(at..at, in_order);
-                if reversed {
-                    order.reverse();
-                }
-                set_custom_order(s, a, order, "Move in Custom Order")
+                // `before` means "left of it in the grid" (see `move_before`)
+                move_before(s, a, &moved, before, "Move in Custom Order")
             }
+        ),
+        cmd!(
+            "album.moveEarlier",
+            "Move Earlier in Album",
+            ["Photo"],
+            Some("Cmd+Alt+Left"),
+            "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
+            in_custom_album,
+            |s, p| move_step(s, p, false)
+        ),
+        cmd!(
+            "album.moveLater",
+            "Move Later in Album",
+            ["Photo"],
+            Some("Cmd+Alt+Right"),
+            "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
+            in_custom_album,
+            |s, p| move_step(s, p, true)
         ),
         cmd!(
             "album.setPhotoOrder",

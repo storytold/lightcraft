@@ -1,5 +1,17 @@
 # What's new in LightCraft
 
+## 2026-11-30
+
+### Custom Order in albums
+- Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
+  bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
+  Custom Order, as in Lightroom Classic. Without dragging, Photo → Move Earlier in Album (⌘⌥←) and Move Later in
+  Album (⌘⌥→) move the selected photos one place. The order is saved with the album; photos added later go at
+  the end. Rename `{seq}` and export number a selection in this order. Agents: `album.orderPhotos`,
+  `album.setPhotoOrder`, `album.moveEarlier`, `album.moveLater`, `library.sort {"key": "custom"}`. Duplicate Album
+  (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
+  be opened by older versions (catalog format 15).
+
 ## 2026-10-29
 
 ### Select by a single star rating
@@ -1826,16 +1838,6 @@
 - The kept original no longer pushes everything else out of the cache: on a 64 MP raw it filled the cache share
   alone, so the photo's preview and thumbnail sources and its neighbours' were decoded from the raw again on every
   edit at 1:1, every zoom out and every step to the next photo.
-
-## 2026-10-12
-
-### Custom Order in albums
-- Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
-  bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
-  Custom Order, as in Lightroom Classic. The order is saved with the album; photos added later go at the end.
-  Rename `{seq}` and export number a selection in this order. Agents: `album.orderPhotos`, `album.setPhotoOrder`,
-  `library.sort {"key": "custom"}`. Duplicate Album (`album.duplicate`) keeps the order, so the copy can be arranged
-  independently. Libraries saved with it can't be opened by older versions (catalog format 12).
 
 ## 2026-10-11
 

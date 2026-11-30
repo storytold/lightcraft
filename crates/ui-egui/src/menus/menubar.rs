@@ -243,6 +243,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "@Add to Album",
             "photo.addToLibrary",
+            "album.moveEarlier",
+            "album.moveLater",
             "---",
             "@Set Rating",
             "@Set Flag",

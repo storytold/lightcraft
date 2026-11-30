@@ -315,6 +315,15 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, now + TOAST_SECONDS, None));
             }
         }
+        // a keyboard move with nothing to move says so, instead of looking like it did nothing
+        if let Ok(v) = &r
+            && matches!(id, "album.moveEarlier" | "album.moveLater")
+            && v.get("moved").and_then(Value::as_bool) == Some(false)
+        {
+            let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
+            let now = self.tick_now();
+            self.ui.toast = Some((i18n::tr(text).into(), now + TOAST_SECONDS, None));
+        }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
