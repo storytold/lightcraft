@@ -530,7 +530,7 @@ impl NlmfGpu {
     pub fn new(net: &Net, tile: usize) -> Result<NlmfGpu, String> {
         let _work = crate::exit::enter().ok_or(CLOSING)?;
         let d = dev()?;
-        let (plan, input, output) = Plan::build(net, tile)?;
+        let (mut plan, input, output) = Plan::build(net, tile)?;
         let (buffer_of, sizes) = assign(&plan, input, output);
         let max = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size);
         if sizes.iter().any(|&b| b > max) || plan.weights.iter().any(|w| (w.len() * 4) as u64 > max) {
@@ -549,6 +549,8 @@ impl NlmfGpu {
             .map(|w| make(bytemuck::cast_slice(if w.is_empty() { &[0f32; 4][..] } else { w }), wgpu::BufferUsages::STORAGE))
             .collect();
         let uniforms: Vec<wgpu::Buffer> = plan.steps.iter().map(|s| make(&s.params, wgpu::BufferUsages::UNIFORM)).collect();
+        // the card has the weights now: the arranged copies are not kept in main memory
+        plan.weights = Vec::new();
         let dummy = storage(d, "dummy", 16, wgpu::BufferUsages::empty());
         let core = Core { dev: d, tile, plan, kernels, weights, uniforms, dummy, buffer_of, sizes };
         let first = core.workspace();
@@ -646,13 +648,14 @@ impl Core {
         }
         let bytes = (4 * self.tile * self.tile * 4) as u64;
         enc.copy_buffer_to_buffer(output, 0, &w.staging, 0, bytes);
-        d.queue.submit([enc.finish()]);
+        let submitted = d.queue.submit([enc.finish()]);
         let slice = w.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        // this tile's work only: another tile may be on the card at the same time
+        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let [internal, validation, oom] = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         if let Some(e) = oom {
@@ -693,7 +696,16 @@ impl Forward for NlmfGpu {
             if let Some(why) = broken_reason() {
                 return Err(Error::Runtime(format!("the GPU is not used any more: {why}")));
             }
-            Ok(self.core.workspace())
+            // a workspace that does not fit is an error for this tile (it runs on the processor), not a broken device
+            let d = self.core.dev;
+            let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
+            let w = self.core.workspace();
+            let [oom, validation] = scopes;
+            let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
+            if let Some(e) = oom.or(validation) {
+                return Err(Error::Runtime(format!("the GPU could not make room for another tile: {e}")));
+            }
+            Ok(w)
         })?;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.core.execute(&w, x))) {
             Ok(Ok(out)) => {

@@ -10,12 +10,13 @@ use lightcraft_denoise::run::Error as RunError;
 use lightcraft_gpu::nlmf::NlmfGpu;
 
 use super::model::{Model, RunOn};
-use super::{Arc, OnceLock, Path, TileRunner, Value, json};
+use super::{Arc, Mutex, OnceLock, Path, PoisonError, TileRunner, Value, json};
 
 /// Working memory of one 128-cell tile on the processor: the largest block keeps about four tensors of 25 × 32 channels.
 const BYTES_PER_TILE: usize = 400 << 20;
-/// Main memory of one tile run on the card.
-const CARD_BYTES_PER_TILE: usize = 16 << 20;
+/// Main memory of one tile run on the card: its input, its answer and the demosaic, and a share of the one tile the
+/// processor may be running for a tile the card failed ([`CardFirst`] runs one such tile at a time).
+const CARD_BYTES_PER_TILE: usize = (16 << 20) + BYTES_PER_TILE / CARD_AT_ONCE;
 /// Tiles at once on the processor: one, which already uses every core for its matrix products (two at once were
 /// slower: they compete for the caches).
 const CPU_AT_ONCE: usize = 1;
@@ -24,11 +25,13 @@ const CARD_AT_ONCE: usize = 2;
 /// Largest difference (relative to the largest value) between the card's and the processor's check tile.
 const AGREE: f32 = 1e-3;
 
-/// The card, falling back to the processor for a tile the card fails.
+/// The card, falling back to the processor for a tile the card fails, one such tile at a time (so the memory a photo
+/// reserves covers it, see [`CARD_BYTES_PER_TILE`]).
 struct CardFirst {
     card: Arc<NlmfGpu>,
     cpu: Arc<Net>,
     fell_back: Arc<AtomicUsize>,
+    on_cpu: Mutex<()>,
 }
 
 impl Forward for CardFirst {
@@ -37,6 +40,7 @@ impl Forward for CardFirst {
             Ok(y) if y.iter().all(|v| v.is_finite()) => Ok(y),
             _ => {
                 self.fell_back.fetch_add(1, Ordering::Relaxed);
+                let _one = self.on_cpu.lock().unwrap_or_else(PoisonError::into_inner);
                 Forward::forward(self.cpu.as_ref(), x, t)
             }
         }
@@ -50,6 +54,13 @@ struct Card {
     /// The check tile on the card and on the processor (ms).
     card_ms: f64,
     cpu_ms: f64,
+}
+
+impl Card {
+    /// Slower than the processor here: used only when the card was chosen (`runOn: gpu`).
+    fn slower(&self) -> bool {
+        self.card_ms >= self.cpu_ms
+    }
 }
 
 pub(super) struct NlmfModel {
@@ -96,11 +107,9 @@ impl NlmfModel {
         let card_ms = started.elapsed().as_secs_f64() * 1000.0;
         let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
         let apart = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / scale;
-        if got.len() != want.len() || apart.is_nan() || apart >= AGREE {
+        let finite = got.iter().chain(&want).all(|v| v.is_finite());
+        if got.len() != want.len() || !finite || apart.is_nan() || apart >= AGREE {
             return Err(format!("{} gave another answer than the processor on the check tile (apart {apart:.1e})", gpu.adapter()));
-        }
-        if card_ms >= cpu_ms {
-            return Err(format!("{} is slower than the processor here ({card_ms:.0} ms against {cpu_ms:.0} ms a tile)", gpu.adapter()));
         }
         Ok(Card { adapter: gpu.adapter(), gpu, card_ms, cpu_ms })
     }
@@ -117,6 +126,9 @@ impl NlmfModel {
             Some(Ok(_)) if lightcraft_gpu::nn::broken_reason().is_some() => {
                 Err(format!("stopped after a GPU failure: {}", lightcraft_gpu::nn::broken_reason().unwrap_or_default()))
             }
+            Some(Ok(c)) if c.slower() && run_on == RunOn::Auto => {
+                Err(format!("{} is slower than the processor here ({:.0} ms against {:.0} ms a tile)", c.adapter, c.card_ms, c.cpu_ms))
+            }
             Some(Ok(c)) => Ok(c),
         }
     }
@@ -130,7 +142,10 @@ impl Model for NlmfModel {
     fn for_photo(&self, mosaic: &[f32], width: usize, height: usize, run_on: RunOn) -> Option<(Box<dyn TileRunner + '_>, usize)> {
         let noise = lightcraft_denoise::builtin::measure_noise(mosaic, width, height);
         let (net, at_once): (Arc<dyn Forward>, usize) = match self.card(run_on, true) {
-            Ok(c) => (Arc::new(CardFirst { card: c.gpu.clone(), cpu: self.cpu.clone(), fell_back: self.fell_back.clone() }), CARD_AT_ONCE),
+            Ok(c) => (
+                Arc::new(CardFirst { card: c.gpu.clone(), cpu: self.cpu.clone(), fell_back: self.fell_back.clone(), on_cpu: Mutex::new(()) }),
+                CARD_AT_ONCE,
+            ),
             Err(_) => (self.cpu.clone(), CPU_AT_ONCE),
         };
         Some((Box::new(NlmfRunner { net, noise }), at_once))
@@ -151,8 +166,8 @@ impl Model for NlmfModel {
     }
 
     fn bytes_per_tile(&self) -> usize {
-        // on the card a tile only needs its input, its answer and the demosaic in main memory
-        if matches!(self.card.get(), Some(Ok(_))) { CARD_BYTES_PER_TILE } else { BYTES_PER_TILE }
+        // the card's bound only when the tiles may go to the card (a card slower than the processor may not, under Auto)
+        if matches!(self.card.get(), Some(Ok(c)) if !c.slower()) { CARD_BYTES_PER_TILE } else { BYTES_PER_TILE }
     }
 
     fn device(&self, run_on: RunOn) -> Value {

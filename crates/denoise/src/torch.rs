@@ -9,6 +9,9 @@
 //! other name becomes an opaque value that nothing reads. Storages are only ever named (a persistent id), never
 //! loaded by the pickle.
 //!
+//! An opcode outside that set refuses the whole checkpoint, even where it only builds metadata beside the
+//! `state_dict` (training state, hyper-parameters): the reader would rather say no than guess at what it skipped.
+//!
 //! Format sources: the pickle opcodes are documented in CPython's `Lib/pickletools.py` (protocol descriptions) and
 //! PEP 307 / PEP 3154; the checkpoint layout is that of PyTorch's documented `torch.save` zip format ("Saving and
 //! loading tensors", serialization notes). It is a stranger's file: every length is checked, the machine's work is
@@ -30,6 +33,10 @@ const MAX_MEMO: usize = 1 << 22;
 const MAX_ITEMS: usize = 1 << 24;
 /// Most dimensions a tensor may have.
 const MAX_DIMS: usize = 8;
+/// Deepest nesting of tuples (a state dict needs three): values are dropped and compared recursively.
+const MAX_DEPTH: u16 = 32;
+/// Most bytes the memo and `DUP` may copy in all: a reference to a long string or tuple is a copy of it.
+const MAX_COPIED: usize = 256 << 20;
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum TorchError {
@@ -63,7 +70,8 @@ enum Value {
     Float(f64),
     Str(String),
     Bytes,
-    Tuple(Vec<Value>),
+    /// Items, and how deeply tuples are nested in it (1: no tuple inside).
+    Tuple(Vec<Value>, u16),
     Dict(usize),
     List(usize),
     /// A name the pickle refers to (`module`, `name`); never looked up.
@@ -93,11 +101,47 @@ struct Machine<'a> {
     dicts: Vec<Vec<(Value, Value)>>,
     lists: Vec<Vec<Value>>,
     items: usize,
+    /// Bytes copied by memo references and `DUP` so far.
+    copied: usize,
+}
+
+/// About how many bytes a copy of `v` takes (dictionaries and lists are shared, not copied).
+fn cost(v: &Value) -> usize {
+    match v {
+        Value::Str(s) => 24 + s.len(),
+        Value::Global(m, n) => 48 + m.len() + n.len(),
+        Value::Tuple(items, _) => 24 + items.iter().map(cost).sum::<usize>(),
+        Value::Storage { key, .. } => 48 + key.len(),
+        Value::TensorRef { storage, size, stride, .. } => 64 + cost(storage) + 8 * (size.len() + stride.len()),
+        _ => 16,
+    }
 }
 
 impl<'a> Machine<'a> {
     fn new(code: &'a [u8]) -> Self {
-        Machine { code, at: 0, stack: Vec::new(), memo: HashMap::new(), dicts: Vec::new(), lists: Vec::new(), items: 0 }
+        Machine { code, at: 0, stack: Vec::new(), memo: HashMap::new(), dicts: Vec::new(), lists: Vec::new(), items: 0, copied: 0 }
+    }
+
+    /// A tuple of `items`, refused when tuples are nested too deeply.
+    fn tuple(items: Vec<Value>) -> Result<Value, TorchError> {
+        let inner = items.iter().map(|v| if let Value::Tuple(_, d) = v { *d } else { 0 }).max().unwrap_or(0);
+        if inner >= MAX_DEPTH {
+            return format("tuples are nested too deeply");
+        }
+        Ok(Value::Tuple(items, inner + 1))
+    }
+
+    /// Count a copy of `bytes` against [`MAX_COPIED`], before it is made.
+    fn charge(&mut self, bytes: usize) -> Result<(), TorchError> {
+        self.copied = self.copied.saturating_add(bytes);
+        if self.copied > MAX_COPIED { format("the description copies too much") } else { Ok(()) }
+    }
+
+    /// A copy of the top of the stack, counted first.
+    fn copy_top(&mut self) -> Result<Value, TorchError> {
+        let c = cost(self.top()?);
+        self.charge(c)?;
+        Ok(self.top()?.clone())
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], TorchError> {
@@ -165,13 +209,16 @@ impl<'a> Machine<'a> {
         if self.memo.len() >= MAX_MEMO {
             return format("the description remembers too much");
         }
-        let v = self.top()?.clone();
+        let v = self.copy_top()?;
         self.memo.insert(key, v);
         Ok(())
     }
 
     fn memo_get(&mut self, key: u32) -> Result<(), TorchError> {
-        let v = self.memo.get(&key).cloned().ok_or_else(|| TorchError::Format(format!("the description uses memo {key}, never set")))?;
+        let missing = || TorchError::Format(format!("the description uses memo {key}, never set"));
+        let c = self.memo.get(&key).map(cost).ok_or_else(missing)?;
+        self.charge(c)?;
+        let v = self.memo.get(&key).cloned().ok_or_else(missing)?;
         self.push(v)
     }
 
@@ -202,7 +249,7 @@ impl<'a> Machine<'a> {
     fn reduce(&mut self, callable: Value, args: Value) -> Result<Value, TorchError> {
         let Value::Global(module, name) = callable else { return Ok(Value::Opaque) };
         let args = match args {
-            Value::Tuple(a) => a,
+            Value::Tuple(a, _) => a,
             _ => return Ok(Value::Opaque),
         };
         Ok(match (module.as_str(), name.as_str()) {
@@ -211,7 +258,7 @@ impl<'a> Machine<'a> {
                 let mut a = args.into_iter();
                 let (storage, offset, size, stride) = (a.next(), a.next(), a.next(), a.next());
                 match (storage, offset, size, stride) {
-                    (Some(s @ Value::Storage { .. }), Some(Value::Int(o)), Some(Value::Tuple(size)), Some(Value::Tuple(stride))) => {
+                    (Some(s @ Value::Storage { .. }), Some(Value::Int(o)), Some(Value::Tuple(size, _)), Some(Value::Tuple(stride, _))) => {
                         let dims = |t: Vec<Value>| -> Option<Vec<usize>> {
                             if t.len() > MAX_DIMS {
                                 return None;
@@ -243,7 +290,7 @@ impl<'a> Machine<'a> {
     }
 
     fn persistent(pid: Value) -> Value {
-        let Value::Tuple(t) = pid else { return Value::Opaque };
+        let Value::Tuple(t, _) = pid else { return Value::Opaque };
         match t.as_slice() {
             [Value::Str(kind), Value::Global(module, class), Value::Str(key), _location, Value::Int(numel)] if kind == "storage" => {
                 match usize::try_from(*numel) {
@@ -280,7 +327,7 @@ impl<'a> Machine<'a> {
                     self.lists.push(Vec::new());
                     self.push(Value::List(self.lists.len() - 1))?
                 }
-                b')' => self.push(Value::Tuple(Vec::new()))?,
+                b')' => self.push(Value::Tuple(Vec::new(), 1))?,
                 b'N' => self.push(Value::None)?,
                 0x88 => self.push(Value::Bool(true))?,
                 0x89 => self.push(Value::Bool(false))?,
@@ -339,7 +386,8 @@ impl<'a> Machine<'a> {
                 b't' => {
                     let items = self.pop_mark()?;
                     self.count(items.len())?;
-                    self.push(Value::Tuple(items))?
+                    let t = Self::tuple(items)?;
+                    self.push(t)?
                 }
                 0x85..=0x87 => {
                     let n = usize::from(op - 0x84);
@@ -348,7 +396,8 @@ impl<'a> Machine<'a> {
                     if items.contains(&Value::Mark) {
                         return format("a tuple takes a mark");
                     }
-                    self.push(Value::Tuple(items))?
+                    let t = Self::tuple(items)?;
+                    self.push(t)?
                 }
                 b'c' => {
                     let (module, name) = (self.line()?, self.line()?);
@@ -424,7 +473,7 @@ impl<'a> Machine<'a> {
                     self.pop_mark()?;
                 }
                 b'2' => {
-                    let v = self.top()?.clone();
+                    let v = self.copy_top()?;
                     self.push(v)?
                 }
                 other => return format(format!("pickle opcode 0x{other:02x} is not supported")),
@@ -485,31 +534,48 @@ fn describe(code: &[u8]) -> Result<Vec<Wanted>, TorchError> {
     Ok(out)
 }
 
-/// The float32 tensors of the checkpoint at `path`.
+/// The float32 tensors of the checkpoint at `path`. The archive is opened once; its one `<root>/data.pkl` names the root,
+/// and the byte order and the storages are read from exactly that root.
 pub fn read_state_dict(path: &Path) -> Result<StateDict, TorchError> {
-    let arc = |e: archive::ArchiveError| TorchError::Archive(e.to_string());
-    let mut head = archive::read_many(path, &["data.pkl"], MAX_PICKLE, MAX_PICKLE).map_err(arc)?;
-    let code = head.pop().unwrap_or_default();
-    // a checkpoint says how its numbers are ordered; the ones without a `byteorder` record are little-endian
-    if let Ok(mut b) = archive::read_many(path, &["byteorder"], 16, 16)
-        && b.pop().is_some_and(|b| b.trim_ascii() != b"little")
-    {
-        return format("the checkpoint's numbers are big-endian");
+    use archive::ArchiveError;
+    let arc = |e: ArchiveError| TorchError::Archive(e.to_string());
+    let mut zip = archive::Zip::open(path).map_err(arc)?;
+    let roots: Vec<Vec<u8>> =
+        zip.names().filter_map(|n| n.strip_suffix(b"data.pkl")).filter(|root| root.is_empty() || root.ends_with(b"/")).map(<[u8]>::to_vec).collect();
+    let root = match roots.as_slice() {
+        [one] => String::from_utf8(one.clone()).map_err(|_| TorchError::Format("the checkpoint's folder name is not text".into()))?,
+        [] => return format("the archive has no data.pkl"),
+        _ => return format("the archive holds more than one checkpoint"),
+    };
+    let code = zip.read(&format!("{root}data.pkl"), MAX_PICKLE).map_err(arc)?;
+    // a checkpoint says how its numbers are ordered; one without a `byteorder` record is little-endian
+    match zip.read(&format!("{root}byteorder"), 16) {
+        Ok(b) if b.trim_ascii() != b"little" => return format("the checkpoint's numbers are not little-endian"),
+        Ok(_) | Err(ArchiveError::Missing(_)) => {}
+        Err(e) => return Err(arc(e)),
     }
     let wanted = describe(&code)?;
     if wanted.is_empty() {
         return format("the checkpoint holds no tensors");
     }
+    // the numbers made, names that share a storage included, stay within the same bound as the storages read
+    let decoded = wanted.iter().try_fold(0usize, |sum, w| sum.checked_add(w.numel.checked_mul(4)?));
+    if decoded.is_none_or(|n| n as u64 > MAX_STORAGE) {
+        return format("the checkpoint's tensors are larger than allowed");
+    }
     let mut keys: Vec<String> = wanted.iter().map(|w| w.key.clone()).collect();
     keys.sort_unstable();
     keys.dedup();
-    let names: Vec<String> = keys.iter().map(|k| format!("data/{k}")).collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let files = archive::read_many(path, &refs, MAX_STORAGE, MAX_STORAGE).map_err(arc)?;
-    let by_key: HashMap<&str, &Vec<u8>> = keys.iter().map(String::as_str).zip(&files).collect();
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut read = 0u64;
+    for k in keys {
+        let bytes = zip.read(&format!("{root}data/{k}"), MAX_STORAGE - read).map_err(arc)?;
+        read += bytes.len() as u64;
+        files.insert(k, bytes);
+    }
     let mut out = StateDict::new();
     for w in wanted {
-        let bytes = by_key.get(w.key.as_str()).ok_or_else(|| TorchError::Format("a storage is missing".into()))?;
+        let bytes = files.get(&w.key).ok_or_else(|| TorchError::Format("a storage is missing".into()))?;
         let span = w.offset.checked_mul(4).zip(w.numel.checked_mul(4)).and_then(|(a, n)| bytes.get(a..a.checked_add(n)?));
         let Some(span) = span else { return format(format!("`{}`'s storage is shorter than it says", w.name)) };
         let data: Vec<f32> = span.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
@@ -665,5 +731,19 @@ mod tests {
         assert!(matches!(describe(call), Err(TorchError::Format(_))), "a call is never made, and is not a checkpoint");
         // endless and deep descriptions stop
         assert!(describe(&vec![b'('; 2 << 20]).is_err());
+        // deeply nested tuples are refused, before they are deep enough to overflow a recursive drop
+        let mut deep = vec![0x80, 2];
+        deep.extend(std::iter::repeat_n(b'(', 100_000));
+        deep.extend(std::iter::repeat_n(b't', 100_000));
+        deep.push(b'.');
+        assert!(describe(&deep).is_err());
+        // a long string referenced over and over is a copy each time, and the copies are bounded
+        let mut copies = vec![0x80, 2, b'X'];
+        copies.extend_from_slice(&(1u32 << 20).to_le_bytes());
+        copies.extend(std::iter::repeat_n(b'a', 1 << 20));
+        copies.extend_from_slice(&[b'q', 0]);
+        copies.extend(std::iter::repeat_n([b'h', 0], 400).flatten());
+        copies.push(b'.');
+        assert!(matches!(describe(&copies), Err(TorchError::Format(m)) if m.contains("copies")));
     }
 }

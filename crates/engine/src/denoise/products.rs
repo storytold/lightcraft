@@ -194,8 +194,12 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     }
     let decoded = began.elapsed();
     let model = loaded(spec)?;
-    // a model told this photo's noise sets up its runner (and its card) first: it says how much memory a tile needs
-    let photo = model.for_photo(&mosaic.data, mosaic.width, mosaic.height, spec.run_on);
+    // a model told this photo's noise sets up its runner (and its card) first: it says how much memory a tile needs. Setting
+    // a card up runs a check tile on the processor, so that has a permit of its own, given back before the photo's
+    let photo = {
+        let _setup = crate::memory::work_gate().acquire(model.bytes_per_tile());
+        model.for_photo(&mosaic.data, mosaic.width, mosaic.height, spec.run_on)
+    };
     // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
     let scratch =
         model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));

@@ -128,8 +128,8 @@ impl Weights<'_> {
     fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, Error> {
         let full = format!("{}{name}", self.prefix);
         let t = self.sd.get(&full).ok_or_else(|| bad(format!("the weights have no `{full}`")))?;
-        if t.shape != shape {
-            return Err(bad(format!("`{full}` has the shape {:?}, not {:?}", t.shape, shape)));
+        if t.shape != shape || shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) != Some(t.data.len()) {
+            return Err(bad(format!("`{full}` has the shape {:?} and {} numbers, not {:?}", t.shape, t.data.len(), shape)));
         }
         if t.data.iter().any(|v| !v.is_finite()) {
             return Err(bad(format!("`{full}` has numbers that are not finite")));
@@ -685,10 +685,10 @@ pub struct NlmfRunner {
 impl NlmfRunner {
     /// Clean four planes `[R, G1, G2, B]` of `t × t` cells; gives them cleaned in the same order.
     pub fn clean_planes(&self, input: &[f32], t: usize) -> Result<Vec<Vec<f32>>, Error> {
-        let n = t * t;
-        if t == 0 || t > MAX_TILE || !t.is_multiple_of(4) || input.len() != 4 * n {
+        if t == 0 || t > MAX_TILE || !t.is_multiple_of(4) || input.len() != 4 * t * t {
             return Err(Error::Input("the tile is not four square planes of a side that divides by 4".into()));
         }
+        let n = t * t;
         let (a, b) = self.noise.unwrap_or_else(|| tile_noise(input, t));
         let (a, b) = (if a.is_finite() { a.max(0.0) } else { 0.0 }, if b.is_finite() { b.max(0.0) } else { 0.0 });
         // the network's order is R, Gr, B, Gb: our G1 shares the red row, G2 the blue one

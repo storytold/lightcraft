@@ -35,6 +35,7 @@ fn gpu(net: &Net, tile: usize) -> Option<NlmfGpu> {
 /// Largest difference between the card's and the processor's answers, relative to the largest value.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b).all(|v| v.is_finite()), "a result that is not a number is never close");
     let scale = b.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max) / scale
 }

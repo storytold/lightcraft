@@ -54,6 +54,7 @@ fn sd(entries: Vec<(&str, Vec<usize>, Vec<f32>)>) -> StateDict {
 
 fn close(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b).all(|v| v.is_finite()), "a result that is not a number is never close");
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
 }
 
@@ -229,4 +230,16 @@ fn a_narrow_overlap_cleans_as_well_as_a_wide_one() {
     let apart = ((0..w * h).map(|i| (at(&narrow, i) - at(&wide, i)).powi(2)).sum::<f32>() / (w * h) as f32).sqrt();
     eprintln!("overlap 16: rms {:.5} in {tn:?}; overlap 48: rms {:.5} in {tw:?}; apart {apart:.5}", rms(&narrow), rms(&wide));
     assert!(rms(&narrow) < rms(&wide) * 1.1, "a narrow overlap should clean about as well");
+    // and where the tiles meet the two must agree as closely as elsewhere: seams would show as a larger difference there
+    let seam = |i: usize| {
+        let (x, y) = ((i % w) / 2, (i / w) / 2);
+        let near = |c: usize| (0..4).any(|k| c.abs_diff(112 * k) <= 8);
+        near(x) || near(y)
+    };
+    let diff = |keep: bool| {
+        let d: Vec<f32> = (0..w * h).filter(|&i| seam(i) == keep).map(|i| (at(&narrow, i) - at(&wide, i)).powi(2)).collect();
+        (d.iter().sum::<f32>() / d.len().max(1) as f32).sqrt()
+    };
+    assert!(apart < 0.25 * rms(&wide), "the overlaps should give nearly the same picture ( apart)");
+    assert!(diff(true) < 3.0 * diff(false) + 1e-4, "seams: {} near tile edges against {} elsewhere", diff(true), diff(false));
 }
