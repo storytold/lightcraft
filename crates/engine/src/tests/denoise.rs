@@ -350,6 +350,27 @@ fn a_local_model_whose_manifest_is_not_onnx_is_refused_by_inspect_and_install() 
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// Another process installing the same model id holds its lock: this installation is refused before it creates or
+/// cleans up anything in the model's folder, and goes ahead once the lock is let go.
+#[test]
+fn installing_a_model_another_process_is_installing_is_refused() {
+    let mut x = setup("install-lock", false);
+    let path = model_files(&x.dir, "stand-in");
+    let models = x.dir.join("denoise-models");
+    std::fs::create_dir_all(&models).unwrap();
+    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(models.join(".stand-in.installing")).unwrap();
+    other.try_lock().unwrap();
+    let e = x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true})).unwrap_err().to_string();
+    assert!(e.contains("being installed"), "{e}");
+    assert!(!models.join("stand-in").exists(), "nothing was created, so nothing of the other installation is cleaned up");
+    other.unlock().unwrap();
+    drop(other);
+    x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true})).unwrap();
+    assert!(models.join("stand-in/model.onnx").is_file());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn a_photo_is_denoised_in_the_background_and_the_amount_mixes_it_in() {
     let mut x = setup("background", true);

@@ -139,7 +139,8 @@ fn local_format(m: &DenoiserManifest, c: &str) -> Result<()> {
     }
     Err(bad(
         c,
-        "this denoise-model.json describes a model that is not ONNX: a local model must be an .onnx file. Models in other          formats are installed from LightCraft's own list (`denoise.models.download`)",
+        "this denoise-model.json describes a model that is not ONNX: a local model must be an .onnx file. Models in other \
+         formats are installed from LightCraft's own list (`denoise.models.download`)",
     ))
 }
 
@@ -168,6 +169,9 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     }
     let home = dir.join(&m.id);
     let file = m.format.file_name();
+    // one installation of an id at a time, in every process sharing this folder: held from the check below through the
+    // clean-up, which is dropped first, so a failed installation never deletes the files of one that finished meanwhile
+    let _lock = InstallLock::take(dir, &m.id).map_err(|e| bad(c, e))?;
     // an id is taken whatever its format: a folder never holds two models, and the clean-up below never meets another's
     if occupied(&home) {
         return Err(bad(c, "that model is already installed; remove it before installing a replacement"));
@@ -228,6 +232,39 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
 /// Whether a model of any format is installed in `home`.
 fn occupied(home: &Path) -> bool {
     [ModelFormat::Onnx, ModelFormat::NonlocalMatchFilter].iter().any(|f| home.join(f.file_name()).exists())
+}
+
+/// Held while one installation of a model id runs, across sessions and processes: an exclusive operating-system lock
+/// (`File::try_lock`) on `.<id>.installing` beside the model's folder, as `lensfun_download`'s `DirLock` does. The
+/// system lets go of it when the file closes, however the process ends; the empty file stays, so that a second process
+/// never locks a new file of the same name while the first still holds the old one.
+struct InstallLock {
+    file: std::fs::File,
+}
+
+impl InstallLock {
+    fn take(dir: &Path, id: &str) -> std::result::Result<InstallLock, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let path = dir.join(format!(".{id}.installing"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(InstallLock { file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err("that model is being installed (in another LightCraft window)".into()),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("could not lock {}: {e}", path.display())),
+        }
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Removes only files created for this new installation, including on a worker panic.
