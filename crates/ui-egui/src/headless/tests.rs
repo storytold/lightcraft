@@ -906,8 +906,8 @@ fn people_and_the_name_box_offer_to_set_face_recognition_up() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A click on a person's card opens their page, which shows only cropped faces (one per face, not per photo); a click
-/// on one opens its photo; Back, the People button and Escape return to everyone.
+/// A click on a person's card opens their page, which shows only cropped faces (one per face, not per photo); a double
+/// click on one opens its photo; Back, the People button and Escape return to everyone.
 #[test]
 fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
     use crate::state::ViewMode;
@@ -948,7 +948,10 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
     }
     assert!(!widgets.contains(&format!("\"person-face:{}:0\"", ids[2].0)), "someone else's face is not on the page");
     // a face opens its photo in the detail view
-    h.request("ui.clickWidget", json!({"id": format!("person-face:{}:0", ids[1].0)}), t);
+    for _ in 0..30 {
+        h.step();
+    }
+    h.request("ui.clickWidget", json!({"id": format!("person-face:{}:0", ids[1].0), "count": 2}), t);
     h.step();
     h.step();
     assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(ids[1])));
@@ -957,7 +960,10 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
     h.step();
     assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (ViewMode::People, Some("Jane Doe")));
     // the People button from a photo shows everyone, with the person last left one click away next to the title
-    h.request("ui.clickWidget", json!({"id": format!("person-face:{}:0", ids[1].0)}), t);
+    for _ in 0..30 {
+        h.step();
+    }
+    h.request("ui.clickWidget", json!({"id": format!("person-face:{}:0", ids[1].0), "count": 2}), t);
     h.step();
     h.step();
     assert_eq!(h.app.ui.view, ViewMode::Detail);
@@ -993,10 +999,10 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
     assert_eq!(h.request("engine.execute", json!({"command": "view.person", "params": {"name": "  "}}), t)["ok"], false);
 }
 
-/// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
-/// routes use one undo step and leave hidden, lower-score and already named faces alone.
+/// ✓✓ (or A on the hovered or focused suggestion) selects a score-bounded batch without naming anyone, or unselects it
+/// when it all is selected; the bar's Confirm then names it in one undo step. Hidden, lower-score and already named faces are left alone.
 #[test]
-fn person_more_confirms_all_above_with_one_undo_step() {
+fn person_more_selects_all_above_for_one_confirm() {
     use lightcraft_catalog::Op;
     let mut h = demo([1400.0, 900.0]);
     let t = Duration::from_secs(10);
@@ -1038,8 +1044,29 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let undo = h.app.session.undo.len();
     let r = h.request("ui.clickWidget", json!({"id": bulk_id}), t);
     assert_eq!(r["ok"], true, "{r}");
-    h.step();
+    set_page(&mut h);
     let names = |h: &Headless| ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().meta.regions[0].name.clone()).collect::<Vec<_>>();
+    let batch: std::collections::HashSet<(u64, usize)> = [ids[1], ids[2], ids[3]].iter().map(|id| (id.0, 0)).collect();
+    assert_eq!(h.app.ui.more_selected.1, batch, "✓✓ selects the faces at or above its score");
+    assert_eq!(names(&h)[1..6], [None, None, None, None, None], "and names nobody");
+    assert_eq!(h.app.session.undo.len(), undo);
+    // once they all are selected, ✓✓ unselects them; one face of the batch unselected, it selects them all again
+    for _ in 0..30 {
+        h.step();
+    }
+    h.request("ui.clickWidget", json!({"id": bulk_id}), t);
+    set_page(&mut h);
+    assert!(h.app.ui.more_selected.1.is_empty(), "a second ✓✓ unselects the batch");
+    h.app.ui.more_selected.1.extend(batch.iter().copied().filter(|k| *k != (ids[1].0, 0)));
+    for _ in 0..30 {
+        h.step();
+    }
+    h.request("ui.clickWidget", json!({"id": bulk_id}), t);
+    set_page(&mut h);
+    assert_eq!(h.app.ui.more_selected.1, batch, "with one of them unselected, ✓✓ selects them all");
+    let r = h.request("ui.clickWidget", json!({"id": "person:confirmSelected"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
     assert_eq!(
         names(&h),
         vec![Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into()), None, None, Some("John Roe".into())]
@@ -1048,20 +1075,22 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("engine.execute", json!({"command": "edit.undo"}), t);
     h.step();
     assert_eq!(names(&h), vec![Some("Jane Doe".into()), None, None, None, None, None, Some("John Roe".into())]);
-    // With no target A cannot name a face, even on this page.
+    let unselect = |h: &mut Headless| h.app.ui.more_selected.1.clear();
+    unselect(&mut h);
+    // With no target A selects nothing, even on this page.
     h.request("ui.move", json!({"x": 1, "y": 1}), t);
     h.view.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("more-face-above", ids[2].0, 0_usize))));
     set_page(&mut h);
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
-    assert_eq!(names(&h)[1], None);
+    assert!(h.app.ui.more_selected.1.is_empty());
     // Text editing owns A even if a face was the last pointer target.
     let search = h.request("ui.clickWidget", json!({"id": "field:search"}), t);
     assert_eq!(search["ok"], true, "{search}");
     h.step();
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
-    assert_eq!(names(&h)[1], None);
+    assert!(h.app.ui.more_selected.1.is_empty());
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
     // Hovering a tile is enough for the A key, without clicking or moving keyboard focus there.
@@ -1071,25 +1100,114 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.step();
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
-    assert_eq!(names(&h)[1..4], [Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into())]);
-    assert_eq!(h.app.session.undo.len(), undo + 1);
-    h.request("engine.execute", json!({"command": "edit.undo"}), t);
-    h.step();
+    assert_eq!(h.app.ui.more_selected.1, batch);
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is named");
+    unselect(&mut h);
     h.request("ui.move", json!({"x": 1, "y": 1}), t);
     set_page(&mut h);
     // Keyboard focus on the candidate makes the same batch action available without hovering it.
     h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[2].0, 0_usize))));
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
-    assert_eq!(
-        names(&h),
-        vec![Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into()), None, None, Some("John Roe".into())]
-    );
-    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.ui.more_selected.1, batch);
+    unselect(&mut h);
     h.request("engine.execute", json!({"command": "view.photoGrid"}), t);
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
-    assert_eq!(h.app.session.undo.len(), undo + 1, "A outside the person page cannot name more faces");
+    assert!(h.app.ui.more_selected.1.is_empty(), "A outside the person page selects no faces");
+    assert_eq!(h.app.session.undo.len(), undo, "nor names any");
+}
+
+/// A person page with Jane Doe named in the first demo photo and `scores.len()` suggestions after it, one per photo,
+/// held still (the engine's own suggestions depend on recognition). Returns the page and the photos.
+fn suggestions_page(scores: &[f32]) -> (Headless, Vec<lightcraft_catalog::PhotoId>, impl Fn(&mut Headless)) {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(scores.len() + 1).collect();
+    let rect = lightcraft_geom::Rect { x0: 0.25, y0: 0.2, x1: 0.55, y1: 0.6 };
+    for (k, id) in ids.iter().enumerate() {
+        let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+        let name = (k == 0).then(|| "Jane Doe".to_string());
+        meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name, description: None }];
+        h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), Duration::from_secs(10));
+    h.settle(SETTLE);
+    let face = |id: &lightcraft_catalog::PhotoId, score| crate::panels::person::Face { photo: id.0, index: 0, rect, score };
+    let page = crate::panels::person::PersonPage {
+        name: "Jane Doe".into(),
+        total: 1,
+        confirmed: vec![face(&ids[0], 0.0)],
+        more: ids[1..].iter().zip(scores).map(|(id, s)| face(id, *s)).collect(),
+        ready: true,
+        pending: 0,
+    };
+    let set_page = move |h: &mut Headless| {
+        h.app.caches.person_page = Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
+        h.step();
+    };
+    set_page(&mut h);
+    (h, ids, set_page)
+}
+
+/// On a person page a click selects a suggestion and Shift-click a range, without naming anyone or opening a photo; the
+/// bar's Confirm names the selected faces (only them) in one undo step and Hide hides them; a double click opens the photo.
+#[test]
+fn suggestions_are_selected_then_confirmed_or_hidden() {
+    use crate::state::ViewMode;
+    let (mut h, ids, set_page) = suggestions_page(&[0.9, 0.8, 0.7, 0.6]);
+    let t = Duration::from_secs(10);
+    let name = |h: &Headless, i: usize| h.app.session.catalog.photo(ids[i]).unwrap().meta.regions[0].name.clone();
+    let click = |h: &mut Headless, id: String, shift: bool| {
+        let r = h.request("ui.clickWidget", json!({"id": id, "shift": shift}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        set_page(h);
+        set_page(h);
+        for _ in 0..30 {
+            h.step();
+        }
+    };
+    let tile = |i: usize| format!("more-face:{}:0", ids[i].0);
+    click(&mut h, tile(1), false);
+    click(&mut h, tile(3), true);
+    assert_eq!(h.app.ui.more_selected.1.len(), 3, "the click and the Shift-click select the three faces from one to the other");
+    assert_eq!(h.app.ui.view, ViewMode::People, "a click doesn't open the photo");
+    assert_eq!(name(&h, 1), None, "and doesn't name anyone");
+    let undo = h.app.session.undo.len();
+    click(&mut h, "person:confirmSelected".into(), false);
+    assert_eq!((1..=4).map(|i| name(&h, i)).collect::<Vec<_>>(), [Some("Jane Doe".into()), Some("Jane Doe".into()), Some("Jane Doe".into()), None]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(h.app.ui.more_selected.1.is_empty(), "the selection is done with");
+    h.request("engine.execute", json!({"command": "edit.undo"}), t);
+    set_page(&mut h);
+    click(&mut h, tile(4), false);
+    click(&mut h, "person:hideSelected".into(), false);
+    assert!(h.app.ui.dismissed_faces.contains(&(ids[4].0, 0)), "Hide hides it");
+    assert_eq!(name(&h, 4), None, "without naming it");
+    let r = h.request("ui.clickWidget", json!({"id": tile(2), "count": 2}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    set_page(&mut h);
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(ids[2])), "a double click opens the photo");
+    assert_eq!(name(&h, 2), None);
+}
+
+/// By keyboard, Space on a focused suggestion selects it (the focus stays) and Return opens its photo.
+#[test]
+fn a_suggestion_is_selected_and_opened_by_keyboard() {
+    use crate::state::ViewMode;
+    let (mut h, ids, set_page) = suggestions_page(&[0.9, 0.8]);
+    let t = Duration::from_secs(10);
+    let tile = egui::Id::unique(("more-face", ids[2].0, 0_usize));
+    h.view.ctx.memory_mut(|m| m.request_focus(tile));
+    set_page(&mut h);
+    h.request("ui.key", json!({"key": "space"}), t);
+    set_page(&mut h);
+    assert!(h.app.ui.more_selected.1.contains(&(ids[2].0, 0)), "Space selects it");
+    assert_eq!(h.app.ui.view, ViewMode::People);
+    assert!(h.view.ctx.memory(|m| m.has_focus(tile)), "the focus stays on it");
+    h.request("ui.key", json!({"key": "enter"}), t);
+    set_page(&mut h);
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(ids[2])), "Return opens it");
 }
 
 /// The People view lists the unnamed faces below the named people: select some (a click each, or all), type a name,
@@ -1216,6 +1334,40 @@ fn double_clicking_an_unnamed_face_opens_its_photo() {
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
     assert_eq!((h.app.ui.view, h.app.ui.person_page.clone()), (ViewMode::People, None));
+}
+
+/// By keyboard, Space on a focused unnamed face selects it (the focus stays, to go on to the next) and Return opens its
+/// photo, as a double click does.
+#[test]
+fn an_unnamed_face_is_selected_and_opened_by_keyboard() {
+    use crate::state::ViewMode;
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let id = h.app.session.catalog.photos().map(|p| p.id).next().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.55 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    }];
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("engine.execute", json!({"command": "view.people"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let face = egui::Id::unique(("unnamed-face", id.0, 0_usize));
+    h.view.ctx.memory_mut(|m| m.request_focus(face));
+    h.step();
+    h.request("ui.key", json!({"key": "space"}), t);
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.unnamed_selected.len(), 1, "Space selects it");
+    assert!(h.view.ctx.memory(|m| m.has_focus(face)), "the focus stays on it");
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.step();
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(id)), "Return opens it");
 }
 
 /// The name field under the unnamed faces is a shared text field: right-click ▸ Paste puts the

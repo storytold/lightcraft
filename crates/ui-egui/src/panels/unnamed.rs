@@ -1,7 +1,8 @@
 //! The unnamed faces in the People view: every face nobody has named, as cropped pictures, with look-alikes next to each
-//! other (once recognition has looked at them). Click faces to select them (Shift-click selects a range), type a name in
-//! the bar above, press Enter: they are all named at once, in one undo step. A face the named ones recognise carries the
-//! name they suggest; clicking that name accepts it for that face alone.
+//! other (once recognition has looked at them). As in the photo grids, click faces to select them (Shift-click selects a
+//! range) and double-click one to open its photo; type a name in the bar above, press Enter: they are all named at once,
+//! in one undo step. A face the named ones recognise carries the name they suggest; clicking that name accepts it for
+//! that face alone.
 //!
 //! The engine does the looking (`faces.unnamed`) and the naming (`faces.nameFaces`); this draws and selects.
 
@@ -196,9 +197,9 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else if list.faces.is_empty() {
         "No unnamed faces. Faces found in your photos appear here until you name them.".to_string()
     } else if list.ordered {
-        "Faces that look alike are next to each other. Click to select, Shift-click for a range, then type a name.".to_string()
+        "Look-alikes sit together. Click to select, then type a name; double-click to see the photo.".to_string()
     } else {
-        "Click faces to select them, Shift-click for a range, then type a name.".to_string()
+        "Click faces to select them, then type a name; double-click to see the photo.".to_string()
     };
     p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
     if !list.ready && list.faces.is_empty() {
@@ -249,12 +250,16 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
         p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
         // a check at the top left
-        let c = pos2(r.left() + 13.0, r.top() + 13.0);
-        p.circle_filled(c, 9.0, Color32::from_rgb(70, 130, 255));
-        p.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, Color32::WHITE));
-        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, Color32::WHITE));
+        // the same size and place as on a person page's suggestions, and as their ✓✓
+        let c = pos2(r.left() + 14.0, r.top() + 14.0);
+        p.circle_filled(c, 10.0, Color32::from_rgb(70, 130, 255));
+        p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, Color32::WHITE));
+        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, Color32::WHITE));
     } else if hovered {
         p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        crate::widgets::focus_ring(p, r.expand(2.0), &t);
     }
     if let Some(name) = &f.suggestion {
         p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
@@ -267,15 +272,20 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         name(app, &[key], who);
         return;
     }
-    // a double click opens the photo, as in the grid; its second click must not undo the first one's selection
-    if resp.double_clicked() {
-        let _ = app.run("library.select", json!({"ids": [f.photo], "active": f.photo}));
-        let _ = app.run("view.detail", json!({}));
+    // a double click (or Return) opens the photo, among the photos of its own folder, as in the grid; its second click
+    // must not undo the first one's selection
+    let returned = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if resp.double_clicked() || returned {
+        super::person::open_in_its_folder(app, f.photo);
         // Escape comes back to the faces
         app.ui.person_from = Some((None, f.photo));
     } else if resp.clicked() {
         let shift = ui.input(|i| i.modifiers.shift);
         click(app, list, i, shift);
+        // Space on the focused face keeps the keyboard there, to go on to the next one; a mouse click goes to the name
+        if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+            app.ui.unnamed_focus = false;
+        }
     }
 }
 
