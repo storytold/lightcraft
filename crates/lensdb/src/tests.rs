@@ -486,6 +486,12 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     db.lenses.push(converter);
     assert_eq!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().models[0], "Testcam Compact C1 & compatibles");
     assert!(db.find_built_in_lens("", &compact).is_none());
+    // a converter calibrated at the lens's own focal lengths fits the range as well: ambiguous, in either order
+    let n = db.lenses.len();
+    db.lenses[n - 1].distortion = db.lenses[0].distortion.clone();
+    assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
+    db.lenses.swap(0, n - 1);
+    assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
 }
 
 #[test]
