@@ -71,7 +71,7 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
 
 /// The copy of saved profile file `file` in the open library's profiles folder `dir`, when it is there under the
 /// same name and `file` is not already it.
-fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
+pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     let saved = Path::new(file);
     let here = dir.join(saved.file_name()?);
     (here != saved && here.is_file()).then_some(here)

@@ -1720,6 +1720,67 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library moved to another folder keeps its imported LUTs: they are found in its own Profiles
+/// folder and still render (#4902). A LUT whose file is gone is kept in the list but refused by
+/// `develop.profile`, instead of rendering as no profile.
+#[test]
+fn cube_profiles_follow_a_moved_library() {
+    let src = temp_dir("cubemovesrc");
+    let old = temp_dir("cubemovelib");
+    let new = old.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&new);
+    let mut cube = String::from("TITLE \"Move Test\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                // red up, blue down
+                cube.push_str(&format!("{} {g} {}\n", (r as f32 * 0.6 + 0.4), b as f32 * 0.25));
+            }
+        }
+    }
+    std::fs::create_dir_all(src.join("Move Looks")).unwrap();
+    std::fs::write(src.join("Move Looks/move.cube"), &cube).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&old, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    // a new process: nothing registered until the library is opened
+    lightcraft_pipeline::lut::unregister(&id);
+    std::fs::rename(&old, &new).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT is found in the moved library");
+    let file = s.lut_profiles.iter().find(|p| p.id == id).map(|p| PathBuf::from(&p.file)).unwrap();
+    assert!(file.starts_with(&new), "the saved path follows the library: {}", file.display());
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let looked = s.render_now(photo, 48, 32).unwrap().image;
+    s.execute("develop.profile", &json!({"id": id, "amount": 0})).unwrap();
+    let plain = s.render_now(photo, 48, 32).unwrap().image;
+    assert_ne!(looked.data, plain.data, "the photo still renders with its LUT");
+    s.close_library().unwrap();
+    drop(s);
+
+    // the copy is gone: the entry stays, but choosing it is refused rather than rendering as no profile
+    lightcraft_pipeline::lut::unregister(&id);
+    std::fs::remove_file(&file).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(s.lut_profiles.iter().any(|p| p.id == id), "the entry is kept");
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let err = s.execute("develop.profile", &json!({"id": id})).unwrap_err();
+    assert!(err.to_string().contains("missing or damaged"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&new);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]
