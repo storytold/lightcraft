@@ -1706,9 +1706,10 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
     } else if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
         app.ui.view = ViewMode::Detail;
     } else if app.ui.view == ViewMode::Detail {
-        // a photo opened from a person's page (or the unnamed faces) goes back there, any other to the grid
+        // a photo opened from a person's page (or the unnamed faces) goes back there, also after stepping to
+        // other photos in the loupe; any other to the grid
         match app.ui.person_from.take() {
-            Some((name, photo)) if app.session.active().is_some_and(|a| a.0 == photo) => {
+            Some((name, _)) => {
                 app.ui.view = ViewMode::People;
                 app.ui.person_page = name;
             }

@@ -709,6 +709,14 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // the way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any
+        // other view forgets it (People does so itself), so a later Escape doesn't jump to People
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
