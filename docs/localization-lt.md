@@ -1,6 +1,6 @@
 # Lietuvių
 
-Lietuvių kalba (`lt`, angliškai **Lithuanian**, savivardis **Lietuvių**) įjungiama per **Redaguoti → Kalba → Lietuvių** arba **Nustatymai → Bendrieji → Kalba**. Pakeitimas įsigalioja iškart ir išsaugomas kitam paleidimui. Komanda yra `app.language.lithuanian`; valdymo kanalas priima `ui.set {"language":"lt"}` bei žymes `lt-LT` ir `lt_LT.UTF-8`. Be lango galima nustatyti `LIGHTCRAFT_LANGUAGE=lt`.
+Lietuvių kalba (`lt`, angliškai **Lithuanian**, savivardis **Lietuvių**) įjungiama per **Nustatymai → Bendrieji → Kalba**. Pakeitimas įsigalioja iškart ir išsaugomas kitam paleidimui. Komanda yra `app.language.lithuanian`; valdymo kanalas priima `ui.set {"language":"lt"}` bei žymes `lt-LT` ir `lt_LT.UTF-8`. Be lango galima nustatyti `LIGHTCRAFT_LANGUAGE=lt`.
 
 ## Konvencijos
 
