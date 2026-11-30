@@ -62,7 +62,12 @@ pub(super) fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, ma
 /// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load.
 pub fn fs_pair_loader() -> PairLoader {
     Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, with: RawDecode<'_>| {
-        let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+        let meta = std::fs::metadata(path).ok();
+        // an online-only original is not read for background work: that would download it (#4857)
+        if crate::memory::is_background() && meta.as_ref().is_some_and(crate::cloud_files::is_placeholder) {
+            return Err(online_only_error(path));
+        }
+        let len = meta.map_or(0, |m| m.len() as usize);
         let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };

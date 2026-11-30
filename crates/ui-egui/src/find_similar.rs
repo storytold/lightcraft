@@ -44,16 +44,17 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
         task.progress(0, total);
         lightcraft_engine::guard::catch(LABEL, || similar::measure(reads, &flag, &|done| task.progress(done as u64, total)))
     };
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, found: Result<Vec<similar::Signature>, String>| {
-        let ended = match found {
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, measured: Result<similar::Measured, String>| {
+        let ended = match measured {
             _ if app.session.library_generation() != library => End::Dropped("another library was opened before the search ended"),
             Err(e) => End::Failed(e),
-            Ok(found) => {
-                similar::keep(&mut app.session, found);
+            Ok(measured) => {
+                let online_only = measured.online_only;
+                similar::keep(&mut app.session, measured.found);
                 if stopped.load(Ordering::Relaxed) {
                     End::Dropped("the search was stopped")
                 } else {
-                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
+                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search, online_only)) {
                         Ok(answer) => End::Found(answer),
                         Err(e) => End::Failed(e.to_string()),
                     }
@@ -73,7 +74,16 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         End::Found(answer) => {
             let n = answer["photos"].as_array().map_or(0, Vec::len);
             app.ui.view = crate::state::ViewMode::PhotoGrid;
-            app.toast(ctx, crate::i18n::tr_format!("{n} similar photo{} · View → Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n));
+            let found = crate::i18n::tr_format!("{n} similar photo{} · View → Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n);
+            // photos only online weren't read (that would download them): the answer leaves them out, and says so
+            let k = answer["onlineOnly"].as_u64().map_or(0, |k| usize::try_from(k).unwrap_or(usize::MAX));
+            let text = if k == 0 {
+                found
+            } else {
+                let s = crate::i18n::plural_s(k);
+                format!("{found} · {}", crate::i18n::tr_format!("{k} online-only photo{} not compared", s, k = k))
+            };
+            app.toast(ctx, text);
         }
         // (whoever stopped it knows; a search of another library has nothing to say about this one)
         End::Dropped(_) => {}

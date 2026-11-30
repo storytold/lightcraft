@@ -94,30 +94,55 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Search, Reads)> {
     Ok((Search { id, min, filter }, Reads { me, rest }))
 }
 
-/// `content`'s signature, or `None` when none of its photos can be read or `cancel` is set first. A
-/// decoder's panic is that photo's failure, not the search's.
-fn signature_of(content: &Content, cancel: &AtomicBool) -> Option<[f32; 64]> {
-    content.sources.iter().find_map(|source| {
+/// Why a content has no signature: none of its photos could be read (or `cancel` was set first), and
+/// whether one was left alone because its file is only online (#4857).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Unread {
+    online_only: bool,
+}
+
+/// `content`'s signature, or why there is none. A decoder's panic is that photo's failure, not the
+/// search's. `background`: read as background work, which leaves an online-only file alone (reading it
+/// would download it); the searched photo is read as the request it is, and downloaded.
+fn signature_of(content: &Content, cancel: &AtomicBool, background: bool) -> std::result::Result<[f32; 64], Unread> {
+    let mut unread = Unread::default();
+    for source in &content.sources {
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            break;
         }
-        crate::guard::catch("Find Similar", || {
-            crate::memory::in_background(|| source.load_source()).ok().map(|decoded| lightcraft_pipeline::cull::signature(&decoded.image))
-        })
-        .ok()
-        .flatten()
-    })
+        let read = crate::guard::catch("Find Similar", || {
+            let load = || source.load_source();
+            let loaded = if background { crate::memory::in_background(load) } else { load() };
+            loaded.map(|decoded| lightcraft_pipeline::cull::signature(&decoded.image))
+        });
+        match read {
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => unread.online_only |= crate::cloud_files::is_online_only_error(&e),
+            Err(_) => {}
+        }
+    }
+    Err(unread)
+}
+
+/// What [`measure`] read: the signatures found, and how many contents it left alone because their
+/// files are only online (they are not compared, and the answer says so).
+#[derive(Debug, Default)]
+pub struct Measured {
+    pub found: Vec<Signature>,
+    pub online_only: usize,
 }
 
 /// Read what [`plan`] listed, several photos at once. Doesn't touch the session. `progress(done)` is
 /// called from the threads doing the reading; once `cancel` is set no further file is started, and
 /// what was read until then comes back. A searched photo that can't be read ends it there.
-pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Vec<Signature> {
+pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Measured {
     let found = Mutex::new(Vec::with_capacity(reads.len().min(4096)));
     let done = AtomicUsize::new(0);
+    let online_only = AtomicUsize::new(0);
     let keep = |key: String, v: [f32; 64]| found.lock().unwrap_or_else(PoisonError::into_inner).push((key, v));
     if let Some(me) = reads.me {
-        let Some(v) = signature_of(&me, cancel) else { return Vec::new() };
+        // (the photo asked about is read even when it is only online: the search is for it)
+        let Ok(v) = signature_of(&me, cancel, false) else { return Measured::default() };
         keep(me.key, v);
         done.store(1, Ordering::Relaxed);
         progress(1);
@@ -128,8 +153,12 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
         while !cancel.load(Ordering::Relaxed) {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
             let Some(content) = next else { break };
-            if let Some(v) = signature_of(&content, cancel) {
-                keep(content.key, v);
+            match signature_of(&content, cancel, true) {
+                Ok(v) => keep(content.key, v),
+                Err(Unread { online_only: true }) => {
+                    online_only.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {}
             }
             progress(done.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         }
@@ -149,7 +178,7 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
         let _ = lanes;
         work();
     }
-    found.into_inner().unwrap_or_else(PoisonError::into_inner)
+    Measured { found: found.into_inner().unwrap_or_else(PoisonError::into_inner), online_only: online_only.into_inner() }
 }
 
 /// Add what [`measure`] found to the signatures, also when the search was stopped: they hold for the
@@ -160,7 +189,9 @@ pub fn keep(s: &mut Session, found: Vec<Signature>) {
 
 /// Answer `search` from the signatures known now, most similar first, and filter the view to the
 /// photos found. A photo with none (it can't be read, or came after the [`plan`]) isn't compared.
-pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
+/// `online_only`: how many contents [`measure`] left alone as only online, said as `onlineOnly`
+/// when there were any, so the answer doesn't look complete when it isn't.
+pub fn apply(s: &mut Session, search: &Search, online_only: usize) -> Result<Value> {
     let known = s.catalog.photo(search.id).and_then(|photo| s.signatures.get(&content_key(photo)));
     let me = *known.ok_or_else(|| bad(C, "can't read the photo"))?;
     let mut hits: Vec<(PhotoId, f32)> = Vec::new();
@@ -179,16 +210,20 @@ pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
         // an empty `only` means "no constraint": no hits is its own state that shows no photos
         s.filter.only_none = s.filter.only.is_empty();
     }
-    Ok(json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>()}))
+    let mut answer = json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>()});
+    if online_only > 0 {
+        answer["onlineOnly"] = json!(online_only);
+    }
+    Ok(answer)
 }
 
 /// Find Similar: photos that look like `id` (signatures from thumbnail-level sources, cached by
 /// content), most similar first; the view is filtered to them.
 pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (search, reads) = plan(s, p)?;
-    let found = measure(reads, &AtomicBool::new(false), &|_| {});
-    keep(s, found);
-    apply(s, &search)
+    let measured = measure(reads, &AtomicBool::new(false), &|_| {});
+    keep(s, measured.found);
+    apply(s, &search, measured.online_only)
 }
 
 #[cfg(test)]
@@ -207,6 +242,8 @@ mod tests {
         reads: Mutex<HashMap<String, usize>>,
         unreadable: Mutex<Vec<String>>,
         panics: Mutex<Option<String>>,
+        /// Files only online: background reads leave them alone, as the file system loader does.
+        online_only: Mutex<Vec<String>>,
         /// Set once this many reads have started.
         cancel_after: Option<(usize, Arc<AtomicBool>)>,
     }
@@ -248,6 +285,9 @@ mod tests {
             }
             if seen.unreadable.lock().unwrap().iter().any(|f| f == path) {
                 return Err(format!("{path}: gone"));
+            }
+            if crate::memory::is_background() && seen.online_only.lock().unwrap().iter().any(|f| f == path) {
+                return Err(format!("{path}: {}", crate::cloud_files::ONLINE_ONLY));
             }
             let across = path.bytes().filter(u8::is_ascii_digit).any(|b| b % 2 == 1);
             let image = Rgb32f::from_fn(64, 64, |x, y| {
@@ -350,7 +390,7 @@ mod tests {
         let photos: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
         let (mut s, _) = session(&photos, files);
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
-        let found = measure(reads, &cancel, &|_| {});
+        let found = measure(reads, &cancel, &|_| {}).found;
         let read = found.len();
         assert!((1..64).contains(&read), "stopped along the way: {read}");
         keep(&mut s, found);
@@ -359,11 +399,26 @@ mod tests {
         assert_eq!(rest.len(), 64 - read);
     }
 
+    /// Folders in cloud storage (#4857): the photo asked about is read even when it is only online,
+    /// and the others that are only online are left alone and counted in the answer.
+    #[test]
+    fn online_only_photos_are_left_out_and_counted_but_the_searched_one_is_read() {
+        let files = Files::default();
+        files.online_only.lock().unwrap().extend(["/p/me1.jpg".to_string(), "/p/cloud1.jpg".to_string()]);
+        let (mut s, files) = session(&[("me1", None), ("cloud1", None), ("ok1", None)], files);
+        let r = s.execute("library.findSimilar", &json!({"id": 1, "similarity": -1.0})).unwrap();
+        assert_eq!(files.reads_of("/p/me1.jpg"), 1, "the searched photo was read");
+        let mut found = ids(&r);
+        found.sort_unstable();
+        assert_eq!(found, [1, 3], "the online-only one isn't compared: {r}");
+        assert_eq!(r["onlineOnly"], 1, "and the answer says so: {r}");
+    }
+
     #[test]
     fn a_stopped_search_reads_nothing_more() {
         let (mut s, files) = session(&[("a1", None), ("b2", None), ("c1", None)], Files::default());
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
-        assert!(measure(reads, &AtomicBool::new(true), &|_| {}).is_empty());
+        assert!(measure(reads, &AtomicBool::new(true), &|_| {}).found.is_empty());
         assert_eq!(files.reads(), 0);
     }
 
@@ -373,12 +428,12 @@ mod tests {
     fn photos_that_changed_during_the_search_are_answered_as_they_are_now() {
         let (mut s, _) = session(&[("a1", None), ("b1", None), ("c1", None)], Files::default());
         let (search, reads) = plan(&mut s, &json!({"id": 1, "similarity": -1.0})).unwrap();
-        let found = measure(reads, &AtomicBool::new(false), &|_| {});
+        let found = measure(reads, &AtomicBool::new(false), &|_| {}).found;
         s.catalog.apply(Op::RemovePhoto { id: PhotoId(2) }).unwrap();
         let added = Photo::new(PhotoId(9), Source::File { path: "/p/new1.jpg".into() }, "new1.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(added) }).unwrap();
         keep(&mut s, found);
-        let mut answer = ids(&apply(&mut s, &search).unwrap());
+        let mut answer = ids(&apply(&mut s, &search, 0).unwrap());
         answer.sort_unstable();
         assert_eq!(answer, [1, 3]);
     }
@@ -392,7 +447,8 @@ mod tests {
         let top = AtomicUsize::new(0);
         let found = measure(reads, &AtomicBool::new(false), &|done| {
             top.fetch_max(done, Ordering::SeqCst);
-        });
+        })
+        .found;
         assert_eq!(top.load(Ordering::SeqCst), 4);
         assert_eq!(found.len(), 3);
     }

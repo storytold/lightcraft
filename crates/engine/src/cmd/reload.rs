@@ -82,6 +82,11 @@ pub fn probe(
     #[cfg(target_arch = "wasm32")]
     let r = crate::import::probe_all(probe, &paths, &done, cancel);
     progress(done.load(Ordering::Relaxed));
+    // a file the probe didn't reach (the reload was stopped) keeps its request, and a later folder
+    // browse would read (download) it: the requests go with the reload
+    for p in &paths {
+        crate::cloud_files::take_reading_request(p);
+    }
     r
 }
 
@@ -114,4 +119,21 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
 /// `{reloaded: [ids]}`.
 pub fn to_json(reloaded: &[PhotoId]) -> Value {
     json!({"reloaded": reloaded.iter().map(|i| i.0).collect::<Vec<_>>()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reload asks for its files to be read even when they are only online (#4857). One stopped
+    /// before it reached a file leaves no request behind: a later folder browse would read
+    /// (download) that file instead of describing it from its metadata.
+    #[test]
+    fn a_stopped_reload_leaves_no_read_request_behind() {
+        let path = "/cloud/stopped-reload.jpg".to_string();
+        let items = vec![Item { id: PhotoId(1), path: path.clone(), ticket: 1 }];
+        let results = probe(None, &items, &AtomicBool::new(true), &|_| {});
+        assert_eq!(results.len(), 1);
+        assert!(!crate::cloud_files::take_reading_request(&path), "the request went with the reload");
+    }
 }
