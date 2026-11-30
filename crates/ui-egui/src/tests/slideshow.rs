@@ -456,7 +456,10 @@ fn pan_and_zoom_draws_every_frame_only_once_its_slide_is_ready() {
 /// beside it stays where it is and the photo still shows inside it.
 #[test]
 fn pan_and_zoom_moves_only_the_visible_photo_at_any_aspect() {
-    let mut h = grid();
+    // Keep even the thinnest crop above a source pixel, without rendering a demo catalog.
+    let library = SyntheticLibrary::with_dimensions("slideshow-crop-aspects", 1, [1500, 1000]);
+    let mut h = Headless::new(library.app(), [1000.0, 700.0], 1.0);
+    h.step();
     run(&mut h, "slideshow.layout", json!({"margins": 0.1, "backdropColor": "#ff0000"}));
     run(&mut h, "slideshow.playback", json!({"panAndZoom": true, "panAndZoomAmount": 1.0}));
     let id = h.app.session.visible_cloned()[0];
