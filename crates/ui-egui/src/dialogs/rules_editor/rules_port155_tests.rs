@@ -2,13 +2,13 @@
 use super::*;
 use crate::headless::Headless;
 use crate::state::{Dialog, ViewMode};
-use crate::{LightcraftApp, Services};
+use crate::tests_fixtures::SyntheticLibrary;
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn fixture(rows: Value) -> Headless {
-    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+fn fixture(library: &SyntheticLibrary, rows: Value) -> Headless {
+    let mut app = library.app();
     app.ui.view = ViewMode::PhotoGrid;
     app.ui.dialog =
         Some(Dialog::smart_rules(None, "Port regression".into(), serde_json::from_value(json!({"match": "all", "rules": rows})).unwrap(), None));
@@ -52,7 +52,8 @@ fn framework_context() -> egui::Context {
 
 #[test]
 fn rules_port155_actions_edit_numbers_and_cancel_without_catalog_writes() {
-    let mut h = fixture(json!([{"field": "rating", "op": "gte", "value": 3}]));
+    let library = SyntheticLibrary::new("rules-numeric-cancel");
+    let mut h = fixture(&library, json!([{"field": "rating", "op": "gte", "value": 3}]));
     let revision = h.app.session.catalog.revision;
     let undo = h.app.session.undo.len();
     type_into(&mut h, "field:rules-0", "4");
@@ -73,7 +74,8 @@ fn rules_port155_actions_edit_numbers_and_cancel_without_catalog_writes() {
 
 #[test]
 fn rules_port155_actions_field_submenu_operator_reset_and_nested_group() {
-    let mut h = fixture(json!([{"field": "rating", "op": "gte", "value": 4}]));
+    let library = SyntheticLibrary::new("rules-submenu-nested");
+    let mut h = fixture(&library, json!([{"field": "rating", "op": "gte", "value": 4}]));
     click(&mut h, "ruleField:rules-0");
     ask(&mut h, "ui.hoverWidget", json!({"id": "ruleFieldGroup:Date:rules-0"}));
     click(&mut h, "ruleFieldItem:captureDate:rules-0");
@@ -94,10 +96,14 @@ fn rules_port155_actions_field_submenu_operator_reset_and_nested_group() {
 
 #[test]
 fn rules_port155_camera_text_and_relative_date_units_change_real_json() {
-    let mut h = fixture(json!([
-        {"field": "shutterSpeed", "op": "gte", "value": "1/250"},
-        {"field": "captureDate", "op": "inLast", "value": {"n": "7", "unit": "DAY"}}
-    ]));
+    let library = SyntheticLibrary::new("rules-text-relative-date");
+    let mut h = fixture(
+        &library,
+        json!([
+            {"field": "shutterSpeed", "op": "gte", "value": "1/250"},
+            {"field": "captureDate", "op": "inLast", "value": {"n": "7", "unit": "DAY"}}
+        ]),
+    );
     type_into(&mut h, "field:rules-0", "1/500");
     assert!(matches!(&draft(&h).rules[0], Rule::Field { value, .. } if value == &json!("1/500")));
     click(&mut h, "ruleUnit:rules-1");
@@ -109,10 +115,14 @@ fn rules_port155_camera_text_and_relative_date_units_change_real_json() {
 
 #[test]
 fn rules_port155_choice_and_boolean_actions_replace_values_without_coercing_idle_input() {
-    let mut h = fixture(json!([
-        {"field": "flag", "op": "is", "value": "pick"},
-        {"field": "virtualCopy", "op": "is", "value": "false"}
-    ]));
+    let library = SyntheticLibrary::new("rules-choice-boolean");
+    let mut h = fixture(
+        &library,
+        json!([
+            {"field": "flag", "op": "is", "value": "pick"},
+            {"field": "virtualCopy", "op": "is", "value": "false"}
+        ]),
+    );
     assert!(matches!(&draft(&h).rules[1], Rule::Field { value, .. } if value == &json!("false")));
     click(&mut h, "ruleChoice:rules-0");
     click(&mut h, "ruleChoice:rules-0:item:reject");
