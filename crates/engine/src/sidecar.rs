@@ -460,6 +460,9 @@ impl SidecarData {
         }
         if other.regions.is_some() {
             self.regions = other.regions;
+            // the size the boxes were drawn on belongs to the list they came from: the embedded packet's, if any, would
+            // turn the sidecar's boxes by a frame they weren't drawn on, or leave them as drawn on the stored photo
+            self.regions_drawn_on = other.regions_drawn_on;
         }
         if other.captured.is_some() {
             self.captured = other.captured;
