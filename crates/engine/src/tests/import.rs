@@ -3117,8 +3117,6 @@ fn smart_preview_discard_can_finish_during_an_opening_refresh_load() {
     refresh.join().unwrap();
     assert!(discarded_during_load, "discard must not wait for the original to load");
     assert!(!case.file.exists(), "refresh must not restore a discarded proxy");
-    let _ = std::fs::remove_dir_all(&case.src);
-    let _ = std::fs::remove_dir_all(&case.lib);
 }
 
 /// An unreadable proxy keeps the refresh pending until the original proxy file can be inspected.
@@ -3250,8 +3248,6 @@ fn smart_look_refresh_for(format: &str) {
     assert_current_smart_look_is_not_rebuilt(&mut case);
     let (old_bytes, png_bytes) = keep_offline_previews(&mut case);
     refresh_online_previews(&mut case, &old_bytes, &png_bytes);
-    let _ = std::fs::remove_dir_all(&case.src);
-    let _ = std::fs::remove_dir_all(&case.lib);
 }
 
 struct SmartLookCase {
@@ -3266,6 +3262,14 @@ struct SmartLookCase {
     new: lightcraft_pipeline::tone::CameraTone,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     plain_loader: crate::media::FileLoader,
+}
+
+impl Drop for SmartLookCase {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.src);
+        let _ = std::fs::remove_dir_all(self.src.with_extension("offline"));
+        let _ = std::fs::remove_dir_all(&self.lib);
+    }
 }
 
 impl SmartLookCase {
