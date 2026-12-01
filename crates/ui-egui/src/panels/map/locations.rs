@@ -324,7 +324,9 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut
             if what == "select" {
                 app.run("library.select", json!({"ids": inside, "mode": "add"}))
             } else {
-                // the selection without the location's photos (the active one kept when it stays)
+                // the selection without the location's photos (the active one kept when it stays);
+                // a set, so unticking a large location over a large selection stays linear
+                let inside: std::collections::HashSet<u64> = inside.into_iter().collect();
                 let rest: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).filter(|p| !inside.contains(p)).collect();
                 let active = app.session.selection.active.map(|a| a.0).filter(|a| rest.contains(a));
                 let mut q = json!({"ids": rest});
