@@ -45,6 +45,12 @@ As in Lightroom Classic's Map module:
 - **Move a pin.** Drag a single photo's pin to its new place: one undo step. A cluster isn't moved:
   dragging it pans the map, as a drag on the empty map does, so zoom in until the photo has its own pin. A
   pin let go outside the map (over the filmstrip, say) stays where it was.
+- **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
+  photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
+  step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** selects the pin's photos
+  and opens Create Album with them, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
@@ -67,7 +73,7 @@ canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last f
 `clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
 `hovered` (the hovered pin's photos) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
-`map:hoverThumb`, `map:pinMenu:removeGps`, `map:attribution`.
+`map:hoverThumb`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createCollection|removeGps>`, `map:attribution`.
 
 ## Info panel map
 
@@ -411,6 +417,8 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
 | `photo.setGps` | `{ids?, lat, lon}`: sets the position of the photos (default: the selection), one undo step; lat −90…90, lon wrapped into −180…180; unknown ids are refused |
 | `photo.removeGps` | `{ids?}`: removes the position of the photos (default: the selection), one undo step; unknown ids are refused; `photo.clearGps` is its older name |
+| `map.copyCoordinates` | `{id?}`: keeps the photo's position (default: the active photo) for Paste Coordinates and copies it as text; refused for a photo without one (app only) |
+| `map.pasteCoordinates` | `{ids?}`: gives the photos (default: the selection) the copied position, one undo step (app only) |
 
 The tile core (Web Mercator maths, source checks, cache, fetch queue) and the pin clustering are ported
 from PR #797, and the pin moves, Lock Markers, Remove GPS Coordinates and the sidecar GPS rule from PR #810,

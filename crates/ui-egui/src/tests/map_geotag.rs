@@ -221,13 +221,64 @@ fn remove_gps_from_a_pins_menu_and_the_photo_menu_in_one_undo_step() {
     h.app.run("library.select", json!({"ids": [ids[3], ids[4]]})).unwrap();
     h.app.run("photo.removeGps", json!({})).unwrap();
     assert_eq!((gps(&h, ids[3]), gps(&h, ids[4])), (None, None));
-    // a right-click on the empty map opens no menu
+    // a right-click on the empty map opens the map's menu, which removes nothing
     frames(&mut h, 30);
     let empty = canvas(&state(&mut h)).center() + egui::vec2(-300.0, 200.0);
     button(&mut h, empty, egui::PointerButton::Secondary, true);
     button(&mut h, empty, egui::PointerButton::Secondary, false);
     frames(&mut h, 3);
+    assert!(widget(&h, "map:pinMenu:addGps").is_some(), "the empty map's menu");
     assert!(widget(&h, "map:pinMenu:removeGps").is_none());
+}
+
+/// Right-click and pick `item` (a `map:pinMenu:<item>` entry) at `at`.
+fn menu_pick(h: &mut Headless, at: Pos2, item: &str) {
+    button(h, at, egui::PointerButton::Secondary, true);
+    button(h, at, egui::PointerButton::Secondary, false);
+    frames(h, 3);
+    let entry = widget(h, &format!("map:pinMenu:{item}")).unwrap_or_else(|| panic!("the menu offers {item}")).center();
+    press(h, entry, true);
+    press(h, entry, false);
+    frames(h, 3);
+}
+
+/// The map's right-click menu: on the empty map, Add GPS Coordinates to Selected Photos puts the
+/// selection at the point clicked (one undo step); a pin's Copy Coordinates takes its photo's
+/// position (and copies it as text), which Paste Coordinates gives the selection; a pin's Create
+/// Collection… selects its photos and opens Create Album with them.
+#[test]
+fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let untagged: Vec<u64> = ids_all(&mut h).into_iter().filter(|id| gps(&h, *id).is_none()).take(2).collect();
+    h.app.run("library.select", json!({"ids": untagged})).unwrap();
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let at = canvas(&s).center() + egui::vec2(120.0, 80.0);
+    let want = place_at(&s, at);
+    menu_pick(&mut h, at, "addGps");
+    assert!(untagged.iter().all(|id| gps(&h, *id).is_some_and(|g| close(g, want))), "both at the point clicked");
+    assert_eq!(h.app.session.undo.last().map(|u| u.label.clone()).as_deref(), Some("Set GPS Coordinates"));
+    // Copy Coordinates from the Eiffel Tower's pin, Paste Coordinates on the selection
+    let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
+    menu_pick(&mut h, eiffel, "copyCoordinates");
+    assert_eq!(h.app.ui.map.copied_gps, Some(PLACES[0]));
+    assert_eq!(h.view.clipboard, "48.858400, 2.294500");
+    // (on an empty spot: the photos placed above have a pin at `at` now)
+    let elsewhere = canvas(&state(&mut h)).center() + egui::vec2(-150.0, -120.0);
+    menu_pick(&mut h, elsewhere, "pasteCoordinates");
+    assert!(untagged.iter().all(|id| gps(&h, *id) == Some(PLACES[0])), "pasted");
+    let unplaced = ids_all(&mut h).into_iter().find(|id| gps(&h, *id).is_none());
+    assert!(h.app.run("map.copyCoordinates", json!({"id": unplaced})).is_err(), "a photo without GPS");
+    assert!(h.app.run("map.copyCoordinates", json!({"id": "1"})).is_err(), "an id that isn't one, though the active photo has GPS");
+    // Create Collection…: the pin's photos selected, Create Album open with them
+    let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
+    let pin_ids = ids_of(&pin_of(&state(&mut h), ids[0]));
+    menu_pick(&mut h, eiffel, "createCollection");
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    assert_eq!(sel, pin_ids);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::NewAlbum { folder: false, include_selected: true, .. })));
 }
 
 /// Clusters are world-anchored: panning moves them without regrouping; zooming in splits them.

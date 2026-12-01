@@ -277,6 +277,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.showInMap",
             "dialog.rename",
             "photo.removeGps",
+            "map.copyCoordinates",
+            "map.pasteCoordinates",
             "photo.reload",
             "tool.enablePainting",
             "---",
