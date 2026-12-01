@@ -344,9 +344,12 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.set_preview_only(info.preview_only.clone());
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, upright_by: info.upright_by, sidecar }, &now)
-                {
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, upright_by: info.upright_by, sidecar },
+                    &now,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
