@@ -135,6 +135,14 @@ pub fn rescale(net: &Net, peaks: &[f32]) -> Result<(Net, f32), NetError> {
             }
             // no weights to absorb a factor: the layer keeps its input's
             Op::MaxPool2 { src } | Op::DepthToSpace2 { src } => (op.clone(), of(*src)?),
+            // the two operands must share a scale (nothing absorbs a difference): the sum keeps it
+            Op::Add { src, src2 } => {
+                let (a, b) = (of(*src)?, of(*src2)?);
+                if a.to_bits() != b.to_bits() {
+                    return Err(NetError::Unsupported("an Add of tensors at different scales".into()));
+                }
+                (op.clone(), a)
+            }
         };
         ops.push(scaled);
         scale.push(s);
@@ -259,6 +267,7 @@ const LAYER_OUTPUT: u32 = 3;
 const LAYER_CONVOLUTION: u32 = 100;
 const LAYER_POOLING: u32 = 120;
 const LAYER_ACTIVATION: u32 = 130;
+const LAYER_ADD: u32 = 250;
 const LAYER_CONCAT: u32 = 320;
 const LAYER_REORGANIZE: u32 = 345;
 const MODEL_SPECIFICATION_VERSION: u64 = 5;
@@ -403,6 +412,9 @@ pub fn spec(net: &Net, tile: usize) -> Result<Vec<u8>, NetError> {
                 p.extend(valid_padding(30, 0));
                 pb::boolean(50, true, &mut p);
                 layers.push(layer(&format!("pool{t}"), &[&name_of(*src, last)], &out, LAYER_POOLING, &p));
+            }
+            Op::Add { src, src2 } => {
+                layers.push(layer(&format!("add{t}"), &[&name_of(*src, last), &name_of(*src2, last)], &out, LAYER_ADD, &[]));
             }
             Op::DepthToSpace2 { src } => {
                 // "CRD" depth-to-space is Core ML's pixel shuffle
@@ -644,8 +656,8 @@ mod tests {
         out
     }
 
-    /// The layer's kind: the number of its parameters' field (100 convolution, 120 pooling, 130 activation, 320
-    /// concat, 345 reorganize data).
+    /// The layer's kind: the number of its parameters' field (100 convolution, 120 pooling, 130 activation, 250
+    /// add, 320 concat, 345 reorganize data).
     fn kind(layer: &[(u32, V)]) -> u32 {
         layer.iter().map(|(k, _)| *k).find(|k| *k >= 100).unwrap()
     }
@@ -663,6 +675,10 @@ mod tests {
                 }
                 Op::DepthToSpace2 { .. } => {
                     want.push(345);
+                    continue;
+                }
+                Op::Add { .. } => {
+                    want.push(250);
                     continue;
                 }
             };
