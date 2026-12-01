@@ -138,7 +138,9 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   kept it, a save with face boxes to write reads it from the file, by the import's rule (a raw is read whole, within
   the media size limit; another image only where its orientation is), and Read Metadata from File keeps it so later
   saves don't read it again. When it can't be read, the save leaves the sidecar's region list and
-  `Iptc4xmpExt:PersonInImage` as they are, and writes everything else. When the photo has no regions left to write (none, or only the detector's) but the sidecar has regions
+  `Iptc4xmpExt:PersonInImage` as they are, and writes everything else; Save Metadata to File lists the photo under
+  `facesNotWritten`, and with automatic writing on the photo waits with the sidecar writes that failed, to be written
+  again once its orientation can be read. When the photo has no regions left to write (none, or only the detector's) but the sidecar has regions
   LightCraft read, an empty list
   is written, so another library reading the file drops them too. Otherwise the sidecar's own list stays: a sidecar
   that never had one gets none, an empty one stays empty, and a list LightCraft reads nothing from (pixel areas with

@@ -2438,7 +2438,8 @@ fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
     std::fs::write(src.join("t.jpg"), b"not a photo any more").unwrap();
     s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
     s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
-    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["facesNotWritten"].as_array().map(Vec::len), Some(1), "the save says so: {r}");
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
     let d = lightcraft_meta::parse_xmp(&x).unwrap();
     assert_eq!(d.values.get("xmp:Rating").and_then(|v| v.text()), Some("4"), "the rest is written: {x}");
@@ -2446,6 +2447,17 @@ fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
     let people: Vec<&str> =
         d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text()).collect()).unwrap_or_default();
     assert_eq!(people, ["Ann"], "and the names with them: {x}");
+    // written automatically, the photo waits until its orientation can be read, and its faces are written then
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Cy"})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1, "the faces wait");
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r["waiting"], 1, "still unreadable: {r}");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r["waiting"], 0, "{r}");
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:Name>Cy</mwg-rs:Name>") && !x.contains(">Ann<"), "{x}");
     let _ = std::fs::remove_dir_all(&src);
 }
 

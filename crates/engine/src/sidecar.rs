@@ -652,30 +652,40 @@ fn unrotated_stored_frame(p: &Photo, orientation: Option<lightcraft_meta::Orient
         && p.width != p.height
 }
 
-/// The people named on the photo's faces that are written ([`file_regions`]), trimmed, each once (case-insensitive),
-/// in region order.
+/// The people named on the photo's faces that are written ([`file_regions`]), as written ([`written_name`]), each
+/// once (case-insensitive), in region order.
 fn face_names(p: &Photo) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for r in file_regions(p).into_iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
-        let Some(n) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        let Some(n) = r.name.as_deref().and_then(written_name) else { continue };
         if !names.iter().any(|m| m.to_lowercase() == n.to_lowercase()) {
-            names.push(n.to_string());
+            names.push(n);
         }
     }
     names
 }
 
-/// Text for an XML element's content.
+/// A region's name as the sidecar carries it: without the characters XML 1.0 can't ([`xml_char`]), trimmed; `None`
+/// when nothing is left.
+fn written_name(n: &str) -> Option<String> {
+    let n: String = n.chars().filter(|c| xml_char(*c)).collect();
+    let n = n.trim();
+    (!n.is_empty()).then(|| n.to_string())
+}
+
+/// Whether XML 1.0 can carry `c` in an element's content.
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || !((c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}')
+}
+
+/// Text for an XML element's content; the characters XML 1.0 can't carry are dropped ([`xml_char`]).
 fn xml_text(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
+    for c in s.chars().filter(|c| xml_char(*c)) {
         match c {
             '&' => o.push_str("&amp;"),
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
-            // characters XML 1.0 can't carry are dropped
-            '\t' | '\n' | '\r' => o.push(c),
-            c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
             c => o.push(c),
         }
     }
@@ -742,8 +752,8 @@ fn with_regions(packet: String, p: &Photo, orientation: Option<lightcraft_meta::
         if !kind.trim().is_empty() {
             x.push_str(&format!("       <mwg-rs:Type>{}</mwg-rs:Type>\n", xml_text(kind)));
         }
-        if let Some(n) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-            x.push_str(&format!("       <mwg-rs:Name>{}</mwg-rs:Name>\n", xml_text(n)));
+        if let Some(n) = r.name.as_deref().and_then(written_name) {
+            x.push_str(&format!("       <mwg-rs:Name>{}</mwg-rs:Name>\n", xml_text(&n)));
         }
         if let Some(d) = r.description.as_deref().filter(|d| !d.trim().is_empty() && !d.starts_with(crate::cmd::face_detect::MARK)) {
             x.push_str(&format!("       <mwg-rs:Description>{}</mwg-rs:Description>\n", xml_text(d)));
@@ -1129,6 +1139,9 @@ pub struct SidecarSaved {
     pub merged: bool,
     /// An existing sidecar that couldn't be read as XMP was copied here before being replaced.
     pub backup: Option<PathBuf>,
+    /// The photo's face regions and names weren't written, because its file's orientation can't be read (a photo
+    /// catalogued before it was kept: [`with_writing_orientation`]); the sidecar's are left as they are.
+    pub faces_left: bool,
 }
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
@@ -1590,10 +1603,11 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let fresh = packets_for_save(p, &self.catalog, file_path(p).unwrap_or_default());
+        let faces_left = fresh.keep_faces;
         let (data, merged, backup) = sidecar_contents(&path, fresh, &(self.clock)()).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
-        Ok(SidecarSaved { path, merged, backup })
+        Ok(SidecarSaved { path, merged, backup, faces_left })
     }
 
     /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
@@ -1712,8 +1726,12 @@ impl Session {
         for id in ids {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
                 match self.save_sidecar_with(id, &owners) {
-                    Ok(_) => {
+                    Ok(r) if !r.faces_left => {
                         self.unsaved_sidecars.remove(&id);
+                    }
+                    // the rest was written; the faces wait for the file's orientation, as a write that failed does
+                    Ok(_) => {
+                        self.unsaved_sidecars.insert(id);
                     }
                     Err(e) => {
                         // kept for a retry once the file is reachable: a network share that dropped out mustn't leave
@@ -1756,10 +1774,11 @@ impl Session {
         let mut written = 0;
         for id in ready {
             match self.save_sidecar_with(id, &owners) {
-                Ok(_) => {
+                Ok(r) if !r.faces_left => {
                     self.unsaved_sidecars.remove(&id);
                     written += 1;
                 }
+                Ok(_) => {}
                 Err(e) => log::debug!("retry XMP: {e}"),
             }
         }
@@ -2406,6 +2425,21 @@ mod tests {
         p.meta.regions = vec![region(0.25, 0.2, 0.2500004, 0.4, Face, Some("Tiny"), None), region(0.5, 0.5, 0.6, 0.6, Face, Some("Ann"), None)];
         let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
         assert_eq!((entry_names(&x), people_in(&x)), (vec!["Ann".to_string()], vec!["Ann".to_string()]), "{x}");
+    }
+
+    #[test]
+    fn names_are_listed_once_as_written() {
+        use lightcraft_meta::RegionKind::Face;
+        let mut p = photo();
+        // a control character XML can't carry is dropped: "a\u{1}b" is written "ab", and a name of nothing else isn't one
+        p.meta.regions = vec![
+            region(0.1, 0.1, 0.2, 0.2, Face, Some("a\u{1}b"), None),
+            region(0.3, 0.3, 0.4, 0.4, Face, Some("ab"), None),
+            region(0.5, 0.5, 0.6, 0.6, Face, Some("\u{2}"), None),
+        ];
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(people_in(&x), ["ab"], "{x}");
+        assert_eq!(entry_names(&x), ["ab", "ab", ""], "{x}");
     }
 
     #[test]
