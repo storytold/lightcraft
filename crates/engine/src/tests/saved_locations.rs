@@ -472,3 +472,86 @@ fn a_change_for_an_unreadable_prefs_json_is_reported_not_silently_dropped() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn folder(s: &mut Session, p: Value) -> Value {
+    s.execute("map.folder.add", &p).unwrap()
+}
+
+fn folders(s: &mut Session) -> Vec<Value> {
+    s.execute("map.locations", &json!({})).unwrap()["folders"].as_array().cloned().unwrap_or_default()
+}
+
+/// Given nested folders of locations whose circles overlap, Then a folder counts the photos of
+/// every location inside it, at any depth, each photo once; moving and deleting keep every location.
+#[test]
+fn folders_hold_locations_at_any_depth_and_count_each_photo_once() {
+    let mut s = Session::with_demo();
+    let p = ids(&s, 3);
+    for (id, (lat, lon)) in p.iter().zip([(48.8584, 2.2945), (48.8606, 2.2900), (51.5007, -0.1246)]) {
+        place(&mut s, *id, lat, lon);
+    }
+    let europe = folder(&mut s, json!({"name": "Europe"}));
+    let france = folder(&mut s, json!({"name": "France", "parent": europe["id"]}));
+    assert_eq!((france["parent"].clone(), france["open"].clone()), (europe["id"].clone(), json!(true)));
+    // two overlapping circles round the same two photos, in France; London in Europe
+    add(&mut s, json!({"name": "Eiffel", "lat": 48.8584, "lon": 2.2945, "radius": 1000, "folder": france["id"]}));
+    add(&mut s, json!({"name": "Paris", "lat": 48.8566, "lon": 2.3522, "radius": 8000, "folder": france["id"]}));
+    let london = add(&mut s, json!({"name": "London", "lat": 51.5007, "lon": -0.1246, "radius": 1000, "folder": europe["id"]}));
+    assert_eq!(london["folder"], europe["id"]);
+    let count = |s: &mut Session, name: &str| folders(s).into_iter().find(|f| f["name"] == name).map(|f| f["photos"].clone());
+    assert_eq!(count(&mut s, "France"), Some(json!(2)), "each photo once though both circles hold it");
+    assert_eq!(count(&mut s, "Europe"), Some(json!(3)), "with the folder inside it");
+    let r = s.execute("map.folder.photos", &json!({"id": europe["id"]})).unwrap();
+    let mut want: Vec<u64> = p.iter().map(|i| i.0).collect();
+    want.sort_unstable();
+    assert_eq!(r["ids"], json!(want));
+    // moving: a location to the top level, a folder into another; never into itself
+    s.execute("map.location.update", &json!({"id": london["id"], "folder": null})).unwrap();
+    assert_eq!(count(&mut s, "Europe"), Some(json!(2)));
+    assert!(s.execute("map.folder.update", &json!({"id": europe["id"], "parent": france["id"]})).is_err());
+    // hostile values change nothing
+    for bad in [
+        json!({"name": "x", "parent": "1"}),
+        json!({"name": "x", "parent": -1}),
+        json!({"name": "x", "parent": 999}),
+        json!({"name": ""}),
+        json!({"parent": null}),
+    ] {
+        assert!(s.execute("map.folder.add", &bad).is_err(), "{bad}");
+    }
+    assert!(s.execute("map.location.add", &json!({"name": "x", "lat": 1.0, "lon": 1.0, "folder": 999})).is_err());
+    assert!(s.execute("map.folder.update", &json!({"id": 999, "name": "x"})).is_err());
+    assert!(s.execute("map.folder.update", &json!({"id": france["id"], "open": "yes"})).is_err());
+    assert_eq!(folders(&mut s).len(), 2);
+    // deleting Europe: France and its locations move to the top level, no location is deleted
+    let r = s.execute("map.folder.remove", &json!({"id": europe["id"]})).unwrap();
+    assert_eq!(r["movedTo"], Value::Null);
+    assert_eq!(folders(&mut s).into_iter().map(|f| (f["name"].clone(), f["parent"].clone())).collect::<Vec<_>>(), [(json!("France"), Value::Null)]);
+    assert_eq!(listed(&mut s).len(), 3);
+}
+
+#[test]
+fn folders_are_saved_with_the_library_and_reloaded() {
+    let dir = temp_dir("location-folders");
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let trips = folder(&mut s, json!({"name": "Trips"}));
+        let inner = folder(&mut s, json!({"name": "2026", "parent": trips["id"]}));
+        s.execute("map.folder.update", &json!({"id": inner["id"], "open": false})).unwrap();
+        add(&mut s, json!({"name": "Rome", "lat": 41.9, "lon": 12.5, "folder": inner["id"]}));
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert!(s.take_library_warnings().is_empty());
+    let f = folders(&mut s);
+    assert_eq!(
+        f.iter().map(|f| (f["name"].clone(), f["open"].clone())).collect::<Vec<_>>(),
+        [(json!("Trips"), json!(true)), (json!("2026"), json!(false))]
+    );
+    assert_eq!(f[1]["parent"], f[0]["id"]);
+    assert_eq!(listed(&mut s)[0]["folder"], f[1]["id"]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
