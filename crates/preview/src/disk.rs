@@ -114,9 +114,11 @@ pub struct DiskCache {
     /// count before it opened its file opened one of before a clear, also when that clear's deleting is over by the
     /// time it looks ([`Self::gone_since`]).
     clears: AtomicU64,
-    /// Tests: run once, between a read's open of a file and its look at whether the file is gone.
+    /// Tests: run once, at the point of a read it names: `"open"`, between its open of a file and its look at whether
+    /// the file is gone; `"count"`, between its look at the clear's line and its look at the count of clears.
     #[cfg(test)]
-    pub(crate) after_open: Mutex<Option<Box<dyn FnOnce(&DiskCache) + Send>>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) hook: Mutex<Option<(&'static str, Box<dyn FnOnce(&DiskCache) + Send>)>>,
     /// The latest date this cache gave a file itself (a write while a clear's files are deleted, a read that brings
     /// a date forward): a clear begun after it has its line no earlier ([`Self::begin_clear`]).
     dated: Mutex<Option<std::time::SystemTime>>,
@@ -141,7 +143,7 @@ impl DiskCache {
             cleared_before: Mutex::new(cleared_before),
             clears: AtomicU64::new(0),
             #[cfg(test)]
-            after_open: Mutex::new(None),
+            hook: Mutex::new(None),
             dated: Mutex::new(None),
             opened: std::time::SystemTime::now(),
         }
@@ -167,15 +169,23 @@ impl DiskCache {
     /// What a read notes before it opens a file, for [`Self::gone_since`]: the clear's line, and how many clears began.
     fn seen(&self) -> Seen {
         let line = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
-        Seen { line: *line, clears: self.clears.load(Ordering::Relaxed) }
+        Seen { line: *line, clears: self.clears.load(Ordering::SeqCst) }
     }
 
-    /// Tests: what [`Self::after_open`] says to do, once.
-    fn opened_file(&self) {
+    /// Tests: what [`Self::hook`] says to do at `point`, once.
+    fn test_point(&self, point: &'static str) {
         #[cfg(test)]
-        if let Some(f) = self.after_open.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            f(self);
+        {
+            let mut hook = self.hook.lock().unwrap_or_else(|e| e.into_inner());
+            if hook.as_ref().is_some_and(|(at, _)| *at == point)
+                && let Some((_, f)) = hook.take()
+            {
+                drop(hook);
+                f(self);
+            }
         }
+        #[cfg(not(test))]
+        let _ = point;
     }
 
     /// Note that this cache gave a file the date `at` itself.
@@ -190,7 +200,7 @@ impl DiskCache {
         use std::io::Read;
         let before = self.seen();
         let mut f = std::fs::File::open(p).ok()?;
-        self.opened_file();
+        self.test_point("open");
         let at = f.metadata().and_then(|m| m.modified()).ok();
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).ok()?;
@@ -201,7 +211,13 @@ impl DiskCache {
     /// (it was there before that clear, whose deleting may be over by now and its line gone), or by the line it was
     /// opened under (a clear whose deleting removed the file and finished since), or by the line now.
     fn gone_since(&self, before: Seen, at: Option<std::time::SystemTime>) -> bool {
-        self.clears.load(Ordering::Relaxed) != before.clears || before.line.is_some_and(|line| at.is_some_and(|at| at <= line)) || self.gone(at)
+        if before.line.is_some_and(|line| at.is_some_and(|at| at <= line)) || self.gone(at) {
+            return true;
+        }
+        self.test_point("count");
+        // (the count last: a clear begun after the line was looked at has changed it, also when its deleting is over and
+        // its line gone by now)
+        self.clears.load(Ordering::SeqCst) != before.clears
     }
 
     /// Whether a clear's files are still being deleted ([`Self::begin_clear`]), in this session or one before.
@@ -337,7 +353,7 @@ impl DiskCache {
         }
         let before = self.seen();
         let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
-        self.opened_file();
+        self.test_point("open");
         // (the date of the file opened: a write may put another under the name meanwhile)
         let at = f.metadata().and_then(|m| m.modified()).ok();
         // the size is normally in the first few KiB: more is read only when that is not enough
@@ -475,7 +491,7 @@ impl DiskCache {
         {
             let mut cleared = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
             *cleared = Some(line);
-            self.clears.fetch_add(1, Ordering::Relaxed);
+            self.clears.fetch_add(1, Ordering::SeqCst);
         }
         *total = Some(0);
         drop(total);
@@ -969,7 +985,7 @@ impl DiskCache {
         }
         *cleared = None;
         // (a read that opened a file before is not given it)
-        self.clears.fetch_add(1, Ordering::Relaxed);
+        self.clears.fetch_add(1, Ordering::SeqCst);
     }
 }
 
