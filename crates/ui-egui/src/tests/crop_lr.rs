@@ -324,3 +324,62 @@ fn keyboard_arrows_at_an_angle_move_the_box_without_skew() {
     assert!(after.x1 < before.x1 - 1e-4, "the right edge moved with the arrow: {before:?} -> {after:?}");
     assert!((after.y1 - before.y1).abs() < 1e-6, "and not vertically (no skew): {after:?}");
 }
+
+#[test]
+fn flipped_crop_handles_stay_on_the_visible_frame_during_a_pan() {
+    let mut h = crop_tool_lr();
+    for (command, params) in [("photo.flipHorizontal", json!({})), ("crop.set", json!({"rect": [0.1,0.2,0.4,0.6]}))] {
+        assert_eq!(h.request("engine.execute", json!({"command":command, "params":params}), T)["ok"], true);
+    }
+    h.settle(SETTLE);
+    let corner = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "cropHandle:0").expect("crop corner").1.center();
+    let before = corner(&h);
+    let img = h.app.image_rect.expect("photo bounds");
+    assert!((before.x - (img.left() + 0.9 * img.width())).abs() < 1.0, "the stored left corner appears on the right");
+    assert_eq!(
+        h.request(
+            "ui.pointer",
+            json!({"events":[{"kind":"down","x":0.75,"y":0.4},{"kind":"drag","x":0.79,"y":0.4},{"kind":"up","x":0.79,"y":0.4}]}),
+            T
+        )["ok"],
+        true
+    );
+    h.settle(SETTLE);
+    assert!(rect(&h).x0 > 0.12, "dragging the flipped photo moved its crop in source coordinates");
+    assert!(before.distance(corner(&h)) < 1.0, "the displayed frame stayed put");
+}
+
+#[test]
+fn before_wipes_turn_with_the_photo_and_guided_upright_uses_an_unturned_image() {
+    use crate::render::Slot;
+    use crate::state::BeforeAfter;
+    let mut h = crop_tool_lr();
+    assert_eq!(h.request("engine.execute", json!({"command":"crop.straighten","params":{"angle":20.0}}), T)["ok"], true);
+    let mesh_top_edge = |h: &Headless, slot: Slot, clip: egui::Rect| {
+        let id = h.app.renderer.textures[&slot].id();
+        h.view
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Mesh(m) if m.texture_id == id && s.clip_rect == clip => Some(m.vertices[1].pos - m.vertices[0].pos),
+                _ => None,
+            })
+            .expect("image in its pane")
+    };
+    for mode in [BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+        h.app.ui.before_after = mode;
+        h.settle(SETTLE);
+        let canvas = h.app.canvas_rect.expect("canvas");
+        let image = h.app.image_rect.expect("photo");
+        let before_clip = crate::region::window_clip(mode, true, canvas, canvas, image);
+        let before = mesh_top_edge(&h, Slot::Before, before_clip);
+        let after = mesh_top_edge(&h, Slot::Main, canvas);
+        assert!(after.y.abs() > 1.0);
+        assert!((before.normalized() - after.normalized()).length() < 0.001, "both sides have the same tilt");
+    }
+    h.app.ui.before_after = BeforeAfter::Off;
+    assert_eq!(h.request("engine.execute", json!({"command":"tool.guidedUpright"}), T)["ok"], true);
+    h.settle(SETTLE);
+    let edge = mesh_top_edge(&h, Slot::Main, h.app.canvas_rect.expect("canvas"));
+    assert!(edge.y.abs() < 1.0, "the guide and photo share the upright coordinate system");
+}

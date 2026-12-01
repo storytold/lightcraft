@@ -290,7 +290,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
-    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, img_rect, crop_tool, id);
+    let map = CanvasMap::new(&frame, img_rect);
+    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, &map, crop_tool, id);
     let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
     // Window tiles and their camera-JPEG stand-in use untransformed photo coordinates.
     let windowable_view =
@@ -357,7 +358,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(img_rect, canvas);
-    draw_wipe_before(app, &p, id, img_rect, line);
+    if split_view && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id) {
+        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
+        draw(Slot::Before, img_rect, clip);
+    }
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -377,8 +381,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // the line of a wipe over both
     draw_wipe_line(app.ui.before_after, &p, img_rect, line);
-    let map = CanvasMap::new(&frame, img_rect);
-    let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool };
+    let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
     if !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
@@ -422,9 +425,9 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 /// angle and slides with the pan under the fixed frame (the offset is the applied rect's own
 /// movement; it survives the release — the photo keeps sitting where the pan left it — and the tool
 /// closing clears it). `on` is false in the Photoshop-style crop, where the image is drawn straight.
-fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, img_rect: Rect, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
-    let lr = crop_tool && app.ui.settings.crop_lightroom();
-    let angle = d.crop.geometry.angle;
+fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
+    let lr = crop_tool && app.ui.settings.crop_lightroom() && app.ui.tool != "guidedUpright";
+    let angle = crop::display_angle(d.crop.geometry.angle, d.crop.flip_h, d.crop.flip_v);
     if !lr {
         app.ui.crop_pan = egui::Vec2::ZERO;
         app.ui.crop_pan_photo = None;
@@ -440,8 +443,7 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, img_rect: Rect, cr
     let pan = match &app.gesture {
         Some(Gesture::CropPan { start_rect, pan0 }) => {
             let (c0, c1) = (start_rect.center(), d.crop.geometry.rect.center());
-            let (dx, dy) = ((c1.x - c0.x) as f32, (c1.y - c0.y) as f32);
-            *pan0 - vec2(dx * img_rect.width(), dy * img_rect.height())
+            *pan0 + (map.screen(c0) - map.screen(c1))
         }
         _ => app.ui.crop_pan,
     };
@@ -517,26 +519,6 @@ fn face_boxes(
             let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
         }
         None => {}
-    }
-}
-
-/// A wipe shows the Before whole-frame render on its side of the line.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, img_rect: Rect, line: Pos2) {
-    if app.ui.before_after == BeforeAfter::Split
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
-    {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let u = ((line.x - before_rect.left()) / before_rect.width().max(1.0)).clamp(0.0, 1.0);
-        let left = Rect::from_min_max(before_rect.min, pos2(before_rect.left() + u * before_rect.width(), before_rect.bottom()));
-        p.image(tex.id(), left, Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
-    }
-    if app.ui.before_after == BeforeAfter::SplitTopBottom
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
-    {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let v = ((line.y - before_rect.top()) / before_rect.height().max(1.0)).clamp(0.0, 1.0);
-        let top = Rect::from_min_max(before_rect.min, pos2(before_rect.right(), before_rect.top() + v * before_rect.height()));
-        p.image(tex.id(), top, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v)), Color32::WHITE);
     }
 }
 
@@ -1155,6 +1137,7 @@ struct OverPhoto<'a> {
     img_rect: Rect,
     fullscreen: bool,
     crop_tool: bool,
+    crop_transformed: bool,
 }
 
 /// The overlays over the photo: layout image, info, filter pill, faces, focus point and
@@ -1168,7 +1151,7 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     if !o.fullscreen {
         filter_pill(app, ui, canvas);
     }
-    if app.ui.face_boxes {
+    if app.ui.face_boxes && !o.crop_transformed {
         face_boxes(app, ui, p, o.map, o.photo, o.d);
     }
     if app.ui.settings.focus_point && !o.crop_tool {

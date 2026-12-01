@@ -321,7 +321,7 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
         || aspect.is_some_and(|a| !(a.is_finite() && a > 0.0));
     if bad {
         if sane(w) && sane(h) && w > 0.0 && h > 0.0 {
-            return crate::crop_fit_angle(w, h, angle, aspect);
+            return crate::crop_fit_angle(w, h, if angle.is_finite() { angle } else { 0.0 }, aspect.filter(|a| a.is_finite() && *a > 0.0));
         }
         return CropGeometry::default();
     }
@@ -334,7 +334,7 @@ pub fn crop_box(anchor: Point, pointer: Point, angle: f64, w: f64, h: f64, aspec
     let (mut nw, mut nh) = ((px - ax).abs(), (py - ay).abs());
     if let Some(a) = aspect {
         // the longer drag axis wins; the other side follows the ratio, still at the anchor
-        let n = ((nw + nh * a) / 2.0).max(min_side.max(min_side * a)).min(2.0 * w.max(h * a));
+        let n = nw.max(nh * a).max(min_side.max(min_side * a)).min(2.0 * w.max(h * a));
         nw = n;
         nh = n / a;
     } else {

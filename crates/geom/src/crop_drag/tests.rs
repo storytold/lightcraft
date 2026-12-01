@@ -175,7 +175,8 @@ fn box_anchors_the_press_corner_and_follows_the_pointer() {
 #[test]
 fn box_honours_a_locked_ratio_from_the_anchor() {
     let a = 16.0 / 9.0;
-    let g = crop_box(p(0.1, 0.2), p(0.6, 0.5), 0.0, W, H, Some(a));
+    let g = crop_box(p(0.1, 0.2), p(0.6, 0.2), 0.0, W, H, Some(a));
+    assert!((g.rect.x1 - 0.6).abs() < 1e-9, "horizontal drag should reach the pointer");
     assert!((px_aspect(&g) - a).abs() < 1e-9, "{} vs {a}", px_aspect(&g));
     let r = g.rect;
     assert!((r.x0 - 0.1).abs() < 1e-9 && (r.y0 - 0.2).abs() < 1e-9, "anchor moved: {r:?}");
@@ -240,6 +241,7 @@ fn box_hostile_input_never_panics() {
     let g = crop_box(p(f64::NAN, 0.5), p(1.0, 1.0), 0.0, W, H, None);
     assert!(g.rect.x0.is_finite() && g.is_within_image(W, H));
     let g = crop_box(p(0.5, 0.5), p(1.0, 1.0), f64::INFINITY, W, H, Some(0.0));
+    assert!(g.angle.is_finite());
     assert!(g.rect.x0.is_finite() && g.rect.x1.is_finite());
     let g = crop_box(p(0.5, 0.5), p(f64::NEG_INFINITY, 1.0), 0.0, -1.0, 0.0, None);
     assert!(g.rect.x0.is_finite() && g.rect.y0.is_finite());

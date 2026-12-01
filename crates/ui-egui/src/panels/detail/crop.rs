@@ -3,6 +3,11 @@ use super::{
     Affine, Color32, DevelopSettings, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, Tokens, json, pos2, register, vec2,
 };
 
+// A single reflection reverses the clockwise direction between photo and screen.
+pub(super) fn display_angle(angle: f64, flip_h: bool, flip_v: bool) -> f64 {
+    if flip_h ^ flip_v { -angle } else { angle }
+}
+
 // ------------------------------------------------------------------------ crop
 
 pub(super) fn crop_overlay(
@@ -39,8 +44,7 @@ pub(super) fn crop_overlay(
     // Lightroom style: the display is the straightened frame, so the box is axis-aligned (the
     // image, drawn rotated, may reach past it into the margin); Photoshop rotates the box instead
     let pts: Vec<Pos2> = if lr {
-        let at = |x: f64, y: f64| pos2(map.rect.left() + (x as f32) * map.rect.width(), map.rect.top() + (y as f32) * map.rect.height()) + pan;
-        vec![at(r.x0, r.y0), at(r.x1, r.y0), at(r.x1, r.y1), at(r.x0, r.y1)]
+        r.corners().iter().map(|corner| map.screen(*corner) + pan).collect()
     } else {
         frame_crop_quad(d, frame).iter().map(|q| map.screen(*q)).collect()
     };
@@ -61,11 +65,11 @@ pub(super) fn crop_overlay(
         register(ui, "cropStraightenGrid", Rect::from_two_pos(pts[0], pts[2]));
     }
     if app.ui.tool == "straighten" {
-        straighten_overlay(app, ui, resp, false, if lr { angle } else { 0.0 });
+        straighten_overlay(app, ui, resp, false, if lr { angle } else { 0.0 }, frame);
         return;
     }
     if cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. })) {
-        straighten_overlay(app, ui, resp, true, if lr { angle } else { 0.0 });
+        straighten_overlay(app, ui, resp, true, if lr { angle } else { 0.0 }, frame);
         return;
     }
     if resp.hovered() && ui.input(|i| i.modifiers.command) {
@@ -145,7 +149,7 @@ impl CropView<'_> {
         }
         let c = self.map.rect.center();
         let v = q - self.pan - c;
-        let a = -self.angle.to_radians();
+        let a = -display_angle(self.angle, self.frame.flip_h, self.frame.flip_v).to_radians();
         let (s, co) = (a.sin(), a.cos());
         let u = pos2(c.x + v.x * co as f32 - v.y * s as f32, c.y + v.x * s as f32 + v.y * co as f32);
         self.map.rect.contains(u)
@@ -240,7 +244,7 @@ impl CropView<'_> {
         }
         let d = self.app.session.develop_of(self.id).unwrap_or_default();
         let rotate = || {
-            let c = self.map.screen(Point::new(0.5, 0.5));
+            let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
             Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle() }
         };
         let gesture = match self.handles.iter().position(|h| h.distance(q) < 12.0) {
@@ -307,9 +311,11 @@ impl CropView<'_> {
                 None
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
-                let c = self.map.screen(Point::new(0.5, 0.5));
+                let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
                 let a = (q - c).angle();
-                let ang = (start_angle + (a - a0).to_degrees() as f64).clamp(-45.0, 45.0);
+                let delta = (a - a0).to_degrees() as f64;
+                let delta = if self.lr { display_angle(delta, self.frame.flip_h, self.frame.flip_v) } else { delta };
+                let ang = (start_angle + delta).clamp(-45.0, 45.0);
                 let shown = (ang * 100.0).round() / 100.0;
                 let _ = self.app.run("crop.straighten", json!({"angle": shown}));
                 Some(shown)
@@ -838,7 +844,7 @@ fn frame_crop_quad(d: &DevelopSettings, frame: &Frame) -> [Point; 4] {
 /// screen angle (so a level line on the turned canvas leaves the angle where it is). `base` is the
 /// display's current rotation: 0 in the Photoshop style, the crop angle in the Lightroom style.
 /// `held`: drawn with ⌘ held in the crop tool, which stays active afterwards.
-fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, held: bool, base: f64) {
+fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, held: bool, base: f64, frame: &Frame) {
     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     if !held && resp.double_clicked() {
         app.auto_straighten(ui.ctx());
@@ -868,7 +874,7 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
             while deg < -45.0 {
                 deg += 90.0;
             }
-            let _ = app.run("crop.straighten", json!({"angle": ((base - deg) * 100.0).round() / 100.0}));
+            let _ = app.run("crop.straighten", json!({"angle": ((base - display_angle(deg, frame.flip_h, frame.flip_v)) * 100.0).round() / 100.0}));
         }
         if !held {
             app.ui.tool.clear();
