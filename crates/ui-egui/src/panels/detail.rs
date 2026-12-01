@@ -358,10 +358,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(img_rect, canvas);
-    if split_view && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id) {
-        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
-        draw(Slot::Before, img_rect, clip);
-    }
+    draw_wipe_before(app, &p, id, ppp, [img_rect, canvas], turn);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
@@ -519,6 +516,16 @@ fn face_boxes(
             let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
         }
         None => {}
+    }
+}
+
+/// Draw the Before image with the photo's transform, then clip it at the on-screen divider.
+fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, [img_rect, canvas]: [Rect; 2], turn: Option<(egui::Vec2, f64)>) {
+    if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
+        && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
+    {
+        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
+        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn });
     }
 }
 
