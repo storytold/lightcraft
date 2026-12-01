@@ -538,6 +538,36 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(json!({"view": "map"}))
         }
+        // {id?} (default: the active photo): its position, kept for Paste Coordinates and copied as "lat, lon"
+        "map.copyCoordinates" => {
+            let photo = match p.get("id") {
+                None | Some(Value::Null) => app.session.selection.active,
+                Some(v) => match v.as_u64() {
+                    Some(id) => Some(lightcraft_catalog::PhotoId(id)),
+                    None => return Some(Err(format!("map.copyCoordinates: `id` is a photo id, not {v}"))),
+                },
+            };
+            let pos = photo.and_then(|id| app.session.catalog.photo(id)).and_then(|ph| lightcraft_catalog::rules::valid_gps(ph.meta.gps));
+            match pos {
+                Some((lat, lon)) => {
+                    app.ui.map.copied_gps = Some((lat, lon));
+                    ctx.copy_text(format!("{lat:.6}, {lon:.6}"));
+                    Ok(json!({"lat": lat, "lon": lon}))
+                }
+                None => Err("map.copyCoordinates: the photo has no GPS position".into()),
+            }
+        }
+        // {ids?} (default: the selection): the copied position, one undo step (photo.setGps)
+        "map.pasteCoordinates" => match app.ui.map.copied_gps {
+            Some((lat, lon)) => {
+                let mut q = json!({"lat": lat, "lon": lon});
+                if let Some(ids) = p.get("ids") {
+                    q["ids"] = ids.clone();
+                }
+                app.run("photo.setGps", q)
+            }
+            None => Err("map.pasteCoordinates: copy a photo's coordinates first (Copy Coordinates)".into()),
+        },
         "view.person" => {
             // {name}: one person's page in the People view: their faces, and the faces that look like them
             let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {

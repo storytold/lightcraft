@@ -30,9 +30,15 @@ pub struct MapUi {
     /// A single photo's pin being dragged to a new place. Not saved.
     #[serde(skip)]
     pub pin_drag: Option<crate::panels::map::PinDrag>,
-    /// The photos of the pin whose right-click menu is open. Not saved.
+    /// The photos of the pin whose right-click menu is open (none: the menu of the empty map). Not saved.
     #[serde(skip)]
     pub menu_for: Vec<u64>,
+    /// Where on the map (lat, lon) the right-click menu was opened; `None` when no menu is open. Not saved.
+    #[serde(skip)]
+    pub menu_at: Option<(f64, f64)>,
+    /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
+    #[serde(skip)]
+    pub copied_gps: Option<(f64, f64)>,
     /// The area Visible on Map narrows the photos to (the view's, once it rested). Not saved.
     #[serde(skip)]
     pub applied_area: Option<lightcraft_catalog::rules::GpsArea>,
@@ -77,6 +83,8 @@ impl Default for MapUi {
             last_canvas: None,
             pin_drag: None,
             menu_for: Vec::new(),
+            menu_at: None,
+            copied_gps: None,
             applied_area: None,
             seen_area: None,
             active_location: None,

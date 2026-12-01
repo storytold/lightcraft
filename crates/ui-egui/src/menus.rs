@@ -39,6 +39,12 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
         }
         "photo.showInMap" => app.session.active().is_some(),
+        "map.copyCoordinates" => app
+            .session
+            .active()
+            .and_then(|id| app.session.catalog.photo(id))
+            .is_some_and(|ph| lightcraft_catalog::rules::valid_gps(ph.meta.gps).is_some()),
+        "map.pasteCoordinates" => app.ui.map.copied_gps.is_some() && !app.session.selection.ids.is_empty(),
         "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" => true,
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => app.session.active().is_some() || s == "panel.close",
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {

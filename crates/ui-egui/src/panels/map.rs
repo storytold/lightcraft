@@ -556,7 +556,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
         app.ui.view = ViewMode::Detail;
     }
-    pin_menu(app, &canvas_response, &clusters, local, &mut map_ui);
+    pin_menu(app, &canvas_response, &clusters, (local, |p: Pos2| vp.to_lat_lon(local(p))), &mut map_ui);
     if let Some(d) = map_ui.pin_drag {
         app.map_drawn.moving = Some((d.id, d.at));
         render_single_pin(&painter, d.at, app.session.selection.contains(PhotoId(d.id)), true);
@@ -946,31 +946,66 @@ fn draw_pins(
     input
 }
 
-/// A right-click on a pin opens its photos' menu: Remove GPS Coordinates (`photo.removeGps`).
-/// A right-click on the empty map opens nothing.
-fn pin_menu(app: &mut LightcraftApp, resp: &egui::Response, clusters: &[Cluster], local: impl Fn(Pos2) -> Point, map_ui: &mut crate::state::MapUi) {
+/// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Collection… (an
+/// album of the pin's photos, from the Create Album dialog) and Remove GPS Coordinates. On the empty
+/// map: Add GPS Coordinates to Selected Photos and Paste Coordinates to Selected Photos, at the point
+/// clicked (one undo step each, `photo.setGps`).
+fn pin_menu(
+    app: &mut LightcraftApp,
+    resp: &egui::Response,
+    clusters: &[Cluster],
+    (local, to_lat_lon): (impl Fn(Pos2) -> Point, impl Fn(Pos2) -> LatLon),
+    map_ui: &mut crate::state::MapUi,
+) {
     if resp.secondary_clicked() {
-        map_ui.menu_for = resp.interact_pointer_pos().map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
+        let at = resp.interact_pointer_pos();
+        map_ui.menu_for = at.map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
+        map_ui.menu_at = at.map(&to_lat_lon).map(|c| (c.lat, c.lon));
     }
-    if map_ui.menu_for.is_empty() {
-        return;
-    }
+    let Some((lat, lon)) = map_ui.menu_at else { return };
     let ids = map_ui.menu_for.clone();
-    let mut done = false;
+    let selected = !app.session.selection.ids.is_empty();
+    let copied = map_ui.copied_gps;
+    let mut chosen: Option<&'static str> = None;
     let open = resp.context_menu(|ui| {
-        let label = if ids.len() == 1 { "Remove GPS Coordinates" } else { "Remove GPS Coordinates of These Photos" };
-        let b = ui.button(crate::i18n::tr(label));
-        crate::widgets::register(ui, "map:pinMenu:removeGps", b.rect);
-        if b.clicked() {
-            if let Err(e) = app.run("photo.removeGps", json!({"ids": ids})) {
-                app.toast(ui.ctx(), e);
+        let mut entry = |ui: &mut egui::Ui, key: &'static str, label: &str, enabled: bool| {
+            let b = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
+            crate::widgets::register(ui, format!("map:pinMenu:{key}"), b.rect);
+            if b.clicked() {
+                chosen = Some(key);
+                ui.close();
             }
-            done = true;
-            ui.close();
+        };
+        if ids.is_empty() {
+            entry(ui, "addGps", "Add GPS Coordinates to Selected Photos", selected);
+            entry(ui, "pasteCoordinates", "Paste Coordinates to Selected Photos", selected && copied.is_some());
+        } else {
+            entry(ui, "copyCoordinates", "Copy Coordinates", ids.len() == 1);
+            entry(ui, "createCollection", "Create Collection…", true);
+            ui.separator();
+            let label = if ids.len() == 1 { "Remove GPS Coordinates" } else { "Remove GPS Coordinates of These Photos" };
+            entry(ui, "removeGps", label, true);
         }
     });
-    if done || open.is_none() {
+    let r = match chosen {
+        Some("addGps") => app.run("photo.setGps", json!({"lat": lat, "lon": lon})),
+        Some("pasteCoordinates") => app.run("map.pasteCoordinates", json!({})),
+        Some("copyCoordinates") => app.run("map.copyCoordinates", json!({"id": ids.first()})).inspect(|v| {
+            // (the frame writes `map_ui` back over `app.ui.map`: keep it there too)
+            map_ui.copied_gps = v["lat"].as_f64().zip(v["lon"].as_f64());
+        }),
+        Some("createCollection") => {
+            app.run("library.select", json!({"ids": ids})).and_then(|_| app.run("dialog.newAlbum", json!({"includeSelected": true})))
+        }
+        Some("removeGps") => app.run("photo.removeGps", json!({"ids": ids})),
+        _ => Ok(Value::Null),
+    };
+    if let Err(e) = r {
+        app.toast(&resp.ctx, e);
+    }
+    if chosen.is_some() || open.is_none() {
         map_ui.menu_for.clear();
+        map_ui.menu_at = None;
     }
 }
 

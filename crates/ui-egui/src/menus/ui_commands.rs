@@ -75,6 +75,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.toggleMapFilter", "Toggle Map Filter Bar", None, "View"),
     ("map.lockMarkers", "Lock Markers", None, "View"),
     ("photo.showInMap", "Show in Map", None, "Photo"),
+    ("map.copyCoordinates", "Copy Coordinates", None, "Photo"),
+    ("map.pasteCoordinates", "Paste Coordinates", None, "Photo"),
     ("panel.map", "Map View", None, "Window>Map"),
     ("map.navigator", "Map Navigator", None, "Window>Map"),
     ("map.filterBar", "Location Filter Bar", None, "Window>Map"),
