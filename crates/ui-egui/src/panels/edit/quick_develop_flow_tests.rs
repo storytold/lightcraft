@@ -874,6 +874,24 @@ fn quick_develop_native_enter_and_space_every_arrow_both_grids() {
     }
 }
 #[test]
+fn quick_develop_native_keyboard_edits_accumulate_across_rows() {
+    for square in [false, true] {
+        let mut r = Review::new(square);
+        let initial_undo = r.app.session.undo.len();
+        // Exposure → Temp → Whites → Exposure exercises natural forward Tab wrap
+        // after real activations, while all earlier rows' edits remain in the session.
+        for (row, direction, key) in [(0, 2, Key::Enter), (ROWS.len() - 1, 0, Key::Space), (4, 1, Key::Enter), (0, 3, Key::Space)] {
+            r.tab_to(&alias(row, direction));
+            let next = r.predict_nudge(row, direction);
+            r.expect(next);
+            r.key(key, false);
+            r.accept("natural-focused-key-after-prior-row-edits");
+            r.undo_redo();
+        }
+        assert_eq!(r.app.session.undo.len(), initial_undo + 4);
+    }
+}
+#[test]
 fn quick_develop_native_records_complete_natural_forward_reverse_cycles() {
     for square in [false, true] {
         let mut r = Review::new(square);
