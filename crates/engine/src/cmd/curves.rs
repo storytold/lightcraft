@@ -122,6 +122,8 @@ pub fn specs() -> Vec<CommandSpec> {
 pub const CURVE_PRESET_EXT: &str = "lccurve";
 /// `format` tag of an exported curve-preset file.
 const FILE_FORMAT: &str = "lightcraft.curvePresets";
+/// Most bytes `curve.importPresets` reads from one file (a file of curve presets is a few KB).
+pub(crate) const MAX_PRESET_FILE: u64 = 64 << 20;
 
 /// A named set of point curves (master + red/green/blue, points in 0..1; empty = linear).
 /// Built-ins ship with the app; the user's are saved with the library preferences.
@@ -319,7 +321,7 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
         by_name.entry(x.name.to_ascii_lowercase()).or_insert(i);
     }
     for f in &paths {
-        match std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| parse_file(&b)) {
+        match crate::read_file::read_regular(f, MAX_PRESET_FILE).map_err(|e| e.to_string()).and_then(|b| parse_file(&b)) {
             Ok(list) => {
                 for mut preset in list {
                     preset.name = preset.name.trim().to_string();
