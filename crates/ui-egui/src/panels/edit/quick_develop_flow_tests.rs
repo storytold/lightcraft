@@ -851,8 +851,10 @@ fn quick_develop_native_fresh_adjust_clears_existing_redo() {
 #[test]
 fn quick_develop_native_enter_and_space_every_arrow_both_grids() {
     for square in [false, true] {
-        let mut r = Review::new(square);
-        for row in 0..9 {
+        for row in 0..ROWS.len() {
+            // No row depends on a previous tool's edits. Keep the full state and
+            // undo/redo checks, but don't carry that unrelated history into this row.
+            let mut r = Review::new(square);
             for direction in 0..4 {
                 let name = alias(row, direction);
                 r.tab_to(&name);
