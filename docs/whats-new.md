@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Stacks added to albums keep all their photos
+- A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
+  with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
+  selected photos. B on a collapsed stack that's all in the album takes the whole stack out. This holds when a filter
+  hides the stack's top photo too. Before, only one photo went in, and the album still showed the stack badge until
+  the stack was ungrouped (issue #4977).
+
 ### Filter for photos without a colour label
 - The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
   a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
