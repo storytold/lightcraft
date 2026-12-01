@@ -8,7 +8,7 @@ use crate::manifest::{Colour, Commercial, InputSpec, Licence, ModelManifest, Out
 /// Detector output decoders built into LightCraft.
 pub const DECODERS: &[&str] = &["yunet-v2"];
 /// Landmark output decoders built into LightCraft.
-pub const LANDMARK_DECODERS: &[&str] = &["mediapipe-face-468"];
+pub const LANDMARK_DECODERS: &[&str] = &["mediapipe-face-468", "mediapipe-eye-71"];
 
 /// The id of the face detector LightCraft runs (see [`yunet`]).
 pub const YUNET_ID: &str = "yunet-2023mar";
@@ -18,6 +18,8 @@ pub const AURAFACE_SHA256: &str = "a7933ea5330113b01c9b60351d8f4c33003f145d8470a
 /// The id of the face landmark model the eye check runs (see [`crate::landmarks`]).
 pub const FACE_LANDMARKS_ID: &str = "mediapipe-face-landmark-v0.8.9";
 pub const FACE_LANDMARKS_SHA256: &str = "c603fa6149219a3e9487dc9abd7a0c24474c77263273d24868378cdf40aa26d1";
+pub const EYE_LANDMARKS_ID: &str = "mediapipe-iris-landmark-v0.8.9";
+pub const EYE_LANDMARKS_SHA256: &str = "d1744d2a09c25f501d39eba4faff47e53ecca8852c5ce19bce8eeac39357521f";
 
 fn licence(name: &str, commercial: Commercial, url: &str, notice: &str) -> Licence {
     Licence { name: name.into(), commercial, url: Some(url.into()), notice: notice.into() }
@@ -126,9 +128,34 @@ pub fn face_landmarks() -> ModelManifest {
     }
 }
 
+/// MediaPipe's iris landmark model (Google, `iris_landmark.tflite` of MediaPipe v0.8.9): on a close crop of one eye,
+/// the outline of its lids (and the iris), finer than the face landmarks', which keep a shut eye looking open.
+pub fn eye_landmarks() -> ModelManifest {
+    ModelManifest {
+        id: EYE_LANDMARKS_ID.into(),
+        name: "MediaPipe eye outline (eye check)".into(),
+        version: "0.8.9".into(),
+        role: Role::Landmarks,
+        licence: licence(
+            "Apache-2.0",
+            Commercial::Yes,
+            "https://github.com/google/mediapipe/blob/v0.8.9/LICENSE",
+            "Apache-2.0, copyright Google LLC. A separate opt-in download, used as published (TensorFlow Lite).",
+        ),
+        source: Some("https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/iris_landmark".into()),
+        sha256: Some(EYE_LANDMARKS_SHA256.into()),
+        size_bytes: Some(2_640_568),
+        provenance: "Google's model card describes its training data only in general terms. It outlines an eye; it does not identify anyone.".into(),
+        input: InputSpec { width: 64, height: 64, colour: Colour::Rgb, mean: [0.0; 3], std: [255.0; 3], resize: Resize::Stretch },
+        output: OutputSpec::Landmarks { decoder: "mediapipe-eye-71".into() },
+        thresholds: Thresholds::default(),
+        speed: None,
+    }
+}
+
 /// Every model we know by hash.
 pub fn all() -> Vec<ModelManifest> {
-    vec![yunet(), sface(), auraface(), face_landmarks()]
+    vec![yunet(), sface(), auraface(), face_landmarks(), eye_landmarks()]
 }
 
 /// The known model whose file has this SHA-256 (lowercase hex).
@@ -167,6 +194,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "https://github.com/google/mediapipe/raw/v0.8.9/mediapipe/modules/face_landmark/face_landmark.tflite",
         "face_landmark.tflite",
     ),
+    (EYE_LANDMARKS_ID, "https://github.com/google/mediapipe/raw/v0.8.9/mediapipe/modules/iris_landmark/iris_landmark.tflite", "iris_landmark.tflite"),
 ];
 
 /// How to download the model with this id, if LightCraft offers to.

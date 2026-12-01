@@ -419,11 +419,20 @@ fn download_cancel(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 fn self_test(path: &Path, m: &ModelManifest) -> std::result::Result<Value, String> {
     if m.role == Role::Landmarks {
+        use lightcraft_faces::landmarks::{EYE_SIDE, EyeOutliner, Landmarker, SIDE};
         let bytes = read_capped(path, 8 << 20).ok_or("the landmark model cannot be read within its 8 MiB limit")?;
-        let landmarker = lightcraft_faces::landmarks::Landmarker::new(&bytes).map_err(|e| e.to_string())?;
-        let side = lightcraft_faces::landmarks::SIDE;
-        let points = landmarker.run(vec![0.5; 3 * side * side]).map_err(|e| e.to_string())?;
-        if !points.points.iter().flatten().all(|v| v.is_finite()) {
+        let finite = match &m.output {
+            manifest::OutputSpec::Landmarks { decoder } if decoder == "mediapipe-face-468" => {
+                let points = Landmarker::new(&bytes).and_then(|l| l.run(vec![0.5; 3 * SIDE * SIDE])).map_err(|e| e.to_string())?;
+                points.points.iter().flatten().all(|v| v.is_finite())
+            }
+            manifest::OutputSpec::Landmarks { decoder } if decoder == "mediapipe-eye-71" => {
+                let outline = EyeOutliner::new(&bytes).and_then(|l| l.run(vec![0.5; 3 * EYE_SIDE * EYE_SIDE])).map_err(|e| e.to_string())?;
+                outline.points.iter().all(|p| p.0.is_finite() && p.1.is_finite())
+            }
+            _ => return Err("unsupported landmark decoder".into()),
+        };
+        if !finite {
             return Err("the landmark model gives no usable points".into());
         }
         return Ok(json!({"ok": true}));

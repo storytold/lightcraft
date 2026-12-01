@@ -44,9 +44,9 @@ pub const CLOSED_AT: f32 = 0.05;
 /// Sclera / catchlight cue below this, with a thin dark band, confirms a closed eye.
 pub const DULL_AT: f32 = 0.35;
 /// Lid gap over eye width (from a landmark model's eyelid outline) at or above this reads as open.
-pub const LIDS_OPEN_AT: f32 = 0.2;
+pub const LIDS_OPEN_AT: f32 = 0.25;
 /// Lid gap over eye width at or below this reads as closed.
-pub const LIDS_CLOSED_AT: f32 = 0.12;
+pub const LIDS_CLOSED_AT: f32 = 0.15;
 /// An eye seen less than this wide, against the other eye, is turned too far away to judge.
 const TURNED_AWAY: f32 = 0.45;
 
@@ -162,13 +162,16 @@ pub struct FaceCrop {
     axis: (f32, f32),
     /// Image pixels per crop pixel.
     scale: f32,
+    /// Mirrored left to right.
+    mirror: bool,
 }
 
 impl FaceCrop {
     /// Where a crop pixel is in the image.
     pub fn to_image(&self, x: f32, y: f32) -> (f32, f32) {
         let half = self.side as f32 / 2.0;
-        let (du, dv) = ((x - half) * self.scale, (y - half) * self.scale);
+        let u = if self.mirror { half - x } else { x - half };
+        let (du, dv) = (u * self.scale, (y - half) * self.scale);
         (self.centre.0 + du * self.axis.0 - dv * self.axis.1, self.centre.1 + du * self.axis.1 + dv * self.axis.0)
     }
     /// Image pixels per crop pixel.
@@ -180,6 +183,22 @@ impl FaceCrop {
 /// Crop the face centred on `centre`, `size` image pixels across, turned so the line from `right` to `left` eye is
 /// level, to `side` × `side` pixels. `None` for a degenerate face or crop.
 pub fn face_crop(img: &Rgb32f, centre: (f32, f32), size: f32, right: (f32, f32), left: (f32, f32), side: usize) -> Option<FaceCrop> {
+    crop(img, centre, size, right, left, side, false)
+}
+
+/// Width of an eye crop as a multiple of the distance between the eye's corners.
+const EYE_CROP: f32 = 2.3;
+
+/// Crop one eye for an eye landmark model: centred between its corners `from` and `to` (image pixels), level along
+/// the line from one to the other, [`EYE_CROP`] times as wide as they are apart, `side` × `side` pixels; `mirror`
+/// flips it left to right (a model of one eye reads the other eye mirrored).
+pub fn eye_crop(img: &Rgb32f, from: (f32, f32), to: (f32, f32), side: usize, mirror: bool) -> Option<FaceCrop> {
+    let centre = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    let size = EYE_CROP * ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
+    crop(img, centre, size, from, to, side, mirror)
+}
+
+fn crop(img: &Rgb32f, centre: (f32, f32), size: f32, right: (f32, f32), left: (f32, f32), side: usize, mirror: bool) -> Option<FaceCrop> {
     let (dx, dy) = (left.0 - right.0, left.1 - right.1);
     let len = (dx * dx + dy * dy).sqrt();
     if !(len.is_finite() && len > 1e-3 && size.is_finite() && size >= 1.0 && centre.0.is_finite() && centre.1.is_finite())
@@ -190,7 +209,7 @@ pub fn face_crop(img: &Rgb32f, centre: (f32, f32), size: f32, right: (f32, f32),
     {
         return None;
     }
-    let mut crop = FaceCrop { side, rgb: Vec::new(), centre, axis: (dx / len, dy / len), scale: size / side as f32 };
+    let mut crop = FaceCrop { side, rgb: Vec::new(), centre, axis: (dx / len, dy / len), scale: size / side as f32, mirror };
     let sub = (crop.scale.ceil() as usize).clamp(1, 4);
     let mut px = Vec::with_capacity(side * side);
     for y in 0..side {
@@ -200,7 +219,7 @@ pub fn face_crop(img: &Rgb32f, centre: (f32, f32), size: f32, right: (f32, f32),
                 for sx in 0..sub {
                     let (fx, fy) = (x as f32 + (sx as f32 + 0.5) / sub as f32, y as f32 + (sy as f32 + 0.5) / sub as f32);
                     let (ix, iy) = crop.to_image(fx, fy);
-                    let c = img.sample_bilinear(ix - 0.5, iy - 0.5);
+                    let c = img.sample_bilinear(ix, iy);
                     acc = [acc[0] + c[0], acc[1] + c[1], acc[2] + c[2]];
                 }
             }
@@ -528,6 +547,15 @@ mod tests {
         let red = |x: usize, y: usize| crop.rgb[y * 100 + x];
         assert!(red(30, 50) < red(30, 35), "iris {} skin {}", red(30, 50), red(30, 35));
         assert!(face_crop(&turned, centre, 250.0, tr, tr, 100).is_none(), "no eye line");
+        // an eye crop, and the same eye mirrored: its middle maps to the same place, its sides swap
+        let a = (tr.0, tr.1 - 15.0);
+        let b = (tr.0, tr.1 + 15.0);
+        let (plain, mirrored) = (eye_crop(&turned, a, b, 64, false).unwrap(), eye_crop(&turned, a, b, 64, true).unwrap());
+        let (p, m) = (plain.to_image(32.0, 32.0), mirrored.to_image(32.0, 32.0));
+        assert!((p.0 - m.0).abs() < 1e-3 && (p.1 - m.1).abs() < 1e-3);
+        let (p, m) = (plain.to_image(10.0, 32.0), mirrored.to_image(54.0, 32.0));
+        assert!((p.0 - m.0).abs() < 1e-3 && (p.1 - m.1).abs() < 1e-3, "{p:?} {m:?}");
+        assert!((plain.rgb[32 * 64 + 10] - mirrored.rgb[32 * 64 + 53]).abs() < 1e-4);
         assert!(face_crop(&turned, centre, f32::NAN, tr, tl, 100).is_none());
     }
 

@@ -1,9 +1,9 @@
 //! A bounded read of a small TensorFlow Lite model into the same [`Graph`] the ONNX reader makes, so
 //! [`crate::net`] runs it: for models published only as `.tflite`, such as Google's MediaPipe face
-//! landmark model (Apache-2.0), used as downloaded with no conversion step.
+//! landmark and iris models (Apache-2.0), used as downloaded with no conversion step.
 //!
 //! Only what such convolutional models use is read: `CONV_2D`, `DEPTHWISE_CONV_2D`, `ADD`, `PRELU`,
-//! `MAX_POOL_2D`, `PAD` (of channels, made a 1 × 1 convolution) and `DEQUANTIZE` of float16 weights, on float32 activations, one subgraph, one
+//! `MAX_POOL_2D`, `PAD` (of channels, made a 1 × 1 convolution), `RESHAPE` (of one pixel's channels) and `DEQUANTIZE` of float16 weights, on float32 activations, one subgraph, one
 //! input. Anything else is an error that names it. TFLite works in NHWC; the graph made here is NCHW
 //! like ONNX (weights transposed, `SAME` padding worked out from the tensors' shapes, which TFLite
 //! records).
@@ -162,6 +162,7 @@ const DEQUANTIZE: i32 = 6;
 const MAX_POOL_2D: i32 = 17;
 const PAD: i32 = 34;
 const PRELU: i32 = 54;
+const RESHAPE: i32 = 22;
 
 const FLOAT32: u8 = 0;
 const FLOAT16: u8 = 1;
@@ -434,6 +435,22 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
                 let wname = format!("{}_w", name(*out));
                 weights.insert(wname.clone(), Weight { dims: vec![cout, c, 1, 1], data: Data::F32(eye) });
                 node("Conv", vec![name(input(0)?), wname], vec![("kernel_shape", Attr::Ints(vec![1, 1]))]);
+            }
+            RESHAPE => {
+                // only a flattening of one pixel's channels: there the NHWC and NCHW orders agree
+                let from = &tensor(input(0)?)?.shape;
+                if from.len() == 4 && from.get(1..3) != Some(&[1, 1][..]) {
+                    return Err(TfliteError::Unsupported("a reshape that reorders pixels".into()));
+                }
+                let to = &tensor(*out)?.shape;
+                if elements(to)? != elements(from)? {
+                    return bad("a reshape changes the number of values");
+                }
+                let dims =
+                    to.iter().map(|d| i64::try_from(*d).map_err(|_| TfliteError::Malformed("a huge dimension"))).collect::<Result<Vec<_>>>()?;
+                let sname = format!("{}_s", name(*out));
+                weights.insert(sname.clone(), Weight { dims: vec![dims.len()], data: Data::I64(dims) });
+                node("Reshape", vec![name(input(0)?), sname], Vec::new());
             }
             other => return Err(TfliteError::Unsupported(format!("operator {other}"))),
         }

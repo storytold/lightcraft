@@ -492,6 +492,17 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             )
             .wrap(),
         );
+        if m["role"] == "landmarks" {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(crate::i18n::tr(
+                        "The eye check uses two MediaPipe models, for the face and for the eyes, under the same licence from the same source: accepting downloads both.",
+                    ))
+                    .color(t.text_label),
+                )
+                .wrap(),
+            );
+        }
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -556,6 +567,18 @@ pub fn offer_landmarks(app: &mut LightcraftApp) {
     offer_role(app, "landmarks");
 }
 
+/// The eyelid models not installed yet.
+fn missing_landmarks(app: &mut LightcraftApp) -> Vec<String> {
+    let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
+    list["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "landmarks" && m["installed"] != true)
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+}
+
 fn offer_role(app: &mut LightcraftApp, role: &str) {
     let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
     if let Some(m) = list["models"].as_array().and_then(|a| a.iter().find(|m| m["role"] == role && m["installed"] != true)) {
@@ -582,6 +605,15 @@ pub fn install(app: &mut LightcraftApp, path: &str, info: &Value, accepted: bool
         let r = app.run("faces.models.download", json!({"id": id, "acknowledged": true}));
         if r.is_ok() {
             app.caches.faces_dl_watch.push(id.to_string());
+            // the eye check needs both eyelid models, under one licence from one source: the terms just accepted
+            // (the dialog says so) cover the other one too
+            if info["model"]["role"] == "landmarks" {
+                for other in missing_landmarks(app).into_iter().filter(|o| o != id) {
+                    if app.run("faces.models.download", json!({"id": other, "acknowledged": true})).is_ok() {
+                        app.caches.faces_dl_watch.push(other);
+                    }
+                }
+            }
             // the progress is in Settings: stay there
             back_to_settings(app);
         }

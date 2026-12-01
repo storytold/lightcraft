@@ -1,9 +1,14 @@
-//! MediaPipe's face landmark model (Apache-2.0, `face_landmark.tflite`), read by [`crate::tflite`] and run by
-//! LightCraft's own interpreter ([`crate::net`]): 468 points on a face crop, among them the outline of both
-//! eyelids, which is what tells an open eye from a closed one.
+//! MediaPipe's face and iris landmark models (Apache-2.0, `face_landmark.tflite` and `iris_landmark.tflite`),
+//! read by [`crate::tflite`] and run by LightCraft's own interpreter ([`crate::net`]).
 //!
-//! The caller crops the face (square, upright, a margin around the detector's box) to [`SIDE`] × [`SIDE`]
-//! RGB in 0..1; the points come back in the crop's pixels.
+//! - [`Landmarker`]: 468 points on a face crop ([`SIDE`] × [`SIDE`], square, eyes level, a margin around
+//!   the detector's box), among them each eye's corners, which place the eye crops.
+//! - [`EyeOutliner`]: the outline of one eye's lids on a close crop of it ([`EYE_SIDE`] × [`EYE_SIDE`],
+//!   centred between its corners, 2.3 times as wide as they are apart, the subject's left eye mirrored).
+//!   The face model's own lid points stay near an average eye and keep shut eyes looking open; this
+//!   outline follows the lids, so it is what tells an open eye from a closed one.
+//!
+//! Crops are RGB in 0..1, channel after channel; points come back in the crop's pixels.
 
 use crate::net::{Net, Tensor};
 use crate::tflite::TfliteError;
@@ -12,6 +17,14 @@ use crate::tflite::TfliteError;
 pub const SIDE: usize = 192;
 /// Points the model places.
 pub const POINTS: usize = 468;
+/// Side of the square eye crop the iris model reads.
+pub const EYE_SIDE: usize = 64;
+/// Points of the iris model's eye outline (lids, then rings around them).
+pub const EYE_POINTS: usize = 71;
+/// Where the lids are in the iris model's outline: corners (outer, inner), then three upper-lid points paired with
+/// the three lower-lid points beneath them. Its first 16 points are the lid line (lower lid corner to corner, then
+/// the upper lid), in the order of the face model's eye ring.
+pub const OUTLINE_LIDS: EyePoints = EyePoints { corners: (0, 8), upper: [11, 12, 13], lower: [3, 4, 5] };
 
 /// Eyelid points of the subject's right eye (on the picture's left): corners (outer, inner), then three
 /// upper-lid points paired with the three lower-lid points beneath them.
@@ -55,18 +68,7 @@ impl FacePoints {
     /// How open an eye is: the mean gap between its lids over its width (an eye aspect ratio). Open eyes read
     /// about 0.25 to 0.4, closed ones under about 0.1.
     pub fn eye_openness(&self, eye: &EyePoints) -> Option<f32> {
-        let d = |a: usize, b: usize| -> Option<f32> {
-            let (p, q) = (self.at(a)?, self.at(b)?);
-            Some(((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
-        };
-        let width = d(eye.corners.0, eye.corners.1)?;
-        if !(width.is_finite() && width > 1e-3) {
-            return None;
-        }
-        let gaps: Option<Vec<f32>> = eye.upper.iter().zip(&eye.lower).map(|(u, l)| d(*u, *l)).collect();
-        let gaps = gaps?;
-        let r = gaps.iter().sum::<f32>() / (gaps.len() as f32 * width);
-        r.is_finite().then_some(r)
+        openness(&self.points.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>(), eye)
     }
 
     /// An eye's centre and width (crop pixels), from its outline.
@@ -82,6 +84,62 @@ impl FacePoints {
 
 pub struct Landmarker {
     net: Net,
+}
+
+/// Points (x, y) and the eye aspect ratio of `eye` among them.
+fn openness(points: &[(f32, f32)], eye: &EyePoints) -> Option<f32> {
+    let d = |a: usize, b: usize| -> Option<f32> {
+        let (p, q) = (points.get(a)?, points.get(b)?);
+        Some(((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
+    };
+    let width = d(eye.corners.0, eye.corners.1)?;
+    if !(width.is_finite() && width > 1e-3) {
+        return None;
+    }
+    let gaps: Option<Vec<f32>> = eye.upper.iter().zip(&eye.lower).map(|(u, l)| d(*u, *l)).collect();
+    let gaps = gaps?;
+    let r = gaps.iter().sum::<f32>() / (gaps.len() as f32 * width);
+    r.is_finite().then_some(r)
+}
+
+/// One eye's outline from the iris model, in eye-crop pixels.
+#[derive(Clone, Debug)]
+pub struct EyeOutline {
+    pub points: Vec<(f32, f32)>,
+}
+
+impl EyeOutline {
+    /// How open the eye is: the mean gap between its lids over its width. Open eyes read about 0.3 to 0.45.
+    pub fn openness(&self) -> Option<f32> {
+        openness(&self.points, &OUTLINE_LIDS)
+    }
+}
+
+/// MediaPipe's iris model, for the lids of one eye.
+pub struct EyeOutliner {
+    net: Net,
+}
+
+impl EyeOutliner {
+    /// The model from its `.tflite` bytes.
+    pub fn new(tflite: &[u8]) -> Result<EyeOutliner, LandmarkError> {
+        let graph = crate::tflite::load(tflite)?;
+        let net = Net::new(graph).map_err(|e| LandmarkError::Net(e.to_string()))?;
+        if net.input_shape() != Some(&[1, 3, EYE_SIDE, EYE_SIDE][..]) {
+            return Err(LandmarkError::Net("its input is not a 64 × 64 colour picture".into()));
+        }
+        Ok(EyeOutliner { net })
+    }
+
+    /// The outline on an eye crop: `rgb` is [`EYE_SIDE`] × [`EYE_SIDE`] pixels, channel after channel, 0 to 1.
+    pub fn run(&self, rgb: Vec<f32>) -> Result<EyeOutline, LandmarkError> {
+        let input = Tensor::new(vec![1, 3, EYE_SIDE, EYE_SIDE], rgb).map_err(|e| LandmarkError::Net(e.to_string()))?;
+        let out = self.net.run(input).map_err(|e| LandmarkError::Net(e.to_string()))?;
+        out.into_iter()
+            .find(|(_, t)| t.data.len() == EYE_POINTS * 3)
+            .map(|(_, t)| EyeOutline { points: t.data.chunks_exact(3).map(|c| (c[0], c[1])).collect() })
+            .ok_or_else(|| LandmarkError::Net("its outputs hold no 71-point eye outline".into()))
+    }
 }
 
 impl Landmarker {

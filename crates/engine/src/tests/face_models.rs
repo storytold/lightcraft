@@ -643,12 +643,13 @@ fn the_cpu_only_switch_is_kept_and_bad_values_are_refused() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// The eyelid landmark model (`LC_FACE_LANDMARKS_MODEL=<face_landmark.tflite>`, what Settings > Faces downloads) installs as
-/// a TFLite file beside the detector, passes its self-test, and is what the eye check asks for once the detector is there.
+/// The eyelid models (`LC_FACE_LANDMARKS_MODEL=<face_landmark.tflite>`, `LC_EYE_LANDMARKS_MODEL=<iris_landmark.tflite>`, what
+/// Settings > Faces downloads) install as TFLite files beside the detector, pass their self-tests, and are what the eye check
+/// asks for once the detector is there.
 #[test]
 fn the_landmark_model_installs_beside_the_detector_and_the_eye_check_asks_for_it() {
-    let Some(file) = std::env::var_os("LC_FACE_LANDMARKS_MODEL") else {
-        lightcraft_testkit::skip!(Model, "LC_FACE_LANDMARKS_MODEL is not set");
+    let (Some(file), Some(eye_file)) = (std::env::var_os("LC_FACE_LANDMARKS_MODEL"), std::env::var_os("LC_EYE_LANDMARKS_MODEL")) else {
+        lightcraft_testkit::skip!(Model, "LC_FACE_LANDMARKS_MODEL and LC_EYE_LANDMARKS_MODEL are not set");
         return;
     };
     let Some(mut s) = demo_with_yunet("3") else { return };
@@ -662,6 +663,10 @@ fn the_landmark_model_installs_beside_the_detector_and_the_eye_check_asks_for_it
     let home = s.face_models_dir.clone().unwrap().join(id);
     assert!(home.join("model.tflite").is_file() && !home.join("model.onnx").exists());
     assert_eq!(find(&s.execute("faces.models.list", &json!({})).unwrap(), id)["installed"], true);
+    // one of the two eyelid models is not enough
+    let e = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::FaceLandmarks), "{e}");
+    s.execute("faces.models.install", &json!({"path": eye_file.to_string_lossy(), "acknowledged": true})).unwrap();
     let r = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap();
     assert!(r["photos"].as_array().is_some_and(|p| p.iter().all(|p| p["eyes"]["faces"].is_array())), "{r}");
 }
