@@ -16,7 +16,8 @@ valid GPS position as pins. A position that is out of range or not a number coun
 - **Selection.** Selected photos' pins are yellow. A cluster holding selected photos is yellow and carries a
   small blue bubble with how many of its photos are selected. A click on a pin selects its photo; a click on
   a cluster selects all its photos, the first one active. The filmstrip shows them selected and scrolls to
-  the active one. ⌘-click (Ctrl-click) adds them to the selection instead.
+  the active one. ⌘-click (Ctrl-click) adds them to the selection instead. Hovering a photo in the filmstrip makes its pin (or the
+  cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its (first) photo's thumbnail, with the cluster's count.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
@@ -71,7 +72,7 @@ As in Lightroom Classic's Map module:
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
 `selected`, screen `x` / `y`, `lat` / `lon`; at most 500 listed, `clusterCount` counts them all),
 `clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
-`hovered` (the hovered pin's photos) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
+`hovered` (the hovered pin's photos), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
 `map:hoverThumb`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createCollection|removeGps>`, `map:attribution`.
 
