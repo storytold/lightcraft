@@ -661,4 +661,24 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+
+/// A photo edited where no grid or filmstrip shows it (Detail with the filmstrip hidden) has a
+/// thumbnail from before the edit. The print page shows the photo as it is now (#4849).
+#[test]
+fn the_print_page_shows_an_edit_made_after_the_thumbnail() {
+    let mut h = demo(Services::default());
+    let id = h.app.session.visible_cloned()[0];
+    cmd(&mut h, "library.select", json!({"ids": [id.0]}));
+    let before = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key).expect("the grid drew the photo's thumbnail");
+    assert_eq!(h.request("ui.set", json!({"view": "detail"}), T)["ok"], true);
+    h.app.ui.filmstrip = false;
+    h.settle(T);
+    cmd(&mut h, "develop.set", json!({"control": "light.exposure", "value": 2.0}));
+    let stale = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key);
+    assert_eq!(stale, Some(before), "nothing on screen asked for the edited thumbnail yet");
+    open_print(&mut h);
+    h.settle(T);
+    let shown = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key);
+    assert!(shown.is_some_and(|k| k != before), "the print page shows the edited photo, not the thumbnail from before the edit");
+}
 use crate::dialogs::print_view::SaveFolder;
