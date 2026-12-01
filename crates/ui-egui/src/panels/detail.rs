@@ -1258,7 +1258,9 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let n = map.norm(q);
+            // the pick samples the photo's own pixels, so the point clicked goes back through lens
+            // and perspective correction to the pixel shown under the pointer
+            let n = map.photo_point(q);
             // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
             // fit the sliders left the photo darker, and says by how much (Exposure is the
             // photographer's: the picker never changes it)

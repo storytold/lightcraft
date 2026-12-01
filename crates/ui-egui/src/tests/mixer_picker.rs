@@ -297,3 +297,87 @@ fn a_mixer_no_spot_can_fix_toasts_its_own_message_not_the_pick_elsewhere_advice(
     assert!(toast.contains("can't be made neutral at any spot"), "the mixer-level message again: {toast}");
     assert!(!toast.contains("pick a brighter"), "not the pick-elsewhere advice: {toast}");
 }
+
+/// The eyedropper samples the pixel shown under the pointer on a photo that perspective correction
+/// moves: the click goes back through the warp to the photo's own pixel (review of #3579: it
+/// sampled the photo at the corrected frame's coordinates, another pixel wherever the warp moves
+/// pixels, and set the whole mix from it). A neutral patch is shown under the pointer, and a
+/// coloured one sits where the corrected frame's coordinates land.
+#[test]
+fn mixer_picker_samples_the_pixel_under_the_pointer_on_a_warped_photo() {
+    use crate::panels::detail::CanvasMap;
+    use crate::tests::fixtures::SyntheticLibrary;
+    use lightcraft_geom::Point;
+    use lightcraft_pipeline::geometry::Frame;
+
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.geometry.vertical = 100.0;
+    d.geometry.horizontal = -100.0;
+    d.geometry.rotate = 10.0;
+    // the point of the photo the warp moves furthest, still on the canvas: `photo` is the pixel
+    // shown there, `framed` its coordinates on the corrected frame
+    let frame = Frame::new(64, 48, &d, true);
+    let warp = frame.warp.clone().expect("perspective correction warps the photo");
+    let (mut best, mut moved) = (None, 0.0);
+    for i in 1..20 {
+        for j in 1..20 {
+            let photo = Point::new(i as f64 / 20.0, j as f64 / 20.0);
+            let Some(t) = warp.from_source(Point::new(photo.x * frame.ow, photo.y * frame.oh)) else { continue };
+            let framed = Point::new(t.x / frame.ow, t.y / frame.oh);
+            let far = ((photo.x - framed.x) * 64.0).hypot((photo.y - framed.y) * 48.0);
+            if (0.15..0.85).contains(&framed.x) && (0.15..0.85).contains(&framed.y) && far > moved {
+                (best, moved) = (Some((photo, framed)), far);
+            }
+        }
+    }
+    let (photo, framed) = best.expect("a point of the photo on the canvas");
+    assert!(moved > 10.0, "the warp moves a pixel far enough to tell the two patches apart: {moved} px");
+    // a neutral patch where the pointer will be, a coloured one (that the picker still accepts) at
+    // the corrected frame's coordinates
+    let near = |x: usize, y: usize, p: Point| (x as f64 + 0.5 - p.x * 64.0).hypot(y as f64 + 0.5 - p.y * 48.0) < 4.5;
+    let lib = SyntheticLibrary::with_image("mixer-warp", |x, y| {
+        if near(x, y, photo) {
+            [128, 128, 128, 255]
+        } else if near(x, y, framed) {
+            [170, 130, 100, 255]
+        } else {
+            [80, 140, 200, 255]
+        }
+    });
+    let mut h = Headless::new(lib.app(), [1400.0, 1100.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for (control, value) in [("geometry.vertical", 100.0), ("geometry.horizontal", -100.0), ("geometry.rotate", 10.0)] {
+        let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": control, "value": value}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.settle(SETTLE);
+    let id = h.app.session.active().expect("an active photo");
+    let shown = Frame::new(64, 48, &h.app.session.develop_of(id).unwrap_or_default(), true);
+    let rect = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
+    let map = CanvasMap::new(&shown, rect);
+    let q = map.for_mask(true).screen(photo);
+    assert!(rect.contains(q), "the neutral patch is on screen: {q:?} in {rect:?}");
+    let plain = map.norm(q);
+    assert!((plain.x - framed.x).abs() < 0.01 && (plain.y - framed.y).abs() < 0.01, "the corrected frame's coordinates there: {plain:?}");
+    // what each patch gives
+    let mut pick = |p: Point| {
+        h.app.session.execute("develop.mixerNeutralPick", &json!({"x": p.x, "y": p.y})).expect("a pick");
+        let mixer = dev_mixer(&h);
+        h.app.session.execute("edit.undo", &json!({})).expect("undo");
+        mixer
+    };
+    let (neutral, coloured) = (pick(photo), pick(framed));
+    assert_ne!(neutral, coloured, "the patches give different mixes");
+    // the click on the neutral patch picks the neutral patch
+    let r = h.request("engine.execute", json!({"command": "tool.mixerPicker"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(h.app.ui.tool, "mixerPicker");
+    let (fx, fy) = ((q.x - rect.left()) / rect.width(), (q.y - rect.top()) / rect.height());
+    let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": fx, "fy": fy}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
+    assert_eq!(dev_mixer(&h), neutral, "the neutral patch's mix, not the coloured one's {coloured:?}");
+}
