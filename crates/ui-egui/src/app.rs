@@ -130,6 +130,7 @@ impl LightcraftApp {
             image_rect: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,

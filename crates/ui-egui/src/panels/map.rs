@@ -218,6 +218,8 @@ pub struct MapDrawn {
     pub moving: Option<(u64, Pos2)>,
     /// The photos of the pin under the pointer (its thumbnail is shown).
     pub hovered: Option<Vec<u64>>,
+    /// The photo hovered in the filmstrip whose pin is highlighted, and where that pin is.
+    pub strip_hover: Option<(u64, Pos2)>,
     /// Photos with and without a position in the current list.
     pub with_gps: usize,
     pub without_gps: usize,
@@ -269,6 +271,7 @@ pub fn state(app: &LightcraftApp) -> Value {
         "showLocations": app.ui.map.navigator_open,
         "movingPin": d.moving.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "hovered": d.hovered,
+        "stripHover": d.strip_hover.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "drop": d.drop.map(|(n, at, to)| json!({"count": n, "x": at.x, "y": at.y, "lat": to.lat, "lon": to.lon})),
         "locationFilter": location_state(app),
         "locations": locations::state(app),
@@ -608,6 +611,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         hover_thumbnail(app, ui, &t, at, &ids);
     }
     app.map_drawn.hovered = hovered;
+    // the photo hovered in the filmstrip: its pin (or cluster) pulses
+    app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| app.map_drawn.pins.iter().find(|p| p.ids.contains(&id)).map(|p| (id, p.at)));
+    if let Some((_, at)) = app.map_drawn.strip_hover {
+        let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
+        painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, Color32::WHITE));
+        ui.ctx().request_repaint();
+    }
 
     if let Some((n, at, _)) = drop {
         drop_indicator(&painter, &t, at, n);

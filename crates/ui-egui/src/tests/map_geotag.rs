@@ -515,3 +515,21 @@ fn pins_work_by_keyboard() {
     }
     panic!("no arrow key moved the focus off the first pin");
 }
+
+/// Hovering a photo in the filmstrip highlights its pin on the map (`map.state` → `stripHover`);
+/// moving off the filmstrip ends it.
+#[test]
+fn hovering_a_filmstrip_photo_highlights_its_pin() {
+    let (mut h, ids) = demo();
+    view(&mut h, 40.7484, -73.9857, 10.0);
+    let cell = widget(&h, &format!("film:{}", ids[5])).expect("New York's photo in the filmstrip").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(cell));
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let pin = xy(&pin_of(&s, ids[5]));
+    assert_eq!(s["stripHover"]["id"], ids[5], "{s}");
+    assert!((egui::pos2(s["stripHover"]["x"].as_f64().unwrap() as f32, s["stripHover"]["y"].as_f64().unwrap() as f32) - pin).length() < 1.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(canvas(&s).center()));
+    frames(&mut h, 3);
+    assert!(state(&mut h)["stripHover"].is_null());
+}
