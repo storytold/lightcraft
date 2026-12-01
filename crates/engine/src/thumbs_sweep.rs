@@ -33,6 +33,30 @@ use crate::media::{KeySalts, RENDER_CACHE_VERSION, content_key, disk_keys};
 pub(crate) const UNUSED_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[cfg(not(target_arch = "wasm32"))]
+/// What a sweep keeps besides the pictures of the photos' current looks: the files used since `since`, a fixed time
+/// (a pass that waits for the photo on screen for a long while doesn't take more). `weekly`: it keeps no more than
+/// the weekly sweep, so it counts as that sweep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Keep {
+    pub(crate) since: std::time::SystemTime,
+    pub(crate) weekly: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Keep {
+    /// The weekly sweep's: anything used within [`UNUSED_FOR`] of now.
+    pub(crate) fn weekly() -> Keep {
+        Keep { since: std::time::SystemTime::now().checked_sub(UNUSED_FOR).unwrap_or(std::time::UNIX_EPOCH), weekly: true }
+    }
+
+    /// Anything used since `since`: as the weekly sweep when that is no earlier than the weekly sweep's (Remove
+    /// Unused in a library open for more than a month is not).
+    pub(crate) fn since(since: std::time::SystemTime) -> Keep {
+        Keep { since, weekly: since >= Keep::weekly().since }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// How often the cache is swept (at the next library open after that long).
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -148,13 +172,13 @@ impl Session {
 // (the web build keeps no cache on disk to sweep)
 #[cfg(not(target_arch = "wasm32"))]
 /// Sweep `disk` for the files nothing uses ([`lightcraft_preview::DiskCache::sweep`]), keeping every picture of
-/// `photos`' current looks and anything used within [`UNUSED_FOR`]. `stopped` may wait and says whether to give up;
+/// `photos`' current looks and what `keep` says. `stopped` may wait and says whether to give up;
 /// `progress` is told (done, of). Marks the cache swept when it went through all of it and could read all of it.
 /// `None`: given up.
 pub(crate) fn sweep(
     disk: &lightcraft_preview::DiskCache,
     photos: Vec<(Arc<Photo>, KeySalts)>,
-    unused_for: Duration,
+    keep: Keep,
     stopped: &dyn Fn() -> bool,
     progress: &dyn Fn(usize, usize),
 ) -> Option<lightcraft_preview::Swept> {
@@ -170,11 +194,10 @@ pub(crate) fn sweep(
     drop(photos);
     let live = sorted(keys);
     let keyed = t0.elapsed();
-    let before = std::time::SystemTime::now().checked_sub(unused_for).unwrap_or(std::time::UNIX_EPOCH);
-    let swept = disk.sweep(&|k| live.binary_search(&k).is_ok(), before, stopped, progress)?;
+    let swept = disk.sweep(&|k| live.binary_search(&k).is_ok(), keep.since, stopped, progress)?;
     // (a folder that could not be read is swept at the next open, not a week later; and a pass that kept files
     // unused for longer than the weekly sweep would, Remove Unused in a library open for weeks, is not one)
-    if swept.unread == 0 && unused_for <= UNUSED_FOR {
+    if swept.unread == 0 && keep.weekly {
         disk.mark_swept();
     }
     log::info!(

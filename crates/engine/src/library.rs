@@ -508,7 +508,7 @@ impl Session {
                     // (it gives way to the photo on screen, like the background preparation)
                     let waiting = || crate::prep::wait_for_foreground(&stop) || cache.generation() == u64::MAX;
                     let report = |done: usize, of: usize| _row.progress(done as u64, of as u64);
-                    if crate::thumbs_sweep::sweep(disk, photos, crate::thumbs_sweep::UNUSED_FOR, &waiting, &report).is_none() {
+                    if crate::thumbs_sweep::sweep(disk, photos, crate::thumbs_sweep::Keep::weekly(), &waiting, &report).is_none() {
                         log::info!("thumbnail cache: sweep stopped; it goes on at a later open");
                     }
                 }

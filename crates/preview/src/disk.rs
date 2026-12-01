@@ -110,6 +110,13 @@ pub struct DiskCache {
     sweep_note: OnceLock<String>,
     /// While a clear's files are being deleted ([`CLEARING`]): the date up to which a cache file counts as gone.
     cleared_before: Mutex<Option<std::time::SystemTime>>,
+    /// How many clears this cache began (changed under the lock of [`Self::cleared_before`]): a read that saw another
+    /// count before it opened its file opened one of before a clear, also when that clear's deleting is over by the
+    /// time it looks ([`Self::gone_since`]).
+    clears: AtomicU64,
+    /// Tests: run once, between a read's open of a file and its look at whether the file is gone.
+    #[cfg(test)]
+    pub(crate) after_open: Mutex<Option<Box<dyn FnOnce(&DiskCache) + Send>>>,
     /// The latest date this cache gave a file itself (a write while a clear's files are deleted, a read that brings
     /// a date forward): a clear begun after it has its line no earlier ([`Self::begin_clear`]).
     dated: Mutex<Option<std::time::SystemTime>>,
@@ -132,6 +139,9 @@ impl DiskCache {
             gate: OnceLock::new(),
             sweep_note: OnceLock::new(),
             cleared_before: Mutex::new(cleared_before),
+            clears: AtomicU64::new(0),
+            #[cfg(test)]
+            after_open: Mutex::new(None),
             dated: Mutex::new(None),
             opened: std::time::SystemTime::now(),
         }
@@ -154,6 +164,20 @@ impl DiskCache {
         self.cleared_line().is_some_and(|line| at.is_some_and(|at| at <= line))
     }
 
+    /// What a read notes before it opens a file, for [`Self::gone_since`]: the clear's line, and how many clears began.
+    fn seen(&self) -> Seen {
+        let line = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
+        Seen { line: *line, clears: self.clears.load(Ordering::Relaxed) }
+    }
+
+    /// Tests: what [`Self::after_open`] says to do, once.
+    fn opened_file(&self) {
+        #[cfg(test)]
+        if let Some(f) = self.after_open.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f(self);
+        }
+    }
+
     /// Note that this cache gave a file the date `at` itself.
     fn note_dated(&self, at: std::time::SystemTime) {
         let mut dated = self.dated.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,19 +188,20 @@ impl DiskCache {
     /// put another file under the name meanwhile). `None`: no file there, or it can't be read.
     fn read_file(&self, p: &Path) -> Option<(Vec<u8>, bool)> {
         use std::io::Read;
-        let before = self.cleared_line();
+        let before = self.seen();
         let mut f = std::fs::File::open(p).ok()?;
+        self.opened_file();
         let at = f.metadata().and_then(|m| m.modified()).ok();
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes).ok()?;
         Some((bytes, self.gone_since(before, at)))
     }
 
-    /// Whether a file dated `at`, opened while the line was `before`, counts as cleared: by that line (a clear whose
-    /// deleting removed the file and finished since it was opened has no line any more, but the file was one of
-    /// before), or by the line now (a clear begun since it was opened).
-    fn gone_since(&self, before: Option<std::time::SystemTime>, at: Option<std::time::SystemTime>) -> bool {
-        before.is_some_and(|line| at.is_some_and(|at| at <= line)) || self.gone(at)
+    /// Whether a file dated `at`, opened after `before` was noted, counts as cleared: a clear began since it was opened
+    /// (it was there before that clear, whose deleting may be over by now and its line gone), or by the line it was
+    /// opened under (a clear whose deleting removed the file and finished since), or by the line now.
+    fn gone_since(&self, before: Seen, at: Option<std::time::SystemTime>) -> bool {
+        self.clears.load(Ordering::Relaxed) != before.clears || before.line.is_some_and(|line| at.is_some_and(|at| at <= line)) || self.gone(at)
     }
 
     /// Whether a clear's files are still being deleted ([`Self::begin_clear`]), in this session or one before.
@@ -310,8 +335,9 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        let before = self.cleared_line();
+        let before = self.seen();
         let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
+        self.opened_file();
         // (the date of the file opened: a write may put another under the name meanwhile)
         let at = f.metadata().and_then(|m| m.modified()).ok();
         // the size is normally in the first few KiB: more is read only when that is not enough
@@ -446,7 +472,11 @@ impl DiskCache {
             let _ = std::fs::remove_file(&mark);
             return false;
         };
-        *self.cleared_before.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+        {
+            let mut cleared = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
+            *cleared = Some(line);
+            self.clears.fetch_add(1, Ordering::Relaxed);
+        }
         *total = Some(0);
         drop(total);
         self.read.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -938,7 +968,16 @@ impl DiskCache {
             let _ = std::fs::remove_file(self.dir.join(CLEARING));
         }
         *cleared = None;
+        // (a read that opened a file before is not given it)
+        self.clears.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// What a read notes before it opens a file ([`DiskCache::seen`]).
+#[derive(Clone, Copy)]
+struct Seen {
+    line: Option<std::time::SystemTime>,
+    clears: u64,
 }
 
 /// How many files the cache holds, and their bytes ([`DiskCache::count`]).

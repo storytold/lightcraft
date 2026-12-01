@@ -95,7 +95,7 @@ fn the_sweep_removes_earlier_looks_nobody_used_and_keeps_every_current_picture()
     let cache = s.media.rendered.clone();
     let disk = cache.disk().unwrap();
 
-    let swept = sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    let swept = sweep(disk, s.sweep_photos(), crate::thumbs_sweep::Keep::weekly(), &|| false, &|_, _| {}).unwrap();
     assert_eq!(pictures(&thumbs).len(), before.len(), "used lately: kept ({swept:?})");
 
     // as if none was used for longer than the sweep keeps them
@@ -103,7 +103,7 @@ fn the_sweep_removes_earlier_looks_nobody_used_and_keeps_every_current_picture()
     for p in &before {
         std::fs::File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
     }
-    sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    sweep(disk, s.sweep_photos(), crate::thumbs_sweep::Keep::weekly(), &|| false, &|_, _| {}).unwrap();
     let after = pictures(&thumbs).len();
     assert!(after < before.len(), "the earlier looks went ({} → {after})", before.len());
     // every photo's previews of its look now are still there: nothing to build

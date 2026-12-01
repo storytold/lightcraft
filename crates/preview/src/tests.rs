@@ -1452,3 +1452,36 @@ fn a_read_while_a_clear_finishes_never_gets_the_picture_of_before() {
     assert_eq!(got.load(Ordering::Relaxed), 0, "a cleared picture was read back");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4689 (CodeRabbit on #4919): a read that opened a file before a clear began never gets the picture of
+/// before, though that clear began, deleted every file and ended before the read looked at what it opened: no line
+/// was there before it opened the file, and none is there after.
+#[test]
+fn a_read_across_a_whole_clear_never_gets_the_picture_of_before() {
+    let dir = temp_dir("read-across-clear");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"one picture");
+    for read in ["get", "dims"] {
+        assert!(d.put(key, &gradient(16, 16, 1)));
+        let name = files_under(&dir).into_iter().find(|f| f.ends_with(&format!(".{}", disk::EXT))).unwrap();
+        let p = dir.join(name);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(!d.clearing());
+        *d.after_open.lock().unwrap() = Some(Box::new(|d: &DiskCache| {
+            assert!(d.begin_clear());
+            let swept = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+            // (the whole clear, the file opened by the read deleted with it)
+            assert_eq!((swept.files, swept.unread, swept.failed), (1, 0, 0), "{swept:?}");
+            assert!(!d.clearing(), "the clear's deleting is over");
+        }));
+        let got = if read == "get" { d.get(key).is_some() } else { d.dims(key).is_some() };
+        assert!(d.after_open.lock().unwrap().is_none(), "{read}: the clear ran during the read");
+        assert!(!got, "{read}: a cleared picture was read back");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

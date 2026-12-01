@@ -89,22 +89,17 @@ fn a_clear_while_the_one_before_is_deleted_is_deleted_too() {
     let (mut s, root, ids) = library("clear-twice", 2);
     build(&mut s, &ids);
     let thumbs = s.library.as_ref().unwrap().thumbs_dir();
-    // (enough files that the first deleting still runs when the second clear comes)
-    let shard = thumbs.join("ab");
-    std::fs::create_dir_all(&shard).unwrap();
-    for i in 0..3000u32 {
-        std::fs::write(shard.join(format!("ab{i:030x}.{}", lightcraft_preview::disk::EXT)), b"x").unwrap();
-    }
-    let mut files = pictures(&thumbs);
-    files.extend(std::fs::read_dir(&shard).unwrap().map(|e| e.unwrap().path()));
-    age(&files, Duration::from_secs(60));
+    age(&pictures(&thumbs), Duration::from_secs(60));
 
+    // (the first deleting waits, at its first look for the photo on screen, until the second clear has come)
+    let hold = crate::prep::TestHold::new();
     let r = s.execute("library.clearPreviews", &json!({})).unwrap();
     assert_eq!(r["deleting"], true, "{r}");
     assert!(s.preview_cache_busy(), "the first deleting runs");
     build(&mut s, &ids[..1]);
     let r = s.execute("library.clearPreviews", &json!({})).unwrap();
     assert_eq!(r["deleting"], true, "{r}");
+    drop(hold);
     wait_idle(&s);
     let info = s.execute("library.previewCacheInfo", &json!({"wait": true})).unwrap();
     assert_eq!(info["clearing"], false, "both clears' files were deleted: {info}");
@@ -134,13 +129,15 @@ fn only_a_removal_as_thorough_as_the_weekly_sweep_counts_as_it() {
     let week = Duration::from_secs(7 * 24 * 3600);
     let cache = s.media.rendered.clone();
     let disk = cache.disk().unwrap();
-    let sweep = |unused_for| {
+    let sweep = |keep| {
         let _ = std::fs::remove_file(thumbs.join(".lightcraft-swept"));
-        crate::thumbs_sweep::sweep(disk, s.sweep_photos(), unused_for, &|| false, &|_, _| {}).unwrap();
+        crate::thumbs_sweep::sweep(disk, s.sweep_photos(), keep, &|| false, &|_, _| {}).unwrap();
         disk.sweep_due(week)
     };
-    assert!(sweep(crate::thumbs_sweep::UNUSED_FOR + Duration::from_secs(3600)), "a narrower pass: the weekly sweep is still due");
-    assert!(!sweep(crate::thumbs_sweep::UNUSED_FOR), "the weekly sweep's own pass marks it done");
+    let longer = SystemTime::now() - crate::thumbs_sweep::UNUSED_FOR - Duration::from_secs(3600);
+    assert!(sweep(crate::thumbs_sweep::Keep::since(longer)), "a narrower pass: the weekly sweep is still due");
+    assert!(!sweep(crate::thumbs_sweep::Keep::weekly()), "the weekly sweep's own pass marks it done");
+    assert!(!sweep(crate::thumbs_sweep::Keep::since(SystemTime::now() - Duration::from_secs(3600))), "Remove Unused this session counts as it");
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

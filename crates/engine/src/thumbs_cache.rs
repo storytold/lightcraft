@@ -147,7 +147,8 @@ impl Session {
         {
             let cache = self.media.rendered.clone();
             let Some(disk) = cache.disk() else { return Err(bad(C, "this library keeps no preview cache on disk")) };
-            let unused_for = disk.opened().elapsed().unwrap_or_default().saturating_add(KEPT_MARGIN);
+            // (fixed now: the pass may wait a long while for the photo on screen, and keeps what this session used)
+            let keep = crate::thumbs_sweep::Keep::since(disk.opened().checked_sub(KEPT_MARGIN).unwrap_or(std::time::UNIX_EPOCH));
             let photos = self.sweep_photos();
             let stop = self.cache_job(C, "prune")?;
             let (stop_row, stop_spawn) = (stop.clone(), stop.clone());
@@ -159,7 +160,7 @@ impl Session {
                         r.progress(done as u64, of as u64);
                     }
                 };
-                let swept = cache.disk().and_then(|disk| crate::thumbs_sweep::sweep(disk, photos, unused_for, &waiting, &report));
+                let swept = cache.disk().and_then(|disk| crate::thumbs_sweep::sweep(disk, photos, keep, &waiting, &report));
                 if let Some(s) = swept.filter(|s| s.unread > 0 || s.failed > 0) {
                     lock(&state).left = Some(("prune", s.unread, s.failed));
                 }
