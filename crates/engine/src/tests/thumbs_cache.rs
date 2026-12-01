@@ -144,3 +144,30 @@ fn only_a_removal_as_thorough_as_the_weekly_sweep_counts_as_it() {
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #4689 (CodeRabbit on #4919): a clear's deleting that could not delete a file (another program holds it open)
+/// says so in `library.previewCacheInfo` (`left`), which Settings shows, rather than look done; the next job forgets it.
+#[cfg(windows)]
+#[test]
+fn a_clear_that_could_not_delete_everything_says_so() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut s, root, ids) = library("clear-left", 1);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let files = pictures(&thumbs);
+    age(&files, Duration::from_secs(60));
+    // (shared with nobody: it can't be deleted while this is open)
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&files[0]).unwrap();
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    wait_idle(&s);
+    let info = s.execute("library.previewCacheInfo", &json!({})).unwrap();
+    assert_eq!(info["left"]["job"], "clear", "{info}");
+    assert!(info["left"]["failed"].as_u64().is_some_and(|n| n > 0), "{info}");
+    assert_eq!(info["clearing"], true, "still in force: {info}");
+    drop(held);
+    s.execute("library.prunePreviews", &json!({"wait": true})).unwrap();
+    let info = s.execute("library.previewCacheInfo", &json!({})).unwrap();
+    assert!(info["left"].is_null(), "forgotten by the next job: {info}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}

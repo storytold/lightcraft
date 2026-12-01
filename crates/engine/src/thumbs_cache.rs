@@ -49,6 +49,9 @@ pub(crate) struct CacheState {
     revision: u64,
     /// Remove unused or a clear's deleting runs (by its activity kind's label), with the flag that stops it.
     job: Option<(&'static str, Arc<AtomicBool>)>,
+    /// The last such job that ended left part of the cache: which, and the folders or files it could not read and
+    /// could not remove. Shown in Settings until the next job starts.
+    left: Option<(&'static str, usize, usize)>,
 }
 
 pub(crate) type SharedCacheState = Arc<Mutex<CacheState>>;
@@ -120,6 +123,7 @@ impl Session {
             "counting": s.counting,
             "clearing": disk.clearing(),
             "running": s.job.as_ref().map(|(what, _)| *what),
+            "left": s.left.map(|(what, unread, failed)| json!({"job": what, "unread": unread, "failed": failed})),
         })
     }
 
@@ -156,6 +160,9 @@ impl Session {
                     }
                 };
                 let swept = cache.disk().and_then(|disk| crate::thumbs_sweep::sweep(disk, photos, unused_for, &waiting, &report));
+                if let Some(s) = swept.filter(|s| s.unread > 0 || s.failed > 0) {
+                    lock(&state).left = Some(("prune", s.unread, s.failed));
+                }
                 // (however it ended: the job is over)
                 job_done(&state, &stop);
                 swept
@@ -228,6 +235,7 @@ impl Session {
                 return true;
             }
             s.job = Some(("clear", stop.clone()));
+            s.left = None;
         }
         let state = self.cache_state.clone();
         let row = self.activity.start("cache", label, crate::activity::Cancel::Flag(stop.clone()));
@@ -257,6 +265,7 @@ impl Session {
                                 s.unread,
                                 s.failed
                             );
+                            lock(&state).left = Some(("clear", s.unread, s.failed));
                             job_done(&state, &stop);
                             return;
                         }
@@ -286,6 +295,7 @@ impl Session {
         }
         let stop = Arc::new(AtomicBool::new(false));
         s.job = Some((what, stop.clone()));
+        s.left = None;
         Ok(stop)
     }
 

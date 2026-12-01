@@ -132,17 +132,38 @@ fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let r = ui.label(RichText::new(&text).color(t.text));
         register(ui, "label:settingsCacheInUse", r.rect);
     });
+    // (the last removal or clear could not read or remove all of the cache: say so, rather than look done)
+    let left = &info["left"];
+    let count = left["unread"].as_u64().unwrap_or(0) + left["failed"].as_u64().unwrap_or(0);
+    if count > 0 {
+        let text = if left["job"].as_str() == Some("clear") {
+            crate::i18n::tr_format!(
+                "The last clear could not delete {count} folders or files; it goes on when the library next opens.",
+                count = count
+            )
+        } else {
+            crate::i18n::tr_format!("The last removal could not read or remove {count} folders or files; they stay for now.", count = count)
+        };
+        row(ui, t, "", |ui| {
+            let r = ui.label(RichText::new(text).color(t.text));
+            register(ui, "label:settingsCacheLeft", r.rect);
+        });
+    }
     let free = disk && !app.session.preview_cache_busy();
     row(ui, t, "", |ui| {
         let r = ui.add_enabled(free, egui::Button::new(crate::i18n::tr("Remove Unused Previews")));
         register(ui, "button:settingsPruneCache", r.rect);
-        if r.clicked() {
-            let _ = app.run("library.prunePreviews", json!({}));
+        if r.clicked()
+            && let Err(e) = app.run("library.prunePreviews", json!({}))
+        {
+            app.toast(ui.ctx(), e);
         }
         let r = ui.add_enabled(free, egui::Button::new(crate::i18n::tr("Clear and Rebuild")));
         register(ui, "button:settingsClearCache", r.rect);
-        if r.clicked() {
-            let _ = app.run("library.clearPreviews", json!({"rebuild": true}));
+        if r.clicked()
+            && let Err(e) = app.run("library.clearPreviews", json!({"rebuild": true}))
+        {
+            app.toast(ui.ctx(), e);
         }
     });
     hint(
