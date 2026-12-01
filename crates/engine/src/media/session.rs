@@ -119,6 +119,7 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
         })
     }
 
@@ -228,6 +229,7 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
         })
     }
 
@@ -291,6 +293,7 @@ impl crate::Session {
             preview_cut,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
         })
     }
 
