@@ -36,6 +36,9 @@ pub struct MapUi {
     /// Where on the map (lat, lon) the right-click menu was opened; `None` when no menu is open. Not saved.
     #[serde(skip)]
     pub menu_at: Option<(f64, f64)>,
+    /// Where an Alt-drag zoom box started (screen point), while it is drawn. Not saved.
+    #[serde(skip)]
+    pub zoom_box: Option<egui::Pos2>,
     /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
     #[serde(skip)]
     pub copied_gps: Option<(f64, f64)>,
@@ -84,6 +87,7 @@ impl Default for MapUi {
             pin_drag: None,
             menu_for: Vec::new(),
             menu_at: None,
+            zoom_box: None,
             copied_gps: None,
             applied_area: None,
             seen_area: None,

@@ -469,3 +469,40 @@ fn hovering_a_filmstrip_photo_highlights_its_pin() {
     frames(&mut h, 3);
     assert!(state(&mut h)["stripHover"].is_null());
 }
+
+/// Where the map in state `s` draws position `p` (screen points).
+fn screen_at(s: &Value, p: LatLon) -> Pos2 {
+    let c = canvas(s);
+    let f = |k: &str| s[k].as_f64().unwrap();
+    let vp = Viewport::new(LatLon { lat: f("lat"), lon: f("lon") }, f("zoom"), f64::from(c.width()), f64::from(c.height()));
+    let q = vp.to_screen(p);
+    egui::pos2(c.min.x + q.x as f32, c.min.y + q.y as f32)
+}
+
+/// Alt-drag draws a box: let go, the map zooms in to it, and the whole box shows between the
+/// location filter bar and the toolbar; without Alt the same drag pans.
+#[test]
+fn an_alt_drag_box_zooms_the_map_to_it() {
+    let (mut h, _) = demo();
+    view(&mut h, 50.0, 1.0, 5.0);
+    let s = state(&mut h);
+    let c = canvas(&s);
+    // a tall box, so the height limits the zoom
+    let (a, b) = (c.center() + egui::vec2(-40.0, -150.0), c.center() + egui::vec2(60.0, 150.0));
+    let (pa, pb) = (place_at(&s, a), place_at(&s, b));
+    h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    drag(&mut h, a, b);
+    h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    frames(&mut h, 2);
+    let after = state(&mut h);
+    let zoom = after["zoom"].as_f64().unwrap();
+    assert!(zoom > 5.5, "zoomed in: {zoom}");
+    let below = widget(&h, "map:filterBar").map_or(c.top(), |r| r.bottom());
+    let above = widget(&h, "map:fit").expect("the toolbar's Fit button").top();
+    for corner in [screen_at(&after, pa), screen_at(&after, pb)] {
+        assert!(corner.y >= below - 1.0 && corner.y <= above + 1.0 && c.x_range().contains(corner.x), "{corner:?} shows ({below}..{above})");
+    }
+    // a plain drag pans: the zoom stays
+    drag(&mut h, c.center(), c.center() + egui::vec2(50.0, 0.0));
+    assert!((state(&mut h)["zoom"].as_f64().unwrap() - zoom).abs() < 1e-9);
+}
