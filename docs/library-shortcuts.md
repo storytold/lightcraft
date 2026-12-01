@@ -69,7 +69,7 @@ in the grids, and `\` given to another command runs that command.
 
 In the Map view these keys follow the same rule as `\` in the grids: they act on the map only while their default
 commands (Show Original, Add Keywords, Remove, Mask Overlay, the thumbnail size and zoom) keep those keys, and a key
-given to another command runs that command. View ▸ Map lists them.
+given to another command runs that command. Window ▸ Map lists them.
 
 Flag cycling and raise/lower use each photo's own flag, so a mixed selection steps together without being made uniform. Adobe's shortcut list names the backtick "Cycle flag settings" but does not state the order; unflagged → pick → reject is LightCraft's choice. The key is the logical grave key, so it follows the keyboard layout (on layouts where it is a dead accent key, assign another key in Help → Keyboard Shortcuts to `photo.cycleFlag`).
 

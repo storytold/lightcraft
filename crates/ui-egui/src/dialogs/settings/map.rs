@@ -100,7 +100,7 @@ fn measure_cache_with(root: Option<std::path::PathBuf>, activity: &Activity, mea
 
 /// Settings ▸ Map: where tiles come from (the built-in sources, Offline, or a custom server applied
 /// with Apply or Return, never while typing; a refused one shows why and changes nothing), the tile
-/// cache's size with Clear Cache, what the tile server sees, then the Esri key. (After PR #921's
+/// cache's size with Delete Cached Tiles, what the tile server sees, then the Esri key. (After PR #921's
 /// map settings, Jason Baldwin.)
 pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let id = egui::Id::unique("settings:mapDraft");
@@ -204,7 +204,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         };
         let r = ui.label(text);
         register(ui, "settings:mapCacheSize", r.rect);
-        let b = ui.add_enabled(tiles > 0, egui::Button::new(crate::i18n::tr("Clear Cache")));
+        let b = ui.add_enabled(tiles > 0, egui::Button::new(crate::i18n::tr("Delete Cached Tiles")));
         register(ui, "button:mapClearCache", b.rect);
         if b.clicked() {
             if let Err(e) = app.run("map.clearCache", json!({})) {

@@ -1,7 +1,7 @@
 //! The Map view's keys, menus and settings (map phase 8): H hides the pins, O the saved locations
 //! list, `=` / `-` and Cmd+= / Cmd+- / Cmd+0 zoom and fit the map, `\` and Cmd+K as before — in the
 //! Map view only (outside it the keys keep Remove, the mask overlay, the grid's thumbnail size and
-//! Add Keywords); hidden pins can't be clicked; View ▸ Map gathers the map's commands (greyed
+//! Add Keywords); hidden pins can't be clicked; Window ▸ Map gathers the map's commands (greyed
 //! elsewhere); Settings ▸ Map picks the tile source (a custom server only on Apply or Return; a
 //! refused one changes nothing) and clears the cache. The map is never online in tests.
 
@@ -119,18 +119,18 @@ fn the_map_keys_work_in_the_map_view_only() {
 }
 
 #[test]
-fn view_map_gathers_the_map_commands_greyed_outside_the_map_view() {
+fn window_map_gathers_the_map_commands_greyed_outside_the_map_view() {
     let (mut h, _) = demo();
     let find = |h: &Headless| -> Vec<(String, bool, Option<bool>)> {
         let bar = crate::menubar::menu_bar(&h.app);
-        let view = bar.iter().find(|(t, _)| t == "View").map(|(_, i)| i.clone()).unwrap();
+        let view = bar.iter().find(|(t, _)| t == "Window").map(|(_, i)| i.clone()).unwrap();
         let map = view
             .iter()
             .find_map(|n| match n {
                 crate::menubar::MenuNode::Submenu { label, children } if label == "Map" => Some(children.clone()),
                 _ => None,
             })
-            .expect("View ▸ Map");
+            .expect("Window ▸ Map");
         map.iter()
             .filter_map(|n| match n {
                 crate::menubar::MenuNode::Item { id, enabled, checked, .. } => Some((id.clone(), *enabled, *checked)),
@@ -193,7 +193,7 @@ fn settings_map_picks_the_source_applies_a_custom_server_only_on_confirm_and_cle
     let s = h.app.session.execute("map.tileSource", &json!({})).unwrap();
     assert_eq!((s["custom"].as_bool(), s["attribution"].as_str()), (Some(true), Some("© Example")), "{s}");
     assert!(widget(&h, "settings:mapError").is_none());
-    // the cache: its size, and Clear Cache when it holds tiles
+    // the cache: its size, and Delete Cached Tiles when it holds tiles
     assert!(widget(&h, "settings:mapCacheSize").is_some());
     // the Esri styles appear once a key is set
     h.app.session.execute("map.setEsriKey", &json!({"key": "AAPK0123456789abcdef_TEST-key.x"})).unwrap();
