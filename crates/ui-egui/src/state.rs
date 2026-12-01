@@ -201,12 +201,13 @@ pub struct UiState {
     /// (photo, region) and the one last clicked, for Shift-click ranges.
     #[serde(skip)]
     pub more_selected: (String, std::collections::HashSet<(u64, usize)>),
+    /// The suggestion a Shift-click range starts from: the face, not its place, which moves as the scan adds suggestions.
     #[serde(skip)]
-    pub more_anchor: Option<usize>,
+    pub more_anchor: Option<(u64, usize)>,
     /// The suggestion last clicked and the selection before that click: a double click puts it back, so opening a face
     /// to look at it doesn't select it.
     #[serde(skip)]
-    pub more_before_click: Option<((u64, usize), std::collections::HashSet<(u64, usize)>, Option<usize>)>,
+    pub more_before_click: Option<((u64, usize), std::collections::HashSet<(u64, usize)>, Option<(u64, usize)>)>,
     /// The similarity of the suggestion whose ✓✓ is under the pointer or focused (last frame): the faces it covers show it.
     #[serde(skip)]
     pub more_above_hover: Option<f32>,

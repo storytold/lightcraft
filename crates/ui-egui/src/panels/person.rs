@@ -171,17 +171,19 @@ pub(crate) fn open_in_its_folder(app: &mut LightcraftApp, photo: u64) {
     let _ = app.run("view.detail", json!({}));
 }
 
-/// A click on suggestion number `i` of `more`: select it or not, or with Shift every one from the last one clicked.
+/// A click on suggestion number `i` of `more`: select it or not, or with Shift every one from the last one clicked, where
+/// it is now (the scan may have put new suggestions before it); if it is gone, a Shift-click selects as a click does.
 fn select(app: &mut LightcraftApp, more: &[&Face], i: usize, shift: bool) {
     let Some(f) = more.get(i) else { return };
+    let anchor = app.ui.more_anchor.filter(|_| shift).and_then(|k| more.iter().position(|g| (g.photo, g.index) == k));
     let selected = &mut app.ui.more_selected.1;
-    match app.ui.more_anchor.filter(|_| shift) {
+    match anchor {
         Some(a) => selected.extend(more.get(a.min(i)..=a.max(i)).unwrap_or_default().iter().map(|f| (f.photo, f.index))),
         None => {
             if !selected.remove(&(f.photo, f.index)) {
                 selected.insert((f.photo, f.index));
             }
-            app.ui.more_anchor = Some(i);
+            app.ui.more_anchor = Some((f.photo, f.index));
         }
     }
 }
@@ -243,7 +245,8 @@ fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str, more: &
     ui.horizontal(|ui| {
         ui.set_height(bar_height(ui));
         ui.add_space(PAD - 4.0);
-        let count = if n == 1 { "1 face selected".to_string() } else { format!("{n} faces selected") };
+        let count =
+            if n == 1 { crate::i18n::tr("1 face selected").to_string() } else { crate::i18n::tr_format!("{count} faces selected", count = n) };
         ui.label(RichText::new(count).color(t.text));
         let label = if n == 1 {
             crate::i18n::tr_format!("Confirm as {name}", name = name)
@@ -388,7 +391,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
-            None => format!("Faces that look like {shown_name}. Click to select, then Confirm or Hide; double-click to see the photo."),
+            None => crate::i18n::tr_format!(
+                "Faces that look like {name}. Click to select, then Confirm or Hide; double-click to see the photo.",
+                name = shown_name
+            ),
         };
         ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
         if !recognising {
@@ -568,14 +574,19 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     // Return on the focused tile opens it, as a double click does; Space (a click) selects
     let returned = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if more {
-        let tip = format!("Looks like {name} (similarity {:.2}). Click to select, double-click to open this photo.", f.score);
+        let tip = crate::i18n::tr_format!(
+            "Looks like {name} (similarity {score}). Click to select, double-click to open this photo.",
+            name = name,
+            score = format!("{:.2}", f.score)
+        );
         let _ = resp.clone().on_hover_text(tip);
         if let Some(above) = above_resp.as_ref() {
             let tip = if all_selected {
-                format!("Unselect this and all before it: {above_count} faces. Press A.")
+                crate::i18n::tr_format!("Unselect this and all before it: {count} faces. Press A.", count = above_count)
             } else {
-                format!(
-                    "Select this and all before it: {above_count} faces (this face and every shown face with equal or higher similarity), to confirm or hide together. Press A."
+                crate::i18n::tr_format!(
+                    "Select this and all before it: {count} faces (this face and every shown face with equal or higher similarity), to confirm or hide together. Press A.",
+                    count = above_count
                 )
             };
             let _ = above.clone().on_hover_text(tip);
@@ -590,7 +601,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
             Hit::Nothing
         }
     } else {
-        let _ = resp.clone().on_hover_text(format!("{name} — double-click to open this photo"));
+        let _ = resp.clone().on_hover_text(crate::i18n::tr_format!("{name} — double-click to open this photo", name = name));
         if resp.double_clicked() || returned { Hit::Open { double: !returned } } else { Hit::Nothing }
     }
 }

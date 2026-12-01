@@ -1220,6 +1220,34 @@ fn a_double_click_on_a_suggestion_opens_it_without_selecting_it() {
     assert_eq!(h.app.ui.more_selected.1, selected, "the face looked at isn't selected; the one selected before still is");
 }
 
+/// A Shift-click range starts from the face clicked before, wherever the scan has moved it since: a suggestion added
+/// before it isn't taken into the range.
+#[test]
+fn a_shift_click_range_starts_from_the_face_clicked_even_after_the_list_moves() {
+    let (mut h, ids, set_page) = suggestions_page(&[0.9, 0.8, 0.7, 0.6]);
+    let t = Duration::from_secs(10);
+    let tile = |i: usize| format!("more-face:{}:0", ids[i].0);
+    h.request("ui.clickWidget", json!({"id": tile(2)}), t);
+    set_page(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    // the scan finds a better match: the fourth suggestion moves to the top, and the one clicked moves down a place
+    let mut cached = h.app.caches.person_page.clone().expect("the page is shown");
+    let mut page = (*cached.4).clone();
+    let moved = page.more.remove(3);
+    page.more.insert(0, moved);
+    cached.4 = Arc::new(page);
+    h.app.caches.person_page = Some(cached);
+    h.step();
+    h.step();
+    h.request("ui.clickWidget", json!({"id": tile(3), "shift": true}), t);
+    h.step();
+    h.step();
+    let selected: std::collections::HashSet<_> = [(ids[2].0, 0), (ids[3].0, 0)].into();
+    assert_eq!(h.app.ui.more_selected.1, selected, "from the face clicked to the one Shift-clicked, and nothing before");
+}
+
 /// By keyboard, Space on a focused suggestion selects it (the focus stays) and Return opens its photo.
 #[test]
 fn a_suggestion_is_selected_and_opened_by_keyboard() {

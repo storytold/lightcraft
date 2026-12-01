@@ -203,9 +203,9 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else if list.faces.is_empty() {
         "No unnamed faces. Faces found in your photos appear here until you name them.".to_string()
     } else if list.ordered {
-        "Look-alikes sit together. Click to select, then type a name; double-click to see the photo.".to_string()
+        crate::i18n::tr("Look-alikes sit together. Click to select, then type a name; double-click to see the photo.").to_string()
     } else {
-        "Click faces to select them, then type a name; double-click to see the photo.".to_string()
+        crate::i18n::tr("Click faces to select them, then type a name; double-click to see the photo.").to_string()
     };
     p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
     if !list.ready && list.faces.is_empty() {
