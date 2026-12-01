@@ -314,6 +314,17 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             apply_view_area(app);
             Ok(state(app))
         }
+        // the n-th style of the Map Style list (⌘1… in the Map view); past the list's end: refused
+        style if style.starts_with("map.style") => {
+            let n: usize = style.trim_start_matches("map.style").parse().unwrap_or(0);
+            match n.checked_sub(1).and_then(|i| app.session.map.offered().into_iter().nth(i)) {
+                Some(source) => {
+                    let id = source.id().to_string();
+                    app.run("map.tileSource", json!({"id": id}))
+                }
+                None => Err(format!("{style}: the Map Style list has no style {n}")),
+            }
+        }
         "map.trackLog" | "map.loadTrackLog" | "map.trackLog.fit" | "map.trackLog.setOffset" | "map.trackLog.autoTag" => {
             return tracks::command(app, id, p);
         }

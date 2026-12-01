@@ -237,6 +237,8 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | `O` | Saved locations list (the navigator panel) shown / hidden |
 | `=` / `-`, ⌘= / ⌘- | Zoom the map in / out |
 | ⌘0 | Fit to Photos |
+| ⌘1 … ⌘6 | The Map Style list's styles, in its order (`map.style1` … `map.style6`) |
+| ⌘⇧K / Ctrl+Shift+K | Map legend shown / hidden |
 
 **By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
 that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
