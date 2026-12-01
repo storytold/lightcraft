@@ -1,5 +1,12 @@
 # What's new in LightCraft
 
+## 2026-12-01
+
+### The White Balance Selector picks the spot you click on a corrected photo
+- With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
+  one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
+  strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
 ## 2026-10-31
 
 ### Filter for unrated photos

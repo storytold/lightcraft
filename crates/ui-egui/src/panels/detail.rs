@@ -1344,7 +1344,9 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let n = map.norm(q);
+            // the selector samples the photo's own pixels, so the point clicked goes back through
+            // lens and perspective correction to the pixel shown under the pointer
+            let n = map.photo_point(q);
             let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
             app.ui.tool.clear();
         }
