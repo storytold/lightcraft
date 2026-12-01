@@ -25,8 +25,8 @@ use export::{
 };
 pub use frame::{ConfirmStyle, confirm_style, list_height, prompt};
 use frame::{
-    DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, choices, clicked_backdrop, dialog_body, dialog_field, field, just_opened, num,
-    only_shows, return_confirms, trailing_button_row,
+    DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, choice_combo, choice_grid, choice_menu, choices, clicked_backdrop, dialog_body,
+    dialog_field, field, just_opened, num, only_shows, return_confirms, trailing_button_row,
 };
 pub(crate) use rename::rename_preview;
 use rename::{RENAME_PREVIEW_ROWS, person_rename_plan};
@@ -51,6 +51,14 @@ pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "
 
 /// Help ▸ What's New (docs/whats-new.md).
 pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
+
+/// A line of What's New as the dialog shows it, in the UI language. The notes are written like the
+/// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
+/// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
+/// faces have, as +.
+pub(crate) fn whats_new_line(source: &str) -> String {
+    crate::i18n::tr(source).replace('`', "").replace('▸', "→").replace('✕', "×").replace('＋', "+")
+}
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
 /// catalog, with the pages' text (the test that pins it reads these).
@@ -389,8 +397,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BACKDROP_SHOWN), frame));
     }
+    // a review closed without importing (Cancel, Esc) leaves no listing behind (OK took it already)
     if close && matches!(dlg, Dialog::Import { .. }) {
         app.renderer.forget_imports();
+        app.review_listed = None;
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
 }
@@ -649,8 +659,8 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         dlg,
         Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
     );
-    let bad_rules =
-        matches!(dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
+    let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
+        if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
     !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
@@ -842,7 +852,7 @@ fn auto_stack_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
 
 /// The body of the Cull dialog.
 fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::Cull { reject_below, pick_best, burst_gap, similarity } = dlg else { return };
+    let Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts } = dlg else { return };
     let n = app.session.selection.ids.len();
     let scope = if n > 1 {
         crate::i18n::tr_format!("the {n} selected photos", n = n)
@@ -869,6 +879,8 @@ fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut D
     );
     let r = ui.checkbox(pick_best, crate::i18n::tr("Pick the sharpest photo of each burst"));
     crate::widgets::register(ui, "check:cullPick", r.rect);
+    let r = ui.checkbox(stack_groups, crate::i18n::tr("Stack each burst, best photo on top"));
+    crate::widgets::register(ui, "check:cullStack", r.rect);
     ui.add_space(6.0);
     // the sliders drag over the usual range; their value fields take whatever
     // `photo.analyze` accepts (a gap of 0 s to a day, a similarity of 0 to 1)
@@ -894,6 +906,14 @@ fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut D
     crate::widgets::register(ui, "field:cullSimilar", r.rect);
     clamp_cull_burst(burst_gap, similarity);
     ui.label(egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim));
+    let r = ui.checkbox(reset_bursts, crate::i18n::tr("Regroup bursts I arranged by hand"));
+    crate::widgets::register(ui, "check:cullResetBursts", r.rect);
+    ui.label(
+        egui::RichText::new(crate::i18n::tr(
+            "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        ))
+        .color(t.text_dim),
+    );
     ui.label(
         egui::RichText::new(crate::i18n::tr("Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots."))
             .color(t.text_dim),
@@ -908,15 +928,15 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             let l = line.trim_end();
             if let Some(h) = l.strip_prefix("### ") {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(12.5)).color(t.text));
+                ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(12.5)).color(t.text));
             } else if let Some(h) = l.strip_prefix("## ") {
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(14.0)).color(t.text));
+                ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(14.0)).color(t.text));
             } else if l.starts_with("# ") || l.is_empty() {
             } else if let Some(b) = l.strip_prefix("- ") {
-                ui.label(egui::RichText::new(format!("•  {}", crate::i18n::tr(b).replace('`', ""))).color(t.text_label));
+                ui.label(egui::RichText::new(format!("•  {}", whats_new_line(b))).color(t.text_label));
             } else {
-                ui.label(egui::RichText::new(crate::i18n::tr(l.trim()).replace('`', "")).color(t.text_label));
+                ui.label(egui::RichText::new(whats_new_line(l.trim())).color(t.text_label));
             }
         }
     });
@@ -997,7 +1017,8 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                 for (n, v) in list {
                     ui.label(egui::RichText::new(n).color(t.text_dim));
-                    ui.add(egui::Label::new(egui::RichText::new(v).color(t.text_label)).wrap());
+                    // values (serial numbers, lens names) are copied out of here; the field names are not
+                    ui.add(egui::Label::new(egui::RichText::new(v).color(t.text_label)).wrap().selectable(true));
                     ui.end_row();
                 }
             });
@@ -1005,15 +1026,26 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     });
 }
 
+/// A saved view that matches nothing regardless of its stored criteria.
+fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_catalog::Filter> {
+    id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
+        .and_then(|album| album.smart.as_deref())
+        .filter(|filter| filter.only_none)
+}
+
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, .. } = dlg else { return };
     let r = crate::widgets::named(
         ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Name")).desired_width(f32::INFINITY)),
         crate::i18n::tr("Name"),
     );
     crate::widgets::register(ui, "field:smartName", r.rect);
     ui.add_space(6.0);
+    if let Some(saved) = no_match_album(app, *id).cloned() {
+        smart_rules_no_match_body(app, ui, allow_matching, saved);
+        return;
+    }
     // the folder an album made from a folder view carries is not in the editor, but it counts
     let folder = id
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
@@ -1022,23 +1054,49 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg:
     let now = (app.session.clock)();
     let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
+    // a drag that began in another dialog is not this one's, whatever its rules say
+    crate::panels::rules_reorder::bind(ui.ctx(), *instance);
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
         crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
     });
-    let n = view.count;
     ui.add_space(4.0);
     if view.problems.is_empty() {
-        ui.label(
-            egui::RichText::new(crate::i18n::tr_format!(
-                "{n} photo{} match · updates automatically as photos change",
-                if n == 1 { "" } else { "s" },
-                n = n
-            ))
-            .color(t.text_dim),
-        );
+        ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
     } else {
         ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
     }
+}
+
+/// The existing rules are read-only while editing a no-match album's matching behavior.
+fn smart_rules_no_match_body(app: &mut LightcraftApp, ui: &mut egui::Ui, allow_matching: &mut bool, mut saved: lightcraft_catalog::Filter) {
+    let allow = ui.checkbox(allow_matching, crate::i18n::tr("Allow saved rules to match photos"));
+    crate::widgets::register(ui, "field:smartAllowMatching", allow.rect);
+    let preview = if *allow_matching {
+        saved.only_none = false;
+        smart_rules_match_text(smart_filter_preview_count(app, &saved))
+    } else {
+        crate::i18n::tr("Only 0 photos").to_string()
+    };
+    // Keep one live node across both states: the screen reader gets changed text without moving focus.
+    let status = ui.push_id("smartRulesMatchStatus", |ui| ui.label(preview)).inner;
+    ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+}
+
+fn smart_rules_match_text(n: usize) -> String {
+    crate::i18n::tr_format!("{n} photo{} match · updates automatically as photos change", if n == 1 { "" } else { "s" }, n = n)
+}
+
+fn smart_filter_preview_count(app: &mut LightcraftApp, rules: &lightcraft_catalog::Filter) -> usize {
+    if rules.only_none {
+        return 0;
+    }
+    // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
+    let now = (app.session.clock)();
+    let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
+    app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
+        lightcraft_catalog::rules::set_now(Some(now.clone()));
+        app.session.catalog.query(rules, &Default::default()).len()
+    })
 }
 
 /// The body of the NewSmartAlbum dialog.
@@ -1048,13 +1106,7 @@ fn new_smart_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
         *confirm = true;
     }
     let rules = app.session.view_rules();
-    // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
-    let now = (app.session.clock)();
-    let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
-    let n = app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
-        lightcraft_catalog::rules::set_now(Some(now.clone()));
-        app.session.catalog.query(&rules, &Default::default()).len()
-    });
+    let n = smart_filter_preview_count(app, &rules);
     ui.label(
         egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog))).color(t.text_label),
     );
@@ -1070,7 +1122,7 @@ fn new_smart_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
 
 /// The body of the CaptureTime dialog.
 fn capture_time_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::CaptureTime { mode, time, days, hours, minutes, zone } = dlg else { return };
+    let Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } = dlg else { return };
     let n = app.session.selected().len();
     field(ui, "Change", |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1086,7 +1138,12 @@ fn capture_time_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg
                 let r = ui.add(egui::TextEdit::singleline(time).hint_text("2026-09-30 14:05:00").desired_width(f32::INFINITY));
                 crate::widgets::register(ui, "field:captureTime", r.rect);
             });
-            json!({"time": time})
+            // several photos: give them all this time, rather than move them by the active photo's change
+            if n > 1 {
+                let r = ui.checkbox(each, crate::i18n::tr("Give every selected photo this time"));
+                crate::widgets::register(ui, "captureTimeEach", r.rect);
+            }
+            json!({"time": time, "each": *each})
         }
         "shift" => {
             field(ui, "Shift", |ui| {
@@ -1128,7 +1185,12 @@ fn capture_time_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg
         );
     }
     if n > 1 {
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("All {n} selected photos move by the same amount.", n = n)).color(t.text_dim));
+        let note = if mode == "set" && *each {
+            crate::i18n::tr_format!("All {n} selected photos get this time.", n = n)
+        } else {
+            crate::i18n::tr_format!("All {n} selected photos move by the same amount.", n = n)
+        };
+        ui.label(egui::RichText::new(note).color(t.text_dim));
     }
 }
 
@@ -1380,9 +1442,15 @@ fn contact_sheet_summary(n: usize, pages: usize) -> String {
     crate::i18n::tr_format!("{n} selected photo{} · {pages} page{}", crate::i18n::plural_s(n), crate::i18n::plural_s(pages), n = n, pages = pages)
 }
 
+/// The width of the Export dialog's options.
+const EXPORT_BODY_W: f32 = 581.0;
+
 /// The body of the Export dialog.
 fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } = dlg else { return };
+    // as wide as when Format was a row of buttons: its dropdowns would leave the sliders, the
+    // watermark preview and the folder path narrow
+    ui.set_min_width(EXPORT_BODY_W);
     let n = app.session.selection.ids.len().max(1);
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
@@ -1449,20 +1517,20 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
     let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
-    choices(
+    choice_menu(
         ui,
         "Format",
         "exportFormat",
         &[
-            (F::Jpeg, "JPEG"),
-            (F::Png, "PNG"),
-            (F::Tiff, "TIFF"),
-            (F::Psd, "PSD"),
-            (F::Webp, "WebP"),
-            (F::Avif, "AVIF"),
-            (F::Jxl, "JPEG XL"),
-            (F::Dng, "DNG"),
-            (F::Original, "Original files"),
+            (F::Jpeg, "JPEG", "jpeg"),
+            (F::Png, "PNG", "png"),
+            (F::Tiff, "TIFF", "tiff"),
+            (F::Psd, "PSD", "psd"),
+            (F::Webp, "WebP", "webp"),
+            (F::Avif, "AVIF", "avif"),
+            (F::Jxl, "JPEG XL", "jxl"),
+            (F::Dng, "DNG", "dng"),
+            (F::Original, "Original files", "original"),
         ],
         &mut shown,
     );
@@ -1527,11 +1595,17 @@ fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         ui.label(egui::RichText::new(crate::i18n::tr("Color space: sRGB (AVIF)")).color(t.text_dim));
     } else {
         use lightcraft_engine::export::OutputSpace as C;
-        choices(
+        choice_combo(
             ui,
             "Color space",
             "exportColorSpace",
-            &[(C::Srgb, "sRGB"), (C::DisplayP3, "P3"), (C::AdobeRgb, "Adobe RGB"), (C::ProPhoto, "ProPhoto"), (C::Rec2020, "Rec.2020")],
+            &[
+                (C::Srgb, "sRGB", "srgb"),
+                (C::DisplayP3, "P3", "p3"),
+                (C::AdobeRgb, "Adobe RGB", "adobeRgb"),
+                (C::ProPhoto, "ProPhoto", "proPhoto"),
+                (C::Rec2020, "Rec.2020", "rec2020"),
+            ],
             &mut opts.color_space,
         );
         if opts.effective_space() != opts.color_space {
@@ -1571,21 +1645,22 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
 fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
     use lightcraft_engine::export::{MetadataPolicy as M, SharpenAmount as A, SharpenFor as S};
-    choices(
+    choice_combo(
         ui,
         "Sharpen",
         "exportSharpen",
-        &[(S::None, "None"), (S::Screen, "Screen"), (S::Matte, "Matte"), (S::Glossy, "Glossy")],
+        &[(S::None, "None", "none"), (S::Screen, "Screen", "screen"), (S::Matte, "Matte", "matte"), (S::Glossy, "Glossy", "glossy")],
         &mut opts.sharpen,
     );
     if opts.sharpen != S::None {
-        choices(ui, "Amount", "exportSharpenAmount", &[(A::Low, "Low"), (A::Standard, "Standard"), (A::High, "High")], &mut opts.sharpen_amount);
+        let amounts = [(A::Low, "Low", "low"), (A::Standard, "Standard", "standard"), (A::High, "High", "high")];
+        choice_menu(ui, "Amount", "exportSharpenAmount", &amounts, &mut opts.sharpen_amount);
     }
-    choices(
+    choice_menu(
         ui,
         "Metadata",
         "exportMetadata",
-        &[(M::All, "All"), (M::AllExceptCamera, "No camera"), (M::Copyright, "Copyright"), (M::None, "None")],
+        &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
     if !matches!(opts.metadata, M::None | M::Copyright) {
@@ -1654,7 +1729,7 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
                 )
             });
         }
-        choices(ui, "Position", "exportWmAnchor", &WM_POSITIONS, &mut wm.anchor);
+        choice_grid(ui, "Position", "exportWmAnchor", &WM_POSITIONS, 3, &mut wm.anchor);
         choices(ui, "Rotate", "exportWmRotation", &[(0u16, "0°"), (90, "90°"), (180, "180°"), (270, "270°")], &mut wm.rotation);
         let mut size = wm.size as f64 * 100.0;
         if !graphic && num(ui, &WM_SIZE, &mut size) {
@@ -1763,11 +1838,33 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
             });
         });
     }
+    let subfolder_widget = "field:exportSubfolder";
+    let subfolder_id = crate::text_field::id(subfolder_widget);
     field(ui, "Subfolder", |ui| {
-        crate::widgets::named(
-            ui.add(egui::TextEdit::singleline(&mut opts.subfolder).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY)),
-            crate::i18n::tr("Subfolder"),
-        )
+        trailing_button_row(ui, |ui| {
+            let mut chosen = None;
+            let c = crate::widgets::combo_box("exportSubfolderTags").width(90.0).selected_text(crate::i18n::tr("Insert…")).show_ui(ui, |ui| {
+                if ui.selectable_label(false, "{album}").on_hover_text(crate::i18n::tr("Album name (empty outside an album view)")).clicked() {
+                    chosen = Some("{album}");
+                }
+                if ui.selectable_label(false, "{date}").on_hover_text(crate::i18n::tr("Export date (YYYYMMDD)")).clicked() {
+                    chosen = Some("{date}");
+                }
+                if ui.selectable_label(false, "{hour}").on_hover_text(crate::i18n::tr("Export time (HHMM)")).clicked() {
+                    chosen = Some("{hour}");
+                }
+            });
+            crate::widgets::name_combo(&c.response, crate::i18n::tr("Insert variable"));
+            crate::widgets::register(ui, "combo:exportSubfolderTags", c.response.rect);
+            if let Some(tag) = chosen {
+                crate::import::insert_at_cursor(ui.ctx(), subfolder_id, &mut opts.subfolder, tag);
+            }
+            crate::text_field::TextField::singleline(subfolder_widget, &mut opts.subfolder)
+                .hint(crate::i18n::tr("none  ({album}, {date}, {hour})"))
+                .label(crate::i18n::tr("Subfolder"))
+                .width(ui.available_width())
+                .show(ui);
+        });
     });
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
@@ -1874,7 +1971,7 @@ fn keyword_tag_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, conf
     ui.add_space(6.0);
     if editing.is_none() {
         if let Some(p) = parent {
-            let r = ui.checkbox(inside, crate::i18n::tr_format!("Put inside “{parent}”", parent = p.replace('|', " › ")));
+            let r = ui.checkbox(inside, crate::panels::keyword_list::put_inside_label(p));
             crate::widgets::register(ui, "check:keywordInside", r.rect);
         }
         let n = app.session.selection.ids.len();
@@ -1980,9 +2077,9 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::MovePhotos { ids, name, dont_ask, .. } = dlg else { return };
-    let n = ids.len();
-    ui.label(crate::i18n::tr_format!("Move {n} photo{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
+    let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
+    let n = *files;
+    ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
     ui.label(egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
     ui.add_space(4.0);
     let c = ui.checkbox(dont_ask, crate::i18n::tr("Don't ask again"));
@@ -2042,8 +2139,16 @@ fn about_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut 
         1 => crate::credits::contributors_ui(app, ui),
         2 => crate::credits::models_ui(ui),
         _ => {
-            ui.label(egui::RichText::new("LightCraft").font(t.semibold(20.0)).color(t.text));
-            ui.label(crate::i18n::tr_format!("Version {} — a clean-room, pure-Rust photo library and raw developer.", env!("CARGO_PKG_VERSION")));
+            ui.label(egui::RichText::new(crate::channel::name()).font(t.semibold(20.0)).color(t.text));
+            ui.label(crate::i18n::tr_format!(
+                "Version {} — a clean-room, pure-Rust photo library and raw developer.",
+                crate::channel::display_version()
+            ));
+            // Nightly only: the exact source commit, so a report can name the build (plain text, as the
+            // catalogs carry no translated sentence for a build identity).
+            if let Some(commit) = crate::channel::commit() {
+                ui.label(format!("Nightly build {}", &commit[..commit.len().min(12)]));
+            }
             ui.label(crate::i18n::tr_format!(
                 "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
                 crate::theme::font_credits(app.chinese_font.is_some())
