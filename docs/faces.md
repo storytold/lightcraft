@@ -12,6 +12,12 @@ No model weights are part of LightCraft. Each one is a file you choose to get, f
   It runs in LightCraft's own code, with no extra runtime. It was trained on the WIDER FACE dataset; an MIT licence on
   weights does not settle that dataset's terms, so this is flagged for the maintainer. It finds faces; it does not
   identify anyone. **Photo ▸ Metadata ▸ Detect Faces** offers the download the first time you use it.
+- **Eyelid landmarks:** MediaPipe's [face landmark model](https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/face_landmark)
+  v0.8.9 (1.2 MB, Apache-2.0). It places 468 points on a face the detector found, among them the outline of both
+  eyelids, which Assisted Culling's eye check (`photo.analyze` with `eyes: true`) reads to tell open eyes from closed.
+  It is a TFLite file, read by LightCraft's own TFLite reader (`crates/faces/src/tflite.rs`: float32 and float16
+  weights; convolutions, depthwise convolutions, PReLU, padding, max pooling, addition) into the same interpreter;
+  its output matches Google's own runtime on the same input. It says nothing about who a face is.
 - **Face recognition models** are large (AuraFace is 261 MB), and their licences and training data deserve a decision by
   the person installing them. Everything works without one: names from XMP, the People view, the face boxes.
 - **Recognition runs in LightCraft's own pure-Rust CPU interpreter**, shared with the detector. Dense
@@ -113,6 +119,7 @@ server share it.
 | Model | Licence of the weights | Trained on | Notes |
 | --- | --- | --- | --- |
 | YuNet 2023mar (detector) | MIT | WIDER FACE | 232 KB |
+| MediaPipe face landmark v0.8.9 (eyelids) | Apache-2.0 | Google's own collection of phone photos (model card), not public | 1.2 MB |
 | AuraFace v1 | Apache-2.0 | "a commercial dataset", undisclosed | 261 MB; the best measured on sculpted busts |
 | SFace 2021dec | labelled Apache-2.0 | undocumented (the upstream repository mentions CASIA-WebFace, VGGFace2, MS1MV2) | 39 MB; two questions about commercial use are unanswered upstream |
 

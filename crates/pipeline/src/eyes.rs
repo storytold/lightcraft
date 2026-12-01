@@ -17,7 +17,9 @@
 //!
 //! These are heuristics: dark glasses, heavy shadow, strong make-up and eyes seen from the side
 //! fool them, which is why the result is [`EyeState::Unsure`] rather than a guess when the cues
-//! disagree or the face is too small.
+//! disagree or the face is too small. On real photos they miss most closed eyes, so when a face
+//! landmark model has outlined the eyelids ([`face_crop`] makes its input) the lids decide
+//! instead ([`FaceEyes::with_lids`]): the gap between them over the eye's width.
 
 use lightcraft_raster::Rgb32f;
 
@@ -41,6 +43,12 @@ pub const OPEN_AT: f32 = 0.085;
 pub const CLOSED_AT: f32 = 0.05;
 /// Sclera / catchlight cue below this, with a thin dark band, confirms a closed eye.
 pub const DULL_AT: f32 = 0.35;
+/// Lid gap over eye width (from a landmark model's eyelid outline) at or above this reads as open.
+pub const LIDS_OPEN_AT: f32 = 0.2;
+/// Lid gap over eye width at or below this reads as closed.
+pub const LIDS_CLOSED_AT: f32 = 0.12;
+/// An eye seen less than this wide, against the other eye, is turned too far away to judge.
+const TURNED_AWAY: f32 = 0.45;
 
 /// What an eye looks like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +77,8 @@ pub struct Eye {
     pub y: f32,
     /// 0 (blurred) to 100 (crisp).
     pub sharpness: f32,
-    /// Height of the dark band through the eye, a fraction of the distance between the eyes.
+    /// With the eyelids outlined ([`FaceEyes::lids`]): the gap between them over the eye's width. Without: the
+    /// height of the dark band through the eye, a fraction of the distance between the eyes.
     pub openness: f32,
     /// How much the brightest part of the eye's middle stands out (0 to 1).
     pub bright: f32,
@@ -83,6 +92,17 @@ pub struct FaceEyes {
     pub iod: f32,
     /// The subject's right eye (left in the picture) and left eye.
     pub eyes: [Eye; 2],
+    /// Open or closed was read from the eyelids a landmark model outlined, not from image statistics.
+    pub lids: bool,
+}
+
+/// One eye as a landmark model outlined it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lids {
+    /// The gap between the lids over the eye's width.
+    pub ratio: f32,
+    /// How wide the eye is, in any unit common to both eyes (to tell a face turned away).
+    pub width: f32,
 }
 
 impl FaceEyes {
@@ -103,6 +123,102 @@ impl FaceEyes {
     pub fn sharpness(&self) -> f32 {
         self.eyes[0].sharpness.max(self.eyes[1].sharpness)
     }
+    /// Open or closed from the eyelids instead: each eye's lid gap over its width. An eye seen far narrower than the
+    /// other (the face turned away) is unsure, as is an eye the model did not outline.
+    pub fn with_lids(mut self, lids: [Option<Lids>; 2]) -> FaceEyes {
+        let widest = lids.iter().flatten().map(|l| l.width).fold(0.0f32, f32::max);
+        for (eye, l) in self.eyes.iter_mut().zip(lids) {
+            (eye.openness, eye.state) = match l {
+                Some(l) if l.ratio.is_finite() && l.width >= TURNED_AWAY * widest => (l.ratio, lid_state(l.ratio)),
+                Some(l) => (l.ratio, EyeState::Unsure),
+                None => (0.0, EyeState::Unsure),
+            };
+        }
+        self.lids = true;
+        self
+    }
+}
+
+fn lid_state(ratio: f32) -> EyeState {
+    if ratio >= LIDS_OPEN_AT {
+        EyeState::Open
+    } else if ratio <= LIDS_CLOSED_AT {
+        EyeState::Closed
+    } else {
+        EyeState::Unsure
+    }
+}
+
+/// A square crop of a face turned so its eyes are level, for a face landmark model, and how its pixels map back
+/// to the image's.
+#[derive(Clone, Debug)]
+pub struct FaceCrop {
+    /// Its side in pixels.
+    pub side: usize,
+    /// Red plane, then green, then blue: sRGB-encoded, 0 to 1, the face brought to a normal brightness.
+    pub rgb: Vec<f32>,
+    centre: (f32, f32),
+    /// Unit vector along the eye line, in the image.
+    axis: (f32, f32),
+    /// Image pixels per crop pixel.
+    scale: f32,
+}
+
+impl FaceCrop {
+    /// Where a crop pixel is in the image.
+    pub fn to_image(&self, x: f32, y: f32) -> (f32, f32) {
+        let half = self.side as f32 / 2.0;
+        let (du, dv) = ((x - half) * self.scale, (y - half) * self.scale);
+        (self.centre.0 + du * self.axis.0 - dv * self.axis.1, self.centre.1 + du * self.axis.1 + dv * self.axis.0)
+    }
+    /// Image pixels per crop pixel.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+}
+
+/// Crop the face centred on `centre`, `size` image pixels across, turned so the line from `right` to `left` eye is
+/// level, to `side` × `side` pixels. `None` for a degenerate face or crop.
+pub fn face_crop(img: &Rgb32f, centre: (f32, f32), size: f32, right: (f32, f32), left: (f32, f32), side: usize) -> Option<FaceCrop> {
+    let (dx, dy) = (left.0 - right.0, left.1 - right.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if !(len.is_finite() && len > 1e-3 && size.is_finite() && size >= 1.0 && centre.0.is_finite() && centre.1.is_finite())
+        || side == 0
+        || side > 1024
+        || img.width == 0
+        || img.height == 0
+    {
+        return None;
+    }
+    let mut crop = FaceCrop { side, rgb: Vec::new(), centre, axis: (dx / len, dy / len), scale: size / side as f32 };
+    let sub = (crop.scale.ceil() as usize).clamp(1, 4);
+    let mut px = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            let mut acc = [0f32; 3];
+            for sy in 0..sub {
+                for sx in 0..sub {
+                    let (fx, fy) = (x as f32 + (sx as f32 + 0.5) / sub as f32, y as f32 + (sy as f32 + 0.5) / sub as f32);
+                    let (ix, iy) = crop.to_image(fx, fy);
+                    let c = img.sample_bilinear(ix - 0.5, iy - 0.5);
+                    acc = [acc[0] + c[0], acc[1] + c[1], acc[2] + c[2]];
+                }
+            }
+            px.push(acc.map(|v| v / (sub * sub) as f32));
+        }
+    }
+    let mid = quantile(&px.iter().map(|c| luma(*c)).collect::<Vec<_>>(), 0.5);
+    let gain = if mid > 1e-6 { (0.18 / mid).clamp(0.25, 32.0) } else { 1.0 };
+    let n = side * side;
+    crop.rgb = vec![0.0; 3 * n];
+    for (i, c) in px.iter().enumerate() {
+        for (ch, v) in c.iter().enumerate() {
+            if let Some(o) = crop.rgb.get_mut(ch * n + i) {
+                *o = lightcraft_color::transfer::linear_to_srgb((v * gain).clamp(0.0, 1.0));
+            }
+        }
+    }
+    Some(crop)
 }
 
 /// A patch of sRGB-encoded luminance.
@@ -261,7 +377,7 @@ pub fn measure(img: &Rgb32f, right: (f32, f32), left: (f32, f32)) -> Option<Face
         Eye { x: at.0, y: at.1, sharpness: s, openness: open, bright, state: state(open, bright) }
     };
     let [a, b] = patches;
-    Some(FaceEyes { iod, eyes: [measure_one(a, right), measure_one(b, left)] })
+    Some(FaceEyes { iod, eyes: [measure_one(a, right), measure_one(b, left)], lids: false })
 }
 
 /// The patch an eye is measured on, as 8-bit grey (sRGB-encoded, the face's exposure brought to a
@@ -373,6 +489,46 @@ mod tests {
         let (w, h) = (img.width as f32, img.height as f32);
         let f = measure(&flipped, (w - l.0, h - l.1), (w - r.0, h - r.1)).unwrap();
         assert!(f.open() && (f.sharpness() - a.sharpness()).abs() < 10.0, "{f:?} vs {a:?}");
+    }
+
+    #[test]
+    fn the_lids_decide_once_outlined_and_a_face_turned_away_is_unsure() {
+        let (img, r, l) = face(true, 0, 160.0);
+        let classical = measure(&img, r, l).unwrap();
+        let lid = |ratio, width| Some(Lids { ratio, width });
+        let blink = classical.with_lids([lid(0.05, 30.0), lid(0.04, 31.0)]);
+        assert!(blink.closed() && blink.lids && blink.sharpness() == classical.sharpness(), "{blink:?}");
+        assert!(classical.with_lids([lid(0.3, 30.0), lid(0.28, 29.0)]).open());
+        let turned = classical.with_lids([lid(0.02, 30.0), lid(0.03, 6.0)]);
+        assert_eq!(turned.eyes[1].state, EyeState::Unsure, "the far eye of a turned face");
+        assert!(turned.closed(), "the near eye still reads closed, and the far one cannot clear it");
+        assert!(!classical.with_lids([None, lid(0.03, 20.0)]).open());
+    }
+
+    #[test]
+    fn a_face_crop_levels_the_eyes_and_maps_back() {
+        let (img, r, l) = face(true, 0, 100.0);
+        // the face turned a quarter: the eyes one above the other
+        let mut turned = Rgb32f::new(img.height, img.width);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                turned.data[x * img.height + (img.height - 1 - y)] = img.data[y * img.width + x];
+            }
+        }
+        let rot = |p: (f32, f32)| (img.height as f32 - p.1, p.0);
+        let (tr, tl) = (rot(r), rot(l));
+        let centre = ((tr.0 + tl.0) / 2.0, (tr.1 + tl.1) / 2.0);
+        let crop = face_crop(&turned, centre, 250.0, tr, tl, 100).unwrap();
+        assert_eq!(crop.rgb.len(), 3 * 100 * 100);
+        // the eyes come out level, either side of the middle, and map back to where they were
+        let (cr, cl) = ((50.0 - 20.0, 50.0), (50.0 + 20.0, 50.0));
+        let (br, bl) = (crop.to_image(cr.0, cr.1), crop.to_image(cl.0, cl.1));
+        assert!((br.0 - tr.0).abs() < 1.0 && (br.1 - tr.1).abs() < 1.0 && (bl.0 - tl.0).abs() < 1.0, "{br:?} {tr:?} {bl:?} {tl:?}");
+        // the iris (dark) is at the eye, skin (lighter) above it
+        let red = |x: usize, y: usize| crop.rgb[y * 100 + x];
+        assert!(red(30, 50) < red(30, 35), "iris {} skin {}", red(30, 50), red(30, 35));
+        assert!(face_crop(&turned, centre, 250.0, tr, tr, 100).is_none(), "no eye line");
+        assert!(face_crop(&turned, centre, f32::NAN, tr, tl, 100).is_none());
     }
 
     #[test]

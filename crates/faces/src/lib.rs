@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod graph;
 pub mod hash;
 pub mod known;
+pub mod landmarks;
 pub mod manifest;
 pub mod matching;
 pub mod net;
@@ -22,6 +23,7 @@ pub mod onnx;
 pub mod runtime;
 pub mod suggest;
 pub mod synthetic;
+pub mod tflite;
 pub mod yunet;
 
 pub use manifest::{Colour, Commercial, InputSpec, Licence, ManifestError, ModelManifest, OutputSpec, Resize, Role, Thresholds};

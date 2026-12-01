@@ -1,31 +1,85 @@
-//! Assisted culling's eye check: find the faces in a photo with the YuNet detector the user
-//! downloaded (Settings ▸ Faces), then measure each face's eyes ([`lightcraft_pipeline::eyes`]):
-//! how sharp they are and whether they look open.
+//! Assisted culling's eye check: find the faces in a photo with the YuNet detector, outline each
+//! face's eyelids with MediaPipe's face landmark model (both downloaded in Settings ▸ Faces), then
+//! measure each eye ([`lightcraft_pipeline::eyes`]): how sharp it is, and from the gap between its
+//! lids whether it is open.
 //!
 //! The photo is read at preview size (2560 px on the long edge), turned upright, and the detector
-//! looks at a 1280 px copy of it brought to a normal brightness; the eyes are measured on the
-//! 2560 px picture. Faces whose eyes are under [`lightcraft_pipeline::eyes::MIN_IOD`] pixels apart
-//! there are left out: too small to judge.
+//! looks at a 1280 px copy of it brought to a normal brightness. Each face is cropped from the
+//! 2560 px picture (square, eyes level, half again the detector's box) for the landmark model, and
+//! the eyes are measured where it put them. Faces whose eyes are under
+//! [`lightcraft_pipeline::eyes::MIN_IOD`] pixels apart there are left out: too small to judge.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_catalog::{EyeScore, PhotoId};
+use lightcraft_faces::known::FACE_LANDMARKS_ID;
+use lightcraft_faces::landmarks::{self, FacePoints, Landmarker};
 use lightcraft_faces::yunet::{Detector, Face, Options};
-use lightcraft_pipeline::eyes::{self, FaceEyes};
+use lightcraft_pipeline::eyes::{self, FaceEyes, Lids};
 use lightcraft_raster::Rgb32f;
 use serde_json::{Value, json};
 
-use crate::Session;
 use crate::media::SourceLevel;
+use crate::{AiModel, EngineError, Session};
 
 /// Long edge of the copy the detector looks at.
 const LOOK_EDGE: usize = 1280;
 /// Detections less sure than this are not judged (higher than Detect Faces' 0.6: a false face's
 /// "eyes" would read as closed).
 const MIN_SCORE: f32 = 0.75;
+/// The landmark model's crop, as a multiple of the detector's box.
+const CROP: f32 = 1.5;
+/// Below this the landmark model doubts the crop holds a face: its eyes are not judged open or closed.
+const MIN_PRESENCE: f32 = 0.5;
+/// The landmark model is 1.2 MB; a file this much larger in its folder is not it.
+const MAX_LANDMARKS_BYTES: u64 = 8 << 20;
+const NO_LANDMARKS: &str = "telling open eyes from closed needs the face landmark model (1.2 MB, Apache-2.0): download it in Settings > Faces";
+
+/// The two models the eye check runs.
+pub(crate) struct Models {
+    pub detector: Arc<Detector>,
+    pub landmarker: Arc<Landmarker>,
+}
+
+/// The landmark model loaded last, and from where.
+static LOADED: Mutex<Option<(PathBuf, Arc<Landmarker>)>> = Mutex::new(None);
+
+/// The installed detector and landmark model, loaded once and kept; command `cmd`'s error when either is missing
+/// ([`crate::ErrorKind::ModelMissing`], so a frontend offers the download) or unusable.
+pub(crate) fn models(s: &Session, cmd: &str) -> Result<Models, EngineError> {
+    let detector = super::face_detect::detector(s).map_err(|e| e.into_error(cmd))?;
+    let dir = s.face_models_dir.as_deref().ok_or_else(|| super::bad(cmd, "this build has nowhere to keep face models (the desktop app does)"))?;
+    let home = dir.join(FACE_LANDMARKS_ID);
+    let path = home.join("model.tflite");
+    // installing writes the manifest last, so a folder without one is not (yet) a model
+    if !path.is_file() || !home.join("face-model.json").is_file() {
+        return Err(EngineError::ModelMissing { model: AiModel::FaceLandmarks, msg: super::bad(cmd, NO_LANDMARKS).to_string() });
+    }
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((p, l)) = loaded.as_ref()
+        && *p == path
+    {
+        return Ok(Models { detector, landmarker: l.clone() });
+    }
+    let unusable =
+        |e: &dyn std::fmt::Display| super::bad(cmd, format!("{e}: remove the face landmark model in Settings > Faces and download it again"));
+    let len = std::fs::metadata(&path).map_err(|e| unusable(&e))?.len();
+    if len > MAX_LANDMARKS_BYTES {
+        return Err(unusable(&"its file is far bigger than the model"));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| unusable(&e))?;
+    let l = Arc::new(Landmarker::new(&bytes).map_err(|e| unusable(&e))?);
+    *loaded = Some((path, l.clone()));
+    Ok(Models { detector, landmarker: l })
+}
 
 /// A face and its eyes.
 pub(crate) struct Judged {
     pub face: Face,
     pub eyes: FaceEyes,
+    /// How sure the landmark model was that it outlined a face (0 to 1).
+    pub presence: f32,
     /// Size of the upright picture the eyes were measured on.
     pub size: (usize, usize),
 }
@@ -65,6 +119,8 @@ impl PhotoEyes {
                 json!({
                     "rect": {"x0": j.face.x0, "y0": j.face.y0, "x1": j.face.x1, "y1": j.face.y1},
                     "score": j.face.score,
+                    "presence": (j.presence * 100.0).round() / 100.0,
+                    "lids": j.eyes.lids,
                     "eyeDistance": j.eyes.iod.round(),
                     "fineDetail": j.eyes.fine_detail(),
                     "closed": j.eyes.closed(),
@@ -98,26 +154,60 @@ fn detector_rgb(img: &Rgb32f, edge: usize) -> (Vec<u8>, usize, usize) {
     (rgb, small.width, small.height)
 }
 
+/// The eyelids the landmark model outlined on a face: each eye's centre in the image, and its lids.
+struct Outlined {
+    centres: [(f32, f32); 2],
+    lids: [Option<Lids>; 2],
+    presence: f32,
+}
+
+/// Outline the eyelids of the face in `face`'s box, its eyes near `right` and `left` (image pixels).
+fn outline(img: &Rgb32f, landmarker: &Landmarker, face: &Face, right: (f32, f32), left: (f32, f32)) -> Option<Outlined> {
+    let (iw, ih) = (img.width as f32, img.height as f32);
+    let centre = ((face.x0 + face.x1) * iw / 2.0, (face.y0 + face.y1) * ih / 2.0);
+    let size = CROP * ((face.x1 - face.x0) * iw).max((face.y1 - face.y0) * ih);
+    let crop = eyes::face_crop(img, centre, size, right, left, landmarks::SIDE)?;
+    let points: FacePoints = landmarker.run(crop.rgb.clone()).ok()?;
+    let eye = |ring: &[usize], lids: &landmarks::EyePoints| {
+        let ((cx, cy), width) = points.eye_centre(ring)?;
+        let ratio = points.eye_openness(lids)?;
+        Some((crop.to_image(cx, cy), Lids { ratio, width }))
+    };
+    let (r, l) = (eye(&landmarks::RIGHT_RING, &landmarks::RIGHT_EYE), eye(&landmarks::LEFT_RING, &landmarks::LEFT_EYE));
+    Some(Outlined { centres: [r.map_or(right, |e| e.0), l.map_or(left, |e| e.0)], lids: [r.map(|e| e.1), l.map(|e| e.1)], presence: points.presence })
+}
+
 /// Find the faces in `img` (upright, linear) and measure their eyes.
-pub(crate) fn check_image(img: &Rgb32f, detector: &Detector) -> Result<PhotoEyes, String> {
+pub(crate) fn check_image(img: &Rgb32f, models: &Models) -> Result<PhotoEyes, String> {
     let (rgb, w, h) = detector_rgb(img, LOOK_EDGE);
-    let found = detector.detect(&rgb, w, h, &Options { score: MIN_SCORE, ..Options::default() }).map_err(|e| e.to_string())?;
+    let found = models.detector.detect(&rgb, w, h, &Options { score: MIN_SCORE, ..Options::default() }).map_err(|e| e.to_string())?;
     let (iw, ih) = (img.width as f32, img.height as f32);
     let mut out = PhotoEyes { faces: Vec::new(), small: 0 };
     for face in found {
         let [r, l, ..] = face.landmarks;
-        match eyes::measure(img, (r.0 * iw, r.1 * ih), (l.0 * iw, l.1 * ih)) {
-            Some(e) => out.faces.push(Judged { face, eyes: e, size: (img.width, img.height) }),
-            None => out.small += 1,
-        }
+        let (r, l) = ((r.0 * iw, r.1 * ih), (l.0 * iw, l.1 * ih));
+        // the outlined eyes are where to measure focus too: the detector's eye points stray on turned faces
+        let outlined = outline(img, &models.landmarker, &face, r, l);
+        let (mr, ml) = match &outlined {
+            Some(o) if o.presence >= MIN_PRESENCE => (o.centres[0], o.centres[1]),
+            _ => (r, l),
+        };
+        let Some(measured) = eyes::measure(img, mr, ml) else {
+            out.small += 1;
+            continue;
+        };
+        let presence = outlined.as_ref().map_or(0.0, |o| o.presence);
+        // a crop the model doubts is a face: its lids say nothing, so neither eye is judged open or closed
+        let lids = outlined.filter(|o| o.presence >= MIN_PRESENCE).map_or([None, None], |o| o.lids);
+        out.faces.push(Judged { face, eyes: measured.with_lids(lids), presence, size: (img.width, img.height) });
     }
     Ok(out)
 }
 
 /// The eye check of photo `id`.
-pub(crate) fn check(s: &mut Session, id: PhotoId, detector: &Detector) -> Result<PhotoEyes, String> {
+pub(crate) fn check(s: &mut Session, id: PhotoId, models: &Models) -> Result<PhotoEyes, String> {
     let img = upright_source(s, id)?;
-    check_image(&img, detector)
+    check_image(&img, models)
 }
 
 /// Sort key for a burst's best photo: fewer closed eyes first, then photos where eyes were judged,

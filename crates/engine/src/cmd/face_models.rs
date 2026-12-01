@@ -2,7 +2,7 @@
 //! it once its licence is accepted, removing it, and the faces on/off setting.
 //!
 //! Models live in the folder the host provides (`Session::face_models_dir`): one subfolder per model with
-//! `model.onnx`, `face-model.json` (its manifest) and `installed.json` (what the user accepted), plus
+//! `model.onnx` (`model.tflite` for the landmark model), `face-model.json` (its manifest) and `installed.json` (what the user accepted), plus
 //! `settings.json` beside them. Model files and manifests are hostile input: sizes are capped, ids are
 //! validated before they become folder names, and nothing outside a model's own folder is ever touched.
 
@@ -41,6 +41,11 @@ fn models_dir(s: &Session, cmd: &str) -> Result<PathBuf> {
 }
 
 /// Read at most `max` bytes of a small file.
+/// The model file's name in its folder: the landmark model is a TFLite file, the others ONNX.
+pub(super) fn model_file(role: Role) -> &'static str {
+    if role == Role::Landmarks { "model.tflite" } else { "model.onnx" }
+}
+
 fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     std::fs::File::open(path).ok()?.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
@@ -85,11 +90,11 @@ pub(super) fn installed_models(dir: &Path) -> Vec<Installed> {
     for e in entries.flatten() {
         let p = e.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-        if !manifest::valid_id(&name) || !p.is_dir() || !p.join("model.onnx").is_file() {
+        if !manifest::valid_id(&name) || !p.is_dir() {
             continue;
         }
         let Some(m) = read_capped(&p.join("face-model.json"), MAX_MANIFEST_BYTES).and_then(|b| manifest::parse(&b).ok()) else { continue };
-        if m.id != name {
+        if m.id != name || !p.join(model_file(m.role)).is_file() {
             continue;
         }
         let accepted = read_capped(&p.join("installed.json"), 4096).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
@@ -169,9 +174,13 @@ fn inspect_file(path: &str, cmd: &str, known_sha: Option<&str>, extra: &[ModelMa
         None => sha256_file(p).map_err(|e| fail(&format!("could not read {path}"), e))?,
     };
     let file_name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let suggestion = match onnx::probe_path(p) {
-        Ok(info) => suggest_with(&info, &sha256, meta.len(), &file_name, extra),
-        Err(e) => Suggestion::Unsupported(e.to_string()),
+    // a model LightCraft knows by its hash needs no probing (the landmark model is not even ONNX)
+    let suggestion = match known::lookup(&sha256) {
+        Some(m) => Suggestion::Known(m),
+        None => match onnx::probe_path(p) {
+            Ok(info) => suggest_with(&info, &sha256, meta.len(), &file_name, extra),
+            Err(e) => Suggestion::Unsupported(e.to_string()),
+        },
     };
     Ok(Inspection { sha256, size: meta.len(), file_name, suggestion })
 }
@@ -264,8 +273,9 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
         Suggestion::Known(m) | Suggestion::Draft { manifest: m, .. } => m,
         Suggestion::Unsupported(why) => return Err(bad(c, format!("this model cannot be used yet: {why}"))),
     };
-    if !matches!(m.role, Role::Embedder | Role::Detector) {
-        return Err(bad(c, "only face detection and recognition models can be installed"));
+    // the landmark model is read by LightCraft's own TFLite reader, which knows only the one LightCraft lists
+    if m.role == Role::Landmarks && known::lookup(&ins.sha256).is_none() {
+        return Err(bad(c, "only the face landmark model LightCraft lists can be installed"));
     }
     manifest::validate(&m).map_err(|e| bad(c, e.to_string()))?;
     if !acknowledged {
@@ -273,7 +283,8 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     }
     let home = dir.join(&m.id);
     std::fs::create_dir_all(&home).map_err(|e| fail("could not create the model's folder", e))?;
-    let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
+    let file = model_file(m.role);
+    let (part, final_path) = (home.join(format!("{file}.part")), home.join(file));
     let moved = verified && std::fs::rename(src, &part).is_ok();
     let placed = if moved {
         Ok(())
@@ -407,6 +418,16 @@ fn download_cancel(s: &mut Session, p: &Value) -> Result<Value> {
 /// be checked), `Ok(result)` when it passes, `Err(reason)` when it does not load or fails a check.
 #[cfg(not(target_arch = "wasm32"))]
 fn self_test(path: &Path, m: &ModelManifest) -> std::result::Result<Value, String> {
+    if m.role == Role::Landmarks {
+        let bytes = read_capped(path, 8 << 20).ok_or("the landmark model cannot be read within its 8 MiB limit")?;
+        let landmarker = lightcraft_faces::landmarks::Landmarker::new(&bytes).map_err(|e| e.to_string())?;
+        let side = lightcraft_faces::landmarks::SIDE;
+        let points = landmarker.run(vec![0.5; 3 * side * side]).map_err(|e| e.to_string())?;
+        if !points.points.iter().flatten().all(|v| v.is_finite()) {
+            return Err("the landmark model gives no usable points".into());
+        }
+        return Ok(json!({"ok": true}));
+    }
     if m.role == Role::Detector {
         let bytes = read_capped(path, 8 << 20).ok_or("the detector cannot be read within its 8 MiB limit")?;
         let detector = lightcraft_faces::yunet::Detector::new(&bytes).map_err(|e| e.to_string())?;

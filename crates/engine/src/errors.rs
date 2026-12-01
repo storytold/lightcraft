@@ -11,6 +11,9 @@ use crate::EngineError;
 pub enum AiModel {
     /// YuNet, which finds faces (`faces.detect`; installed in Settings ▸ Faces).
     FaceDetector,
+    /// MediaPipe's face landmark model, which outlines the eyelids for Assisted Culling's eye check
+    /// (installed in Settings ▸ Faces).
+    FaceLandmarks,
     /// SAM 3, behind Object and Describe masks (`segment.model.download`).
     Sam3,
 }

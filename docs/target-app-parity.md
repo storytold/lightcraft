@@ -101,7 +101,7 @@ search embeddings; generative remove runs in Adobe's cloud.
 | Generative remove, distractions, reflections | — (generative is out of scope: cloud) | ⬜ |
 | Dust detection | ✅ | ✅ |
 | Faces / People | YuNet detection, SFace / AuraFace recognition (opt-in downloads), People view | ✅ (MVP, [faces.md](faces.md)) |
-| Assisted culling | focus, bursts | 🟡 (no eyes-open / aesthetics scores) |
+| Assisted culling | focus, bursts, eyes open or closed, eye focus | 🟡 (no aesthetics scores) |
 | Auto (tone), adaptive presets | Auto calibrated on Lightroom's Auto results (#628); no adaptive presets | 🟡 |
 | Natural-language search | — | ⬜ |
 

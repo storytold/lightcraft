@@ -5,7 +5,9 @@
 //! XMP auto-write is off), `photo.analyze` runs on them with `eyes: true`, and for every face it
 //! judged a picture is written: the face, and beside it the two eye patches the measurements ran
 //! on, with the verdicts in `report.json` and an `index.html` to look through. Needs the YuNet face
-//! detector (Settings ▸ Faces, or `$LIGHTCRAFT_FACE_MODELS`).
+//! detector and the face landmark model (Settings ▸ Faces, or `$LIGHTCRAFT_FACE_MODELS`);
+//! `--landmarks FILE` installs the landmark model from a `face_landmark.tflite` you downloaded,
+//! accepting its licence (Apache-2.0).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -15,19 +17,23 @@ use lightcraft_engine::catalog::PhotoId;
 use lightcraft_raster::Rgb32f;
 use serde_json::{Value, json};
 
-const USAGE: &str = "lightcraft-cli eye-check [FILES…] [--list FILE] --out DIR";
+const USAGE: &str = "lightcraft-cli eye-check [FILES…] [--list FILE] [--landmarks face_landmark.tflite] --out DIR";
 /// Side of the face picture.
 const FACE_SIDE: usize = 192;
 /// Eye patches are drawn this many times their size.
 const ZOOM: usize = 2;
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let (mut files, mut out) = (Vec::<String>::new(), None::<PathBuf>);
+    let (mut files, mut out, mut landmarks) = (Vec::<String>::new(), None::<PathBuf>, None::<String>);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out" => {
                 out = Some(PathBuf::from(args.get(i + 1).ok_or(format!("--out needs a folder\n{USAGE}"))?));
+                i += 1;
+            }
+            "--landmarks" => {
+                landmarks = Some(args.get(i + 1).ok_or(format!("--landmarks needs a file\n{USAGE}"))?.clone());
                 i += 1;
             }
             "--list" => {
@@ -57,6 +63,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     s.open_library(out.join("library"), false).map_err(|e| format!("library: {e}"))?;
     s.execute("library.xmpPreferences", &json!({"autoWrite": false})).map_err(|e| e.to_string())?;
     s.face_models_dir = lightcraft_engine::config::default_face_models_dir();
+    if let Some(file) = &landmarks {
+        let installed = s.execute("faces.models.list", &json!({})).map_err(|e| e.to_string())?["models"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m["role"] == "landmarks" && m["installed"] == true));
+        if !installed {
+            let r = s.execute("faces.models.install", &json!({"path": file, "acknowledged": true})).map_err(|e| e.to_string())?;
+            eprintln!("eye-check: installed {} ({})", r["installed"]["name"], r["installed"]["licence"]["name"]);
+        }
+    }
     let r = s.execute("library.import", &json!({"paths": files, "mode": "add"})).map_err(|e| e.to_string())?;
     let ids: Vec<u64> = r["imported"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     eprintln!("eye-check: {} photos added; checking eyes…", ids.len());
@@ -115,8 +130,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 )
             };
             html.push_str(&format!(
-                "<div class=f><img src=\"faces/{file}\"><br>eyes {} px apart{}<br>R: {}<br>L: {}</div>\n",
+                "<div class=f><img src=\"faces/{file}\"><br>eyes {} px apart · face {}{}<br>R: {}<br>L: {}</div>\n",
                 f["eyeDistance"],
+                f["presence"],
                 if f["closed"].as_bool() == Some(true) { " <span class=closed>CLOSED</span>" } else { "" },
                 eye(0),
                 eye(1)

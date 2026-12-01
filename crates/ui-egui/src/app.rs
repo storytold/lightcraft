@@ -337,6 +337,10 @@ impl LightcraftApp {
                 if (id == "faces.detect" || id == "photo.analyze") && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
                 }
+                // the eye check also needs the eyelid landmark model
+                if id == "photo.analyze" && e.kind == ErrorKind::ModelMissing(AiModel::FaceLandmarks) {
+                    panels::faces::offer_landmarks(self);
+                }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
             Ok(v) if id == "faces.renamePerson" => {

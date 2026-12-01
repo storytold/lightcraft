@@ -42,8 +42,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     if reject_closed && !check_eyes {
         return Err(super::bad("photo.analyze", "`rejectClosedEyes` needs `eyes: true`"));
     }
-    let detector = if check_eyes { Some(super::face_detect::detector(s).map_err(|e| e.into_error("photo.analyze"))?) } else { None };
-    let (mut rows, failed, eye_scores) = measure(s, ids, detector.as_deref());
+    let models = if check_eyes { Some(super::eyes::models(s, "photo.analyze")?) } else { None };
+    let (mut rows, failed, eye_scores) = measure(s, ids, models.as_ref());
     let eyes_of = |id: PhotoId| eye_scores.get(&id).map(|e| e.0);
     // bursts: consecutive (by capture time) look-alike shots
     rows.sort_by_key(|r| (r.1.unwrap_or(i64::MAX), r.0));
@@ -172,8 +172,8 @@ type Row = (PhotoId, Option<i64>, f32, f32, [f32; 64]);
 /// A photo's eye check: its score, and what was found when it ran now (else the score an earlier run kept).
 type Eyes = std::collections::HashMap<PhotoId, (lightcraft_catalog::EyeScore, Option<Value>)>;
 
-/// Measure `ids` for culling, and check their eyes with `detector` when given.
-fn measure(s: &mut Session, ids: Vec<PhotoId>, detector: Option<&lightcraft_faces::yunet::Detector>) -> (Vec<Row>, Vec<Value>, Eyes) {
+/// Measure `ids` for culling, and check their eyes with `models` when given.
+fn measure(s: &mut Session, ids: Vec<PhotoId>, models: Option<&super::eyes::Models>) -> (Vec<Row>, Vec<Value>, Eyes) {
     // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
     let mut rows: Vec<Row> = Vec::new();
     let mut failed = Vec::new();
@@ -191,8 +191,8 @@ fn measure(s: &mut Session, ids: Vec<PhotoId>, detector: Option<&lightcraft_face
                 continue;
             }
         }
-        match detector {
-            Some(d) => match super::eyes::check(s, id, d) {
+        match models {
+            Some(m) => match super::eyes::check(s, id, m) {
                 Ok(found) => {
                     eye_scores.insert(id, (found.score(), Some(found.json())));
                 }
@@ -418,7 +418,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false), eyes?: bool (false), rejectClosedEyes?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). With `eyes` (needs the YuNet face detector, Settings ▸ Faces) it also finds the faces and checks their eyes: open or closed, and how sharp (0..100), on the photo at preview size; a burst's best is then the one with fewest closed eyes, then the sharpest eyes, and `rejectClosedEyes` rejects photos where someone's eyes read closed. The eye check is a heuristic (glasses, deep shadow and profiles can fool it): faces it can't judge read `unsure` and count as neither. Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand, eyes?: {faces: [{rect, score, eyeDistance, fineDetail, closed, eyes: [{at, state, sharpness, openness, bright}]}], tooSmall, closed, sharpness}}], groups, kept, stacks, rejected, picked, failed}",
+            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false), eyes?: bool (false), rejectClosedEyes?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). With `eyes` (needs the YuNet face detector and the face landmark model, Settings ▸ Faces; ModelMissing names the one to download) it also finds the faces, outlines their eyelids and checks their eyes: open or closed (the gap between the lids over the eye's width, `openness`), and how sharp (0..100), on the photo at preview size; a burst's best is then the one with fewest closed eyes, then the sharpest eyes, and `rejectClosedEyes` rejects photos where someone's eyes read closed. Glasses, deep shadow and faces turned away can fool it: eyes it can't judge (a face the landmark model doubts, the far eye of a turned face) read `unsure` and count as neither. Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand, eyes?: {faces: [{rect, score, presence, lids, eyeDistance, fineDetail, closed, eyes: [{at, state, sharpness, openness, bright}]}], tooSmall, closed, sharpness}}], groups, kept, stacks, rejected, picked, failed}",
             always,
             analyze
         ),
