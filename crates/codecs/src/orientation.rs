@@ -214,8 +214,7 @@ fn tiff<R: Read + Seek>(f: &mut At<R>) -> io::Result<Option<u16>> {
     }
     let Some(entries) = f.block(ifd.saturating_add(2), 12 * u64::from(u16_of(count)))? else { return Ok(None) };
     let mut found = None;
-    for e in entries.chunks_exact(12) {
-        let [t0, t1, y0, y1, c0, c1, c2, c3, v0, v1, v2, v3] = <[u8; 12]>::try_from(e).unwrap_or_default();
+    for &[t0, t1, y0, y1, c0, c1, c2, c3, v0, v1, v2, v3] in entries.as_chunks::<12>().0 {
         if u16_of([t0, t1]) != 274 {
             continue;
         }
