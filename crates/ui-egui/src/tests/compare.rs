@@ -293,8 +293,8 @@ fn deleting_the_pinned_reference_stops_drawing_it_and_reentry_uses_a_live_photo(
 #[test]
 fn compare_zoom_window_tracks_the_zoomed_pane() {
     use crate::render::Slot;
-    // The source must exceed its pane at 1:1 so a real zoom-window render is needed.
-    let library = SyntheticLibrary::with_dimensions("compare-zoom-window", 2, [1500, 1000]);
+    // At 1:1 this exceeds 1.25× the whole-frame cap (2560 px), so Compare requests a real region.
+    let library = SyntheticLibrary::with_dimensions("compare-zoom-window", 2, [3600, 2400]);
     let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
