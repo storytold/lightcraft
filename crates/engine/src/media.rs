@@ -37,7 +37,7 @@ mod source;
 pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
-pub use quick::{QuickJob, QuickSource, content_key, source_info};
+pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
@@ -50,6 +50,15 @@ pub use source::{
 
 /// Latest successful replacement per proxy file, shared by every virtual copy and preview worker.
 pub(crate) type ProxyRefreshes = Arc<std::sync::Mutex<HashMap<std::path::PathBuf, u64>>>;
+
+/// Virtual copies share the original's proxy and therefore its rendered-cache revision.
+pub(crate) fn proxy_scope(p: &Photo) -> Hash128 {
+    Hasher128::new().str(&content_key(p)).finish()
+}
+
+fn with_proxy_revision(key: Hash128, revision: u64) -> Hash128 {
+    if revision == 0 { key } else { Hasher128::new().str("proxy-revision").u64((key.0 >> 64) as u64).u64(key.0 as u64).u64(revision).finish() }
+}
 
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
@@ -115,3 +124,6 @@ mod thumbnail_hash_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod curve_input_tests;

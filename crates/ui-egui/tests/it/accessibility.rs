@@ -3,7 +3,10 @@
 //! node with no name, a slider without its value and range, or a canvas tool no key can reach.
 use egui::accesskit::Role;
 use egui::vec2;
-use egui_kittest::{Harness, kittest::NodeT};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use lightcraft_ui_egui::{
     LightcraftApp, Services,
     state::{RightPanel, ViewMode},
@@ -154,6 +157,63 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
     problems.sort();
     problems.dedup();
     assert!(problems.is_empty(), "{} accessibility problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Toggling a saved no-match album by keyboard keeps focus on the checkbox and updates one live result node.
+#[test]
+fn smart_rules_match_preview_is_live_after_keyboard_toggle() {
+    use egui::accesskit::Live;
+    use serde_json::json;
+
+    const TOGGLE: &str = "Allow saved rules to match photos";
+    const ZERO: &str = "Only 0 photos";
+    const ONE: &str = "1 photo match · updates automatically as photos change";
+
+    let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
+    let app = h.state_mut();
+    let ids: Vec<u64> = app.session.catalog.photos().map(|photo| photo.id.0).collect();
+    app.session.execute("photo.rate", &json!({"ids": ids, "rating": 0})).unwrap();
+    app.session.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 1})).unwrap();
+    let album = app.session.execute("album.createSmart", &json!({"name": "Empty view", "rules": {"onlyNone": true, "rating": 1}})).unwrap();
+    app.run("dialog.smartAlbum", json!({"id": album["id"]})).unwrap();
+    h.run_steps(6);
+
+    let focused = |h: &Harness<'_, LightcraftApp>| {
+        h.root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .any(|n| n.is_focused() && n.role() == Role::CheckBox && n.label().as_deref() == Some(TOGGLE))
+    };
+    let status_id = |h: &Harness<'_, LightcraftApp>, text: &str| {
+        let nodes: Vec<_> = h
+            .root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .filter(|n| n.live() == Live::Polite && (n.label().as_deref() == Some(text) || n.value().as_deref() == Some(text)))
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(nodes.len(), 1, "one live preview matching {text:?}");
+        nodes[0]
+    };
+    let zero = status_id(&h, ZERO);
+    for _ in 0..24 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(focused(&h), "Tab reaches the edit-album checkbox");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(focused(&h), "updating the count does not steal focus");
+    assert_eq!(status_id(&h, ONE), zero, "the live node's text changes without replacing the node");
+    h.run_steps(3);
+    assert_eq!(status_id(&h, ONE), zero, "idle redraws keep the same live node and text");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(focused(&h));
+    assert_eq!(status_id(&h, ZERO), zero, "toggling off announces the zero result on the same node");
 }
 
 fn slider_value(h: &Harness<'_, LightcraftApp>, name: &str) -> Option<f64> {
@@ -335,4 +395,31 @@ fn import_button_describes_its_shortcut_as_this_platform_writes_it() {
     let sc = lightcraft_ui_egui::shortcuts::shortcut_of(&h.state().ui.settings.keymap, "file.addPhotos").expect("Import Photos… has a shortcut");
     let help = lightcraft_ui_egui::menubar::shortcut_text(sc, mac);
     assert!(button_described(&h, "Import Photos…", &help), "a button named \"Import Photos…\" describing {help:?}");
+}
+
+/// Settings' filter reads every tab by drawing it in a context of its own. That reading leaves the
+/// window's tree as it was: one Settings window, no interactive node left unnamed by it, and what was found
+/// listed as the window's own widgets.
+#[test]
+fn the_settings_filter_reads_the_tabs_without_touching_the_tree() {
+    let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
+    // (the External Editor tab's text has a "▸" the fonts lack: drawn as a box here, as in the app,
+    // not a panic as the kittest harness has it by default)
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    h.state_mut().run("app.settings", serde_json::json!({"tab": "general"})).unwrap();
+    h.run_steps(8);
+    let windows =
+        |h: &Harness<'_, LightcraftApp>| h.root().children_recursive().map(|n| n.accesskit_node()).filter(|n| n.role() == Role::Window).count();
+    let before = windows(&h);
+    // (what Settings leaves unnamed of its own is not this test's: the filter adds none to it)
+    let unnamed = |h: &Harness<'_, LightcraftApp>| audit(h, "settings").len();
+    let unnamed_before = unnamed(&h);
+    let filter = h.get_by_label("Filter settings");
+    filter.click();
+    h.run_steps(2);
+    h.get_by_label("Filter settings").type_text("cache");
+    h.run_steps(8);
+    assert!(h.state().widgets.iter().any(|(id, _)| id.starts_with("settingsFound:")), "the filter lists what it found");
+    assert_eq!(windows(&h), before, "reading the tabs adds no window to the tree");
+    assert!(unnamed(&h) <= unnamed_before, "the filter and what it found are named: {} unnamed, {unnamed_before} before", unnamed(&h));
 }

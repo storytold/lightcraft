@@ -26,6 +26,8 @@
 
 mod alloc_release;
 mod appearance;
+#[cfg(target_os = "macos")]
+mod appkit_defaults;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
@@ -40,6 +42,8 @@ mod logging;
 mod native_menu;
 #[cfg(any(target_os = "linux", windows))]
 mod profile_file;
+#[cfg(target_os = "macos")]
+mod reduce_motion;
 #[cfg(target_os = "macos")]
 mod screen_profile;
 #[cfg(windows)]
@@ -72,7 +76,7 @@ use launch::{
 };
 #[cfg(test)]
 use platform::{explorer_select_arg, explorer_select_command, windows_open_url_command};
-use prefs::{PrefsWriter, as_remembered, load_prefs, prefs_path};
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
 #[cfg(test)]
 use prefs::{load_prefs_at, write_atomic};
 use session::{open_session, services};
@@ -258,6 +262,20 @@ impl eframe::App for App {
 /// a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Import files passed on the command line once the library is open. Preserve an explicit Detail
+/// startup view; Grid and Last keep the existing Photo Grid launch behavior.
+fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
+    if files.is_empty() {
+        return;
+    }
+    if let Err(e) = lightcraft_ui_egui::import::start_paths(app, files) {
+        log::warn!("import at launch: {e}");
+    }
+    if app.ui.settings.startup_view != lightcraft_ui_egui::state::StartupView::Detail {
+        app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+    }
+}
+
 /// The nightly Windows taskbar/Start identity, before any window or COM service exists.
 fn initialize_nightly_process_identity() -> Result<(), process_identity::IdentityError> {
     process_identity::initialize(
@@ -266,13 +284,22 @@ fn initialize_nightly_process_identity() -> Result<(), process_identity::Identit
     )
 }
 
-/// A launcher script has no terminal: say why it refused, in a native dialog on a desktop session.
+/// Whether a refusal may also open a native message box. Standard error always carries the reason;
+/// this only adds a box where one renders without the app's event loop. Never on macOS: rfd's alert
+/// there needs the AppKit run loop this start has not reached, so a refused nightly launch hung in
+/// an invisible modal instead of exiting (GridCraft Mac smoke, 2026-11-26).
+fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
+    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+}
+
+/// A launcher script has no terminal: say why it refused, in a native dialog on a Windows or
+/// X11/Wayland desktop session. macOS gets the console line only (`refusal_dialog`).
 fn report_launch_profile_error(error: &str) {
     eprintln!("LightCraft launch profile: {error}");
     let desktop_session = cfg!(windows)
         || cfg!(target_os = "macos")
         || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
-    if build_flavor::needs_native_error(build_flavor::COMPILED, desktop_session) {
+    if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
         if let Err(error) = initialize_nightly_process_identity() {
             eprintln!("LightCraft launch profile: {error}");
             return;
@@ -286,44 +313,51 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
+/// Convert a prepared launch's arguments for [`app_command`], keeping the Launcher's `--`
+/// separator ahead of forwarded file arguments so names like `--library` or `--memory` stay paths.
+fn launch_app_args(launch: &launch_profile::Launch) -> Vec<String> {
+    launch.passthrough_args_with_launcher_separator().into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
 /// Select the immutable launch profile and its data root before any startup service or side effect.
 /// Returns the arguments the app itself parses (`None`: a version or help query answered; we are done).
-fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+fn prepare_launch() -> Option<Vec<String>> {
     let nightly_build = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
     // The trusted Launcher protocol is decided before logger/crash/update/prefs access, so a
     // headless query never creates a folder, a log file, a window or a dialog.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    if nightly_build && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
-        return None;
-    }
     // The AppImage's AppRun and the FHS launchers hand `--help` / `-h` through without a profile, so
-    // the help query is answered here: the profile requirement would refuse it before main prints it.
-    // The help text is the same for both channels, and no profile, log file or dialog is created.
+    // the help query is answered here: no profile, log file or dialog is created.
     if build_flavor::help_query(&argv) {
         print!("{HELP}");
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| {
-                launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref())
-            })
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    // A bare nightly version query needs no profile directory or home environment.
+    if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if early.is_version_query() {
+        use std::io::Write as _;
+        if nightly_build {
+            let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
+        } else {
+            let _ = writeln!(std::io::stdout(), "lightcraft {}", env!("CARGO_PKG_VERSION"));
+        }
+        return None;
+    }
+    if let Err(error) = initialize_nightly_process_identity() {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     let nightly = early.profile.is_nightly();
     let identity = if nightly { lightcraft_ui_egui::channel::LaunchIdentity::NightlyV1 } else { lightcraft_ui_egui::channel::LaunchIdentity::Stable };
-    let finish = launch_profile::install(early.profile)
-        .and_then(|()| lightcraft_ui_egui::channel::select_identity(identity))
+    let finish = lightcraft_ui_egui::channel::select_identity(identity)
         // The feed version and commit are what About and System Info report for this build.
         .and_then(|()| {
             // The source commit is Nightly's (Stable's packagers export a SHA too, and About must not
@@ -342,7 +376,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.args)
+    Some(launch_app_args(&early))
 }
 
 /// What the app's own arguments ask for, once the launch profile's tokens are gone.
@@ -365,8 +399,9 @@ enum AppCommand {
 }
 
 /// Parse the app's own arguments. Pure (no printing, no exit, no environment) so the loop — and the
-/// launch profile's `--` hand-off — is testable. Nightly's arguments arrive as `-- files…`, so the
-/// first `--` ends the options and every later word is a file, even one spelled like an option.
+/// launch profile's `--` hand-off — is testable. Launcher-forwarded Nightly arguments arrive as
+/// `-- files…`, so the first `--` ends the options and every later word is a file, even one spelled
+/// like an option.
 fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
     let mut options = AppOptions { seed_demo: true, ..AppOptions::default() };
     let mut args = args.iter();
@@ -395,7 +430,7 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 }
 
 fn main() -> eframe::Result {
-    let Some(arguments) = prepare_launch() else { return Ok(()) };
+    let Some(args) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]
     if !launch_profile::current().is_nightly()
@@ -425,7 +460,6 @@ fn main() -> eframe::Result {
         control_port_from("LIGHTCRAFT_CONTROL_PORT", std::env::var("LIGHTCRAFT_CONTROL_PORT").ok().filter(|v| !v.is_empty()))
     };
     // The selected profile's arguments (Stable's are the same ones the process was started with).
-    let args = arguments.into_iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
     let (files, control, library_dir, seed_demo, in_memory) = match app_command(&args, nightly) {
         Ok(AppCommand::Start(options)) => (options.files, options.control, options.library, options.seed_demo, options.in_memory),
         Ok(AppCommand::Version) => {
@@ -461,6 +495,12 @@ fn main() -> eframe::Result {
             },
             None => logger.no_file(),
         }
+    }
+    // before the menu bar exists, after the arguments: AppKit reads these defaults when it builds
+    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing
+    #[cfg(target_os = "macos")]
+    if !in_memory {
+        appkit_defaults::install();
     }
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
@@ -522,7 +562,7 @@ fn main() -> eframe::Result {
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lightcraft_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
         renderer,
-        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lightcraft_ui_egui::channel::name()), opens_as)
+        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lightcraft_ui_egui::channel::name()), opens_as, MAXIMIZE_LATER)
             .with_min_inner_size(lightcraft_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
@@ -607,6 +647,10 @@ fn main() -> eframe::Result {
                     written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
+                    start: Some(
+                        lightcraft_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))
+                            .remembered(opens_as.map(|w| w.size)),
+                    ),
                     ..Default::default()
                 };
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
@@ -640,10 +684,7 @@ fn main() -> eframe::Result {
                     // listed and read on the import worker once the window shows (issue #374: never
                     // here, before the first frame, where a large folder kept the window from
                     // appearing)
-                    if let Err(e) = lightcraft_ui_egui::import::start_paths(&mut app, files) {
-                        log::warn!("import at launch: {e}");
-                    }
-                    app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+                    start_launch_files(&mut app, files);
                 }
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
@@ -714,3 +755,17 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+#[cfg(test)]
+mod refusal_dialog_tests {
+    use super::refusal_dialog;
+    use crate::build_flavor::BuildFlavor;
+
+    #[test]
+    fn a_refusal_never_blocks_on_a_modal_before_the_event_loop_on_macos() {
+        assert!(refusal_dialog(BuildFlavor::NightlyV1, true, false), "a desktop refusal still shows the box where one renders");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
+        assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
