@@ -684,7 +684,11 @@ fn navigate(
     let before = lightcraft_engine::map::cluster::cluster(pins, &vp, CLUSTER_CELL);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
-        if !map_ui.locked
+        map_ui.zoom_box = None;
+        // Alt-drag draws a box the map zooms to (never over a saved location's handle, or with photos carried)
+        if ui.input(|i| i.modifiers.alt) && !busy && !carrying {
+            map_ui.zoom_box = ui.input(|i| i.pointer.press_origin());
+        } else if !map_ui.locked
             && !busy
             && !carrying
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
@@ -705,8 +709,26 @@ fn navigate(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 
+    // the zoom box: drawn while dragged, zoomed to when let go
+    if let Some(a) = map_ui.zoom_box {
+        if let Some(p) = pointer {
+            let r = Rect::from_two_pos(a, p).intersect(canvas_rect);
+            let painter = ui.painter_at(canvas_rect);
+            painter.rect_filled(r, 0.0, Color32::from_white_alpha(28));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            if canvas_response.drag_stopped() {
+                let top = if map_ui.show_filter_bar { f64::from(FILTER_BAR_H) } else { 0.0 };
+                vp = zoomed_to_box(vp, (local(r.min), local(r.max)), top, max_zoom);
+                map_ui.fitted = true;
+            }
+        }
+        if !canvas_response.dragged() {
+            map_ui.zoom_box = None;
+        }
+    }
+
     // Pan with mouse drag
-    if canvas_response.dragged() && !canvas_response.drag_started() && map_ui.pin_drag.is_none() && !busy {
+    if canvas_response.dragged() && !canvas_response.drag_started() && map_ui.pin_drag.is_none() && map_ui.zoom_box.is_none() && !busy {
         let d = canvas_response.drag_delta();
         vp = vp.panned(f64::from(d.x), f64::from(d.y));
     }
@@ -1114,6 +1136,24 @@ fn draw_pins(
         }
     }
     input
+}
+
+/// The view that shows the box from `a` to `b` (canvas points) in the part of the map the filter
+/// bar (`top` points of it) and the toolbar leave free, as Fit to Photos does: zoomed in by how many
+/// times the box fits that part (never past `max_zoom`) and centred there. A box under 8 points a
+/// side changes nothing.
+fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) -> Viewport {
+    let (bw, bh) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+    if bw < 8.0 || bh < 8.0 {
+        return vp;
+    }
+    let free = (vp.height - top - f64::from(TOOLBAR_H)).max(1.0);
+    let mid = vp.to_lat_lon(Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0));
+    let zoom = (vp.zoom + (vp.width / bw).min(free / bh).log2()).clamp(min_zoom(max_zoom), max_zoom);
+    // the box's middle shows in the free part's middle
+    let at_mid = Viewport::new(mid, zoom, vp.width, vp.height);
+    let center = at_mid.to_lat_lon(Point::new(vp.width / 2.0, vp.height - (top + free / 2.0)));
+    Viewport::new(center, zoom, vp.width, vp.height)
 }
 
 /// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Collection… (an

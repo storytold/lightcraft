@@ -21,7 +21,7 @@ valid GPS position as pins. A position that is out of range or not a number coun
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its (first) photo's thumbnail, with the cluster's count.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
-  zoom in. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
+  zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
   Markers. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
