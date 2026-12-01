@@ -491,16 +491,16 @@ fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize
     let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * boost * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
     let levels: Vec<Level> = (1..=LEVELS).map(|k| crate::timed("lens blur level", || level(img, coc, k, r, &gain, origin))).collect();
     // each pixel between the two levels around its circle of confusion (level 0: the image)
-    let src = img.clone();
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let t = coc.get(i).copied().unwrap_or(0.0) * LEVELS as f32;
             let k = (t.floor().max(0.0) as usize).min(LEVELS - 1);
             let fr = (t - k as f32).clamp(0.0, 1.0);
+            let cur = *px;
             let at = |k: usize| match k {
-                0 => src.data.get(i).copied().unwrap_or(*px),
-                k => levels.get(k - 1).map_or(*px, |l| l.sample(x, y)),
+                0 => cur,
+                k => levels.get(k - 1).map_or(cur, |l| l.sample(x, y)),
             };
             let (a, b) = (at(k), at(k + 1));
             *px = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * fr);
