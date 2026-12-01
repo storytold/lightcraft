@@ -134,6 +134,13 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
 - **`+`** makes a new location around the selected photos that have a position (a radius that holds them, 10 % to
   spare, at least 100 m), or at the map's centre with a 1 km radius when none has. Its name is offered for
   editing at once.
+- **Folders.** Locations can be kept in folders, and folders in folders (up to 16 levels). The folder button next
+  to `+` makes one (in the folder picked, or at the top level); `+` also makes its location in the folder picked.
+  A folder's disclosure button opens and closes it (remembered with the library); its count and checkbox cover
+  every location inside it, at any depth, each photo once. Its right-click menu has New Folder Inside, Rename…,
+  Move To, and Delete…, which asks first: what the folder holds moves up to its parent, nothing else is
+  deleted. To move a location or a folder, drag it onto a folder (onto the list's header for the top level), or
+  use Move To in its right-click menu. A folder never goes inside itself or a folder it holds.
 - **On the map** every location in view is drawn as a circle with its name; private ones are red. The active
   one has a centre handle and a radius handle: drag them to move it or change its size (saved when let go over
   the map). Lock Markers keeps them in place; a drag then pans the map.
@@ -146,7 +153,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't
   valid (NaN, out of range, an empty name, a duplicate id, past 10,000) are left out one by one after the file is
-  kept aside. A file that can't be read is never overwritten in that session.
+  kept aside, and a location or folder whose folder is missing (or folders nested in a loop, or past 16 levels)
+  goes back to the top level the same way. A file that can't be read is never overwritten in that session.
 - **Older libraries.** Builds of this branch before kept saved locations in `prefs.json` (`savedLocations`). On
   first open they are written to `locations.json`, read back to confirm, and only then left out of `prefs.json`
   (from its next save). Until confirmed, and when `locations.json` is damaged, `prefs.json` keeps them. Their ids
