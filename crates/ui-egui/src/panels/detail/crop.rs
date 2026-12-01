@@ -44,10 +44,10 @@ pub(super) fn crop_overlay(
     } else {
         frame_crop_quad(d, frame).iter().map(|q| map.screen(*q)).collect()
     };
-    // hold âŒ˜ and drag: draw a straighten line without leaving the crop tool
+    // hold ⌘ and drag: draw a straighten line without leaving the crop tool
     let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
-    // denser guides while straightening â€” a rotate drag or a level line drawn by hand: judge the
-    // level against a 4Ã—4 grid inside the selection (the overlay guides are not on by default)
+    // denser guides while straightening — a rotate drag or a level line drawn by hand: judge the
+    // level against a 4×4 grid inside the selection (the overlay guides are not on by default)
     let straighten_active =
         app.ui.tool == "straighten" || cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. } | Gesture::CropRotate { .. }));
     if straighten_active && pts.len() == 4 {
@@ -252,7 +252,7 @@ impl CropView<'_> {
                     Gesture::CropHandle { handle: 8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle }
                 }
             }
-            // Lightroom style: a press in the strip around the box rotates â€” the straighten zone
+            // Lightroom style: a press in the strip around the box rotates — the straighten zone
             // sits next to the selection, not only in the margin beyond the photo
             None if self.lr && dist_to_quad(&self.pts, q) < ROTATE_BAND => rotate(),
             // Lightroom style, over the dimmed image: draw a new box from the press point. The press
@@ -337,7 +337,7 @@ impl CropView<'_> {
     fn interact(&mut self) {
         self.expire();
         let rotating = self.rotating();
-        // with âŒ˜ held a drag draws a level line (the straighten crosshair, set above), not a rotation
+        // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
         let straightening = !rotating && self.ui.input(|i| i.modifiers.command);
         if let Some(q) = self.pointer().filter(|_| !straightening) {
             self.set_cursor(q);

@@ -159,7 +159,6 @@ pub enum Gesture {
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"
 /// otherwise.
-#[allow(clippy::cognitive_complexity)]
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
@@ -291,7 +290,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
-    let windowable_view = hover_key.is_none() && overlay_supports_window(overlay) && crate::region::same_aspect(display_aspect, aspect);
+    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, img_rect, crop_tool, id);
+    let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
+    // Window tiles and their camera-JPEG stand-in use untransformed photo coordinates.
+    let windowable_view =
+        !transformed && hover_key.is_none() && overlay_supports_window(overlay) && crate::region::same_aspect(display_aspect, aspect);
     let window_ctx = WindowCtx {
         id,
         overlay,
@@ -315,9 +318,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windows = request_windows(app, &window_ctx, window_views);
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
-    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, img_rect, crop_tool, id);
     let p = ui.painter_at(canvas);
-    let turn = crop_lr.then_some((crop_pan, crop_angle));
+    let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
@@ -358,15 +360,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     draw_wipe_before(app, &p, id, img_rect, line);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
-    // frame (clipped to their pane, or their side of the line). The Lightroom crop display turns
-    // and slides the photo and the windows don't follow it yet: while that transform is on, the
-    // consistent whole-frame render alone beats tiles that stay behind where the photo was.
-    let drawn = if !(crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO)) {
-        // (holding `\` in a wipe shows the Before everywhere: it is the Before view alone then)
-        draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split))
-    } else {
-        WindowsDrawn { any: false, shown: false }
-    };
+    // frame (clipped to their pane, or their side of the line).
+    let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
     let shown = shown_after_windows(shown, camera_full_drawn, drawn);
     app.loupe_shown = Some((id, shown));
     app.loupe_timing.observe(id, shown, now);
@@ -808,8 +803,6 @@ fn render_coming(app: &LightcraftApp, shown: &str, windows: &[(WindowView, crate
         && whole.iter().chain(windows.iter().map(|(v, _)| &v.slot)).any(|s| app.renderer.is_pending(*s) && !app.renderer.retrying(*s))
 }
 
-/// Draw the window renders over the whole-frame ones, each where it belongs in the frame
-/// (clipped to its pane, or its side of the line). Returns whether any window was drawn.
 /// What the active tool needs to know about the loupe.
 struct ToolView<'a> {
     right: RightPanel,
@@ -1103,9 +1096,9 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
     let painter = p.with_clip_rect(v.clip);
     match v.turn {
         // the image turns with the crop angle; the frame around it stays put
-        Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.tex.id(), image_rect.translate(pan), angle),
+        Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
         None => {
-            painter.image(tex.tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
     what
