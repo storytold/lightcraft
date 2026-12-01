@@ -183,6 +183,30 @@ fn curve_input_histogram(app: &mut LightcraftApp, id: PhotoId, channel: &str) ->
     app.renderer.curve_histogram.as_ref().filter(|h| h.0 == id && h.1 == key).map(|h| h.2.clone())
 }
 
+/// Show sampling status in every layout pass, but request work and publish accessibility only live.
+fn show_curve_input_histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, ch: &str, live: bool, t: &Tokens) -> Option<Histogram> {
+    let input_histogram = if live { curve_input_histogram(app, id, ch) } else { None };
+    let status = if input_histogram.is_some() {
+        "Sampled input"
+    } else if app.renderer.failure_of(Slot::CurveHistogram, id).is_some() && !app.renderer.is_pending(Slot::CurveHistogram) {
+        "Input histogram unavailable"
+    } else {
+        "Loading input histogram..."
+    };
+    let label = ui
+        .horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(crate::i18n::tr(status)).small().color(t.text_label))
+        })
+        .inner;
+    if live {
+        crate::widgets::register_response("curve:inputHistogram", label.rect, &label);
+        crate::widgets::announce_live(&label);
+        label.on_hover_text(crate::i18n::tr("Sampled tones entering the selected curve, across the whole crop. Parametric comes first, then Point, then Red, Green and Blue. Point and Parametric show a luminance summary. HDR edits use the SDR preview rendition."));
+    }
+    input_histogram
+}
+
 pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     // channel selector
@@ -246,25 +270,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     });
     let ch = app.ui.curve_channel.clone();
     let live = host::live(ui);
-    let input_histogram = if live { curve_input_histogram(app, id, &ch) } else { None };
-    let status = if input_histogram.is_some() {
-        "Sampled input"
-    } else if app.renderer.failure_of(Slot::CurveHistogram, id).is_some() && !app.renderer.is_pending(Slot::CurveHistogram) {
-        "Input histogram unavailable"
-    } else {
-        "Loading input histogram..."
-    };
-    let label = ui
-        .horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label(RichText::new(crate::i18n::tr(status)).small().color(t.text_label))
-        })
-        .inner;
-    if live {
-        crate::widgets::register_response("curve:inputHistogram", label.rect, &label);
-        crate::widgets::announce_live(&label);
-        label.on_hover_text(crate::i18n::tr("Sampled tones entering the selected curve, across the whole crop. Parametric comes first, then Point, then Red, Green and Blue. Point and Parametric show a luminance summary. HDR edits use the SDR preview rendition."));
-    }
+    let input_histogram = show_curve_input_histogram(app, ui, id, &ch, live, &t);
     let w = ui.available_width();
     let side = (w - 48.0).max(80.0);
     let (outer, _) = ui.allocate_exact_size(vec2(w, side + 12.0), Sense::hover());
