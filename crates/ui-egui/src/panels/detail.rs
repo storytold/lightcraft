@@ -231,14 +231,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Diagnostic views that need whole-frame context, or reads too far for one window, still
     // render the whole frame at the size it is drawn. Mask overlays and soft proofing (both act
     // pixel by pixel) are window-safe.
-    let sizes = crate::region::ViewSizes {
-        drawn_long,
-        canvas_long: canvas.width().max(canvas.height()) * ppp,
-        native_long,
-        texture_side,
-        draft,
-        windows: overlay_supports_window(overlay),
-    };
+    let map = CanvasMap::new(&frame, img_rect);
+    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, &map, crop_tool, id);
+    let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
+    // Window tiles use untransformed photo coordinates. While the crop moves the image,
+    // request a whole-frame render at the zoomed size instead of a canvas-sized stand-in.
+    let windows = !transformed && overlay_supports_window(overlay);
+    let sizes =
+        crate::region::ViewSizes { drawn_long, canvas_long: canvas.width().max(canvas.height()) * ppp, native_long, texture_side, draft, windows };
     let plan = loupe_plan(app, id, look, sizes);
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload
@@ -290,12 +290,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
-    let map = CanvasMap::new(&frame, img_rect);
-    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, &map, crop_tool, id);
-    let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
-    // Window tiles and their camera-JPEG stand-in use untransformed photo coordinates.
-    let windowable_view =
-        !transformed && hover_key.is_none() && overlay_supports_window(overlay) && crate::region::same_aspect(display_aspect, aspect);
+    let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let window_ctx = WindowCtx {
         id,
         overlay,
