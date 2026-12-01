@@ -1,4 +1,4 @@
-use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat};
+use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat, hue_saturation};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
@@ -106,6 +106,14 @@ fn colour_pair_above(input: [f32; 3], output: [f32; 3], (ylo, clo): (f32, f32)) 
         && (ylo..0.85).contains(&luminance_2020(output))
 }
 
+#[derive(Clone, Copy)]
+struct ToneSample {
+    scene: f64,
+    jpeg: f64,
+    held: bool,
+    saturated: bool,
+}
+
 /// Fit tone independently of colour eligibility when enough dark JPEG signal is available.
 /// The original pairs and their split still own the colour fit and its acceptance gates.
 /// Luminance needs no channel ratios, so the binned proxy can use a lower sensor floor and
@@ -118,8 +126,13 @@ pub(super) fn fit_tone_with_shadows(
     edge_limit: Option<f32>,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
-    let luminances = |x: [f64; 3], y: [f64; 3]| (luma(colour(x).map(|v| v.max(0.0))), luma(y));
-    let original = fit.fit(pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| luminances(*x, *y)).collect());
+    let sample = |input, output, held| ToneSample {
+        scene: luma(colour(input).map(|v| v.max(0.0))),
+        jpeg: luma(output),
+        held,
+        saturated: hue_saturation(output).is_some_and(|(_, saturation)| saturation > 0.9),
+    };
+    let midtones: Vec<_> = pairs.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0)).collect();
     let mut eligible = Vec::new();
     let (mut colour_index, mut extra_index) = (0, 0);
     for (i, (input, output)) in sensor.data.iter().zip(&reference.data).enumerate() {
@@ -139,20 +152,73 @@ pub(super) fn fit_tone_with_shadows(
         let index = if colour_pair(*input, *output) { &mut colour_index } else { &mut extra_index };
         let held = *index % 3 == 0;
         *index += 1;
-        let (x, y) = luminances(input.map(f64::from), output.map(f64::from));
-        if x.is_finite() && x > 0.0 {
-            eligible.push((x, y, held));
+        let p = sample(input.map(f64::from), output.map(f64::from), held);
+        if p.scene.is_finite() && p.scene > 0.0 {
+            eligible.push(p);
         }
     }
-    let dark = eligible.iter().filter(|(_, y, _)| *y < 0.015).count();
-    let held: Pairs = eligible.iter().filter(|(_, y, held)| *held && *y < 0.015).map(|(x, y, _)| ([*x; 3], [*y; 3])).collect();
+
+    let original = fit_sampled_tone(fit, &midtones, &eligible, false)?;
+    // A nearly pure JPEG primary can be much brighter than its scene luminance suggests
+    // (an LED wall in #4898). Its colour still belongs in the colour fit and its holdout.
+    if !midtones.iter().chain(&eligible).any(|p| p.saturated) {
+        return Some(original);
+    }
+    let Some(filtered) = fit_sampled_tone(fit, &midtones, &eligible, true) else { return Some(original) };
+    if filtered == original {
+        return Some(original);
+    }
+
+    // Only judge a change on the subject pixels both fits held out. DNG midtones include
+    // extra dark pairs, so their split can differ from the wider fit's colour-pair split.
+    let mut colour_index = 0;
+    let (mut before, mut after, mut held) = (0.0, 0.0, 0);
+    for (&(input, output), p) in pairs.iter().zip(&midtones) {
+        if !colour_pair(input.map(|v| v as f32), output.map(|v| v as f32)) {
+            continue;
+        }
+        let wide_held = colour_index % 3 == 0;
+        colour_index += 1;
+        if p.held && wide_held && !p.saturated {
+            let target = p.jpeg.powf(1.0 / 2.2);
+            let error = |tone: &CameraTone| (f64::from(tone.apply(p.scene as f32)).powf(1.0 / 2.2) - target).abs();
+            before += error(&original);
+            after += error(&filtered);
+            held += 1;
+        }
+    }
+    if held < 32 {
+        return Some(original);
+    }
+    // Require a mean improvement of half a display code, the rounding half-step of an 8-bit JPEG.
+    let to_codes = 255.0 / f64::from(held);
+    let (before, after) = (before * to_codes, after * to_codes);
+    let use_filtered = before - after >= 0.5;
+    if lightcraft_pipeline::profiling() {
+        eprintln!(
+            "[profile] camera tone: {held} held-out subject pairs, mean absolute display error {before:.3} -> {after:.3} codes, filtered {use_filtered}"
+        );
+    }
+    Some(if use_filtered { filtered } else { original })
+}
+
+/// Fit the midtones and select the wider curve only when its toe helps held-out dark pixels.
+fn fit_sampled_tone(fit: ToneFit, midtones: &[ToneSample], eligible: &[ToneSample], filter_saturated: bool) -> Option<CameraTone> {
+    let use_sample = |p: &&ToneSample| !filter_saturated || !p.saturated;
+    let training = |samples: &[ToneSample]| samples.iter().filter(use_sample).filter(|p| !p.held).map(|p| (p.scene, p.jpeg)).collect();
+    let original = fit.fit(training(midtones));
+    // The subject alone must span enough midtones to support a global curve.
+    if filter_saturated && original.is_none() {
+        return None;
+    }
+    let dark = eligible.iter().filter(use_sample).filter(|p| p.jpeg < 0.015).count();
+    let held: Pairs = eligible.iter().filter(use_sample).filter(|p| p.held && p.jpeg < 0.015).map(|p| ([p.scene; 3], [p.jpeg; 3])).collect();
     // Sparse or uncorrelated shadow noise cannot teach a toe. Tied JPEG levels share a rank,
     // so a single quantized grey also keeps the original curve.
     if dark < 96 || held.len() < 32 || rank_correlation_ties(&held) < PARTIAL_MIN_RANK_CORRELATION {
         return original;
     }
-    let training = eligible.iter().filter(|(_, _, held)| !held).map(|(x, y, _)| (*x, *y)).collect();
-    let Some(candidate) = fit.fit(training) else { return original };
+    let Some(candidate) = fit.fit(training(eligible)) else { return original };
     let error = |tone: &CameraTone| -> f64 {
         held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).powf(1.0 / 2.2) - y[0].powf(1.0 / 2.2)).powi(2)).sum()
     };

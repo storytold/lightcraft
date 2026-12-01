@@ -34,6 +34,15 @@ Synthetic regression tests cover lens-only and lens-plus-framing alignment, reje
 
 **A tone curve from a black-and-white JPEG.** A raw shot in a monochrome picture style (Canon Monochrome, Sony B/W, Nikon Monochrome) records full colour, but its camera JPEG is grey, so neither the full look nor the partial look has colour to fit. Such a photo started from the spectral matrices or the neutral fallback with the default tone curve: on a Canon EOS RP, about 1.3 EV darker and flatter than the same body's photos shot in colour (issue #577). The grey JPEG still shows the camera's tone curve. When no look was fitted and every pixel of the JPEG proxy but one in a thousand has its channels within 0.002 of each other (`monochrome`; a sepia-toned JPEG has colour and isn't one), the quantile tone curve is fitted alone, luminance against luminance, on top of the colour the photo gets otherwise: the model's camera profile when it has one (in `fit_preview`, like the profile's colour looks), else its spectral matrices or the neutral fallback's (`monochrome_look`). The chroma curve stays neutral. It has the partial look's checks: the JPEG must rank the pixels like the scene (Spearman ≥ 0.5, with tied values sharing their rank, so a flat grey JPEG relates to nothing), and the curve must cut the held-out squared luminance error below 0.7 of the default curve's, in linear and gamma-encoded values, on all pixels or away from edges. Sony's DRO is handled as for colour JPEGs, and white balance stays relative to the as-shot look. The check reads pixels, not the picture style: a colour JPEG of a scene so colourless that every pixel is grey within 0.002 counts too (such a photo gets no look today either). Photos whose JPEG has colour render as before.
 
+On a stage, the camera can render a red LED wall much brighter than a face at the same sensor
+luminance. Fitting one tone curve to both can flatten skin tones and turn hair into blotches
+(#4898). The per-photo fit also tries a curve that excludes camera JPEG pixels with HSV saturation
+above 0.9 in the linear Rec.2020 proxy, from both the midtone and shadow samples. The original
+curve, including its shadow toe, remains available when the remaining midtones cannot support a fit.
+At least 32 less-saturated pixels held out of both fits must show a reduction of at least half a
+level in mean absolute brightness error on the 0–255 display scale (gamma 2.2). Colour fitting
+keeps its original samples. The LED wall can render darker than in the camera JPEG.
+
 ## Deep shadows and the camera toe
 
 The colour pairs exclude JPEG luminance below 0.015 (about L* 13). Using those same pairs for tone ignored the camera's darkest tones. Below the first knot, `CameraTone::apply` could only interpolate in a straight line to black, lifting shadows (#1307).

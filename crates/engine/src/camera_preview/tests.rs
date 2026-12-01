@@ -29,6 +29,126 @@ fn camera_tone_follows_the_jpegs_deep_shadows() {
     assert_eq!(look.matrix, Mat3::IDENTITY);
 }
 
+/// Synthetic LED-wall scene from Amarows's reproduction of #4898:
+/// https://github.com/storytold/lightcraft/issues/4898#issuecomment-7315993251
+fn led_wall_scene() -> (Rgb32f, Rgb32f, impl Fn(f32) -> f32) {
+    let camera = |y: f32| 0.9 * (y / (y + 0.12)).powf(0.8);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let (y, raw, jpeg, shown) = if i % 5 < 2 {
+            let y = 0.006 + ((i * 7919) % 2459) as f32 / 2459.0 * 0.006;
+            (y, [1.0, 0.25, 0.2], [1.0, 0.03, 0.03], 1.6 * camera(y))
+        } else {
+            let y = 0.01 + ((i * 7919) % 3685) as f32 / 3685.0 * 0.24;
+            (y, [1.0, 0.85, 0.7], [1.0, 0.85, 0.7], camera(y))
+        };
+        *src = raw.map(|v| v * y / luminance_2020(raw));
+        *dst = jpeg.map(|v| v * shown / luminance_2020(jpeg));
+    }
+    assert!(reference.data.iter().flatten().all(|v| *v < 0.95));
+    (sensor, reference, camera)
+}
+
+#[test]
+fn a_saturated_led_wall_does_not_bend_the_subject_tone_curve() {
+    let (sensor, reference, camera) = led_wall_scene();
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    let encoded = |y: f32| y.powf(1.0 / 2.2);
+    let worst = (0..=48).map(|i| 0.01 + 0.005 * i as f32).map(|y| (encoded(tone.apply(y)) - encoded(camera(y))).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.02, "subject tones off the camera curve by {worst} (display gamma)");
+}
+
+#[test]
+fn saturated_pixels_do_not_hide_the_subjects_measured_shadows() {
+    let (mut sensor, mut reference, _) = led_wall_scene();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).take(1800).enumerate() {
+        let y = 0.0007 + ((i * 37) % 600) as f32 / 600.0 * 0.004;
+        // The extra dark pixels contain normal subject tones and a brighter saturated LED
+        // population whose reference luminance falls as scene luminance rises.
+        let (rgb, target) = if i < 600 { ([1.0; 3], 0.5 * y) } else { ([1.0, 0.03, 0.03], 0.012 - 2.0 * y) };
+        *src = [y; 3];
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert!(!colour_pair(*src, *dst));
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    let shadow_error = (tone.apply(0.002) - 0.001).abs();
+    assert!(shadow_error < 0.001, "subject shadow luminance error {shadow_error}");
+}
+
+#[test]
+fn too_few_unsaturated_midtone_samples_keep_the_original_shadow_curve() {
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let dark = i < 600;
+        let y = if dark { 0.0015 + (i % 200) as f32 * 0.00001 } else { 0.025 + ((i * 7919) % 6144) as f32 / 6144.0 * 0.05 };
+        *src = [y; 3];
+        let rgb = if !dark && i >= 696 { [1.0, 0.03, 0.03] } else { [1.0; 3] };
+        let target = y * if dark { 0.3 } else { 3.0 };
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert_eq!(colour_pair(*src, *dst), !dark);
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let midtones = fit_tone(pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(*x), luma(*y))).collect()).unwrap();
+    // Both groups start on a multiple of three. Including the dark samples reproduces the original accepted toe.
+    let with_shadows = fit_tone(
+        sensor
+            .data
+            .iter()
+            .zip(&reference.data)
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 0)
+            .map(|(_, (x, y))| (luma(x.map(f64::from)), luma(y.map(f64::from))))
+            .collect(),
+    )
+    .unwrap();
+    assert!(with_shadows.apply(0.002) < 0.5 * midtones.apply(0.002), "the original fit must learn the toe");
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    assert_eq!(selected, with_shadows);
+}
+
+#[test]
+fn filtering_saturated_samples_must_help_held_out_subject_pixels() {
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let y = 0.04 + ((i * 7919) % 6144) as f32 / 6144.0 * 0.06;
+        // Moderate training pixels are brighter than the held-out subject. The saturated pixels
+        // mostly follow the held-out subject, so discarding them would worsen the subject's curve.
+        let rgb = if i % 6 == 2 || i % 6 >= 4 { [1.0, 0.03, 0.03] } else { [1.0; 3] };
+        let target = y * if i % 6 == 1 { 3.0 } else { 2.0 };
+        *src = [y; 3];
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert!(colour_pair(*src, *dst));
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let train = |discard_saturated: bool| {
+        fit_tone(
+            pairs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 != 0 && (!discard_saturated || i % 6 == 1))
+                .map(|(_, (x, y))| (luma(*x), luma(*y)))
+                .collect(),
+        )
+        .unwrap()
+    };
+    let original = train(false);
+    let filtered = train(true);
+    let error = |tone: &CameraTone| {
+        pairs.iter().step_by(3).map(|(x, y)| (f64::from(tone.apply(luma(*x) as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).abs()).sum::<f64>()
+    };
+    assert!(error(&filtered) > 2.0 * error(&original));
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    assert_eq!(selected, original);
+}
+
 /// Issue #1904: two populations the camera renders at different brightness for the same scene luminance (saturated
 /// blue at 1.7x, red at 2.64x) made quantile matching join them with a near-vertical step.
 #[test]
