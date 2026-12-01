@@ -551,7 +551,11 @@ impl Session {
             let file = read.unwrap_or_default();
             let (locations, dropped) = SavedLocations::load(file, revision);
             if dropped > 0 {
-                settings.set_aside(files, FILE, &format!("{dropped} saved location(s) in it aren't valid and were left out"));
+                settings.set_aside(
+                    files,
+                    FILE,
+                    &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
+                );
                 // the copy is safe: write the good ones back, so the next open doesn't set it aside again
                 if !settings.blocked.contains(&FILE)
                     && let Err(e) = files.write_atomic(FILE, &locations.to_file())
@@ -581,7 +585,7 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries }, revision);
+        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, folders: Vec::new() }, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
