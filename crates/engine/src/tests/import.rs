@@ -3266,6 +3266,8 @@ struct SmartLookCase {
 
 impl Drop for SmartLookCase {
     fn drop(&mut self) {
+        // Release the library lock and file handles before removing the fixture directories.
+        drop(std::mem::take(&mut self.session));
         let _ = std::fs::remove_dir_all(&self.src);
         let _ = std::fs::remove_dir_all(self.src.with_extension("offline"));
         let _ = std::fs::remove_dir_all(&self.lib);
