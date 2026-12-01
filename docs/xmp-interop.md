@@ -133,11 +133,12 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   written upright. A photo
   mirrored without a turn (2, 4) or a square one looks the same either way, so its boxes are written upright, as
   LightCraft reads them; MWG readers that apply the mirror place those mirrored. Orientation 1 is written upright. The file's orientation is the one
-  the import read, kept in the catalog: a save never reads the photo file for it, and neither does reading a sidecar
-  back (Read Metadata from File, Synchronize Folder) when the catalog knows it. A photo catalogued before LightCraft
-  kept it has its boxes written upright until Read Metadata from File reads it: by the import's rule, only for a photo
-  with face boxes, from the file read at most once and within the media size limit. Either way they read back as they
-  were. When the photo has no regions left to write (none, or only the detector's) but the sidecar has regions
+  the import read, kept in the catalog: a save doesn't read the photo file for it, and neither does reading a sidecar
+  back (Read Metadata from File, Synchronize Folder) when the catalog knows it. For a photo catalogued before LightCraft
+  kept it, a save with face boxes to write reads it from the file, by the import's rule (a raw is read whole, within
+  the media size limit; another image only where its orientation is), and Read Metadata from File keeps it so later
+  saves don't read it again. When it can't be read, the save leaves the sidecar's region list and
+  `Iptc4xmpExt:PersonInImage` as they are, and writes everything else. When the photo has no regions left to write (none, or only the detector's) but the sidecar has regions
   LightCraft read, an empty list
   is written, so another library reading the file drops them too. Otherwise the sidecar's own list stays: a sidecar
   that never had one gets none, an empty one stays empty, and a list LightCraft reads nothing from (pixel areas with

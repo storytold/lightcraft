@@ -2,7 +2,9 @@
 
 LightCraft reads the face names other apps (Lightroom, digiKam…) write into your photos, shows them in the loupe
 (boxes you can switch off, resize and remove), groups photos by person in the People view, and writes the boxes and
-names into the photo's XMP sidecar when it saves one (see [XMP interop](xmp-interop.md#face-regions-mwg)). This page is about the
+names into the photo's XMP sidecar when it saves one (see [XMP interop](xmp-interop.md#face-regions-mwg)). A box
+LightCraft's own detector finds is written once you name it; until then it is kept in the library only, so a backup
+of your sidecars doesn't keep it. This page is about the
 *models* that find and recognise faces by themselves.
 
 ## Nothing is bundled; every model is an opt-in download

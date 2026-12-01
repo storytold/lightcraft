@@ -2377,8 +2377,9 @@ fn a_removed_face_leaves_a_second_library_too_and_undo_brings_it_back() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Review of #4512: a save never reads the photo file for its orientation; a photo catalogued before the orientation
-/// was kept has its boxes written upright until Read Metadata from File reads it (with or without a packet to read).
+/// Review of #4512 and #4973: a save takes the orientation from the catalog; for a photo catalogued before it was kept,
+/// the save reads it from the file, so the boxes are written in the stored frame without the catalog changing, and
+/// Read Metadata from File keeps it (with or without a packet to read).
 #[test]
 fn the_orientation_comes_from_the_catalog_and_read_metadata_fills_it_in() {
     use lightcraft_meta::{Orientation, Rect, Region, RegionKind};
@@ -2396,9 +2397,10 @@ fn the_orientation_comes_from_the_catalog_and_read_metadata_fills_it_in() {
             vec![Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
         s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
         if with_packet {
-            // saved upright: the file isn't read for it
+            // saved in the stored frame, as Lightroom places it: the file is read for it; a save changes no catalog
             s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-            assert!(!std::fs::read_to_string(src.join("t.xmp")).unwrap().contains("mwg-rs:Rotation"));
+            assert!(std::fs::read_to_string(src.join("t.xmp")).unwrap().contains("<mwg-rs:Rotation>-1.57080</mwg-rs:Rotation>"));
+            assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, None);
         }
         // Read Metadata from File reads it
         s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
@@ -2412,6 +2414,39 @@ fn the_orientation_comes_from_the_catalog_and_read_metadata_fills_it_in() {
         }
         let _ = std::fs::remove_dir_all(&src);
     }
+}
+
+/// Review of #4973: a photo catalogued before its orientation was kept, whose file's orientation can't be read, has no
+/// frame to write its face boxes in: a save leaves the sidecar's boxes and names as they are, and writes the rest.
+#[test]
+fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("face-orientation-untold");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    meta.regions =
+        vec![Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let before = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(before.contains("<mwg-rs:Name>Ann</mwg-rs:Name>"), "{before}");
+    // the original can't be read for its orientation now; Ann is renamed and the photo rated
+    std::fs::write(src.join("t.jpg"), b"not a photo any more").unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    let d = lightcraft_meta::parse_xmp(&x).unwrap();
+    assert_eq!(d.values.get("xmp:Rating").and_then(|v| v.text()), Some("4"), "the rest is written: {x}");
+    assert!(x.contains("<mwg-rs:Name>Ann</mwg-rs:Name>") && !x.contains("Bea"), "the boxes are left: {x}");
+    let people: Vec<&str> =
+        d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text()).collect()).unwrap_or_default();
+    assert_eq!(people, ["Ann"], "and the names with them: {x}");
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// Review of #4512: a face on a photo stored turned and mirrored (Exif 5) is written in the frame of the photo as
