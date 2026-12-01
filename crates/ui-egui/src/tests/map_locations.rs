@@ -214,3 +214,96 @@ fn delete_asks_first_and_private_hides_the_info_panel_map() {
     click(&mut h, yes, egui::PointerButton::Primary);
     assert!(location(&mut h, id).is_null());
 }
+
+fn folder_of(h: &Headless, location: u64) -> Option<u64> {
+    h.app.session.map.locations.get(location).and_then(|l| l.folder)
+}
+
+/// Given Europe ▸ France ▸ Paris and Europe ▸ London, When Europe is closed, Then nothing inside it
+/// is listed until it is opened again (the state saved with the folder); its checkbox selects the
+/// photos of every location inside it, at any depth.
+#[test]
+fn folders_open_and_close_and_their_checkbox_selects_every_location_inside() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let europe = h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap()["id"].as_u64().unwrap();
+    let france = h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap()["id"].as_u64().unwrap();
+    let paris = h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": france})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let london =
+        h.app.run("map.location.add", json!({"name": "London", "lat": 51.505, "lon": -0.1, "radius": 5000, "folder": europe})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "an open folder lists what it holds");
+    let toggle = widget(&h, &format!("icon:map:folder:toggle:{europe}")).expect("Europe's disclosure button").center();
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:folder:{france}")).is_none() && widget(&h, &format!("map:location:{london}")).is_none(), "closed");
+    assert_eq!(h.app.session.map.locations.folder(europe).map(|f| f.open), Some(false), "kept with the folder");
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "open again");
+    // Europe's checkbox: the photos of Paris (in France) and London
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 2);
+    let cb = widget(&h, &format!("map:folder:check:{europe}")).unwrap().center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    let mut want = ids[..5].to_vec();
+    want.sort_unstable();
+    assert_eq!(sel, want, "Paris's three and London's two");
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(h.app.session.selection.ids.is_empty(), "and cleared");
+}
+
+/// A location dragged onto a folder goes into it, dragged onto the list's header back to the top
+/// level; the right-click menu's Move To does the same; a folder dropped on itself stays put.
+#[test]
+fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let row = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} listed")).center();
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, &format!("map:folder:{trips}")));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), Some(trips), "dropped on the folder");
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, "map:locations:header"));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), None, "dropped on the header: the top level");
+    // Move To ▸ Trips from the row's menu
+    let at = row(&h, &format!("map:location:{home}"));
+    click(&mut h, at, egui::PointerButton::Secondary);
+    let move_to = row(&h, "map:menu:moveTo");
+    h.app.synthetic.push(egui::Event::PointerMoved(move_to));
+    frames(&mut h, 3);
+    let at = row(&h, &format!("map:move:{trips}"));
+    click(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
+    // a folder dropped on itself: refused, nothing changes
+    let at = row(&h, &format!("map:folder:{trips}"));
+    drag(&mut h, at, at + egui::vec2(30.0, 0.0));
+    assert_eq!(h.app.session.map.locations.folder(trips).and_then(|f| f.parent), None);
+}
+
+/// Given a folder picked inside a closed folder, both closed, When `+` makes a location, Then it
+/// goes into the picked folder and both open, so the new row is listed with its name to edit.
+#[test]
+fn a_new_location_in_a_closed_folder_opens_it_to_be_named() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let outer = h.app.run("map.folder.add", json!({"name": "Outer"})).unwrap()["id"].as_u64().unwrap();
+    let inner = h.app.run("map.folder.add", json!({"name": "Inner", "parent": outer})).unwrap()["id"].as_u64().unwrap();
+    for id in [inner, outer] {
+        h.app.run("map.folder.update", json!({"id": id, "open": false})).unwrap();
+    }
+    h.app.ui.map.active_folder = Some(inner);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 3);
+    let plus = widget(&h, "map:location:new").unwrap().center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    let made = h.app.ui.map.active_location.expect("a location was made");
+    assert_eq!(folder_of(&h, made), Some(inner));
+    let open = |id| h.app.session.map.locations.folder(id).is_some_and(|f| f.open);
+    assert!(open(inner) && open(outer), "the folders above it opened");
+    assert!(h.app.ui.map.renaming.as_ref().is_some_and(|(id, _)| *id == made), "named in place");
+}
