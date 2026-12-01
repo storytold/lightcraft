@@ -32,8 +32,9 @@ const LOOK_EDGE: usize = 1280;
 const MIN_SCORE: f32 = 0.75;
 /// The landmark model's crop, as a multiple of the detector's box.
 const CROP: f32 = 1.5;
-/// Below this the landmark model doubts the crop holds a face: its eyes are not judged open or closed.
-const MIN_PRESENCE: f32 = 0.5;
+/// Below this the landmark model doubts the crop holds a face (on real photos, faces read 0.94 to 1; a profile it
+/// misread, 0.39): its eyes are not judged open or closed.
+const MIN_PRESENCE: f32 = 0.9;
 /// The landmark models are 1.2 and 2.6 MB; a file this much larger in their folder is not one.
 const MAX_LANDMARKS_BYTES: u64 = 8 << 20;
 const NO_LANDMARKS: &str =

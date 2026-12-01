@@ -43,10 +43,13 @@ pub const OPEN_AT: f32 = 0.085;
 pub const CLOSED_AT: f32 = 0.05;
 /// Sclera / catchlight cue below this, with a thin dark band, confirms a closed eye.
 pub const DULL_AT: f32 = 0.35;
-/// Lid gap over eye width (from a landmark model's eyelid outline) at or above this reads as open.
+/// Lid gap over eye width (from an eye landmark model's lid outline) at or above this reads as open. Set on 96
+/// hand-labelled eyes from real portraits and events: open eyes read 0.30 to 0.41 (a quarter 0.25 to 0.30), eyes
+/// half shut or squinting 0.19 to 0.33, closed eyes 0.09 to 0.24 (median 0.20).
 pub const LIDS_OPEN_AT: f32 = 0.25;
-/// Lid gap over eye width at or below this reads as closed.
-pub const LIDS_CLOSED_AT: f32 = 0.15;
+/// Lid gap over eye width at or below this reads as closed: on those eyes, 23 of 26 closed eyes and none of 41
+/// open ones (2 of 19 half-shut ones).
+pub const LIDS_CLOSED_AT: f32 = 0.22;
 /// An eye seen less than this wide, against the other eye, is turned too far away to judge.
 const TURNED_AWAY: f32 = 0.45;
 

@@ -137,7 +137,7 @@ impl EyeOutliner {
         let out = self.net.run(input).map_err(|e| LandmarkError::Net(e.to_string()))?;
         out.into_iter()
             .find(|(_, t)| t.data.len() == EYE_POINTS * 3)
-            .map(|(_, t)| EyeOutline { points: t.data.chunks_exact(3).map(|c| (c[0], c[1])).collect() })
+            .map(|(_, t)| EyeOutline { points: t.data.as_chunks::<3>().0.iter().map(|c| (c[0], c[1])).collect() })
             .ok_or_else(|| LandmarkError::Net("its outputs hold no 71-point eye outline".into()))
     }
 }
@@ -161,7 +161,7 @@ impl Landmarker {
         let mut presence = None;
         for (_, t) in out {
             match t.data.len() {
-                n if n == POINTS * 3 => points = Some(t.data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>()),
+                n if n == POINTS * 3 => points = Some(t.data.as_chunks::<3>().0.to_vec()),
                 1 => presence = t.data.first().map(|v| 1.0 / (1.0 + (-v).exp())),
                 _ => {}
             }
