@@ -90,6 +90,9 @@ display_name = "Brian Wang"
 [people.Terra854]
 display_name = "Terra854"
 
+[people.ahti123]
+sync_github_name = true
+
 [people.P2Hdontusegithub]
 display_name = "Pizhy"
 
