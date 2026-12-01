@@ -1,0 +1,278 @@
+//! Custom Order: `album.orderPhotos`, `album.setPhotoOrder` and `library.sort {key: custom}` —
+//! one undo step each, kept across reopening the library, and followed by Rename `{seq}`.
+
+use lightcraft_catalog::{AlbumId, PhotoId, SortKey};
+use serde_json::{Value, json};
+
+use crate::{Selection, Session};
+
+/// A demo session showing a new album with the first five demo photos.
+fn album(s: &mut Session) -> (u64, Vec<u64>) {
+    let ids: Vec<u64> = s.visible_cloned().iter().take(5).map(|p| p.0).collect();
+    let a = s.execute("album.create", &json!({"name": "Story"})).unwrap()["id"].as_u64().unwrap();
+    s.selection = Selection::single(PhotoId(ids[0]));
+    s.execute("album.addPhotos", &json!({"id": a, "ids": ids})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    (a, ids)
+}
+
+fn shown(s: &mut Session) -> Vec<u64> {
+    s.visible_cloned().iter().map(|p| p.0).collect()
+}
+
+fn order(r: &Value) -> Vec<u64> {
+    r["order"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
+}
+
+#[test]
+fn switching_to_custom_starts_from_the_shown_order() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let before = shown(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!((s.sort.key, s.sort.ascending), (SortKey::Custom, true));
+    assert_eq!(shown(&mut s), before);
+    let saved: Vec<u64> = s.catalog.album(AlbumId(a)).unwrap().photo_order.iter().map(|p| p.0).collect();
+    assert_eq!(saved, before);
+}
+
+#[test]
+fn custom_needs_a_regular_album() {
+    let mut s = Session::with_demo();
+    assert!(s.execute("library.sort", &json!({"key": "custom"})).is_err(), "All Photos has no custom order");
+    assert_eq!(s.sort.key, SortKey::CaptureDate);
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    // elsewhere the same sort falls back to capture date
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let all = shown(&mut s);
+    s.execute("library.sort", &json!({"key": "captureDate", "ascending": true})).unwrap();
+    assert_eq!(shown(&mut s), all);
+    let smart = s.execute("album.createSmart", &json!({"name": "Any"})).unwrap()["id"].as_u64().unwrap();
+    assert!(s.execute("album.setPhotoOrder", &json!({"album": smart, "ids": []})).is_err());
+    assert!(s.execute("album.orderPhotos", &json!({"album": a + 1000, "ids": [1]})).is_err());
+}
+
+#[test]
+fn order_photos_moves_before_a_photo_or_to_the_end_and_undoes() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    // two photos (listed out of order, one twice) before the first: they keep their order
+    let r = s.execute("album.orderPhotos", &json!({"ids": [o[4], o[2], o[4]], "before": o[0]})).unwrap();
+    assert_eq!(order(&r), vec![o[2], o[4], o[0], o[1], o[3]]);
+    assert_eq!(shown(&mut s), order(&r));
+    let r = s.execute("album.orderPhotos", &json!({"album": a, "ids": [o[2]]})).unwrap();
+    assert_eq!(order(&r), vec![o[4], o[0], o[1], o[3], o[2]], "no `before`: to the end");
+    // before one of the moved photos: before the next one that stays
+    let r = s.execute("album.orderPhotos", &json!({"ids": [o[0], o[1]], "before": o[1]})).unwrap();
+    assert_eq!(order(&r), vec![o[4], o[0], o[1], o[3], o[2]]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[2], o[4], o[0], o[1], o[3]], "one undo step per move");
+    // unknown ids are errors and change nothing
+    let other = s.catalog.photos().map(|p| p.id.0).find(|id| !o.contains(id)).unwrap();
+    assert!(s.execute("album.orderPhotos", &json!({"ids": [other]})).is_err());
+    assert!(s.execute("album.orderPhotos", &json!({"ids": [o[0]], "before": other})).is_err());
+    assert!(s.execute("album.orderPhotos", &json!({"ids": ["x"]})).is_err());
+    assert!(s.execute("album.orderPhotos", &json!({"ids": []})).is_err());
+    assert_eq!(shown(&mut s), vec![o[2], o[4], o[0], o[1], o[3]]);
+}
+
+#[test]
+fn moving_in_another_sort_switches_to_custom() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    assert_eq!(shown(&mut s), vec![o[1], o[2], o[3], o[4], o[0]]);
+}
+
+#[test]
+fn set_photo_order_lists_the_rest_after_and_persists() {
+    let dir = std::env::temp_dir().join(format!("lc-custom-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, true).unwrap();
+    let (a, ids) = album(&mut s);
+    let r = s.execute("album.setPhotoOrder", &json!({"album": a, "ids": [ids[3], ids[1], ids[3]]})).unwrap();
+    assert_eq!(order(&r), vec![ids[3], ids[1], ids[0], ids[2], ids[4]]);
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(shown(&mut s), vec![ids[3], ids[1], ids[0], ids[2], ids[4]], "kept across reopening");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_numbers_the_selection_in_custom_order() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": [ids[4], ids[0]]})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    // selected out of grid order: numbered in grid order all the same
+    s.selection = Selection { ids: vec![PhotoId(ids[0]), PhotoId(ids[4])], active: Some(PhotoId(ids[0])) };
+    let plans = s.execute("photo.renamePreview", &json!({"template": "Story-{seq}"})).unwrap();
+    let got: Vec<(u64, String)> =
+        plans.as_array().unwrap().iter().map(|p| (p["id"].as_u64().unwrap(), p["to"].as_str().unwrap().to_string())).collect();
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![ids[4], ids[0]]);
+    assert!(got[0].1.starts_with("Story-1.") && got[1].1.starts_with("Story-2."), "{got:?}");
+}
+
+// Feature: several orders of the same photos — Duplicate Album keeps the Custom Order, and each
+// copy is then arranged on its own (Lightroom Classic's way: one collection per order).
+#[test]
+fn duplicated_albums_keep_and_then_own_their_orders() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    let rev: Vec<u64> = ids.iter().rev().copied().collect();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": rev})).unwrap();
+    let b = s.execute("album.duplicate", &json!({"id": a})).unwrap()["id"].as_u64().unwrap();
+    let order_of = |s: &Session, id: u64| -> Vec<u64> { s.catalog.album_photo_order(AlbumId(id)).iter().map(|p| p.0).collect() };
+    assert_eq!(order_of(&s, b), rev);
+    assert_eq!(s.catalog.album(AlbumId(b)).unwrap().name, "Story copy");
+    s.execute("album.setPhotoOrder", &json!({"album": b, "ids": ids})).unwrap();
+    assert_eq!((order_of(&s, a), order_of(&s, b)), (rev.clone(), ids.clone()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(AlbumId(b)).is_none(), "one undo step each");
+    // not for folders, smart albums or unknown ids
+    let f = s.execute("album.create", &json!({"name": "F", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    for id in [f, 999_999] {
+        assert!(s.execute("album.duplicate", &json!({"id": id})).is_err());
+    }
+    assert!(s.execute("album.duplicate", &json!({})).is_err());
+}
+
+// Feature: a new album from selected photos starts in the order they are shown.
+#[test]
+fn new_album_from_selection_keeps_the_shown_order() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    let rev: Vec<u64> = ids.iter().rev().copied().collect();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": rev})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let b = s.execute("album.create", &json!({"name": "Pick", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    let got: Vec<u64> = s.catalog.album_photo_order(AlbumId(b)).iter().map(|p| p.0).collect();
+    assert_eq!(got, rev);
+}
+
+#[test]
+fn dropping_in_a_descending_custom_order_lands_where_the_grid_shows_it() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let saved = shown(&mut s);
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let grid = shown(&mut s);
+    assert_eq!(grid, saved.iter().rev().copied().collect::<Vec<_>>(), "descending shows the saved order reversed");
+    // drag the last photo of the grid onto the left side of the third: it lands just before it on screen
+    let r = s.execute("album.orderPhotos", &json!({"ids": [grid[4]], "before": grid[2]})).unwrap();
+    let want = vec![grid[0], grid[1], grid[4], grid[2], grid[3]];
+    assert_eq!(shown(&mut s), want, "the grid shows the photo before the one it was dropped on");
+    assert_eq!(order(&r), want.iter().rev().copied().collect::<Vec<_>>(), "saved in forward order");
+    assert!(!s.sort.ascending, "the view stays descending");
+}
+
+/// The keyboard moves (`album.moveEarlier` / `album.moveLater`, the drag's alternative): one place at a
+/// time as the grid shows it, spread-out photos gathered, nothing to move at an end (and no undo step).
+#[test]
+fn keyboard_moves_step_through_the_grid_order() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.selection = Selection::single(PhotoId(o[2]));
+    let r = s.execute("album.moveEarlier", &json!({})).unwrap();
+    assert_eq!(r["moved"], true);
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[1], o[3], o[4]]);
+    s.execute("album.moveLater", &json!({})).unwrap();
+    s.execute("album.moveLater", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[1], o[3], o[2], o[4]]);
+
+    // at an end, side by side: nothing moves and no undo step is added
+    let r = s.execute("album.moveEarlier", &json!({"ids": [o[0]]})).unwrap();
+    assert_eq!(r["moved"], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[1], o[2], o[3], o[4]], "the undo took back the last real move");
+
+    // photos that weren't side by side end up together, left of the first one's neighbour
+    s.execute("album.moveEarlier", &json!({"ids": [o[2], o[4]]})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[4], o[1], o[3]]);
+
+    // a descending Custom Order: "earlier" is still to the left in the grid
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let g = shown(&mut s);
+    s.execute("album.moveEarlier", &json!({"ids": [g[3]]})).unwrap();
+    assert_eq!(shown(&mut s), vec![g[0], g[1], g[3], g[2], g[4]], "one place left in the grid");
+
+    // only regular albums: photos outside it are refused, and so is a view without an album
+    let other = s.catalog.photos().map(|p| p.id.0).find(|id| !o.contains(id)).unwrap();
+    assert!(s.execute("album.moveLater", &json!({"ids": [other]})).is_err());
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    assert!(s.execute("album.moveLater", &json!({"ids": [o[0]]})).is_err());
+    assert!(s.catalog.album(AlbumId(a)).is_some());
+}
+
+/// A photo a filter hides is stepped over by the keyboard moves, so each move changes what the grid
+/// shows (CodeRabbit on #4937), and `ids` works with nothing selected.
+#[test]
+fn keyboard_moves_step_over_photos_a_filter_hides() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 3, "ids": o})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 1, "ids": [o[1]]})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3, "ratingOp": "atLeast"})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[0], o[2], o[3], o[4]]);
+    s.selection = Selection::default();
+    let r = s.execute("album.moveEarlier", &json!({"ids": [o[2]]})).unwrap();
+    assert_eq!(r["moved"], true);
+    assert_eq!(shown(&mut s), vec![o[2], o[0], o[3], o[4]], "past the hidden photo, to the left of the shown neighbour");
+    // the first shown photo, named with the hidden one: already first in the grid, so nothing moves
+    let before = shown(&mut s);
+    let r = s.execute("album.moveEarlier", &json!({"ids": [before[0], o[1]]})).unwrap();
+    assert_eq!(r["moved"], false);
+    assert_eq!(shown(&mut s), before);
+    s.execute("library.filter", &json!({"rating": 0})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "the hidden photo is still in the album");
+}
+
+/// With the view held (photos edited out of a filter stay until it is refreshed), an edit to another photo
+/// doesn't drop the photos the view held before (CodeRabbit on #4937).
+#[test]
+fn a_held_custom_order_view_keeps_what_it_held() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 3, "ids": o})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3, "ratingOp": "atLeast"})).unwrap();
+    s.hold_view = true;
+    shown(&mut s);
+    s.execute("photo.rate", &json!({"rating": 1, "ids": [o[1]]})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "held after it stopped matching");
+    s.execute("photo.rate", &json!({"rating": 4, "ids": [o[3]]})).unwrap();
+    assert!(shown(&mut s).contains(&o[1]), "still held after an edit to another photo");
+}
+
+/// New Album from photos shown in a descending Custom Order keeps the order they were shown in, also in
+/// that descending view (CodeRabbit on #4937).
+#[test]
+fn new_album_from_a_descending_custom_order_keeps_the_shown_order() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom", "ascending": false})).unwrap();
+    let g = shown(&mut s);
+    s.selection = Selection { ids: g.iter().map(|x| PhotoId(*x)).collect(), active: Some(PhotoId(g[0])) };
+    let n = s.execute("album.create", &json!({"name": "Copy", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": n})).unwrap();
+    assert_eq!(shown(&mut s), g);
+}

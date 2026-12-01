@@ -789,6 +789,16 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
             .collect();
+            let in_album = crate::panels::grid::custom_order_album(app).is_some();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(in_album && cur.key == Custom)));
+            // the drag's keyboard alternative: the selection one place earlier or later in the album's order
+            // as the commands' own check (`in_custom_album`): an album shown and photos selected
+            let sel = &app.session.selection;
+            let can_move = in_album && !(sel.ids.is_empty() && sel.active.is_none());
+            let keymap = &app.ui.settings.keymap;
+            for (id, label) in [("album.moveEarlier", "Move Earlier in Album"), ("album.moveLater", "Move Later in Album")] {
+                v.push(item(id, json!({}), label, crate::shortcuts::shortcut_of(keymap, id), can_move, None));
+            }
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing

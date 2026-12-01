@@ -329,6 +329,9 @@ fn accelerator(sc: &str) -> Option<Accelerator> {
         "`" => Code::Backquote,
         "," => Code::Comma,
         "Delete" => Code::Backspace,
+        // with modifiers only: bare arrows step through photos and move the selection in egui
+        "Left" if !mods.is_empty() => Code::ArrowLeft,
+        "Right" if !mods.is_empty() => Code::ArrowRight,
         // with modifiers only: a bare Enter belongs to text fields and tools
         "Enter" if !mods.is_empty() => Code::Enter,
         "F1" => Code::F1,
