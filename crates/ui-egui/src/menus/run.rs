@@ -503,7 +503,13 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.fit"
         | "map.setView"
         | "map.zoomIn"
-        | "map.zoomOut" => crate::panels::map::command(app, id, p).unwrap_or_else(|| Err(format!("unknown map command {id}"))),
+        | "map.zoomOut"
+        | "map.style1"
+        | "map.style2"
+        | "map.style3"
+        | "map.style4"
+        | "map.style5"
+        | "map.style6" => crate::panels::map::command(app, id, p).unwrap_or_else(|| Err(format!("unknown map command {id}"))),
         "map.navigator" => {
             app.ui.map.navigator_open = !app.ui.map.navigator_open;
             Ok(json!({"open": app.ui.map.navigator_open}))

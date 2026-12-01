@@ -430,7 +430,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | Id | Feature | Tier | Status | Evidence | Missing / notes |
 |---|---|---|---|---|---|
 | LR-MAP-INFO | Location in the info panel | P1 | ✅ | `cmd:photo.setMeta` (`location`, `city`, `state`, `country`, `gps`), `cmd:map.state`, `crates/ui-egui/src/panels/right/info.rs`, `crates/ui-egui/src/panels/map.rs`, `crates/ui-egui/src/tests/map_info.rs` | location, city, state/province, country and GPS editable; under them a map of the active photo's place (zoom 14, its pin, the tile credit; shares the Map view's tiles and textures; fetches only while on screen; grey with a note offline); a click opens the Map view centred there; Open in Browser shows the place on openstreetmap.org. Inside a private saved location (LRC-MAP-LOCATIONS) the map stays hidden, and none of its tiles are fetched, until Show Map (asked again in another private location; `crates/ui-egui/src/tests/map_locations.rs`) |
-| LR-MAP-MODULE | Map module [Classic] | P2 | 🟡 | `cmd:view.map`, `cmd:map.state`, `cmd:map.settings`, `cmd:map.showPins`, `crates/engine/src/map.rs`, `crates/ui-egui/src/panels/map.rs`, `crates/ui-egui/src/tests/map_keys.rs`, `docs/map.md` | A Map view (LRC-MAP-VIEW) with geotagging (LRC-MAP-GEOTAG), the location filter (LRC-MAP-FILTER), saved locations (LRC-MAP-LOCATIONS), track logs (LRC-MAP-TRACKLOG), the Info panel map (LR-MAP-INFO), the Map module's keys in the Map view (⌘K, `\`, H, O, = / −), Window ▸ Map and Settings ▸ Map (tile source, custom server, cache). Not yet: satellite / hybrid imagery without the user's own key (Esri needs one, and its keyed service has no imagery style), a place search, an offline basemap, the Map module's own panel layout |
+| LR-MAP-MODULE | Map module [Classic] | P2 | 🟡 | `cmd:view.map`, `cmd:map.state`, `cmd:map.settings`, `cmd:map.showPins`, `crates/engine/src/map.rs`, `crates/ui-egui/src/panels/map.rs`, `crates/ui-egui/src/tests/map_keys.rs`, `docs/map.md` | A Map view (LRC-MAP-VIEW) with geotagging (LRC-MAP-GEOTAG), the location filter (LRC-MAP-FILTER), saved locations (LRC-MAP-LOCATIONS), track logs (LRC-MAP-TRACKLOG), the Info panel map (LR-MAP-INFO), the Map module's keys in the Map view (⌘K, `\`, H, O, = / −, ⌘1… for the map styles, ⌘⇧K for the legend), Window ▸ Map and Settings ▸ Map (tile source, custom server, cache). Not yet: satellite / hybrid imagery without the user's own key (Esri needs one, and its keyed service has no imagery style), a place search, an offline basemap, the Map module's own panel layout |
 
 ## V. Preferences (PREF)
 
@@ -810,6 +810,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | patch | LR-MAP-MODULE: in the Map view ⌘1… pick the Map Style list's styles and ⌘⇧K shows / hides the legend; status unchanged (🟡) |
 | 2026-12-01 | patch | LRC-MAP-VIEW: Alt-drag (Option-drag) on the map draws a box the map zooms to; status unchanged (✅) |
 | 2026-12-01 | patch | LRC-MAP-VIEW: hovering a photo in the filmstrip highlights its pin on the map (`map.state` → `stripHover`); status unchanged (✅) |
 | 2026-12-01 | patch | LRC-MAP-GEOTAG: the map's right-click menu: Add GPS Coordinates to Selected Photos, Copy / Paste Coordinates, Create Collection from a pin; status unchanged (✅) |

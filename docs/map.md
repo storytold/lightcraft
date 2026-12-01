@@ -232,6 +232,8 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | `O` | Saved locations list (the navigator panel) shown / hidden |
 | `=` / `-`, ⌘= / ⌘- | Zoom the map in / out |
 | ⌘0 | Fit to Photos |
+| ⌘1 … ⌘6 | The Map Style list's styles, in its order (`map.style1` … `map.style6`) |
+| ⌘⇧K / Ctrl+Shift+K | Map legend shown / hidden |
 
 **Hide Pins** (`H`, the bottom toolbar, `map.showPins {on?}`) hides the photo pins: hidden, they can't be clicked,
 hovered or dragged. Saved locations and the track log stay. The choice is saved with the window state (`ui.json`).
