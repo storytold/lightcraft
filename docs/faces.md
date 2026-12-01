@@ -12,6 +12,15 @@ No model weights are part of LightCraft. Each one is a file you choose to get, f
   It runs in LightCraft's own code, with no extra runtime. It was trained on the WIDER FACE dataset; an MIT licence on
   weights does not settle that dataset's terms, so this is flagged for the maintainer. It finds faces; it does not
   identify anyone. **Photo ▸ Metadata ▸ Detect Faces** offers the download the first time you use it.
+- **Eyelid landmarks:** two MediaPipe v0.8.9 models (Apache-2.0), downloaded together for Assisted Culling's eye check
+  (`photo.analyze` with `eyes: true`). The [face landmark model](https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/face_landmark)
+  (1.2 MB) places 468 points on a face the detector found, which say where each eye and its corners are; its own
+  eyelid points stay close to an average eye and leave shut eyes looking open (tried on 26 closed eyes, it caught none).
+  The [iris landmark model](https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/iris_landmark) (2.6 MB)
+  then outlines the lids on a close crop of each eye, and the gap between them over the eye's width tells open from
+  closed. Both are TFLite files, read by LightCraft's own TFLite reader (`crates/faces/src/tflite.rs`: float32 and
+  float16 weights; convolutions, depthwise convolutions, PReLU, padding, max pooling, addition, flattening) into the
+  same interpreter; their output matches Google's own runtime on the same input. Neither says who a face is.
 - **Face recognition models** are large (AuraFace is 261 MB), and their licences and training data deserve a decision by
   the person installing them. Everything works without one: names from XMP, the People view, the face boxes.
 - **Recognition runs in LightCraft's own pure-Rust CPU interpreter**, shared with the detector. Dense
@@ -113,6 +122,8 @@ server share it.
 | Model | Licence of the weights | Trained on | Notes |
 | --- | --- | --- | --- |
 | YuNet 2023mar (detector) | MIT | WIDER FACE | 232 KB |
+| MediaPipe face landmark v0.8.9 (eyelids) | Apache-2.0 | Google's own collection of phone photos (model card), not public | 1.2 MB |
+| MediaPipe iris landmark v0.8.9 (eyelids) | Apache-2.0 | Google's own collection of eye photos (model card), not public | 2.6 MB |
 | AuraFace v1 | Apache-2.0 | "a commercial dataset", undisclosed | 261 MB; the best measured on sculpted busts |
 | SFace 2021dec | labelled Apache-2.0 | undocumented (the upstream repository mentions CASIA-WebFace, VGGFace2, MS1MV2) | 39 MB; two questions about commercial use are unanswered upstream |
 

@@ -4081,6 +4081,7 @@ dependencies = [
  "lightcraft-engine",
  "lightcraft-mcp",
  "lightcraft-merge",
+ "lightcraft-pipeline",
  "lightcraft-raster",
  "lightcraft-sysmem",
  "lightcraft-testkit",

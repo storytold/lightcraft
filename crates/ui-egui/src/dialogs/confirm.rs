@@ -178,12 +178,17 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),
         Dialog::AllMetadata { .. } | Dialog::SystemInfo { .. } | Dialog::WhatsNew | Dialog::Welcome { .. } => Ok(serde_json::Value::Null),
-        Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts } => {
+        Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts, check_eyes, reject_closed } => {
             app.ui.cull_burst = Some((*burst_gap, *similarity));
             app.ui.cull_stack = *stack_groups;
+            app.ui.cull_eyes = *check_eyes;
             let mut p = cull_params(*reject_below, *pick_best, *burst_gap, *similarity);
             p["stackGroups"] = json!(stack_groups);
             p["resetBursts"] = json!(reset_bursts);
+            if *check_eyes {
+                p["eyes"] = json!(true);
+                p["rejectClosedEyes"] = json!(reject_closed);
+            }
             app.run("photo.analyze", p)
         }
         Dialog::SmartRules { id, name, rules, parent, .. } => {

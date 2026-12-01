@@ -283,6 +283,13 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if !all.iter().any(|m| m["role"] == "detector" && m["installed"] == true) {
         hint(ui, t, "Detect Faces (Photo menu) needs it: a small one-time download.");
     }
+    heading(ui, t, "Eyelid landmarks");
+    for m in all.iter().filter(|m| m["role"] == "landmarks") {
+        model_row(app, ui, t, m, downloads.iter().find(|d| d["id"] == m["id"]), runtime);
+    }
+    if !all.iter().any(|m| m["role"] == "landmarks" && m["installed"] == true) {
+        hint(ui, t, "Assisted Culling's eye check needs it to tell open eyes from closed ones.");
+    }
     heading(ui, t, "Recognition models");
     for m in all.iter().filter(|m| m["role"] == "embedder") {
         model_row(app, ui, t, m, downloads.iter().find(|d| d["id"] == m["id"]), runtime);
@@ -320,7 +327,8 @@ fn scan_progress(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
     let id = m["id"].as_str().unwrap_or("").to_string();
-    let detector = m["role"] == "detector";
+    // the detector and the landmark model are installed, never "used" in place of another
+    let detector = m["role"] != "embedder";
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
     // a build that cannot run recognition models has no use for a download
@@ -470,7 +478,8 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.label(RichText::new(crate::i18n::tr("Already installed. Installing again is harmless.")).color(t.text_dim));
     }
     let download = info["download"].is_string();
-    let detector = m["role"] == "detector";
+    // the detector and the landmark model are installed, never "used" in place of another
+    let detector = m["role"] != "embedder";
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
         ui.add(
@@ -483,6 +492,17 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             )
             .wrap(),
         );
+        if m["role"] == "landmarks" {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(crate::i18n::tr(
+                        "The eye check uses two MediaPipe models, for the face and for the eyes, under the same licence from the same source: accepting downloads both.",
+                    ))
+                    .color(t.text_label),
+                )
+                .wrap(),
+            );
+        }
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
@@ -539,8 +559,29 @@ pub fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
 
 /// Photo ▸ Metadata ▸ Detect Faces without the detector: offer to download it (its terms first), the same as in Settings.
 pub fn offer_detector(app: &mut LightcraftApp) {
+    offer_role(app, "detector");
+}
+
+/// Assisted Culling's eye check without the eyelid landmark model: offer to download it, its terms first.
+pub fn offer_landmarks(app: &mut LightcraftApp) {
+    offer_role(app, "landmarks");
+}
+
+/// The eyelid models not installed yet.
+fn missing_landmarks(app: &mut LightcraftApp) -> Vec<String> {
     let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
-    if let Some(m) = list["models"].as_array().and_then(|a| a.iter().find(|m| m["role"] == "detector" && m["installed"] != true)) {
+    list["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "landmarks" && m["installed"] != true)
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn offer_role(app: &mut LightcraftApp, role: &str) {
+    let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
+    if let Some(m) = list["models"].as_array().and_then(|a| a.iter().find(|m| m["role"] == role && m["installed"] != true)) {
         open_download_dialog(app, m);
     }
 }
@@ -564,6 +605,15 @@ pub fn install(app: &mut LightcraftApp, path: &str, info: &Value, accepted: bool
         let r = app.run("faces.models.download", json!({"id": id, "acknowledged": true}));
         if r.is_ok() {
             app.caches.faces_dl_watch.push(id.to_string());
+            // the eye check needs both eyelid models, under one licence from one source: the terms just accepted
+            // (the dialog says so) cover the other one too
+            if info["model"]["role"] == "landmarks" {
+                for other in missing_landmarks(app).into_iter().filter(|o| o != id) {
+                    if app.run("faces.models.download", json!({"id": other, "acknowledged": true})).is_ok() {
+                        app.caches.faces_dl_watch.push(other);
+                    }
+                }
+            }
             // the progress is in Settings: stay there
             back_to_settings(app);
         }
@@ -572,7 +622,7 @@ pub fn install(app: &mut LightcraftApp, path: &str, info: &Value, accepted: bool
     let r = app.run("faces.models.install", json!({"path": path, "acknowledged": true}));
     if let Ok(v) = &r {
         let name = v["installed"]["name"].as_str().unwrap_or("The model");
-        app.ui.status = if v["installed"]["role"] == "detector" {
+        app.ui.status = if v["installed"]["role"] != "embedder" {
             format!("{name} is installed")
         } else {
             format!("{name} is installed and in use: face recognition is on")
@@ -807,7 +857,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
             .session
             .execute("faces.models.list", &json!({}))
             .ok()
-            .is_some_and(|l| l["models"].as_array().is_some_and(|a| a.iter().any(|m| m["id"] == id.as_str() && m["role"] == "detector")));
+            .is_some_and(|l| l["models"].as_array().is_some_and(|a| a.iter().any(|m| m["id"] == id.as_str() && m["role"] != "embedder")));
         let text = if detector { format!("{name} is installed") } else { format!("{name} is installed and in use: face recognition is on") };
         let toast = if detector {
             crate::i18n::tr_format!("{name} is installed", name = name)

@@ -18,6 +18,8 @@ pub enum Role {
     Detector,
     /// Turns an aligned face into a vector whose distance says whether two faces are the same person.
     Embedder,
+    /// Places points on a face found by a detector (eyelids, brows, lips…): it says nothing about who it is.
+    Landmarks,
 }
 
 /// Whether the weights may be used commercially.
@@ -90,6 +92,8 @@ pub enum OutputSpec {
     Embedding { dim: u32 },
     /// A detector whose outputs a built-in decoder understands (`"yunet-v2"`).
     Detector { decoder: String },
+    /// Face landmarks whose outputs a built-in decoder understands (`"mediapipe-face-468"`).
+    Landmarks { decoder: String },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -242,6 +246,14 @@ pub fn validate(m: &ModelManifest) -> Result<(), ManifestError> {
             }
             if !(1..=4096).contains(dim) {
                 return bad("output.dim", "must be 1 to 4096");
+            }
+        }
+        OutputSpec::Landmarks { decoder } => {
+            if m.role != Role::Landmarks {
+                return bad("output", "a landmark output needs the landmarks role");
+            }
+            if !crate::known::LANDMARK_DECODERS.contains(&decoder.as_str()) {
+                return bad("output.decoder", format!("unknown decoder `{}`", decoder.chars().take(40).collect::<String>()));
             }
         }
         OutputSpec::Detector { decoder } => {

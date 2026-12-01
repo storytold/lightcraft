@@ -177,12 +177,13 @@ fn hostile_ids_unsupported_models_and_odd_folders_are_handled() {
 
 /// A demo session with the real YuNet installed, for the tests that need it: `LC_YUNET_MODEL=<the .onnx file>` (what
 /// Settings > Faces downloads; nothing is committed). Without it those tests say so and pass.
-fn demo_with_yunet() -> Option<Session> {
+fn demo_with_yunet(name: &str) -> Option<Session> {
     let Some(file) = std::env::var_os("LC_YUNET_MODEL") else {
         lightcraft_testkit::skip!(Model, "LC_YUNET_MODEL is not set");
         return None;
     };
-    let dir = temp("yunet");
+    // each test its own folder: they run at once
+    let dir = temp(&format!("yunet-{name}"));
     let mut s = Session::with_demo();
     s.face_models_dir = Some(dir.join("models"));
     let r = s.execute("faces.models.install", &json!({"path": file.to_string_lossy(), "acknowledged": true}));
@@ -192,7 +193,7 @@ fn demo_with_yunet() -> Option<Session> {
 
 #[test]
 fn installing_the_detector_does_not_choose_it_as_the_recogniser_or_switch_recognition_on() {
-    let Some(mut s) = demo_with_yunet() else { return };
+    let Some(mut s) = demo_with_yunet("1") else { return };
     let l = s.execute("faces.models.list", &json!({})).unwrap();
     assert_eq!(find(&l, "yunet-2023mar")["installed"], true);
     assert_eq!(l["enabled"], false, "{l}");
@@ -290,7 +291,7 @@ fn detect_replaces_only_earlier_detections_and_is_one_undo_step() {
         name: name.map(str::to_string),
         description: description.map(str::to_string),
     };
-    let Some(mut s) = demo_with_yunet() else { return };
+    let Some(mut s) = demo_with_yunet("2") else { return };
     let id = s.active().unwrap();
     let mut meta = s.catalog.photo(id).unwrap().meta.clone();
     meta.regions =
@@ -640,4 +641,32 @@ fn the_cpu_only_switch_is_kept_and_bad_values_are_refused() {
     assert!(again.execute("faces.gpu", &json!({"cpuOnly": "yes"})).is_err());
     assert_eq!(again.execute("faces.gpu", &json!({"cpuOnly": false})).unwrap()["cpuOnly"], false);
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// The eyelid models (`LC_FACE_LANDMARKS_MODEL=<face_landmark.tflite>`, `LC_EYE_LANDMARKS_MODEL=<iris_landmark.tflite>`, what
+/// Settings > Faces downloads) install as TFLite files beside the detector, pass their self-tests, and are what the eye check
+/// asks for once the detector is there.
+#[test]
+fn the_landmark_model_installs_beside_the_detector_and_the_eye_check_asks_for_it() {
+    let (Some(file), Some(eye_file)) = (std::env::var_os("LC_FACE_LANDMARKS_MODEL"), std::env::var_os("LC_EYE_LANDMARKS_MODEL")) else {
+        lightcraft_testkit::skip!(Model, "LC_FACE_LANDMARKS_MODEL and LC_EYE_LANDMARKS_MODEL are not set");
+        return;
+    };
+    let Some(mut s) = demo_with_yunet("3") else { return };
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).take(2).collect();
+    let e = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::FaceLandmarks), "{e}");
+    let id = lightcraft_faces::known::FACE_LANDMARKS_ID;
+    let r = s.execute("faces.models.install", &json!({"path": file.to_string_lossy(), "acknowledged": true})).unwrap();
+    assert_eq!(r["installed"]["role"], "landmarks", "{r}");
+    assert_eq!(r["active"]["embedder"], Value::Null, "it is not a recogniser: {r}");
+    let home = s.face_models_dir.clone().unwrap().join(id);
+    assert!(home.join("model.tflite").is_file() && !home.join("model.onnx").exists());
+    assert_eq!(find(&s.execute("faces.models.list", &json!({})).unwrap(), id)["installed"], true);
+    // one of the two eyelid models is not enough
+    let e = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(crate::AiModel::FaceLandmarks), "{e}");
+    s.execute("faces.models.install", &json!({"path": eye_file.to_string_lossy(), "acknowledged": true})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap();
+    assert!(r["photos"].as_array().is_some_and(|p| p.iter().all(|p| p["eyes"]["faces"].is_array())), "{r}");
 }

@@ -7,12 +7,19 @@ use crate::manifest::{Colour, Commercial, InputSpec, Licence, ModelManifest, Out
 
 /// Detector output decoders built into LightCraft.
 pub const DECODERS: &[&str] = &["yunet-v2"];
+/// Landmark output decoders built into LightCraft.
+pub const LANDMARK_DECODERS: &[&str] = &["mediapipe-face-468", "mediapipe-eye-71"];
 
 /// The id of the face detector LightCraft runs (see [`yunet`]).
 pub const YUNET_ID: &str = "yunet-2023mar";
 pub const YUNET_SHA256: &str = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
 pub const SFACE_SHA256: &str = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 pub const AURAFACE_SHA256: &str = "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60";
+/// The id of the face landmark model the eye check runs (see [`crate::landmarks`]).
+pub const FACE_LANDMARKS_ID: &str = "mediapipe-face-landmark-v0.8.9";
+pub const FACE_LANDMARKS_SHA256: &str = "c603fa6149219a3e9487dc9abd7a0c24474c77263273d24868378cdf40aa26d1";
+pub const EYE_LANDMARKS_ID: &str = "mediapipe-iris-landmark-v0.8.9";
+pub const EYE_LANDMARKS_SHA256: &str = "d1744d2a09c25f501d39eba4faff47e53ecca8852c5ce19bce8eeac39357521f";
 
 fn licence(name: &str, commercial: Commercial, url: &str, notice: &str) -> Licence {
     Licence { name: name.into(), commercial, url: Some(url.into()), notice: notice.into() }
@@ -95,9 +102,60 @@ pub fn auraface() -> ModelManifest {
     }
 }
 
+/// MediaPipe's face landmark model (Google, `face_landmark.tflite` of MediaPipe v0.8.9): 468 points on a face,
+/// the eyelids among them, which is how Assisted Culling tells open eyes from closed ones.
+pub fn face_landmarks() -> ModelManifest {
+    ModelManifest {
+        id: FACE_LANDMARKS_ID.into(),
+        name: "MediaPipe face landmarks (eye check)".into(),
+        version: "0.8.9".into(),
+        role: Role::Landmarks,
+        licence: licence(
+            "Apache-2.0",
+            Commercial::Yes,
+            "https://github.com/google/mediapipe/blob/v0.8.9/LICENSE",
+            "Apache-2.0, copyright Google LLC. A separate opt-in download, used as published (TensorFlow Lite).",
+        ),
+        source: Some("https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/face_landmark".into()),
+        sha256: Some(FACE_LANDMARKS_SHA256.into()),
+        size_bytes: Some(1_241_896),
+        provenance: "Google's model card describes its training data only in general terms. It places points on a face; it does not identify anyone."
+            .into(),
+        input: InputSpec { width: 192, height: 192, colour: Colour::Rgb, mean: [0.0; 3], std: [255.0; 3], resize: Resize::Stretch },
+        output: OutputSpec::Landmarks { decoder: "mediapipe-face-468".into() },
+        thresholds: Thresholds::default(),
+        speed: None,
+    }
+}
+
+/// MediaPipe's iris landmark model (Google, `iris_landmark.tflite` of MediaPipe v0.8.9): on a close crop of one eye,
+/// the outline of its lids (and the iris), finer than the face landmarks', which keep a shut eye looking open.
+pub fn eye_landmarks() -> ModelManifest {
+    ModelManifest {
+        id: EYE_LANDMARKS_ID.into(),
+        name: "MediaPipe eye outline (eye check)".into(),
+        version: "0.8.9".into(),
+        role: Role::Landmarks,
+        licence: licence(
+            "Apache-2.0",
+            Commercial::Yes,
+            "https://github.com/google/mediapipe/blob/v0.8.9/LICENSE",
+            "Apache-2.0, copyright Google LLC. A separate opt-in download, used as published (TensorFlow Lite).",
+        ),
+        source: Some("https://github.com/google/mediapipe/tree/v0.8.9/mediapipe/modules/iris_landmark".into()),
+        sha256: Some(EYE_LANDMARKS_SHA256.into()),
+        size_bytes: Some(2_640_568),
+        provenance: "Google's model card describes its training data only in general terms. It outlines an eye; it does not identify anyone.".into(),
+        input: InputSpec { width: 64, height: 64, colour: Colour::Rgb, mean: [0.0; 3], std: [255.0; 3], resize: Resize::Stretch },
+        output: OutputSpec::Landmarks { decoder: "mediapipe-eye-71".into() },
+        thresholds: Thresholds::default(),
+        speed: None,
+    }
+}
+
 /// Every model we know by hash.
 pub fn all() -> Vec<ModelManifest> {
-    vec![yunet(), sface(), auraface()]
+    vec![yunet(), sface(), auraface(), face_landmarks(), eye_landmarks()]
 }
 
 /// The known model whose file has this SHA-256 (lowercase hex).
@@ -131,6 +189,12 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "face_recognition_sface_2021dec.onnx",
     ),
     ("auraface-v1", "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx", "glintr100.onnx"),
+    (
+        FACE_LANDMARKS_ID,
+        "https://github.com/google/mediapipe/raw/v0.8.9/mediapipe/modules/face_landmark/face_landmark.tflite",
+        "face_landmark.tflite",
+    ),
+    (EYE_LANDMARKS_ID, "https://github.com/google/mediapipe/raw/v0.8.9/mediapipe/modules/iris_landmark/iris_landmark.tflite", "iris_landmark.tflite"),
 ];
 
 /// How to download the model with this id, if LightCraft offers to.
@@ -195,9 +259,13 @@ mod tests {
             let Some(d) = download(&m.id) else { continue };
             assert!(d.url.starts_with("https://"), "{}: https only", d.id);
             assert!(!d.url.contains("/main/") && !d.url.contains("/master/"), "{}: pinned to a commit, not a branch", d.id);
-            assert!(d.file_name.ends_with(".onnx") && !d.file_name.contains(['/', '\\']), "{}", d.file_name);
+            assert!((d.file_name.ends_with(".onnx") || d.file_name.ends_with(".tflite")) && !d.file_name.contains(['/', '\\']), "{}", d.file_name);
             assert!(d.url.ends_with(&format!("/{}", d.file_name)), "{}: the address ends in the file's name", d.id);
-            assert!(d.base().starts_with("https://") && !d.base().ends_with('/') && !d.base().ends_with(".onnx"), "{}", d.base());
+            assert!(
+                d.base().starts_with("https://") && !d.base().ends_with('/') && !d.base().ends_with(".onnx") && !d.base().ends_with(".tflite"),
+                "{}",
+                d.base()
+            );
             assert_eq!((Some(d.size_bytes), Some(d.sha256.as_str())), (m.size_bytes, m.sha256.as_deref()), "{}", d.id);
             assert!(m.licence.commercial != Commercial::No, "{} is non-commercial and must not be offered", d.id);
         }

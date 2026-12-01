@@ -334,8 +334,12 @@ impl LightcraftApp {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
                 // no detector yet: offer it (its terms first) instead of only saying so
-                if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
+                if (id == "faces.detect" || id == "photo.analyze") && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
+                }
+                // the eye check also needs the eyelid landmark model
+                if id == "photo.analyze" && e.kind == ErrorKind::ModelMissing(AiModel::FaceLandmarks) {
+                    panels::faces::offer_landmarks(self);
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
