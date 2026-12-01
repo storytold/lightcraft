@@ -37,19 +37,14 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let stack_groups = flag_param("stackGroups")?;
     let reset = flag_param("resetBursts")?;
-    // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
-    let mut rows: Vec<(PhotoId, Option<i64>, f32, f32, [f32; 64])> = Vec::new();
-    let mut failed = Vec::new();
-    for id in ids {
-        match s.source_now(id, crate::media::SourceLevel::Thumb) {
-            Ok(src) => {
-                let t = s.catalog.photo(id).and_then(|p| p.captured.as_deref().and_then(secs));
-                use lightcraft_pipeline::cull;
-                rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src)));
-            }
-            Err(e) => failed.push(json!([id.0, e])),
-        }
+    let check_eyes = flag_param("eyes")?;
+    let reject_closed = flag_param("rejectClosedEyes")?;
+    if reject_closed && !check_eyes {
+        return Err(super::bad("photo.analyze", "`rejectClosedEyes` needs `eyes: true`"));
     }
+    let detector = if check_eyes { Some(super::face_detect::detector(s).map_err(|e| e.into_error("photo.analyze"))?) } else { None };
+    let (mut rows, failed, eye_scores) = measure(s, ids, detector.as_deref());
+    let eyes_of = |id: PhotoId| eye_scores.get(&id).map(|e| e.0);
     // bursts: consecutive (by capture time) look-alike shots
     rows.sort_by_key(|r| (r.1.unwrap_or(i64::MAX), r.0));
     // A photo whose burst was arranged by hand keeps it (burst, place, pick): only its scores
@@ -73,12 +68,14 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             group_of[j] = Some(g);
         }
     }
-    let mut best: std::collections::HashMap<u32, (usize, f32)> = Default::default();
+    // each burst's best: open eyes first, then sharp eyes (or the sharpest frame when no eyes were judged)
+    let key = |i: usize| super::eyes::best_key(rows[i].2, eyes_of(rows[i].0));
+    let mut best: std::collections::HashMap<u32, usize> = Default::default();
     for (i, g) in group_of.iter().enumerate() {
         if let Some(g) = g {
-            let e = best.entry(*g).or_insert((i, -1.0));
-            if rows[i].2 > e.1 {
-                *e = (i, rows[i].2);
+            let e = best.entry(*g).or_insert(i);
+            if key(i) > key(*e) {
+                *e = i;
             }
         }
     }
@@ -86,25 +83,31 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut rejected, mut picked) = (0, 0);
     let mut out = Vec::new();
     for (i, (id, _, sharp, clip, _)) in rows.iter().enumerate() {
+        let eyes = eyes_of(*id);
         let analysis = match kept[i] {
-            Some(k) => Analysis { sharpness: *sharp, clipped: *clip, ..k },
+            Some(k) => Analysis { sharpness: *sharp, clipped: *clip, eyes, ..k },
             None => {
                 let g = group_of[i];
-                let is_best = g.is_some_and(|g| best.get(&g).is_some_and(|b| b.0 == i));
-                Analysis { sharpness: *sharp, clipped: *clip, group: g, best: is_best, rank: None }
+                let is_best = g.is_some_and(|g| best.get(&g) == Some(&i));
+                Analysis { sharpness: *sharp, clipped: *clip, group: g, best: is_best, rank: None, eyes }
             }
         };
         let (g, is_best) = (analysis.group, analysis.best);
         ops.push(Op::SetAnalysis { id: *id, analysis: Some(analysis) });
         let flag = s.catalog.photo(*id).map(|p| p.flag).unwrap_or_default();
-        if reject_below.is_some_and(|t| *sharp < t) && flag != Flag::Reject {
+        let blinked = reject_closed && eye_scores.get(id).is_some_and(|e| e.1.is_some() && e.0.closed > 0);
+        if (reject_below.is_some_and(|t| *sharp < t) || blinked) && flag != Flag::Reject {
             ops.push(Op::SetFlag { id: *id, flag: Flag::Reject });
             rejected += 1;
         } else if pick_best && is_best && flag == Flag::None {
             ops.push(Op::SetFlag { id: *id, flag: Flag::Pick });
             picked += 1;
         }
-        out.push(json!({"id": id.0, "sharpness": (sharp * 10.0).round() / 10.0, "clipped": clip, "group": g, "best": is_best, "byHand": kept[i].is_some()}));
+        let mut row = json!({"id": id.0, "sharpness": (sharp * 10.0).round() / 10.0, "clipped": clip, "group": g, "best": is_best, "byHand": kept[i].is_some()});
+        if let Some(e) = eye_scores.get(id).and_then(|e| e.1.clone()) {
+            row["eyes"] = e;
+        }
+        out.push(row);
     }
     let mut stacks = 0;
     if stack_groups {
@@ -112,7 +115,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         // from its other photos when two or more remain. A burst culling grouped has the sharpest
         // of those on top; a burst arranged by hand keeps its order, its pick (place 0) on top.
         let index = s.catalog.stack_index();
-        let mut members: std::collections::BTreeMap<u32, Vec<(PhotoId, f32)>> = Default::default();
+        let mut members: std::collections::BTreeMap<u32, Vec<(PhotoId, usize)>> = Default::default();
         let mut arranged: std::collections::BTreeMap<u32, Vec<(u32, PhotoId)>> = Default::default();
         for (i, r) in rows.iter().enumerate() {
             if index.contains_key(&r.0) || !s.catalog.photo(r.0).is_some_and(|ph| !ph.deleted) {
@@ -126,14 +129,15 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 None => {
                     if let Some(g) = group_of[i] {
-                        members.entry(g).or_default().push((r.0, r.2));
+                        members.entry(g).or_default().push((r.0, i));
                     }
                 }
             }
         }
         let mut orders: Vec<Vec<PhotoId>> = Vec::new();
         for group in members.values() {
-            let Some(top) = group.iter().fold(None::<(PhotoId, f32)>, |b, m| if b.is_none_or(|b| m.1 > b.1) { Some(*m) } else { b }) else {
+            let Some(top) = group.iter().fold(None::<(PhotoId, usize)>, |b, m| if b.is_none_or(|b| key(m.1) > key(b.1)) { Some(*m) } else { b })
+            else {
                 continue;
             };
             let mut photos = vec![top.0];
@@ -161,6 +165,47 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kept = kept.iter().filter(|k| k.is_some()).count();
     Ok(json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed}))
+}
+
+/// One photo's measurements: id, capture time (seconds), focus, clipping, look-alike signature.
+type Row = (PhotoId, Option<i64>, f32, f32, [f32; 64]);
+/// A photo's eye check: its score, and what was found when it ran now (else the score an earlier run kept).
+type Eyes = std::collections::HashMap<PhotoId, (lightcraft_catalog::EyeScore, Option<Value>)>;
+
+/// Measure `ids` for culling, and check their eyes with `detector` when given.
+fn measure(s: &mut Session, ids: Vec<PhotoId>, detector: Option<&lightcraft_faces::yunet::Detector>) -> (Vec<Row>, Vec<Value>, Eyes) {
+    // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
+    let mut rows: Vec<Row> = Vec::new();
+    let mut failed = Vec::new();
+    // the eye check of each photo it ran on (else the one an earlier run kept)
+    let mut eye_scores: Eyes = Default::default();
+    for id in ids {
+        match s.source_now(id, crate::media::SourceLevel::Thumb) {
+            Ok(src) => {
+                let t = s.catalog.photo(id).and_then(|p| p.captured.as_deref().and_then(secs));
+                use lightcraft_pipeline::cull;
+                rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src)));
+            }
+            Err(e) => {
+                failed.push(json!([id.0, e]));
+                continue;
+            }
+        }
+        match detector {
+            Some(d) => match super::eyes::check(s, id, d) {
+                Ok(found) => {
+                    eye_scores.insert(id, (found.score(), Some(found.json())));
+                }
+                Err(e) => failed.push(json!([id.0, format!("eye check: {e}")])),
+            },
+            None => {
+                if let Some(e) = s.catalog.photo(id).and_then(|p| p.analysis).and_then(|a| a.eyes) {
+                    eye_scores.insert(id, (e, None));
+                }
+            }
+        }
+    }
+    (rows, failed, eye_scores)
 }
 
 /// A photo now hidden inside a collapsed stack must not stay the active one: its stack's top
@@ -373,7 +418,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
+            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false), eyes?: bool (false), rejectClosedEyes?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). With `eyes` (needs the YuNet face detector, Settings ▸ Faces) it also finds the faces and checks their eyes: open or closed, and how sharp (0..100), on the photo at preview size; a burst's best is then the one with fewest closed eyes, then the sharpest eyes, and `rejectClosedEyes` rejects photos where someone's eyes read closed. The eye check is a heuristic (glasses, deep shadow and profiles can fool it): faces it can't judge read `unsure` and count as neither. Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand, eyes?: {faces: [{rect, score, eyeDistance, fineDetail, closed, eyes: [{at, state, sharpness, openness, bright}]}], tooSmall, closed, sharpness}}], groups, kept, stacks, rejected, picked, failed}",
             always,
             analyze
         ),

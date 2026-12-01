@@ -441,6 +441,24 @@ pub struct Analysis {
     /// catalog JSON then, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<u32>,
+    /// What the eye check found, when culling looked at the eyes (`photo.analyze` `eyes`). Left
+    /// out of the catalog JSON until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eyes: Option<EyeScore>,
+}
+
+/// Assisted culling's eye check of a photo: the faces whose eyes could be judged, how many of
+/// them have their eyes closed, and how sharp the eyes are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EyeScore {
+    /// Faces found whose eyes were large enough to judge.
+    pub faces: u16,
+    /// Of those, faces whose eyes read closed.
+    pub closed: u16,
+    /// Eye focus 0 (blurred) .. 100 (crisp): the sharper eye of the largest face; `None` with no
+    /// face to judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<f32>,
 }
 
 impl Analysis {

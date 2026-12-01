@@ -12,12 +12,14 @@
 //! lightcraft-cli controls [--json]
 //! lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
 //! lightcraft-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
+//! lightcraft-cli eye-check [FILES…] [--list FILE] --out DIR
 //! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod alloc_release;
 mod bench_cull;
+mod eye_check;
 
 use std::io::Write;
 use std::path::Path;
@@ -118,6 +120,11 @@ USAGE:
       rating, and importing N files in place (default 2000) and copying M (default 200). Libraries
       are made in a new folder under DIR (default: the temp folder); nothing is written next to the
       photos. --files K reads only the first K files by name (a sample of a slow network folder).
+  lightcraft-cli eye-check [FILES…] [--list FILE] --out DIR
+      Run Assisted Culling's eye check (open / closed, eye focus) on the photos and write, for
+      every face it judged, the face and the eye patches it measured, with report.json and an
+      index.html to look through. The photos are added in place to a new library in DIR (which
+      must be new or empty); nothing is written next to them. Needs the YuNet face detector.
   lightcraft-cli --version | --help
 ";
 
@@ -205,6 +212,7 @@ fn main() -> ExitCode {
         Some("denoise-serve") => denoise_serve(&args[1..]),
         Some("calibrate") => calibrate(&args[1..]),
         Some("bench-cull") => bench_cull::run(&args[1..]),
+        Some("eye-check") => eye_check::run(&args[1..]),
         Some("--version" | "-V" | "version") => {
             println!("lightcraft-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())

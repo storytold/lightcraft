@@ -4764,3 +4764,70 @@ fn a_broken_link_before_dotdot_is_an_error() {
     assert_eq!(crate::import::browse_spelling(&link.join("..")).unwrap(), dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Assisted culling's eye check: a burst's best is the photo whose eyes are open even when another
+/// frame is sharper, an eye check kept from an earlier run still counts when culling runs again
+/// without one, and the check refuses to run without the face detector.
+#[test]
+fn assisted_culling_prefers_open_eyes_and_needs_the_detector_to_check_them() {
+    let dir = temp_dir("cull-eyes");
+    let scene = lightcraft_scenes::demo_library()[0].render(480, 320);
+    let mut soft = scene.clone();
+    for y in 1..soft.height - 1 {
+        for x in 1..soft.width - 1 {
+            let w = scene.width;
+            let at = |dx: usize, dy: usize| scene.data[(y + dy - 1) * w + x + dx - 1];
+            let mut acc = [0f32; 3];
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let c = at(dx, dy);
+                    acc = [acc[0] + c[0], acc[1] + c[1], acc[2] + c[2]];
+                }
+            }
+            soft.data[y * w + x] = acc.map(|v| v / 9.0);
+        }
+    }
+    for (img, name) in [(&scene, "a_sharp_blink.png"), (&soft, "b_soft_open.png")] {
+        let data: Vec<[u8; 4]> = img
+            .data
+            .iter()
+            .map(|c| {
+                let e = |v: f32| (lightcraft_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                [e(c[0]), e(c[1]), e(c[2]), 255]
+            })
+            .collect();
+        let png = lightcraft_codecs::encode_png(
+            &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: img.width, height: img.height, data }),
+            &Default::default(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(name), png).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    let by_name = |s: &Session, n: &str| s.catalog.photos().find(|p| p.file_name == n).unwrap().id;
+    let (blink, open) = (by_name(&s, "a_sharp_blink.png"), by_name(&s, "b_soft_open.png"));
+    for (id, at) in [(blink, "2026-05-01T10:00:00"), (open, "2026-05-01T10:00:01")] {
+        s.commit("t", lightcraft_catalog::Op::SetCaptured { id, captured: Some(at.into()) }).unwrap();
+    }
+    let an = |s: &Session, id| s.catalog.photo(id).unwrap().analysis.unwrap();
+    // without eye checks the sharper frame is the burst's best
+    s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+    assert!(an(&s, blink).best && an(&s, blink).sharpness > an(&s, open).sharpness);
+    // what an earlier eye check found: a blink in the sharp frame, open eyes in the soft one
+    for (id, closed) in [(blink, 1), (open, 0)] {
+        let eyes = Some(lightcraft_catalog::EyeScore { faces: 1, closed, sharpness: Some(50.0) });
+        s.commit("t", lightcraft_catalog::Op::SetAnalysis { id, analysis: Some(lightcraft_catalog::Analysis { eyes, ..an(&s, id) }) }).unwrap();
+    }
+    s.execute("photo.analyze", &json!({"ids": ids, "pickBest": true})).unwrap();
+    assert!(an(&s, open).best && !an(&s, blink).best, "open eyes beat a sharper blink");
+    assert_eq!(an(&s, blink).eyes.map(|e| e.closed), Some(1), "the eye check is kept when culling runs without one");
+    assert_eq!(s.catalog.photo(open).unwrap().flag, lightcraft_catalog::Flag::Pick);
+    // checking eyes needs the face detector; rejecting closed eyes needs the check
+    let err = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).unwrap_err();
+    assert!(matches!(err.kind(), crate::ErrorKind::ModelMissing(_)) || err.to_string().contains("face models"), "{err}");
+    let err = s.execute("photo.analyze", &json!({"ids": ids, "rejectClosedEyes": true})).unwrap_err();
+    assert!(err.to_string().contains("eyes"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
