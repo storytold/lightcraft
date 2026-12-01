@@ -94,7 +94,8 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `faces.renamePerson {from, to, merge?}`: give every in-library face of `from` the exact name `to`, as one undo
 /// step. Names match the People view (trimmed, case-insensitive). A `to` that is already someone else is refused
-/// unless `merge` is set, and then the two people become one. The sidecar is not touched, and a refusal changes nothing.
+/// unless `merge` is set, and then the two people become one. With auto-write on, each changed original's sidecar is
+/// rewritten; a refusal changes nothing.
 fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.renamePerson";
     let from = match p.get("from") {
