@@ -25,7 +25,9 @@ fn demo() -> Headless {
 /// Tests that start their own activity tasks do not need a catalog or initial photo renders.
 fn activity_only() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
-    Headless::new(app, [1200.0, 800.0], 1.0)
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(T, |h| h.app.fonts_ready), "the activity fixture accepts input");
+    h
 }
 
 /// Check whether a widget with the given identifier is registered.
