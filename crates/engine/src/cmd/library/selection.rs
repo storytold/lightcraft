@@ -332,9 +332,15 @@ pub(super) fn grid_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
 pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before: Option<PhotoId>, label: &str) -> Result<Value> {
     let reversed = custom_album(s) == Some(a) && s.sort.key == lightcraft_catalog::SortKey::Custom && !s.sort.ascending;
     let base = grid_order(s, a);
+    // a stack moves whole: the grid shows it where its first photo in the order is, so moving only the
+    // photo on top would leave it where it was
+    let unit = |p: PhotoId| s.catalog.stack_of(p).map_or(Unit::Photo(p), |st| Unit::Stack(st.id));
+    let moved_units: std::collections::HashSet<Unit> = moved.iter().map(|p| unit(*p)).collect();
+    let moving: std::collections::HashSet<PhotoId> = base.iter().copied().filter(|x| moved_units.contains(&unit(*x))).collect();
     // the moved photos keep their order among themselves
-    let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
     let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
+    // dropping on a stack: before its first photo in the order, where the grid shows it
+    let before = before.and_then(|b| base.iter().copied().find(|x| unit(*x) == unit(b)));
     // dropping before one of the moved photos: before the first photo after it that stays
     let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
     let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();
@@ -344,6 +350,13 @@ pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before
         order.reverse();
     }
     set_custom_order(s, a, order, label)
+}
+
+/// One place in a Custom Order: a photo, or a stack with all its photos.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Unit {
+    Photo(PhotoId),
+    Stack(lightcraft_catalog::StackId),
 }
 
 /// The photos a keyboard move takes: `ids`, else the selection, kept to members of the album shown.
@@ -369,12 +382,17 @@ pub(super) fn move_step(s: &mut Session, p: &Value, later: bool) -> Result<Value
     // the neighbours are the photos the grid shows: one a filter hides is stepped over, not swapped with
     let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
     let grid: Vec<PhotoId> = s.visible_cloned().into_iter().filter(|x| members.contains(x)).collect();
-    let moving: std::collections::HashSet<PhotoId> = moved.iter().copied().collect();
+    // a stack is one place in the grid, whether it shows one photo or all of them
+    let unit = |p: PhotoId| s.catalog.stack_of(p).map_or(Unit::Photo(p), |st| Unit::Stack(st.id));
+    let mut grid: Vec<PhotoId> = grid;
+    grid.dedup_by(|x, y| unit(*x) == unit(*y));
+    let moved_units: std::collections::HashSet<Unit> = moved.iter().map(|p| unit(*p)).collect();
+    let moving: std::collections::HashSet<PhotoId> = grid.iter().copied().filter(|x| moved_units.contains(&unit(*x))).collect();
     let first = grid.iter().position(|x| moving.contains(x));
     let last = grid.iter().rposition(|x| moving.contains(x));
     let (Some(first), Some(last)) = (first, last) else { return Err(bad(c, "none of these photos is shown in the album")) };
     // already at that end, side by side: nothing to move (a target a filter hides isn't in the grid to count)
-    let shown = grid.iter().filter(|x| moving.contains(x)).count();
+    let shown = moving.len();
     let together = last - first + 1 == shown;
     let at_end = if later { last + 1 == grid.len() } else { first == 0 };
     if together && at_end {

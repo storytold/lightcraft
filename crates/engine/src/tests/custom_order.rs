@@ -276,3 +276,37 @@ fn new_album_from_a_descending_custom_order_keeps_the_shown_order() {
     s.execute("library.source", &json!({"kind": "album", "id": n})).unwrap();
     assert_eq!(shown(&mut s), g);
 }
+
+/// A stack is one place in a Custom Order, shown where its first photo in the order is: the keyboard
+/// moves and a drag move it whole, and other photos move past it, collapsed or expanded.
+#[test]
+fn a_stack_moves_as_one_place() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(6).map(|p| p.0).collect();
+    let a = s.execute("album.create", &json!({"name": "Story"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": a, "ids": ids})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    // a collapsed stack topped by o[3], with the first photo in the order in it: shown first
+    s.execute("stack.group", &json!({"ids": [o[3], o[5], o[1], o[0]], "top": o[3]})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[3], o[2], o[4]]);
+    s.selection = Selection::single(PhotoId(o[3]));
+    assert_eq!(s.execute("album.moveLater", &json!({})).unwrap()["moved"], true);
+    assert_eq!(shown(&mut s), vec![o[2], o[3], o[4]], "the stack one place later");
+    s.selection = Selection::single(PhotoId(o[4]));
+    s.execute("album.moveEarlier", &json!({})).unwrap();
+    s.execute("album.moveEarlier", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[4], o[2], o[3]], "a photo past the stack");
+    // a drag of the stack's top photo to the front takes the stack along
+    s.execute("album.orderPhotos", &json!({"ids": [o[3]], "before": o[4]})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[3], o[4], o[2]]);
+    // expanded, its photos are side by side and still one place
+    s.execute("stack.expandAll", &json!({})).unwrap();
+    let open = shown(&mut s);
+    assert_eq!(open.len(), 6);
+    s.selection = Selection::single(PhotoId(o[2]));
+    s.execute("album.moveEarlier", &json!({})).unwrap();
+    s.execute("album.moveEarlier", &json!({})).unwrap();
+    assert_eq!(shown(&mut s).first(), Some(&o[2]), "past the whole expanded stack in two moves");
+}
