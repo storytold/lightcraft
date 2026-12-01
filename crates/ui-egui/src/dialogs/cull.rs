@@ -198,4 +198,26 @@ mod cull_dialog_tests {
         h.step();
         assert_eq!(burst(&h), (1800.0, 1.0));
     }
+
+    #[test]
+    fn checking_eyes_is_asked_of_photo_analyze_and_remembered() {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+        h.step();
+        h.app.run("dialog.cull", json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(h.app.widgets.iter().any(|(w, _)| w == "check:cullEyes"), "the eye check is offered");
+        if let Some(Dialog::Cull { check_eyes, reject_closed, .. }) = &mut h.app.ui.dialog {
+            *check_eyes = true;
+            *reject_closed = true;
+        }
+        // this headless session has no face detector: culling says so instead of culling without the eyes
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_ne!(r["ok"], true, "{r}");
+        assert!(h.app.ui.cull_eyes, "the choice is remembered");
+        h.app.ui.dialog = None;
+        h.app.run("dialog.cull", json!({})).unwrap();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Cull { check_eyes: true, reject_closed: false, .. })), "{:?}", h.app.ui.dialog);
+    }
 }

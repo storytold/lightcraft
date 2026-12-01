@@ -181,6 +181,8 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
+    /// Whether Assisted Culling checked eyes the last time it was confirmed (this session).
+    pub cull_eyes: bool,
     /// "More" faces the user hid with ×, for this session: (photo, region index).
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
@@ -605,6 +607,7 @@ impl Default for UiState {
             last_person: None,
             cull_burst: None,
             cull_stack: false,
+            cull_eyes: false,
             dismissed_faces: Default::default(),
             unnamed_selected: Default::default(),
             unnamed_name: String::new(),

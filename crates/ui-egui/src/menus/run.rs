@@ -1481,6 +1481,8 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 burst_gap,
                 similarity,
                 reset_bursts: false,
+                check_eyes: app.ui.cull_eyes,
+                reject_closed: false,
             });
             Ok(Value::Null)
         }

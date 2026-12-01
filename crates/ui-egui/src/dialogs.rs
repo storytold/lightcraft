@@ -852,7 +852,7 @@ fn auto_stack_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
 
 /// The body of the Cull dialog.
 fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts } = dlg else { return };
+    let Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts, check_eyes, reject_closed } = dlg else { return };
     let n = app.session.selection.ids.len();
     let scope = if n > 1 {
         crate::i18n::tr_format!("the {n} selected photos", n = n)
@@ -877,7 +877,22 @@ fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut D
         }))
         .color(t.text_dim),
     );
-    let r = ui.checkbox(pick_best, crate::i18n::tr("Pick the sharpest photo of each burst"));
+    let r = ui.checkbox(check_eyes, crate::i18n::tr("Check eyes: open or closed, and eye focus"));
+    crate::widgets::register(ui, "check:cullEyes", r.rect);
+    ui.add_enabled_ui(*check_eyes, |ui| {
+        let r = ui.checkbox(reject_closed, crate::i18n::tr("Reject photos where someone's eyes are closed"));
+        crate::widgets::register(ui, "check:cullRejectClosed", r.rect);
+    });
+    ui.label(
+        egui::RichText::new(crate::i18n::tr(if *check_eyes {
+            "Uses the face detector (Settings → Faces). Eyes are measured, not recognised: glasses, deep shadow and faces in profile can fool it, and eyes it can't judge are left alone."
+        } else {
+            "Bursts are judged by focus alone."
+        }))
+        .color(t.text_dim),
+    );
+    let pick = if *check_eyes { "Pick the best photo of each burst (open, sharp eyes first)" } else { "Pick the sharpest photo of each burst" };
+    let r = ui.checkbox(pick_best, crate::i18n::tr(pick));
     crate::widgets::register(ui, "check:cullPick", r.rect);
     let r = ui.checkbox(stack_groups, crate::i18n::tr("Stack each burst, best photo on top"));
     crate::widgets::register(ui, "check:cullStack", r.rect);

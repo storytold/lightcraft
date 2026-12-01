@@ -334,7 +334,7 @@ impl LightcraftApp {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
                 // no detector yet: offer it (its terms first) instead of only saying so
-                if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
+                if (id == "faces.detect" || id == "photo.analyze") && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
                 }
             }

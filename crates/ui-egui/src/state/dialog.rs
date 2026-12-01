@@ -185,7 +185,9 @@ pub enum Dialog {
     /// Photo ▸ Assisted Culling: reject photos below this focus score (0 = none), pick the best
     /// of each burst (and stack each burst, best on top, with `stack_groups`); shots at most
     /// `burst_gap` seconds apart and at least `similarity` alike are a burst. Bursts arranged by
-    /// hand (Window ▸ Bursts) are kept unless `reset_bursts`.
+    /// hand (Window ▸ Bursts) are kept unless `reset_bursts`. With `check_eyes` the faces' eyes
+    /// are checked too (open or closed, eye focus; needs the face detector), and `reject_closed`
+    /// rejects photos where someone's eyes read closed.
     Cull {
         reject_below: f32,
         pick_best: bool,
@@ -195,6 +197,10 @@ pub enum Dialog {
         similarity: f32,
         #[serde(default)]
         reset_bursts: bool,
+        #[serde(default)]
+        check_eyes: bool,
+        #[serde(default)]
+        reject_closed: bool,
     },
     /// Help ▸ System Info: (label, value) rows.
     DenoiseModel {
