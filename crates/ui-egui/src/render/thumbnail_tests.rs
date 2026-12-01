@@ -1655,8 +1655,8 @@ fn curve_input_native_worker_keeps_request_identity_through_failure_and_recovery
     assert!(app.renderer.pool.wait(timeout));
     app.renderer.poll(&ctx, &mut app.session);
     let message = app.renderer.failure_messages.last().unwrap();
-    assert!(message.contains(replacement.to_str().unwrap()), "{message}");
-    assert!(!message.contains(later.to_str().unwrap()), "the catalog changed after submission: {message}");
+    assert!(message.contains(&format!("{:?}", replacement.to_str().unwrap())), "{message}");
+    assert!(!message.contains(&format!("{:?}", later.to_str().unwrap())), "the catalog changed after submission: {message}");
     assert!(!app.renderer.requests.contains_key(&slot));
     assert!(!app.renderer.is_pending(slot));
     app.session.media.file_loader =
