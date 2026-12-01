@@ -194,6 +194,9 @@ Lightroom Classic's Map ▸ Tracklog does.
   window; the map fits the log when it lands. A file that isn't GPX, has no tracks or no timed points, is larger
   than 50 MB or has more than 2 million timed points (or 10,000 tracks) is refused with a message, and the log
   loaded before stays. The log is for the session only: it isn't saved with the library.
+- **Recent Tracklogs.** The Tracklog menu lists the last 5 logs that loaded, newest first (kept with the window
+  state in `ui.json`, not with a library; a refused file isn't listed). Picking one loads it again; a file that is
+  gone is greyed. Clear Recent Tracklogs empties the list.
 - **Drawing.** Each track's segments are projected once when it loads. Every point gets a Douglas–Peucker rank, so
   the line for a zoom keeps the points above that zoom's tolerance (about 0.6 points of error; the ends are always
   kept), built once per zoom in chunks that are clipped to the view. Lines are cut where they cross ±180° and
@@ -220,7 +223,8 @@ Lightroom Classic's Map ▸ Tracklog does.
 
 `map.state` → `trackLog` adds `loading` (the file being read), `drawn` (lines, points handed to the painter, the
 level's points, zoom, `levelMs`, `clipMs`), `ticks` (the marks on screen) and `onTrack`. Widgets: `map:tracklog`,
-`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`.
+`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`, `map:tracklog:recent`,
+`map:tracklog:recent:<index>`, `map:tracklog:recentClear`.
 
 The track maths, the loader and the menu are ported from PR #916 (Jason Baldwin); the GPX parser's track indexes,
 names and caps are in the shared craft-metadata library this repository already uses.

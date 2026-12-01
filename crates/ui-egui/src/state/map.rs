@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// How many track logs Recent Tracklogs keeps.
+pub const RECENT_TRACKS: usize = 5;
+
 /// State for the Map module (viewport center, zoom, locked, filters). The tile source is a
 /// library preference in the engine (`map.tileSource`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20,6 +23,9 @@ pub struct MapUi {
     /// The photo pins are shown (H in the Map view, `map.showPins`); hidden pins can't be clicked,
     /// hovered or dragged, and saved locations and track logs stay.
     pub show_pins: bool,
+    /// The track logs loaded last (paths, newest first, at most [`RECENT_TRACKS`]): the Tracklog
+    /// menu's Recent Tracklogs. Saved with the window state (`ui.json`), not with a library.
+    pub recent_tracks: Vec<String>,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -107,6 +113,7 @@ impl Default for MapUi {
             legend_open: true,
             navigator_open: true,
             show_pins: true,
+            recent_tracks: Vec::new(),
             fitted: false,
             last_canvas: None,
             pin_drag: None,
