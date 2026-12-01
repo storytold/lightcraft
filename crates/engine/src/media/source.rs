@@ -136,6 +136,8 @@ pub type PairLoader = Arc<dyn Fn(&str, usize, &DenoiseSpec, RawDecode<'_>) -> Re
 
 /// A photo's denoised picture next to its plain one, and the last mix of the two that was asked for.
 pub struct Twin {
+    /// Which product a render actually decoded, so a delayed render cannot replace a different model's source.
+    pub(super) product_key: String,
     pub image: Arc<Rgb32f>,
     /// The Amount (in thousandths) and the picture mixed for it, so dragging other sliders keeps one source picture.
     mix: std::sync::Mutex<Option<(u32, Arc<Rgb32f>)>>,
@@ -143,7 +145,7 @@ pub struct Twin {
 
 impl Twin {
     pub fn new(image: Arc<Rgb32f>) -> Twin {
-        Twin { image, mix: std::sync::Mutex::new(None) }
+        Twin { image, product_key: String::new(), mix: std::sync::Mutex::new(None) }
     }
 
     /// Bytes reserved for the twin and its lazy mix, before either cache cost can grow.
@@ -343,7 +345,7 @@ impl SourceRef {
                                     image: Arc::new(image),
                                     info: Some(info),
                                     camera_tone: None,
-                                    denoised: twin.map(|t| Arc::new(Twin::new(Arc::new(t)))),
+                                    denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
                                     from_proxy: false,
