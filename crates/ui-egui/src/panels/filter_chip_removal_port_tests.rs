@@ -161,10 +161,16 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
-fn rating_removal_sends_only_rating_clear_once_and_keeps_text_selection_and_order() {
+fn rating_removal_clears_stars_and_operator_once_and_keeps_text_selection_and_order() {
     let mut f = Frames::new(1000.0);
+    // Clearing just the stars of an exact rating would select unrated photos, not remove the filter.
+    f.app.session.execute("library.filter", &json!({"rating": 5, "ratingOp": "exactly"})).unwrap();
+    assert_eq!(f.app.session.filter.rating_op, lightcraft_catalog::RatingOp::Exactly);
+    f.app.session.journal.clear();
+    f.settle();
     let mut expected = f.app.session.filter.clone();
     expected.rating = 0;
+    expected.rating_op = lightcraft_catalog::RatingOp::AtLeast;
     let selection = f.app.session.selection.clone();
     let revision = f.app.session.catalog.revision;
     assert_eq!(f.visible(), [101]);
@@ -172,7 +178,7 @@ fn rating_removal_sends_only_rating_clear_once_and_keeps_text_selection_and_orde
     f.click_at(at, PointerButton::Primary);
     assert_eq!(f.app.session.filter, expected);
     assert_eq!(f.app.ui.search, "harbor");
-    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0}))]);
+    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"}))]);
     assert_eq!(f.app.session.selection, selection);
     assert_eq!(f.app.session.catalog.revision, revision);
     let order: Vec<_> = f.all.iter().copied().filter(|id| [101, 102].contains(id)).collect();
@@ -296,7 +302,7 @@ fn natural_enter_press_removal_reindex_and_release_never_activate_the_next_chip(
     f.settle();
     observe_focus(&f, "after Space up / final chip removal");
     assert_eq!(f.app.session.filter.rating, 0);
-    assert_eq!(f.edits(), [("library.filter".into(), json!({"text": ""})), ("library.filter".into(), json!({"rating": 0}))]);
+    assert_eq!(f.edits(), [("library.filter".into(), json!({"text": ""})), ("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"}))]);
 }
 
 #[test]
@@ -313,7 +319,7 @@ fn natural_last_chip_enter_press_and_release_preserve_the_first_constraint() {
     assert_eq!(f.app.session.filter.text, "harbor");
     assert_eq!(f.app.ui.search, "harbor");
     assert_eq!(f.app.session.filter.rating, 0);
-    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0}))]);
+    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"}))]);
 }
 
 #[test]
@@ -354,14 +360,14 @@ fn chip_removal_then_filterbar_clear_restores_library_order_without_photo_edits(
     assert_eq!(f.app.ui.search, "harbor");
     assert_eq!(f.app.session.filter.text, "harbor");
     assert_eq!(f.visible(), original_order.iter().copied().filter(|id| [101, 102].contains(id)).collect::<Vec<_>>());
-    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating":0}))]);
+    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"}))]);
     let clear = real_rect(&f, "button:filterClear").center();
     f.click_at(clear, PointerButton::Primary);
     assert_eq!(f.app.session.filter, Default::default());
     assert!(f.app.ui.search.is_empty());
     assert_eq!(f.visible(), original_order);
     assert!(!f.hits.iter().any(|(key, _)| key.starts_with("chip:")));
-    let expected = vec![("library.filter".into(), json!({"rating":0})), ("library.clearFilter".into(), json!({}))];
+    let expected = vec![("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"})), ("library.clearFilter".into(), json!({}))];
     assert_eq!(f.edits(), expected);
     let disabled = real_rect(&f, "button:filterClear").center();
     f.click_at(disabled, PointerButton::Primary);
@@ -439,7 +445,7 @@ fn measured_release_keeps_filter(mode: &str) {
     let hit = f.hits.iter().find(|(k, _)| k == "chip:1").unwrap().1;
     assert_eq!(hit.id, owner);
     f.click_at(hit.interact_rect.center(), PointerButton::Primary);
-    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating":0}))]);
+    assert_eq!(f.edits(), [("library.filter".into(), json!({"rating": 0, "ratingOp": "atLeast"}))]);
     assert_eq!(histories(&f.app), before);
     assert_eq!(f.app.session.selection, selection);
     assert_eq!(f.app.session.catalog.revision, revision);
