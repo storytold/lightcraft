@@ -45,11 +45,7 @@ impl Stale {
 /// the photo they were copied from). No file-system calls.
 pub fn stale(cat: &Catalog, all: bool) -> Vec<Stale> {
     cat.photos()
-        .filter(|p| {
-            p.copy_of.is_none()
-                && (p.preview_only_stale()
-                    || (all && (p.preview_only.is_some() || p.format.eq_ignore_ascii_case("orf") || p.format.eq_ignore_ascii_case("ori"))))
-        })
+        .filter(|p| p.copy_of.is_none() && (p.preview_only_stale() || (all && (p.preview_only.is_some() || p.is_olympus_raw()))))
         .filter_map(|p| p.library_file().map(|path| Stale::of(p, path)))
         .collect()
 }
