@@ -348,7 +348,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw_hover(&p, &t, tex, label, [img_rect, canvas], badge_top_inset);
+        draw(Slot::Hover, img_rect, canvas);
+        let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
+        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        paint_badge(&p, bg, g);
         shown = "hover";
     } else {
         shown = draw(Slot::Main, img_rect, canvas);
@@ -1091,15 +1094,6 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
         }
     }
     what
-}
-
-/// The hovered look's render over the photo, with its label.
-fn draw_hover(p: &egui::Painter, t: &Tokens, tex: &crate::render::Tex, label: &str, [img_rect, canvas]: [Rect; 2], badge_top_inset: f32) {
-    let hover_rect = fit_texture_rect(img_rect, tex.size);
-    p.image(tex.id(), hover_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-    let bg = label_badge_rect(hover_rect, canvas, g.size(), badge_top_inset);
-    paint_badge(p, bg, g);
 }
 
 /// A label on a dark pill.
