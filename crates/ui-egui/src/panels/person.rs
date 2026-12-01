@@ -82,7 +82,10 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
 #[derive(PartialEq)]
 enum Hit {
     Nothing,
-    Open,
+    /// opened by a double click (`double`), whose first click selected or unselected the face, or by Return
+    Open {
+        double: bool,
+    },
     /// a suggested face opened: the loupe shows it in its own folder, not among the person's photos
     OpenMore,
     /// a suggested face clicked: select it or not (with Shift, a range)
@@ -183,16 +186,62 @@ fn select(app: &mut LightcraftApp, more: &[&Face], i: usize, shift: bool) {
     }
 }
 
+/// Where the selection's check of a face tile `r` goes: its top left, the size of ✓✓ at its top right.
+pub(crate) fn check_rect(r: Rect) -> Rect {
+    Rect::from_center_size(pos2(r.left() + 14.0, r.top() + 14.0), vec2(20.0, 20.0))
+}
+
+/// The backing of a check (✓ or ✓✓) on a face: blue when it is selected or in use (`on`), dark otherwise.
+pub(crate) fn check_backing(on: bool) -> Color32 {
+    if on { Color32::from_rgb(70, 130, 255) } else { Color32::from_rgba_unmultiplied(30, 30, 30, 220) }
+}
+
+/// The selection's check at the top left of a face tile `r`, styled as ✓✓: blue on a selected face, or under the
+/// pointer (`on`); dark on a face under the pointer, to show what a click does.
+pub(crate) fn selection_check(p: &egui::Painter, r: Rect, on: bool) {
+    let c = check_rect(r).center();
+    p.circle_filled(c, 10.0, check_backing(on));
+    p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, Color32::WHITE));
+    p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, Color32::WHITE));
+}
+
+/// Whether the pointer is on the selection's check of a face tile `r` that is hovered (`resp`).
+pub(crate) fn pointing_at_check(ui: &egui::Ui, resp: &egui::Response, r: Rect) -> bool {
+    resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| check_rect(r).contains(at))
+}
+
+/// The height of the bar above the faces, the same with or without buttons in it.
+pub(crate) fn bar_height(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y
+}
+
+/// A double click on suggestion `key` opens it: put back the selection its first click changed.
+fn undo_first_click(app: &mut LightcraftApp, key: (u64, usize)) {
+    if let Some((clicked, selected, anchor)) = app.ui.more_before_click.take()
+        && clicked == key
+    {
+        app.ui.more_selected.1 = selected;
+        app.ui.more_anchor = anchor;
+    }
+}
+
 /// The bar shown while suggestions are selected: how many, Confirm (one undo step), Hide and Clear.
 fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str, more: &[&Face]) {
     let selected: Vec<(u64, usize)> = more.iter().map(|f| (f.photo, f.index)).filter(|k| app.ui.more_selected.1.contains(k)).collect();
+    // the row is there while there are suggestions, selected or not, so the faces don't move when the first is selected
+    // (and a double click's second click lands on the face its first one did)
     if selected.is_empty() {
+        if !more.is_empty() {
+            ui.horizontal(|ui| ui.set_height(bar_height(ui)));
+            ui.add_space(4.0);
+        }
         return;
     }
     let t = Tokens::get(ui.ctx());
     let n = selected.len();
     let (mut confirm, mut hide, mut clear) = (false, false, false);
     ui.horizontal(|ui| {
+        ui.set_height(bar_height(ui));
         ui.add_space(PAD - 4.0);
         let count = if n == 1 { "1 face selected".to_string() } else { format!("{n} faces selected") };
         ui.label(RichText::new(count).color(t.text));
@@ -316,7 +365,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let Some(f) = page.confirmed.get(row * cols + col) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + super::people::TILE_GAP), PAD + row as f32 * row_h);
-                if let Hit::Open = tile(
+                if let Hit::Open { .. } = tile(
                     app,
                     ui,
                     &TileSpec {
@@ -330,7 +379,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                         all_selected: false,
                     },
                 ) {
-                    hit = Some((Hit::Open, f.clone()));
+                    hit = Some((Hit::Open { double: false }, f.clone()));
                 }
             }
         }
@@ -375,8 +424,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     all_selected: all_above_selected(app, &shown_name, &more, f.score),
                 };
                 match tile(app, ui, &spec) {
-                    Hit::Open => hit = Some((Hit::OpenMore, (*f).clone())),
+                    Hit::Open { double } => {
+                        // looking at a face doesn't change what is selected: undo what the double click's first click did
+                        if double {
+                            undo_first_click(app, (f.photo, f.index));
+                        }
+                        hit = Some((Hit::OpenMore, (*f).clone()))
+                    }
                     Hit::Select { shift } => {
+                        app.ui.more_before_click = Some(((f.photo, f.index), app.ui.more_selected.1.clone(), app.ui.more_anchor));
                         select(app, &more, row * cols + col, shift);
                     }
                     Hit::SelectAbove => hit = Some((Hit::SelectAbove, (*f).clone())),
@@ -393,7 +449,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     });
     if let Some((what, f)) = hit {
         match what {
-            Hit::Open | Hit::OpenMore => {
+            Hit::Open { .. } | Hit::OpenMore => {
                 // the loupe's neighbours are not the folder or album shown last: a suggested face shows in its own
                 // folder, as Show in Folders does; one of the person's in their photos
                 if matches!(what, Hit::OpenMore) {
@@ -481,12 +537,14 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     if selected {
         p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
         p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
-        let c = pos2(r.left() + 14.0, r.top() + 14.0);
-        p.circle_filled(c, 10.0, Color32::from_rgb(70, 130, 255));
-        p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, Color32::WHITE));
-        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, Color32::WHITE));
+        selection_check(p, r, true);
     } else if hovered || focused {
         p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        // what a click does: the selection's check, dark, and blue while the pointer is on it, as ✓✓ (not while ✓✓ is
+        // in use: that one selects more)
+        if !aiming {
+            selection_check(p, r, pointing_at_check(ui, &resp, r));
+        }
     }
     if resp.has_focus() {
         crate::widgets::focus_ring(p, r.expand(2.0), &t);
@@ -494,7 +552,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     if let Some(above) = above_resp.as_ref().filter(|_| hovered || focused || preview) {
         // ✓✓: this face and every one before it (they come in order of similarity, so before it in the grid, above or
         // to the left). The one in use and those of the faces it covers are blue, so the batch shows before the click
-        let backing = if aiming || preview { Color32::from_rgb(70, 130, 255) } else { Color32::from_rgba_unmultiplied(30, 30, 30, 220) };
+        let backing = check_backing(aiming || preview);
         p.circle_filled(above_rect.center(), above_rect.width() / 2.0, backing);
         let ac = above_rect.center();
         let stroke = Stroke::new(1.8, Color32::WHITE);
@@ -525,7 +583,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         if above_resp.as_ref().is_some_and(|x| x.clicked()) {
             Hit::SelectAbove
         } else if resp.double_clicked() || returned {
-            Hit::Open
+            Hit::Open { double: !returned }
         } else if resp.clicked() {
             Hit::Select { shift: ui.input(|i| i.modifiers.shift) }
         } else {
@@ -533,7 +591,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         }
     } else {
         let _ = resp.clone().on_hover_text(format!("{name} — double-click to open this photo"));
-        if resp.double_clicked() || returned { Hit::Open } else { Hit::Nothing }
+        if resp.double_clicked() || returned { Hit::Open { double: !returned } } else { Hit::Nothing }
     }
 }
 

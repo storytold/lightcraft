@@ -307,9 +307,11 @@ alike are next to each other (put in order by looking at every pair, for up to t
 the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
 name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
-one undo step. Selecting names nothing. As in the photo grids, a double click on a face opens its photo in the loupe,
-among the photos of its own folder (Escape comes back here). By keyboard, Space on a focused face selects it and Return
-opens it.
+one undo step. Selecting names nothing. A face under the pointer shows a dark check at its top left, which turns blue
+while the pointer is on it, as on a person's page. As in the photo grids, a double click on a face opens its photo in the
+loupe, among the photos of its own folder (Escape comes back here), and leaves the selection as it was. By keyboard, Space
+on a focused face selects it and Return opens it. The bar's row stays while there are unnamed faces, so selecting the
+first one moves nothing.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
@@ -329,9 +331,11 @@ In **People**, a click on a person opens their page: **only cropped faces**, nev
 with their name (a double click opens that photo, among their photos), then **More**: the unnamed faces that look like
 them, most alike first. These work as the photo grids and the unnamed faces do: a click selects a suggestion and
 Shift-click a range, and a double click opens its photo in the loupe, among the photos of its own folder (Escape comes
-back here). While suggestions are selected, a bar above the faces offers
+back here), and leaves the selection as it was. A suggestion under the pointer shows its two controls, styled alike: a
+check at the top left, for a click's selection, and `✓✓` at the top right; each turns blue while the pointer is on it.
+While suggestions are selected, a bar above the faces offers
 **Confirm** (that names them, as one undo step, and they move up into their faces), **Hide** (for this session) and
-**Clear**. By keyboard, Space on a focused suggestion selects it, Return opens it, and Tab moves on to its `✓✓` (shown
+**Clear**; its row is kept while there are suggestions, so the faces don't move when the first is selected. By keyboard, Space on a focused suggestion selects it, Return opens it, and Tab moves on to its `✓✓` (shown
 while the suggestion or `✓✓` has the focus).
 The `✓✓` control, at the top right of a suggestion under the pointer, selects that face and every currently shown,
 non-hidden suggestion before it, that is with an equal or higher similarity score, adding them to the selection; when

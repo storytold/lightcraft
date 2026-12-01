@@ -1191,6 +1191,35 @@ fn suggestions_are_selected_then_confirmed_or_hidden() {
     assert_eq!(name(&h, 2), None);
 }
 
+/// Looking at a suggestion doesn't select it: a double click opens its photo and leaves the selection as it was (its
+/// first click selected the face, and the second puts that back). Selecting a face doesn't move the faces, so the second
+/// click lands on the face the first one did.
+#[test]
+fn a_double_click_on_a_suggestion_opens_it_without_selecting_it() {
+    use crate::state::ViewMode;
+    let (mut h, ids, set_page) = suggestions_page(&[0.9, 0.8, 0.7]);
+    let t = Duration::from_secs(10);
+    let tile = |i: usize| format!("more-face:{}:0", ids[i].0);
+    let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+    let before = rect(&h, &tile(2));
+    assert!(before.is_some(), "the suggestion is shown");
+    h.request("ui.clickWidget", json!({"id": tile(1)}), t);
+    set_page(&mut h);
+    set_page(&mut h);
+    assert_eq!(rect(&h, &tile(2)), before, "selecting the first face moves no face");
+    for _ in 0..30 {
+        h.step();
+    }
+    // a double click as the pointer makes it: one click, a frame, and another
+    h.request("ui.clickWidget", json!({"id": tile(2)}), t);
+    set_page(&mut h);
+    h.request("ui.clickWidget", json!({"id": tile(2)}), t);
+    set_page(&mut h);
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(ids[2])), "the double click opens the photo");
+    let selected: std::collections::HashSet<_> = [(ids[1].0, 0)].into();
+    assert_eq!(h.app.ui.more_selected.1, selected, "the face looked at isn't selected; the one selected before still is");
+}
+
 /// By keyboard, Space on a focused suggestion selects it (the focus stays) and Return opens its photo.
 #[test]
 fn a_suggestion_is_selected_and_opened_by_keyboard() {
@@ -1334,6 +1363,48 @@ fn double_clicking_an_unnamed_face_opens_its_photo() {
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
     assert_eq!((h.app.ui.view, h.app.ui.person_page.clone()), (ViewMode::People, None));
+}
+
+/// A double click on an unnamed face opens its photo without selecting it, and selecting a face doesn't move the faces.
+#[test]
+fn a_double_click_on_an_unnamed_face_opens_it_without_selecting_it() {
+    use crate::state::ViewMode;
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    for id in &ids {
+        let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+        meta.regions = vec![lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.55 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        }];
+        h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.people"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let tile = |i: usize| format!("unnamed-face:{}:0", ids[i].0);
+    let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+    let before = rect(&h, &tile(1));
+    assert!(before.is_some(), "the face is shown");
+    h.request("ui.clickWidget", json!({"id": tile(0)}), t);
+    h.step();
+    h.step();
+    assert_eq!(rect(&h, &tile(1)), before, "selecting a face moves no face");
+    for _ in 0..30 {
+        h.step();
+    }
+    h.request("ui.clickWidget", json!({"id": tile(1)}), t);
+    h.step();
+    h.request("ui.clickWidget", json!({"id": tile(1)}), t);
+    h.step();
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(ids[1])), "the double click opens the photo");
+    let selected: std::collections::HashSet<_> = [(ids[0].0, 0)].into();
+    assert_eq!(h.app.ui.unnamed_selected, selected, "the face looked at isn't selected; the one selected before still is");
 }
 
 /// By keyboard, Space on a focused unnamed face selects it (the focus stays, to go on to the next) and Return opens its

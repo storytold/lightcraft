@@ -106,9 +106,14 @@ fn name(app: &mut LightcraftApp, faces: &[(u64, usize)], name: &str) {
 }
 
 /// The bar above the faces while some are selected: how many, a box to name them all, and the people already named.
-pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, any: bool) {
+    // the row is there while there are unnamed faces, selected or not, so nothing moves when the first is selected
+    // (and a double click's second click lands on the face its first one did)
     if app.ui.unnamed_selected.is_empty() {
         app.ui.unnamed_name.clear();
+        if any {
+            ui.horizontal(|ui| ui.set_height(super::person::bar_height(ui)));
+        }
         return;
     }
     let t = Tokens::get(ui.ctx());
@@ -129,6 +134,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut submit: Option<String> = None;
     let mut clear = false;
     ui.horizontal(|ui| {
+        ui.set_height(super::person::bar_height(ui));
         ui.add_space(super::people::PAD - 4.0);
         let n = selected.len();
         ui.label(RichText::new(if n == 1 { "1 face selected".to_string() } else { format!("{n} faces selected") }).color(t.text));
@@ -249,14 +255,11 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     if selected {
         p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
         p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
-        // a check at the top left
-        // the same size and place as on a person page's suggestions, and as their ✓✓
-        let c = pos2(r.left() + 14.0, r.top() + 14.0);
-        p.circle_filled(c, 10.0, Color32::from_rgb(70, 130, 255));
-        p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, Color32::WHITE));
-        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, Color32::WHITE));
-    } else if hovered {
+        super::person::selection_check(p, r, true);
+    } else if hovered || resp.has_focus() {
         p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+        // what a click does: the selection's check, dark, and blue while the pointer is on it, as on a person's page
+        super::person::selection_check(p, r, super::person::pointing_at_check(ui, &resp, r));
     }
     if resp.has_focus() {
         crate::widgets::focus_ring(p, r.expand(2.0), &t);
@@ -276,11 +279,21 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     // must not undo the first one's selection
     let returned = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if resp.double_clicked() || returned {
+        // looking at a face doesn't change what is selected: undo what the double click's first click did
+        if !returned
+            && let Some((clicked, selected, anchor)) = app.ui.unnamed_before_click.take()
+            && clicked == key
+        {
+            app.ui.unnamed_selected = selected;
+            app.ui.unnamed_anchor = anchor;
+            app.ui.unnamed_focus = false;
+        }
         super::person::open_in_its_folder(app, f.photo);
         // Escape comes back to the faces
         app.ui.person_from = Some((None, f.photo));
     } else if resp.clicked() {
         let shift = ui.input(|i| i.modifiers.shift);
+        app.ui.unnamed_before_click = Some((key, app.ui.unnamed_selected.clone(), app.ui.unnamed_anchor));
         click(app, list, i, shift);
         // Space on the focused face keeps the keyboard there, to go on to the next one; a mouse click goes to the name
         if ui.input(|i| i.key_pressed(egui::Key::Space)) {
