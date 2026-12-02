@@ -10,6 +10,7 @@ pub enum StartupView {
     /// Whatever was showing at quit.
     #[default]
     Last,
+    /// The grid last on show (Photo Grid or Square Grid).
     Grid,
     Detail,
 }

@@ -33,7 +33,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 filter["ruleSet"] = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
                 app.run("library.select", json!({"ids": [first]}))?;
-                app.ui.view = crate::state::ViewMode::PhotoGrid;
+                app.ui.view = app.ui.grid();
             }
             Ok(serde_json::Value::Null)
         }

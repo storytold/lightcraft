@@ -167,7 +167,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             register(ui, "person:photos", photos.rect);
             if photos.clicked() {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
-                let _ = app.run("view.photoGrid", json!({}));
+                // (from the People view, the grid toggle goes back to the grid last on show)
+                let _ = app.run("view.gridToggle", json!({}));
             }
         });
     });
