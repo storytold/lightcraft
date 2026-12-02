@@ -73,8 +73,12 @@ pub(crate) fn note_dialog_bottom(ui: &egui::Ui) {
 /// the same bytes as one earlier in the list (no library photo) is a copy in the source.
 pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
     let trashed = d.trashed.iter().filter(|t| **t).count();
-    let in_source = d.candidates.iter().filter(|c| c.duplicate.as_deref() == Some("content") && c.existing.is_none()).count();
-    let dups = d.candidates.iter().filter(|c| c.duplicate.is_some()).count().saturating_sub(trashed).saturating_sub(in_source);
+    // (a copy of a browsed photo that copying brings in, because it leaves the browsed one out, is neither)
+    let twins = (0..d.candidates.len()).filter(|i| d.is_copy_twin(*i)).count();
+    let in_source = d.candidates.iter().filter(|c| c.duplicate.as_deref() == Some("content") && c.existing.is_none()).count() - twins;
+    // (a browsed photo isn't offered while copying: it counts as already there)
+    let browsed = if d.copy { (0..d.candidates.len()).filter(|i| d.is_browsed(*i)).count() } else { 0 };
+    let dups = (d.candidates.iter().filter(|c| c.duplicate.is_some()).count() + browsed).saturating_sub(trashed + twins).saturating_sub(in_source);
     (dups, in_source, trashed)
 }
 
@@ -204,23 +208,20 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             .on_hover_text(crate::i18n::tr("Reference the files where they are"))
             .clicked()
         {
-            d.copy = false;
-            d.move_files = false;
+            d.set_transfer(false, false);
         }
         let can_copy = app.session.library.as_ref().is_some_and(|l| l.on_disk) || app.services.pick_folder.is_some();
         let r =
             ui.add_enabled_ui(can_copy, |ui| crate::widgets::text_button(ui, "importCopy", crate::i18n::tr("Copy"), d.copy && !d.move_files)).inner;
         if r.on_hover_text(crate::i18n::tr("Copy the files (into the library's Originals/, or a folder you choose)")).clicked() {
-            d.copy = true;
-            d.move_files = false;
+            d.set_transfer(true, false);
         }
         let r =
             ui.add_enabled_ui(can_copy, |ui| crate::widgets::text_button(ui, "importMove", crate::i18n::tr("Move"), d.copy && d.move_files)).inner;
         if r.on_hover_text(crate::i18n::tr("Move the files (into the library's Originals/, or a folder you choose), removing them from the source"))
             .clicked()
         {
-            d.copy = true;
-            d.move_files = true;
+            d.set_transfer(true, true);
         }
     });
     let r = ui.label(
@@ -250,6 +251,28 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             }
             if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDestReset", crate::i18n::tr("Library"), false).clicked() {
                 d.destination.clear();
+            }
+        });
+        // an optional second, verified copy of each file, mirroring the destination's folders and names
+        field(ui, "Backup to", |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let t = Tokens::get(ui.ctx());
+            let none = d.backup.trim().is_empty();
+            let shown = if none { crate::i18n::tr("No backup copy").to_string() } else { d.backup.clone() };
+            let r = ui.label(egui::RichText::new(shown).color(if none { t.text_dim } else { t.text_label }));
+            register(ui, "label:importBackup", r.rect);
+            if app.services.pick_folder.is_some()
+                && crate::widgets::text_button(ui, "importBackup", crate::i18n::tr("Choose…"), false)
+                    .on_hover_text(crate::i18n::tr(
+                        "Also copy each file to this folder (a backup drive or a network share), with the same folders and names as above",
+                    ))
+                    .clicked()
+                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+            {
+                d.backup = f;
+            }
+            if !none && crate::widgets::text_button(ui, "importBackupClear", crate::i18n::tr("None"), false).clicked() {
+                d.backup.clear();
             }
         });
         field(ui, "Folders", |ui| {
@@ -330,12 +353,24 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
             register(ui, "label:importExample", r.rect);
+            if let Some(b) = example_backup(app, d) {
+                let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Backup: {example}", example = b)).color(t.text_dim));
+                register(ui, "label:importBackupExample", r.rect);
+            }
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Folders and {date} use the capture time; a photo without one uses today's date."))
                     .color(t.text_dim)
                     .small(),
             );
         }
+    }
+    if d.options_skip_browsed() {
+        let t = Tokens::get(ui.ctx());
+        ui.label(
+            egui::RichText::new(crate::i18n::tr("Keywords and presets apply to new files only, not to photos already in Local"))
+                .color(t.text_dim)
+                .small(),
+        );
     }
     if d.trashed.iter().any(|t| *t) {
         field(ui, "In Recently Deleted", |ui| {
@@ -580,9 +615,11 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let badge = match (&c.duplicate, &c.error) {
         // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
+        (Some(_), _) if d.is_copy_twin(i) => None,
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In library"),
         (Some(_), _) => Some("Duplicate"),
+        (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
         (None, Some(_)) => Some("Unreadable"),
         _ => None,
     };
@@ -632,6 +669,25 @@ pub const DEFAULT_FOLDER_TEMPLATE: &str = "{date:%Y}/{date:%Y%m%d}";
 /// Where the first selected photo would be copied to (destination, folders, name), for the
 /// dialog's example line; `None` without a photo or with an unusable folder template.
 pub fn example_destination(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
+    let root = if d.destination.trim().is_empty() {
+        app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
+    } else {
+        d.destination.trim().trim_end_matches(['/', '\\']).to_string()
+    };
+    example_under(app, d, root)
+}
+
+/// Where the backup of that photo would go: the same folders and name, in the backup folder.
+pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
+    let root = d.backup.trim().trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return None;
+    }
+    example_under(app, d, root.to_string())
+}
+
+/// The first selected photo's folders and name as the import gives them, under `root`.
+fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
     let organize = match d.organize_param().ok()? {
         Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
@@ -653,11 +709,6 @@ pub fn example_destination(app: &LightcraftApp, d: &ImportDialog) -> Option<Stri
         q.meta = info.meta.clone();
     }
     let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::rename::expand(d.rename.trim(), &q, 1) };
-    let root = if d.destination.trim().is_empty() {
-        app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
-    } else {
-        d.destination.trim().trim_end_matches(['/', '\\']).to_string()
-    };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
     parts.extend(organize.folders(&q));
