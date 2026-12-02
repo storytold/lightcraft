@@ -159,8 +159,8 @@ pub(super) fn fit_tone_with_shadows(
     }
 
     let original = fit_sampled_tone(fit, &midtones, &eligible, false)?;
-    // A nearly pure JPEG primary can be much brighter than its scene luminance suggests
-    // (an LED wall in #4898). Its colour still belongs in the colour fit and its holdout.
+    // The camera JPEG can brighten a strongly coloured area such as the LED wall in #4898.
+    // Linear Rec.2020 HSV saturation above 0.9 also includes some display oranges.
     if !midtones.iter().chain(&eligible).any(|p| p.saturated) {
         return Some(original);
     }
@@ -169,35 +169,42 @@ pub(super) fn fit_tone_with_shadows(
         return Some(original);
     }
 
-    // Only judge a change on the subject pixels both fits held out. DNG midtones include
+    // Choose the curve on less-saturated midtones both fits held out. DNG midtones include
     // extra dark pairs, so their split can differ from the wider fit's colour-pair split.
     let mut colour_index = 0;
-    let (mut before, mut after, mut held) = (0.0, 0.0, 0);
+    let profile = lightcraft_pipeline::profiling();
+    let mut group_errors = [(0.0, 0.0, 0usize); 2];
     for (&(input, output), p) in pairs.iter().zip(&midtones) {
         if !colour_pair(input.map(|v| v as f32), output.map(|v| v as f32)) {
             continue;
         }
         let wide_held = colour_index % 3 == 0;
         colour_index += 1;
-        if p.held && wide_held && !p.saturated {
+        if p.held && wide_held && (!p.saturated || profile) {
             let target = p.jpeg.powf(1.0 / 2.2);
             let error = |tone: &CameraTone| (f64::from(tone.apply(p.scene as f32)).powf(1.0 / 2.2) - target).abs();
-            before += error(&original);
-            after += error(&filtered);
-            held += 1;
+            let (before, after, count) = &mut group_errors[usize::from(p.saturated)];
+            *before += error(&original);
+            *after += error(&filtered);
+            *count += 1;
         }
     }
-    if held < 32 {
-        return Some(original);
-    }
+    let (before, after, held) = group_errors[0];
     // Require a mean improvement of half a display code, the rounding half-step of an 8-bit JPEG.
-    let to_codes = 255.0 / f64::from(held);
-    let (before, after) = (before * to_codes, after * to_codes);
-    let use_filtered = before - after >= 0.5;
-    if lightcraft_pipeline::profiling() {
-        eprintln!(
-            "[profile] camera tone: {held} held-out subject pairs, mean absolute display error {before:.3} -> {after:.3} codes, filtered {use_filtered}"
-        );
+    let to_codes = 255.0 / held.max(1) as f64;
+    let use_filtered = held >= 32 && before * to_codes - after * to_codes >= 0.5;
+    if profile {
+        for (group, (before, after, count)) in ["less-saturated", "saturated"].into_iter().zip(group_errors) {
+            if count > 0 {
+                let to_codes = 255.0 / count as f64;
+                let (before, after) = (before * to_codes, after * to_codes);
+                eprintln!(
+                    "[profile] camera tone: {count} {group} held-out pairs, mean absolute display error {before:.3} -> {after:.3} codes, filtered {use_filtered}"
+                );
+            } else {
+                eprintln!("[profile] camera tone: no {group} held-out pairs, filtered {use_filtered}");
+            }
+        }
     }
     Some(if use_filtered { filtered } else { original })
 }
@@ -207,7 +214,7 @@ fn fit_sampled_tone(fit: ToneFit, midtones: &[ToneSample], eligible: &[ToneSampl
     let use_sample = |p: &&ToneSample| !filter_saturated || !p.saturated;
     let training = |samples: &[ToneSample]| samples.iter().filter(use_sample).filter(|p| !p.held).map(|p| (p.scene, p.jpeg)).collect();
     let original = fit.fit(training(midtones));
-    // The subject alone must span enough midtones to support a global curve.
+    // The less-saturated pixels must span enough midtones to support a global curve.
     if filter_saturated && original.is_none() {
         return None;
     }
