@@ -22,7 +22,7 @@ pub const LABEL: &str = "Converting with Adobe DNG Converter";
 pub struct DngState {
     /// Photos being converted now.
     pub running: BTreeSet<PhotoId>,
-    /// Photos waiting for the conversion running now to finish (one batch at a time: the converter is a heavy
+    /// Photos waiting for the conversion running now to finish, converted together after it (one batch at a time: the converter is a heavy
     /// program, and several batches would start [`lightcraft_engine::dng_converter::PARALLEL`] copies each).
     pub queue: Vec<PhotoId>,
     /// Why a photo's last conversion failed.
@@ -140,32 +140,23 @@ pub fn auto_convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     convert(app, ctx, id);
 }
 
-/// Convert photo `id` now (the notice's button), or after the conversion running now; says so when it can't start.
+/// Convert photo `id` now, or after the conversion running now; says so when it can't start.
 pub fn convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     app.dng.for_library(app.session.library_generation());
     if app.dng.running.contains(&id) || app.dng.queue.contains(&id) {
         return;
     }
     if !app.dng.running.is_empty() {
-        app.dng.failed.remove(&id);
-        app.dng.queue.push(id);
+        enqueue(app, id);
         return;
     }
-    match command(app, &json!({"ids": [id.0]})) {
-        Some(Err(e)) => app.toast_error(ctx, e),
-        None => {
-            // nothing to convert here: the engine says why
-            if let Err(e) = app.run("photo.convertHighEfficiency", json!({"ids": [id.0], "wait": true})) {
-                app.toast_error(ctx, e);
-            }
-        }
-        Some(Ok(_)) => {}
-    }
+    start_batch(app, ctx, &[id]);
 }
 
 /// The notice's Convert button on photo `id`: when `id` is one of several selected photos, every selected High
-/// Efficiency NEF that can be converted (not converted, converting or waiting already) goes in one batch, so a whole
-/// shoot converts with one click; otherwise [`convert`] for `id` alone.
+/// Efficiency NEF that can be converted (not converted, converting or waiting already) is converted with it, in one
+/// batch (after the batch running now, if one runs), so a whole shoot converts with one click; otherwise [`convert`]
+/// for `id` alone.
 pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     app.dng.for_library(app.session.library_generation());
     let selected = app.session.selected();
@@ -173,17 +164,34 @@ pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: Photo
         return convert(app, ctx, id);
     }
     let ids: Vec<PhotoId> = selected.into_iter().filter(|s| matches!(status(app, *s), Some(Status::Ready | Status::Failed(_)))).collect();
-    if ids.len() <= 1 || !app.dng.running.is_empty() {
-        // (one photo, or a batch runs: each waits for it, as a click on each would)
-        for i in if ids.is_empty() { vec![id] } else { ids } {
-            convert(app, ctx, i);
+    if ids.len() <= 1 {
+        return convert(app, ctx, id);
+    }
+    if !app.dng.running.is_empty() {
+        for i in ids {
+            enqueue(app, i);
         }
         return;
     }
+    start_batch(app, ctx, &ids);
+}
+
+/// Photo `id` waits for the batch running now; [`start_queued`] converts every waiting photo in one batch after it.
+fn enqueue(app: &mut LightcraftApp, id: PhotoId) {
+    if !app.dng.queue.contains(&id) {
+        app.dng.failed.remove(&id);
+        app.dng.queue.push(id);
+    }
+}
+
+/// Start one background batch for `ids` (nothing runs now); says so when it can't start. When none of them can be
+/// converted, the engine answers why.
+fn start_batch(app: &mut LightcraftApp, ctx: &egui::Context, ids: &[PhotoId]) {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
     match command(app, &json!({ "ids": ids })) {
         Some(Err(e)) => app.toast_error(ctx, e),
         None => {
+            // nothing to convert here: the engine says why
             if let Err(e) = app.run("photo.convertHighEfficiency", json!({"ids": ids, "wait": true})) {
                 app.toast_error(ctx, e);
             }
@@ -192,13 +200,17 @@ pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: Photo
     }
 }
 
-/// The next queued photo that still needs converting, once nothing runs.
+/// Once nothing runs, every waiting photo that still needs converting, in one batch.
 fn start_queued(app: &mut LightcraftApp, ctx: &egui::Context) {
-    while app.dng.running.is_empty() && !app.dng.queue.is_empty() {
-        let id = app.dng.queue.remove(0);
-        if app.session.catalog.photo(id).is_some_and(|p| dng_convert::is_candidate(p)) {
-            convert(app, ctx, id);
-        }
+    if !app.dng.running.is_empty() || app.dng.queue.is_empty() {
+        return;
+    }
+    let ids: Vec<PhotoId> = std::mem::take(&mut app.dng.queue)
+        .into_iter()
+        .filter(|id| app.session.catalog.photo(*id).is_some_and(|p| dng_convert::is_candidate(p)))
+        .collect();
+    if !ids.is_empty() {
+        start_batch(app, ctx, &ids);
     }
 }
 
@@ -245,6 +257,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let probe = lightcraft_engine::cmd::reload::file_probe(&app.session);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
+    let stopped = cancel.clone();
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
         let total = planned.len() as u64;
         task.progress(0, total);
@@ -279,6 +292,10 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
                 };
                 if converted == 0 { app.toast_error(ctx, message) } else { app.toast(ctx, message) }
             }
+        }
+        // (a stopped batch stops what waits for it too)
+        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            app.dng.queue.clear();
         }
         start_queued(app, ctx);
     };

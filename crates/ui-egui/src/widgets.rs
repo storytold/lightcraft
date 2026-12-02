@@ -273,7 +273,7 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&cr
                 Some(s @ (Status::Converting | Status::Queued)) => {
                     let text = if *s == Status::Converting { "Converting with Adobe DNG Converter…" } else { "Waiting for Adobe DNG Converter…" };
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text));
                     });
@@ -311,8 +311,9 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&cr
             ui.horizontal_wrapped(|ui| {
                 clicks.reload = text_button(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
                 if matches!(dng, Some(Status::Ready | Status::Failed(_))) {
-                    // (a short label: the line above names the converter, and the whole name would not fit a narrow panel)
-                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), "Convert to DNG", false)
+                    // (a short label that fits a narrow panel, not "Convert to DNG": that is Photo ▸ Convert to DNG, which
+                    // relinks the photo to a DNG beside it)
+                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), "Convert with Adobe", false)
                         .on_hover_text(crate::i18n::tr("Convert with Adobe DNG Converter"))
                         .clicked();
                 }
@@ -1186,11 +1187,13 @@ pub fn picked(ui: &Ui, trigger: egui::Id) {
 mod tests {
     use super::*;
 
-    /// Issue #3921 (review of #4051): in a narrow panel the notice's buttons stay inside it; Convert goes to its own line.
+    /// Issue #3921 (review of #4051): in a narrow panel the notice's buttons stay inside it (Convert wraps to the next line
+    /// when the two don't fit side by side).
     #[test]
     fn the_preview_only_notice_buttons_stay_inside_a_narrow_panel() {
         let ctx = egui::Context::default();
         crate::theme::apply_kind(&ctx, crate::theme::ThemeKind::default());
+        crate::theme::install_fonts(&ctx);
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 800.0))), ..Default::default() };
         let mut panel = Rect::NOTHING;
         let mut rects = Vec::new();
@@ -1205,7 +1208,7 @@ mod tests {
         for (name, r) in [("Reload", reload), ("Convert", convert)] {
             assert!(r.right() <= panel.right() + 0.5, "{name} ends at {} past the panel's {}", r.right(), panel.right());
         }
-        assert!(convert.top() >= reload.bottom(), "Convert is on the next line");
+        assert!(!convert.intersects(reload), "the buttons don't overlap: {reload:?} {convert:?}");
     }
 
     #[test]

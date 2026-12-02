@@ -3630,5 +3630,6 @@
   "Install the free Adobe DNG Converter to develop these files from their raw data (Settings › Performance).": "Installieren Sie den kostenlosen Adobe DNG Converter, um diese Dateien aus ihren Rohdaten zu entwickeln (Einstellungen › Leistung).",
   "Adobe DNG Converter is installed: convert this file to develop it from its raw data. Edits made on the embedded JPEG may look different on the raw data.": "Adobe DNG Converter ist installiert: Konvertieren Sie diese Datei, um sie aus ihren Rohdaten zu entwickeln. Am eingebetteten JPEG vorgenommene Bearbeitungen können auf den Rohdaten anders aussehen.",
   "Convert with Adobe DNG Converter": "Mit Adobe DNG Converter konvertieren",
+  "Convert with Adobe": "Mit Adobe konvertieren",
   "Adobe DNG Converter could not convert this raw: it still shows its embedded preview": "Adobe DNG Converter konnte dieses RAW nicht konvertieren: Es zeigt weiterhin seine eingebettete Vorschau"
 }

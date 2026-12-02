@@ -26,7 +26,7 @@ impl Drop for Dir {
     }
 }
 
-/// An app with two photos whose files (PNGs, named as NEFs) the library shows as High Efficiency NEFs, and a converter
+/// An app with three photos (the third: [`third`]) whose files (PNGs, named as NEFs) the library shows as High Efficiency NEFs, and a converter
 /// that fails after a moment.
 fn app_with_he_photos(dir: &Path) -> (LightcraftApp, PhotoId, PhotoId) {
     use std::os::unix::fs::PermissionsExt;
@@ -40,7 +40,7 @@ fn app_with_he_photos(dir: &Path) -> (LightcraftApp, PhotoId, PhotoId) {
     let mut session = lightcraft_engine::Session::new().with_fs();
     session.open_library(dir.join("lib"), false).unwrap();
     let mut ids = Vec::new();
-    for name in ["DSC_0001.NEF", "DSC_0002.NEF"] {
+    for name in ["DSC_0001.NEF", "DSC_0002.NEF", "DSC_0003.NEF"] {
         let file = dir.join("files").join(name);
         // (different pixels: different content hashes, so neither is a duplicate of the other)
         let k = ids.len() as u8 * 40;
@@ -199,4 +199,48 @@ fn convert_takes_the_selected_high_efficiency_nefs_in_one_batch() {
     assert_eq!(super::status(&app, b), Some(Status::Converting));
     assert!(matches!(super::status(&app, a), Some(Status::Failed(_))), "{:?}", super::status(&app, a));
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+}
+
+/// The third photo of [`app_with_he_photos`].
+fn third(app: &LightcraftApp) -> PhotoId {
+    app.session.catalog.photos().find(|p| p.file_name == "DSC_0003.NEF").map(|p| p.id).unwrap()
+}
+
+/// Poll the app's tasks until `done` holds (at most 20 s).
+fn poll_until(app: &mut LightcraftApp, ctx: &egui::Context, done: impl Fn(&LightcraftApp) -> bool) {
+    let t0 = std::time::Instant::now();
+    while !done(app) {
+        assert!(t0.elapsed() < Duration::from_secs(20), "timed out");
+        crate::tasks::poll(app, ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Photos that wait for a running batch (a selection converted while one runs) convert together in one batch after
+/// it, not one batch each; stopping the running batch stops them too (Fable's review of #4051).
+#[test]
+fn waiting_photos_convert_in_one_batch_and_stop_with_the_running_one() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-dngconv-waiting-{}", std::process::id())));
+    let (mut app, a, b) = app_with_he_photos(&dir.0);
+    let c = third(&app);
+    let ctx = egui::Context::default();
+    super::convert(&mut app, &ctx, a);
+    app.session.execute("library.select", &json!({"ids": [b.0, c.0], "active": b.0})).unwrap();
+    super::convert_selection(&mut app, &ctx, b);
+    assert_eq!((super::status(&app, b), super::status(&app, c)), (Some(Status::Queued), Some(Status::Queued)));
+    poll_until(&mut app, &ctx, |app| !app.dng.running.contains(&a));
+    assert_eq!((super::status(&app, b), super::status(&app, c)), (Some(Status::Converting), Some(Status::Converting)), "one batch");
+    assert_eq!(app.session.activity.list().iter().filter(|r| r.kind == "dngConvert").count(), 1);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+
+    // stopped: the photos that wait for it don't start
+    super::convert(&mut app, &ctx, a);
+    super::convert_selection(&mut app, &ctx, b);
+    assert_eq!(super::status(&app, b), Some(Status::Queued));
+    app.session.activity.cancel_all();
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+    assert!(app.dng.queue.is_empty() && app.dng.running.is_empty(), "{:?} {:?}", app.dng.queue, app.dng.running);
+    // (they waited and never ran: Convert is offered again)
+    assert_eq!((super::status(&app, b), super::status(&app, c)), (Some(Status::Ready), Some(Status::Ready)));
 }
