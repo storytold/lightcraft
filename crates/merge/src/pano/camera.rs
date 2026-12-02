@@ -70,7 +70,7 @@ pub enum PairStatus {
     Rejected,
     Accepted,
     /// Not compared in full because other photos ranked higher for both frames. `matches` counts
-    /// the matches among the first `SHORTLIST_FEATURES` features of each frame only.
+    /// the matches among the `SHORTLIST_FEATURES` most spread features of each frame only.
     NotShortlisted,
 }
 
@@ -88,7 +88,7 @@ pub struct PairDiagnostic {
 /// Maximum pair records returned with a stitch. Full measurements are available in debug logs.
 pub const MAX_PAIR_DIAGNOSTICS: usize = 1024;
 
-/// Features per frame (the first, most widely spread ones) compared when ranking candidate pairs.
+/// Features per frame (the most widely spread ones) compared when ranking candidate pairs.
 const SHORTLIST_FEATURES: usize = 300;
 /// Best-scoring partners each frame keeps for full matching (Brown & Lowe's m = 6).
 const SHORTLIST_PARTNERS: usize = 6;
@@ -97,7 +97,7 @@ const SHORTLIST_PARTNERS: usize = 6;
 struct Selection {
     /// Pairs `(i, j)` with `i < j` to compare in full, sorted.
     compare: Vec<(usize, usize)>,
-    /// `(i, j, matches among the first SHORTLIST_FEATURES features)` for pairs with at least one
+    /// `(i, j, matches among the SHORTLIST_FEATURES most spread features)` for pairs with at least one
     /// match, sorted by `(i, j)`; empty when every pair is compared.
     scores: Vec<(usize, usize, usize)>,
     /// Whether some pairs may have been left out.
@@ -105,8 +105,8 @@ struct Selection {
 }
 
 /// Choose the pairs worth a full comparison. Up to `SHORTLIST_PARTNERS + 1` frames are all
-/// compared. Beyond that every pair is scored on a cheap prefix of its features (they are ordered
-/// by suppression radius, so a prefix is an evenly spread strong subset), each frame keeps its best
+/// compared. Beyond that every pair is scored on a cheap, evenly spread subset of its features
+/// ([`features::spread_subset`]), each frame keeps its best
 /// partners, and consecutive frames are always kept because photos are usually shot in sequence.
 fn select_pairs(feats: &[Features]) -> Selection {
     let n = feats.len();
@@ -114,17 +114,23 @@ fn select_pairs(feats: &[Features]) -> Selection {
         let compare = (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect();
         return Selection { compare, scores: Vec::new(), shortlisted: false };
     }
-    let prefixes: Vec<Features> = feats
+    // (chosen by suppression radius rather than taken as a prefix: a frame with few candidate
+    // features keeps them strongest first, and its strongest could all sit in one corner)
+    let subsets: Vec<Features> = feats
         .iter()
         .map(|f| {
-            let k = f.points.len().min(f.desc.len()).min(SHORTLIST_FEATURES);
-            Features { points: f.points.iter().take(k).copied().collect(), desc: f.desc.iter().take(k).copied().collect() }
+            let n = f.points.len().min(f.desc.len());
+            let keep = features::spread_subset(f.points.get(..n).unwrap_or(&[]), SHORTLIST_FEATURES);
+            Features {
+                points: keep.iter().filter_map(|&i| f.points.get(i).copied()).collect(),
+                desc: keep.iter().filter_map(|&i| f.desc.get(i).copied()).collect(),
+            }
         })
         .collect();
     // generated lazily so frames with no features need no quadratic storage
     let mut scores: Vec<(usize, usize, usize)> = input_pairs(n)
         .filter_map(|(i, j)| {
-            let score = features::match_features(&prefixes[i], &prefixes[j], 0.8).len();
+            let score = features::match_features(&subsets[i], &subsets[j], 0.8).len();
             (score > 0).then_some((i, j, score))
         })
         .collect();
