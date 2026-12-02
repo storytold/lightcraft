@@ -2439,5 +2439,18 @@
   "Export time (HHMM)": "Czas eksportu (HHMM)",
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
-  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Dodawanie zdjęć z Capture One…",
+  "Import Capture One Catalog": "Importuj katalog Capture One",
+  "Import Capture One Catalog…": "Importuj katalog Capture One…",
+  "Capture One Catalog": "Katalog Capture One",
+  "Capture One import cancelled": "Anulowano import z Capture One",
+  "Capture One inspection cancelled": "Anulowano sprawdzanie Capture One",
+  "Reading Capture One catalog…": "Wczytywanie katalogu Capture One…",
+  "Saving Capture One import index…": "Zapisywanie indeksu importu Capture One…",
+  "Importing Capture One catalog": "Importowanie katalogu Capture One",
+  "Reading Capture One catalog": "Odczytywanie katalogu Capture One",
+  "Finish Capture One catalog import before adding photos": "Zakończ import katalogu Capture One, zanim dodasz zdjęcia",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Aby pytanie pojawiało się ponownie: Ustawienia → Ogólne → Przy imporcie katalogu Lightrooma lub Capture One.",
+  "When importing a Lightroom or Capture One catalog": "Przy imporcie katalogu Lightrooma lub Capture One"
 }

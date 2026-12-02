@@ -592,6 +592,7 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            keyword_list: Vec::new(),
         }
     }
 
@@ -618,6 +619,7 @@ mod tests {
             collection_content: vec![BTreeMap::from([("rule".into(), serde_json::json!("rating > 3"))])],
             warnings: vec!["one warning".into()],
             skipped: Vec::new(),
+            keyword_list: Vec::new(),
         }
     }
 

@@ -2720,5 +2720,20 @@
   "Export time (HHMM)": "Время экспорта (HHMM)",
   "Insert variable": "Вставить переменную",
   "Insert…": "Вставить…",
-  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Добавление фото Capture One…",
+  "Import Capture One Catalog": "Импортировать каталог Capture One",
+  "Import Capture One Catalog…": "Импортировать каталог Capture One…",
+  "Capture One Catalog": "Каталог Capture One",
+  "Capture One import cancelled": "Импорт Capture One отменён",
+  "Capture One inspection cancelled": "Проверка Capture One отменена",
+  "Reading Capture One catalog…": "Чтение каталога Capture One…",
+  "Saving Capture One import index…": "Сохранение индекса импорта Capture One…",
+  "Importing Capture One catalog": "Импорт каталога Capture One",
+  "Reading Capture One catalog": "Чтение каталога Capture One",
+  "Capture One Catalog Import": "Импорт каталога Capture One",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Каталоги Capture One импортируются в открытую библиотеку; отдельная папка каталога не создаётся.",
+  "Finish Capture One catalog import before adding photos": "Завершите импорт каталога Capture One, прежде чем добавлять фото",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Чтобы этот вопрос снова задавался: Настройки → Общие → При импорте каталога Lightroom или Capture One.",
+  "When importing a Lightroom or Capture One catalog": "При импорте каталога Lightroom или Capture One"
 }

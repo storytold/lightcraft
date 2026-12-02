@@ -2675,5 +2675,20 @@
   "Export time (HHMM)": "Ora di esportazione (HHMM)",
   "Insert variable": "Inserisci variabile",
   "Insert…": "Inserisci…",
-  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Aggiunta delle foto di Capture One…",
+  "Import Capture One Catalog": "Importa catalogo Capture One",
+  "Import Capture One Catalog…": "Importa catalogo Capture One…",
+  "Capture One Catalog": "Catalogo di Capture One",
+  "Capture One import cancelled": "Importazione da Capture One annullata",
+  "Capture One inspection cancelled": "Analisi di Capture One annullata",
+  "Reading Capture One catalog…": "Lettura del catalogo Capture One…",
+  "Saving Capture One import index…": "Salvataggio dell'indice di importazione di Capture One…",
+  "Importing Capture One catalog": "Importazione del catalogo Capture One",
+  "Reading Capture One catalog": "Lettura del catalogo Capture One",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Per riavere la domanda: Impostazioni → Generale → Quando importi un catalogo Lightroom o Capture One.",
+  "When importing a Lightroom or Capture One catalog": "Quando importi un catalogo Lightroom o Capture One",
+  "Capture One Catalog Import": "Importazione catalogo di Capture One",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "I cataloghi di Capture One vengono importati nella libreria aperta; non viene creata una cartella di catalogo separata.",
+  "Finish Capture One catalog import before adding photos": "Termina l'importazione del catalogo Capture One prima di aggiungere foto"
 }

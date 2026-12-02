@@ -3898,5 +3898,20 @@
   "Export time (HHMM)": "Exporttid (HHMM)",
   "Insert variable": "Infoga variabel",
   "Insert…": "Infoga…",
-  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Lägger till Capture One-foton…",
+  "Import Capture One Catalog": "Importera Capture One-katalog",
+  "Import Capture One Catalog…": "Importera Capture One-katalog…",
+  "Importing Capture One catalog": "Importerar Capture One-katalog",
+  "Capture One Catalog Import": "Import av Capture One-katalog",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One-kataloger importeras till det öppna biblioteket; ingen separat katalogmapp skapas.",
+  "Capture One Catalog": "Capture One-katalog",
+  "Capture One import cancelled": "Capture One-importen avbröts",
+  "Capture One inspection cancelled": "Capture One-granskningen avbröts",
+  "Reading Capture One catalog": "Läser Capture One-katalog",
+  "Reading Capture One catalog…": "Läser Capture One-katalog…",
+  "Saving Capture One import index…": "Sparar Capture One-importregister…",
+  "Finish Capture One catalog import before adding photos": "Slutför importen av Capture One-katalogen innan du lägger till foton",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Om du vill få frågan igen: Inställningar → Allmänt → Vid import av en Lightroom- eller Capture One-katalog.",
+  "When importing a Lightroom or Capture One catalog": "Vid import av en Lightroom- eller Capture One-katalog"
 }

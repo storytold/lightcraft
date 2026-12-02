@@ -2513,5 +2513,20 @@
   "Export time (HHMM)": "書き出し時刻 (HHMM)",
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
-  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Capture One の写真を追加中…",
+  "Import Capture One Catalog": "Capture One カタログを読み込む",
+  "Import Capture One Catalog…": "Capture One カタログを読み込む…",
+  "Capture One Catalog": "Capture One カタログ",
+  "Capture One import cancelled": "Capture One の読み込みをキャンセルしました",
+  "Capture One inspection cancelled": "Capture One の確認をキャンセルしました",
+  "Reading Capture One catalog…": "Capture One カタログを読み取り中…",
+  "Saving Capture One import index…": "Capture One 読み込みインデックスを保存中…",
+  "Importing Capture One catalog": "Capture One カタログを読み込み中",
+  "Reading Capture One catalog": "Capture One カタログを読み取り中",
+  "Capture One Catalog Import": "Capture One カタログの読み込み",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One カタログは開いているライブラリに読み込まれます。別のカタログフォルダーは作成されません。",
+  "Finish Capture One catalog import before adding photos": "写真を追加する前に Capture One カタログの読み込みを完了してください",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "再び確認するには：設定 → 一般 → 「Lightroom または Capture One のカタログを読み込むとき」",
+  "When importing a Lightroom or Capture One catalog": "Lightroom または Capture One のカタログを読み込むとき"
 }

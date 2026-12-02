@@ -3776,5 +3776,20 @@
   "Export time (HHMM)": "ექსპორტის დრო (HHMM)",
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
-  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Capture One-ის ფოტოების დამატება…",
+  "Import Capture One Catalog": "Capture One-ის კატალოგის იმპორტი",
+  "Import Capture One Catalog…": "Capture One-ის კატალოგის იმპორტი…",
+  "Importing Capture One catalog": "Capture One-ის კატალოგის იმპორტი",
+  "Capture One Catalog": "Capture One-ის კატალოგი",
+  "Capture One import cancelled": "Capture One-ის იმპორტი გაუქმდა",
+  "Capture One inspection cancelled": "Capture One-ის შემოწმება გაუქმდა",
+  "Reading Capture One catalog": "Capture One-ის კატალოგის კითხვა",
+  "Reading Capture One catalog…": "Capture One-ის კატალოგის კითხვა…",
+  "Saving Capture One import index…": "Capture One-ის იმპორტის ინდექსის შენახვა…",
+  "Finish Capture One catalog import before adding photos": "ფოტოების დამატებამდე დაასრულეთ Capture One-ის კატალოგის იმპორტი",
+  "Capture One Catalog Import": "Capture One-ის კატალოგის იმპორტი",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One-ის კატალოგების იმპორტი გახსნილ ბიბლიოთეკაში ხდება; კატალოგის ცალკე საქაღალდე არ იქმნება.",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "რომ ისევ გკითხოთ: პარამეტრები → ზოგადი → Lightroom-ის ან Capture One-ის კატალოგის იმპორტისას.",
+  "When importing a Lightroom or Capture One catalog": "Lightroom-ის ან Capture One-ის კატალოგის იმპორტისას"
 }

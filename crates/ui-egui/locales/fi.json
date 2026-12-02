@@ -2468,5 +2468,19 @@
   "Export time (HHMM)": "Vientiaika (HHMM)",
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
-  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Lisätään Capture One -kuvia…",
+  "Import Capture One Catalog": "Tuo Capture One -katalogi",
+  "Import Capture One Catalog…": "Tuo Capture One -katalogi…",
+  "Capture One Catalog Import": "Capture One -katalogin tuonti",
+  "Capture One Catalog": "Capture One -katalogi",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One -katalogit tuodaan avattuun kirjastoon; erillistä katalogikansiota ei luoda.",
+  "Capture One import cancelled": "Capture One -tuonti peruttu",
+  "Capture One inspection cancelled": "Capture One -tarkastelu peruttu",
+  "Reading Capture One catalog": "Luetaan Capture One -katalogia",
+  "Reading Capture One catalog…": "Luetaan Capture One -katalogia…",
+  "Saving Capture One import index…": "Tallennetaan Capture One -tuonnin hakemistoa…",
+  "Finish Capture One catalog import before adding photos": "Viimeistele Capture One -luettelon tuonti ennen kuvien lisäämistä",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Jos haluat, että tätä kysytään taas: Asetukset → Yleiset → Kun tuodaan Lightroom- tai Capture One -katalogi.",
+  "When importing a Lightroom or Capture One catalog": "Kun tuodaan Lightroom- tai Capture One -katalogi"
 }

@@ -2514,5 +2514,20 @@
   "Export time (HHMM)": "匯出時間 (HHMM)",
   "Insert variable": "插入變數",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "正在加入 Capture One 相片…",
+  "Import Capture One Catalog": "匯入 Capture One 目錄",
+  "Import Capture One Catalog…": "匯入 Capture One 目錄…",
+  "Capture One Catalog": "Capture One 目錄",
+  "Capture One import cancelled": "已取消 Capture One 匯入",
+  "Capture One inspection cancelled": "已取消 Capture One 檢查",
+  "Reading Capture One catalog…": "正在讀取 Capture One 目錄…",
+  "Saving Capture One import index…": "正在儲存 Capture One 匯入索引…",
+  "Importing Capture One catalog": "正在匯入 Capture One 目錄",
+  "Reading Capture One catalog": "正在讀取 Capture One 目錄",
+  "Capture One Catalog Import": "Capture One 目錄匯入",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One 目錄會匯入目前開啟的照片庫，不會建立獨立的目錄資料夾。",
+  "Finish Capture One catalog import before adding photos": "新增照片前，請先完成 Capture One 目錄的匯入",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "如需再次詢問：設定 → 一般 → 匯入 Lightroom 或 Capture One 目錄時。",
+  "When importing a Lightroom or Capture One catalog": "匯入 Lightroom 或 Capture One 目錄時"
 }

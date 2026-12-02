@@ -2510,5 +2510,20 @@
   "Export time (HHMM)": "Час експорту (HHMM)",
   "Insert variable": "Вставити змінну",
   "Insert…": "Вставити…",
-  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Додавання фото Capture One…",
+  "Import Capture One Catalog": "Імпортувати каталог Capture One",
+  "Import Capture One Catalog…": "Імпортувати каталог Capture One…",
+  "Capture One Catalog": "Каталог Capture One",
+  "Capture One import cancelled": "Імпорт Capture One скасовано",
+  "Capture One inspection cancelled": "Перевірку Capture One скасовано",
+  "Reading Capture One catalog…": "Читання каталогу Capture One…",
+  "Saving Capture One import index…": "Збереження індексу імпорту Capture One…",
+  "Importing Capture One catalog": "Імпорт каталогу Capture One",
+  "Reading Capture One catalog": "Читання каталогу Capture One",
+  "Capture One Catalog Import": "Імпорт каталогу Capture One",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Каталоги Capture One імпортуються у відкриту бібліотеку; окрема папка каталогу не створюється.",
+  "Finish Capture One catalog import before adding photos": "Завершіть імпорт каталогу Capture One, перш ніж додавати фото",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Щоб це запитання знову з’являлося: Налаштування → Загальні → Під час імпорту каталогу Lightroom або Capture One.",
+  "When importing a Lightroom or Capture One catalog": "Під час імпорту каталогу Lightroom або Capture One"
 }

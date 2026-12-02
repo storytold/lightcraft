@@ -43,6 +43,9 @@ pub enum Dialog {
         library: Option<String>,
         details: Vec<String>,
         first: Option<u64>,
+        /// The catalog was Capture One's: the window says so.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        capture_one: bool,
     },
     /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
     /// result (the preview registered smaller copies and can leave out other photos).

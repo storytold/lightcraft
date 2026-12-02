@@ -2560,5 +2560,20 @@
   "Export time (HHMM)": "Čas exportu (HHMM)",
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
-  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Přidávání fotografií z Capture One…",
+  "Capture One Catalog Import": "Import katalogu Capture One",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Katalogy Capture One se importují do otevřené knihovny; samostatná složka katalogu se nevytváří.",
+  "Import Capture One Catalog": "Importovat katalog Capture One",
+  "Import Capture One Catalog…": "Importovat katalog Capture One…",
+  "Importing Capture One catalog": "Import katalogu Capture One",
+  "Capture One Catalog": "Katalog Capture One",
+  "Capture One import cancelled": "Import z Capture One byl zrušen",
+  "Capture One inspection cancelled": "Prohlížení katalogu Capture One bylo zrušeno",
+  "Reading Capture One catalog": "Načítání katalogu Capture One",
+  "Reading Capture One catalog…": "Načítání katalogu Capture One…",
+  "Saving Capture One import index…": "Ukládání indexu importu z Capture One…",
+  "Finish Capture One catalog import before adding photos": "Dokončete import katalogu Capture One, než přidáte fotky",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Chcete-li být znovu dotázáni: Nastavení → Obecné → Při importu katalogu Lightroom nebo Capture One.",
+  "When importing a Lightroom or Capture One catalog": "Při importu katalogu Lightroom nebo Capture One"
 }

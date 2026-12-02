@@ -2513,5 +2513,20 @@
   "Export time (HHMM)": "导出时间 (HHMM)",
   "Insert variable": "插入变量",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "正在添加 Capture One 照片…",
+  "Import Capture One Catalog": "导入 Capture One 目录",
+  "Import Capture One Catalog…": "导入 Capture One 目录…",
+  "Capture One Catalog": "Capture One 目录",
+  "Capture One import cancelled": "已取消 Capture One 导入",
+  "Capture One inspection cancelled": "已取消 Capture One 检查",
+  "Reading Capture One catalog…": "正在读取 Capture One 目录…",
+  "Saving Capture One import index…": "正在保存 Capture One 导入索引…",
+  "Importing Capture One catalog": "正在导入 Capture One 目录",
+  "Reading Capture One catalog": "正在读取 Capture One 目录",
+  "Capture One Catalog Import": "Capture One 目录导入",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Capture One 目录会导入到当前打开的图库中，不会创建单独的目录文件夹。",
+  "Finish Capture One catalog import before adding photos": "添加照片前，请先完成 Capture One 目录的导入",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "如需再次询问：设置 → 常规 → 导入 Lightroom 或 Capture One 目录时。",
+  "When importing a Lightroom or Capture One catalog": "导入 Lightroom 或 Capture One 目录时"
 }

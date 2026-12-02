@@ -2482,5 +2482,20 @@
   "Export time (HHMM)": "Waktu ekspor (HHMM)",
   "Insert variable": "Sisipkan variabel",
   "Insert…": "Sisipkan…",
-  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})",
+  "Adding Capture One photos…": "Menambahkan foto Capture One…",
+  "Import Capture One Catalog": "Impor katalog Capture One",
+  "Import Capture One Catalog…": "Impor katalog Capture One…",
+  "Importing Capture One catalog": "Mengimpor katalog Capture One",
+  "Capture One Catalog Import": "Impor katalog Capture One",
+  "Capture One Catalog": "Katalog Capture One",
+  "Capture One catalogs import into the open library; no separate catalog folder is created.": "Katalog Capture One diimpor ke pustaka yang sedang terbuka; folder katalog terpisah tidak dibuat.",
+  "Capture One import cancelled": "Impor Capture One dibatalkan",
+  "Capture One inspection cancelled": "Pemeriksaan Capture One dibatalkan",
+  "Reading Capture One catalog": "Membaca katalog Capture One",
+  "Reading Capture One catalog…": "Membaca katalog Capture One…",
+  "Saving Capture One import index…": "Menyimpan indeks impor Capture One…",
+  "Finish Capture One catalog import before adding photos": "Selesaikan impor katalog Capture One sebelum menambahkan foto",
+  "To be asked again: Settings → General → When importing a Lightroom or Capture One catalog.": "Agar ditanya lagi: Pengaturan → Umum → Saat mengimpor katalog Lightroom atau Capture One.",
+  "When importing a Lightroom or Capture One catalog": "Saat mengimpor katalog Lightroom atau Capture One"
 }
