@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use disk::{DiskCache, WriteGate, decode_jpeg, encode_jpeg, jpeg_dims};
+pub use disk::{Counted, DiskCache, Swept, WriteGate, decode_jpeg, encode_jpeg, jpeg_dims};
 pub use hash::{Hash128, Hasher128, hash_bytes};
 use lightcraft_raster::Rgba8;
 pub use lru::{Lru, next_tick};
@@ -42,6 +42,16 @@ struct Write {
     cost: usize,
 }
 
+/// Work done on the disk cache after what was queued before it ([`PreviewCache::after_writes`]).
+pub type DiskWork = Box<dyn FnOnce(&DiskCache) + Send>;
+
+/// What the cache's writer thread does next: a deferred write, or other work on the disk cache in its turn.
+#[cfg(not(target_arch = "wasm32"))]
+enum Job {
+    Write(Write),
+    Run(DiskWork),
+}
+
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
 pub struct PreviewCache {
     /// Current generation; `None` once [`Self::retire`]d (nothing is read or written any more).
@@ -50,7 +60,7 @@ pub struct PreviewCache {
     disk: Option<DiskCache>,
     /// The writer thread's queue (started with the first deferred write), and the bytes waiting in it.
     #[cfg(not(target_arch = "wasm32"))]
-    writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
+    writer: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
     queued: Arc<AtomicUsize>,
 }
 
@@ -216,31 +226,99 @@ impl PreviewCache {
             }
             let Some(tx) = writer.as_ref() else { return };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c }).is_err() {
+            if tx.send(Job::Write(Write { generation, key, img, cost: c })).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
             }
         }
     }
 
+    /// Run `work` on the disk cache after the deferred writes queued before it, on the writer thread (inline on
+    /// wasm, which has no threads): for removing files nothing will ask for again (issue #4690), which a write still
+    /// waiting in line would otherwise bring back, without holding up the caller. Nothing is done without a disk,
+    /// or once the cache is [`Self::retire`]d (its folder may be another cache's by then).
+    ///
+    /// Work may queue more work from the writer thread. That is why the generation is not looked at here: the writer
+    /// holds it while the work runs, and asking for it again would wait for good behind a clear or retire that is
+    /// waiting for it. The writer looks at it before each piece of work instead.
+    pub fn after_writes(self: &Arc<Self>, work: DiskWork) {
+        let Some(d) = &self.disk else { return };
+        #[cfg(target_arch = "wasm32")]
+        {
+            // (one thread: nothing can retire the cache while the work runs, and the guard goes before it)
+            let live = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+            if live {
+                work(d);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = d;
+            let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if writer.is_none() {
+                *writer = self.start_writer();
+            }
+            let Some(tx) = writer.as_ref() else { return };
+            if tx.send(Job::Run(work)).is_err() {
+                *writer = None;
+            }
+        }
+    }
+
+    /// Wait until what the writer thread was given before this call is done (deferred writes and
+    /// [`Self::after_writes`] work), or `timeout` has passed. Returns whether it is done.
+    pub fn flush(self: &Arc<Self>, timeout: std::time::Duration) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = timeout;
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.disk.is_none() || self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+                return true;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.after_writes(Box::new(move |_| {
+                let _ = tx.send(());
+            }));
+            rx.recv_timeout(timeout).is_ok()
+        }
+    }
+
     /// The thread that makes the deferred disk writes, one after another. It holds the cache weakly, so it ends
     /// once the cache is dropped (its queue's sender with it).
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_writer(self: &Arc<Self>) -> Option<std::sync::mpsc::Sender<Write>> {
-        let (tx, rx) = std::sync::mpsc::channel::<Write>();
+    fn start_writer(self: &Arc<Self>) -> Option<std::sync::mpsc::Sender<Job>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let cache = Arc::downgrade(self);
         let queued = self.queued.clone();
         let spawned = std::thread::Builder::new().name("lc-preview-write".into()).spawn(move || {
             for job in rx {
-                if let Some(me) = cache.upgrade() {
-                    let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *current == Some(job.generation)
-                        && let Some(d) = &me.disk
-                    {
-                        d.put(job.key, &job.img);
+                match job {
+                    Job::Write(job) => {
+                        if let Some(me) = cache.upgrade() {
+                            let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *current == Some(job.generation)
+                                && let Some(d) = &me.disk
+                            {
+                                d.put(job.key, &job.img);
+                            }
+                        }
+                        queued.fetch_sub(job.cost, Ordering::Relaxed);
+                    }
+                    Job::Run(work) => {
+                        if let Some(me) = cache.upgrade() {
+                            // (not while a clear or retire is under way; none once retired)
+                            let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if current.is_some()
+                                && let Some(d) = &me.disk
+                            {
+                                work(d);
+                            }
+                        }
                     }
                 }
-                queued.fetch_sub(job.cost, Ordering::Relaxed);
             }
         });
         if spawned.is_err() {
@@ -261,6 +339,18 @@ impl PreviewCache {
         if let Some(d) = &self.disk {
             d.clear();
         }
+    }
+
+    /// [`Self::clear`] without the wait: memory is dropped and the disk files count as gone at once
+    /// ([`DiskCache::begin_clear`]), and deleting them is left to [`DiskCache::finish_clear`], on a background thread
+    /// (issue #4689). Returns whether there are files left to delete. Does nothing once [`Self::retire`]d.
+    pub fn begin_clear(&self) -> bool {
+        let mut generation = self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(g) = generation.as_mut() else { return false };
+        *g = g.wrapping_add(1) % u64::MAX;
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (under the guard, like a clear: a write in progress is done before the mark is made, so it is caught by it)
+        self.disk.as_ref().is_some_and(DiskCache::begin_clear)
     }
 
     /// Stop this cache object for good, leaving its disk files alone: called when another cache

@@ -100,7 +100,7 @@ fn a_word_from_a_row_a_hint_or_a_button_finds_its_section() {
     filter(&mut h, "Forget unchanged");
     assert_eq!(found(&h), ["performance:Local folders"]);
     // (a button)
-    filter(&mut h, "Clear Cache");
+    filter(&mut h, "Clear and Rebuild");
     assert_eq!(found(&h), ["performance:Preview cache"]);
     // (a hint, in other letter case)
     filter(&mut h, "CHOOSES THE LINES");

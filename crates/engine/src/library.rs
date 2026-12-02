@@ -471,16 +471,24 @@ impl SettingsLoad {
 }
 
 impl Session {
-    /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
-    /// photo galleries took for the person's photos: issues #610, #1066), once for a cache
-    /// folder that was not made or tidied by this build yet. On a thread of its own, with a row
-    /// in the activity stack that can stop it: a large cache is some 100 000 files to rename.
+    /// Tidy the thumbnail cache when a library opens, on a thread of its own with a row in the activity stack that
+    /// can stop it (a large cache is some 100 000 files):
+    /// - take over what it wrote under its name of before (`.jpg` files, which photo galleries took for the
+    ///   person's photos: issues #610, #1066), once for a cache folder that was not made or tidied by this build yet;
+    /// - sweep it for the files nothing uses ([`crate::thumbs_sweep`], issue #4690), when that is due;
+    /// - finish deleting what a clear left when the app quit in the middle of it ([`crate::thumbs_cache`], issue #4689),
+    ///   with its own row.
     fn tidy_thumbnail_cache(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
+            if self.media.rendered.disk().is_some_and(lightcraft_preview::DiskCache::clearing) {
+                self.finish_clear_in_background("Clearing the preview cache");
+            }
             let cache = self.media.rendered.clone();
-            if !cache.disk().is_some_and(|d| d.needs_tidying()) {
+            let take_over = cache.disk().is_some_and(|d| d.needs_tidying());
+            let sweep = self.sweep_input();
+            if !take_over && sweep.is_none() {
                 return;
             }
             let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -488,12 +496,21 @@ impl Session {
             let spawned = std::thread::Builder::new().name("lc-thumbs-tidy".into()).spawn(move || {
                 // the row stays while this runs (it is dropped with the closure, however that ends)
                 let _row = task;
-                if let Some(disk) = cache.disk() {
-                    // (also given up when the library is closed or another is opened: the cache
-                    // is retired then, and it is gone on with when this library opens again)
-                    let stopped = || stop.load(Ordering::Relaxed) || cache.generation() == u64::MAX;
+                let Some(disk) = cache.disk() else { return };
+                // (also given up when the library is closed or another is opened: the cache is retired then, and it
+                // is gone on with when this library opens again)
+                let stopped = || stop.load(Ordering::Relaxed) || cache.generation() == u64::MAX;
+                if take_over {
                     let taken = disk.take_over_old(&stopped, &|done, of| _row.progress(done as u64, of as u64));
                     log::info!("thumbnail cache: {taken} thumbnails taken over under their new name in {}", disk.dir().display());
+                }
+                if let Some(photos) = sweep {
+                    // (it gives way to the photo on screen, like the background preparation)
+                    let waiting = || crate::prep::wait_for_foreground(&stop) || cache.generation() == u64::MAX;
+                    let report = |done: usize, of: usize| _row.progress(done as u64, of as u64);
+                    if crate::thumbs_sweep::sweep(disk, photos, crate::thumbs_sweep::Keep::weekly(), &waiting, &report).is_none() {
+                        log::info!("thumbnail cache: sweep stopped; it goes on at a later open");
+                    }
                 }
             });
             // (not started: the thumbnails are still found one by one, and it is tried at the next open)
@@ -749,6 +766,8 @@ impl Session {
         let presets_saved = PresetsSaved::state_of(self);
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
+        // (the count and the jobs were the cache of before: its jobs stop on their own, as it is retired)
+        self.cache_state = Default::default();
         if on_disk {
             self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref()));
             self.tidy_thumbnail_cache();

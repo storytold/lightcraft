@@ -89,6 +89,8 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub(crate) mod thumbs_cache;
+pub(crate) mod thumbs_sweep;
 mod view;
 pub mod walk;
 
@@ -417,6 +419,8 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The thumbnail cache's last count, and Remove unused or a clear's deleting when one runs ([`thumbs_cache`]).
+    pub(crate) cache_state: thumbs_cache::SharedCacheState,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
     /// it runs ([`prep`]).
     pub prep: prep::PrepState,
@@ -570,6 +574,7 @@ impl Session {
             folder_changes: None,
             activity: Default::default(),
             preview_build: None,
+            cache_state: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
@@ -785,6 +790,8 @@ impl Session {
                 _ => {}
             }
         }
+        // photos that leave the library: their pictures in the thumbnail cache go too (issue #4690)
+        let leaving = self.leaving(&op);
         // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -795,6 +802,9 @@ impl Session {
         }
         for id in invalidated {
             self.media.forget(id);
+        }
+        if let Some(leaving) = leaving {
+            self.drop_cached_files(leaving);
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {

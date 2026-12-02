@@ -90,18 +90,7 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
             "Grid thumbnails and the previews the loupe shows, kept on disk so photos open at once next time. Automatic makes room for every photo in this library (about 1.5 MB a photo). 50 GB: normal · 200 GB: better, for several weddings or large shoots.",
         ),
     );
-    let used = app.session.media.rendered.disk().map(|d| d.size());
-    row(ui, t, crate::i18n::tr("In use"), |ui| {
-        ui.label(
-            RichText::new(used.map(|b| format!("{:.1} MB", b as f64 / 1048576.0)).unwrap_or_else(|| crate::i18n::tr("memory only").to_string()))
-                .color(t.text),
-        );
-        let r = ui.button(crate::i18n::tr("Clear Cache"));
-        register(ui, "button:settingsClearCache", r.rect);
-        if r.clicked() {
-            let _ = app.run("library.clearPreviews", json!({}));
-        }
-    });
+    preview_cache_use(app, ui, t);
     background_prep(app, ui, t);
     heading(ui, t, "Local folders");
     row(ui, t, crate::i18n::tr("Forget unchanged photos"), |ui| {
@@ -121,6 +110,76 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     #[cfg(not(target_arch = "wasm32"))]
     smart_previews(app, ui, t);
     ai_masks(app, ui, t);
+}
+
+/// What the preview cache holds and the two ways to make it smaller (issue #4689): its files and bytes, counted on a
+/// thread of its own (`library.previewCacheInfo`: the folder of a big library is hundreds of thousands of files), with
+/// Remove Unused Previews (`library.prunePreviews`) and Clear and Rebuild (`library.clearPreviews {rebuild}`). Both
+/// work in the background with a row in the activity stack, and are not offered while one of them runs.
+fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let info = app.session.preview_cache_info(false);
+    let disk = info["disk"].as_bool() == Some(true);
+    let text = match (info["files"].as_u64(), info["bytes"].as_u64()) {
+        _ if !disk => crate::i18n::tr("memory only").to_string(),
+        (Some(files), Some(bytes)) => crate::i18n::tr_format!("{size} in {files} files", size = size_text(bytes), files = files),
+        _ => crate::i18n::tr("Counting…").to_string(),
+    };
+    if info["counting"].as_bool() == Some(true) || info["running"].is_string() {
+        // (the count, or the job, ends on another thread: look again soon)
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    row(ui, t, crate::i18n::tr("In use"), |ui| {
+        let r = ui.label(RichText::new(&text).color(t.text));
+        register(ui, "label:settingsCacheInUse", r.rect);
+    });
+    // (the last removal or clear could not read or remove all of the cache: say so, rather than look done)
+    let left = &info["left"];
+    let count = left["unread"].as_u64().unwrap_or(0) + left["failed"].as_u64().unwrap_or(0);
+    if count > 0 {
+        let text = if left["job"].as_str() == Some("clear") {
+            crate::i18n::tr_format!(
+                "The last clear could not delete {count} folders or files; it goes on when the library next opens.",
+                count = count
+            )
+        } else {
+            crate::i18n::tr_format!("The last removal could not read or remove {count} folders or files; they stay for now.", count = count)
+        };
+        row(ui, t, "", |ui| {
+            let r = ui.label(RichText::new(text).color(t.text));
+            register(ui, "label:settingsCacheLeft", r.rect);
+        });
+    }
+    let free = disk && !app.session.preview_cache_busy();
+    row(ui, t, "", |ui| {
+        let r = ui.add_enabled(free, egui::Button::new(crate::i18n::tr("Remove Unused Previews")));
+        register(ui, "button:settingsPruneCache", r.rect);
+        if r.clicked()
+            && let Err(e) = app.run("library.prunePreviews", json!({}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+        let r = ui.add_enabled(free, egui::Button::new(crate::i18n::tr("Clear and Rebuild")));
+        register(ui, "button:settingsClearCache", r.rect);
+        if r.clicked()
+            && let Err(e) = app.run("library.clearPreviews", json!({"rebuild": true}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "Remove Unused Previews keeps every photo's current previews and what was shown since the library opened, and removes the rest, such as earlier edits and deleted photos. Clear and Rebuild removes every preview and makes the ones in view again; others are made as they are shown. Both run in the background.",
+        ),
+    );
+}
+
+/// `bytes` as megabytes, or gigabytes from 1 GB.
+fn size_text(bytes: u64) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    let b = bytes as f64;
+    if b >= GB { format!("{:.1} GB", b / GB) } else { format!("{:.1} MB", b / 1048576.0) }
 }
 
 /// Where AI masks (SAM 3) run: the choice (`segment.settings {runOn}`), what they run on, why not on

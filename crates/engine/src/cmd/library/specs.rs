@@ -1608,10 +1608,26 @@ pub fn specs() -> Vec<CommandSpec> {
             s.compact_library()?;
             ok()
         }),
-        cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
-            s.media.rendered.clear();
-            s.media.clear_sources();
-            ok()
+        cmd!(
+            "library.clearPreviews",
+            "Discard Preview Cache",
+            ["File"],
+            None,
+            "{wait?: bool, rebuild?: bool} — every cached thumbnail and preview goes at once (memory and disk). The files are deleted in the background with a row in the activity stack (kind `cache`), while new ones are written as usual; `wait`: deleted before this returns. `rebuild`: Build Previews starts again in the background for the photos in view (a build running now is stopped: it could keep nothing) → {cleared, deleting: files are left to delete in the background, rebuild?: as library.buildPreviews}",
+            always,
+            |s, p| s.clear_previews(bool_or(p, "wait", false), bool_or(p, "rebuild", false))
+        ),
+        cmd!(
+            "library.prunePreviews",
+            "Remove Unused Previews",
+            ["File"],
+            None,
+            "{wait?: bool} — remove the cached thumbnails and previews that no photo's current look uses and that were not shown or made since the library opened (earlier looks of edited photos, photos that left the library, files of an older renderer, preset and face thumbnails not shown this session). In the background with a row in the activity stack (kind `cache`) → {started}; with `wait` → {files, bytes} removed. Refused while another removal or a clear's deleting runs, and without a cache on disk",
+            has_library,
+            |s, p| s.prune_previews(bool_or(p, "wait", false))
+        ),
+        cmd!(query "library.previewCacheInfo", "Preview Cache Info", [], None, "{wait?: bool} → {disk: false} without a cache on disk, else {disk, dir, files, bytes (null until counted; counted on a thread of its own, again when the last count is over 30 s old; `wait`: counted before this returns), counting, clearing (a clear's files are still being deleted), running: prune|clear|null}", always, |s, p| {
+            Ok(s.preview_cache_info(bool_or(p, "wait", false)))
         }),
     ]
 }

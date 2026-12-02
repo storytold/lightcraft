@@ -9,6 +9,28 @@
 
 ## 2026-10-29
 
+### The thumbnail cache lets go of pictures nothing uses
+- Deleting photos permanently or emptying Recently Deleted (where Remove Folder from Library puts a folder's photos)
+  now removes those photos' thumbnails and previews from the library's `thumbs` folder too, in the background
+  (issue #4690). A picture another photo still shows, such as an unedited virtual copy's, stays.
+- Now and then, after a library opens, "Tidying the thumbnail cache" goes through the folder in the background and
+  removes the pictures that no photo looks like any more (earlier looks of edited photos, photos deleted before this
+  update, and everything an earlier version of the renderer made, #3961) once they have not been used for 30 days.
+  It runs at most once a week, and at the first open after an update that renders photos differently; it waits
+  while the photo on screen is being made and can be stopped. Nothing is rendered again for it: every photo's
+  current thumbnails and previews stay.
+
+### Make the thumbnail cache smaller from Settings
+- Settings ▸ Performance ▸ Preview cache shows how many files the cache holds and how big they are, counted in the
+  background so Settings opens at once on a big library (issue #4689).
+- **Remove Unused Previews** runs the tidy-up above now, and keeps less: every photo's current thumbnails and
+  previews, and what was shown since the library opened. Earlier looks, deleted photos and thumbnails not shown this
+  session (such as preset and face thumbnails) go, and are made again when they are next shown.
+- **Clear and Rebuild** no longer freezes the app while it deletes: every preview goes at once, the files are deleted
+  in the background ("Clearing the preview cache" in the activity stack), and the previews of the photos in view
+  are made again meanwhile. Previews made while the old files are deleted are kept, and a clear cut short by
+  quitting is finished the next time the library opens.
+
 ### Select by a single star rating
 - Edit ▸ Select by now lists each rating on its own (★ only through ★★★★★ only) below the “and higher” rows,
   next to Unrated. Choosing ★★★ only selects the photos in view rated exactly three stars, where before the menu
