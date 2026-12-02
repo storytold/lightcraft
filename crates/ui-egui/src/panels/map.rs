@@ -44,6 +44,9 @@ use crate::theme::Tokens;
 
 /// Height of the map's bottom toolbar (Map Style, zoom, Lock Markers, credit).
 const TOOLBAR_H: f32 = 36.0;
+/// The navigator panel's width, and the least the map keeps beside it (narrower: the panel isn't drawn).
+const NAVIGATOR_W: f32 = 220.0;
+const MIN_MAP_W: f32 = 240.0;
 
 /// Height of the location filter bar over the top of the map, with its margin.
 const FILTER_BAR_H: f32 = 50.0;
@@ -497,7 +500,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
     let source = app.session.map.effective_source();
     let max_zoom = f64::from(source.max_zoom());
-    let (left_w, navigator_h) = if app.ui.map.navigator_open { (220.0_f32, 160.0_f32) } else { (0.0, 0.0) };
+    // the navigator panel only when the map keeps a usable width beside it (the setting stays: it
+    // comes back when the window is wide enough)
+    let shows_navigator = app.ui.map.navigator_open && rect.width() >= NAVIGATOR_W + MIN_MAP_W;
+    let (left_w, navigator_h) = if shows_navigator { (NAVIGATOR_W, 160.0_f32) } else { (0.0, 0.0) };
     let canvas_rect = Rect::from_min_max(pos2(rect.left() + left_w, rect.top()), rect.max);
     app.ui.map.last_canvas = Some(canvas_rect);
     refresh_points(app);
@@ -607,7 +613,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 
     // 8. Left Navigator Mini-Map and Saved Locations Panel
-    if map_ui.navigator_open {
+    if shows_navigator {
         render_left_navigator(app, ui, (rect, canvas_rect), (left_w, navigator_h), &mut center, &mut zoom, &mut map_ui);
     }
 
