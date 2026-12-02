@@ -245,10 +245,14 @@ impl TileCache {
         Ok(())
     }
 
-    /// Replace a cached tile's metadata, keeping its bytes (after a 304). `false` when the tile is
-    /// no longer cached.
-    pub fn refresh(&self, key: TileKey, meta: &TileMeta) -> Result<bool, MapError> {
+    /// Replace a cached tile's metadata, keeping its bytes (after a 304), only while it still holds
+    /// `validated`, the bytes the 304 was about. `false` when the tile is no longer cached, or another
+    /// writer replaced it meanwhile (a 304 says nothing about that one).
+    pub fn refresh(&self, key: TileKey, meta: &TileMeta, validated: &[u8]) -> Result<bool, MapError> {
         let Some(tile) = self.read(key) else { return Ok(false) };
+        if tile.bytes != validated {
+            return Ok(false);
+        }
         write_entry(&self.path(key), meta, &tile.bytes)?;
         Ok(true)
     }
@@ -541,10 +545,14 @@ mod tests {
         c.write(k, &meta, b"png bytes").unwrap();
         assert!(root.join("osm/3/2/1.tile").is_file());
         assert_eq!(c.read(k), Some(CachedTile { meta: meta.clone(), bytes: b"png bytes".to_vec() }));
-        let newer = TileMeta { fetched: 10, expires: 20, ..meta };
-        assert!(c.refresh(k, &newer).unwrap());
+        let newer = TileMeta { fetched: 10, expires: 20, ..meta.clone() };
+        assert!(c.refresh(k, &newer, b"png bytes").unwrap());
         assert_eq!(c.read(k).unwrap(), CachedTile { meta: newer.clone(), bytes: b"png bytes".to_vec() });
-        assert!(!c.refresh(key(3, 0, 0), &newer).unwrap(), "nothing to refresh");
+        assert!(!c.refresh(key(3, 0, 0), &newer, b"png bytes").unwrap(), "nothing to refresh");
+        // another writer replaced it while the 304 was on its way: that one is left as it is
+        c.write(k, &meta, b"other bytes").unwrap();
+        assert!(!c.refresh(k, &newer, b"png bytes").unwrap(), "not the validated tile");
+        assert_eq!(c.read(k).unwrap(), CachedTile { meta: meta.clone(), bytes: b"other bytes".to_vec() });
         // no .part left behind
         let leftovers: Vec<_> = fs::read_dir(root.join("osm/3/2"))
             .unwrap()

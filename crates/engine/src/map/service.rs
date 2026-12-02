@@ -881,10 +881,11 @@ fn retry_after(r: &HttpResponse) -> Option<Duration> {
 /// count when the request was let through.
 fn net_job(sh: &Shared, k: TileKey, started: u64) {
     let (Some(transport), Some(url)) = (sh.transport.as_ref(), sh.source.url(k)) else { return };
-    let cached = sh.cache.as_ref().and_then(|c| c.read(k)).map(|c| c.meta);
+    // the cached copy the request validates (its bytes: a 304 is about them, not about another copy)
+    let cached = sh.cache.as_ref().and_then(|c| c.read(k));
     let mut headers: Vec<(&'static str, String)> = vec![("User-Agent", sh.source.user_agent().to_string())];
-    if let Some(m) = &cached {
-        headers.extend(m.conditional_headers());
+    if let Some(c) = &cached {
+        headers.extend(c.meta.conditional_headers());
     }
     let token = sh.lock().token.clone();
     let cropped = sh.source.crop(k) != Crop::Whole;
@@ -993,35 +994,48 @@ fn net_job(sh: &Shared, k: TileKey, started: u64) {
             }
         }
         304 => {
+            // the validated copy, renewed on disk only while it is still the one there
             let refreshed = match (&cached, &sh.cache) {
                 (Some(old), Some(c)) => {
-                    let (meta, store) = old.revalidated(now, header);
+                    let (meta, store) = old.meta.revalidated(now, header);
                     if store {
-                        c.refresh(k, &meta).map(|ok| ok.then_some(meta)).unwrap_or_else(|e| {
-                            log::warn!("map: {e}");
-                            None
-                        })
+                        match c.refresh(k, &meta, &old.bytes) {
+                            Ok(true) => Ok(meta),
+                            // another writer replaced it meanwhile: this 304 is not about that one
+                            Ok(false) => Err(true),
+                            Err(e) => {
+                                log::warn!("map: {e}");
+                                Err(false)
+                            }
+                        }
                     } else {
-                        // no-store now: off the disk; the copy in memory stays until it expires
+                        // no-store now: off the disk; the validated copy is shown until it expires
                         c.remove(k);
-                        Some(meta)
+                        Ok(meta)
                     }
                 }
-                _ => None,
+                _ => Err(false),
             };
+            // what is shown is the copy the 304 validated (memory may hold an older one)
+            let validated = refreshed.as_ref().ok().zip(cached.as_ref()).map(|(_, c)| decode_for(sh, k, &c.bytes));
             let mut st = sh.lock();
             st.stats.not_modified += 1;
             st.host_ok(started);
-            match refreshed {
-                Some(meta) => {
-                    if let Some(t) = st.memory.get_mut(&k) {
-                        t.expires = meta.expires;
-                    }
+            match (refreshed, validated) {
+                (Ok(meta), Some(Ok(img))) => {
                     if meta.expires > now {
                         st.revalidated.remove(&k);
                     }
+                    let image = Arc::new(img);
+                    st.remember(k, Arc::clone(&image), meta.expires);
+                    st.events.push(TileEvent::Ready { key: k, image, stale: meta.expires <= now });
                 }
-                None => fail(&mut st, format!("{url}: 304 for a tile that isn't cached"), false),
+                // replaced meanwhile: allowed to be revalidated again, against the copy there now
+                (Err(true), _) => {
+                    st.revalidated.remove(&k);
+                }
+                (Ok(_), Some(Err(e))) => fail(&mut st, format!("{url}: {e}"), false),
+                _ => fail(&mut st, format!("{url}: 304 for a tile that isn't cached"), false),
             }
         }
         // overloaded or blocked: back off the whole host
