@@ -150,9 +150,17 @@ impl Transport for HttpTransport {
     fn get(&self, url: &str, headers: &[(&'static str, String)], max_body: usize, cancel: &AtomicBool) -> Result<HttpResponse, TransportError> {
         use lightcraft_fetch::http;
         let url = http::Url::parse(url).map_err(|e| e.to_string())?;
-        let limits = http::Limits { connect: self.connect_timeout, stall: self.stall_timeout, cancel };
+        // the whole request (headers, chunk framing, trailers, body) within connect + body time: a
+        // server trickling bytes can't hold one of the two network slots past it
+        let deadline = Some(Instant::now() + self.connect_timeout + self.body_timeout);
+        let limits = http::Limits { connect: self.connect_timeout, stall: self.stall_timeout, cancel, deadline };
         let hs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         let mut r = http::get(&url, &hs, &limits).map_err(|e| e.to_string())?;
+        // an error's status and headers (a 429's Retry-After) are what matters: its body is never
+        // read, so an error page too large or too slow can't hide that the host is throttling
+        if !(200..300).contains(&r.status) {
+            return Ok(HttpResponse { status: r.status, headers: kept_headers(|h| r.header_all(h)), body: Vec::new() });
+        }
         if r.content_length().is_some_and(|n| n > max_body as u64) {
             return Err(TransportError::TooLarge(format!("tile larger than {max_body} bytes")));
         }

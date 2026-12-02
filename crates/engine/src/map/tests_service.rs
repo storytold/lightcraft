@@ -426,7 +426,7 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
     let body = tile.clone();
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for i in 0..4 {
+        for i in 0..5 {
             let (mut s, _) = listener.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut head = Vec::new();
@@ -448,6 +448,8 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
                 }
                 1 => s.write_all(b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\n\r\n").unwrap(),
                 2 => s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n").unwrap(),
+                // throttled, with an error page far past the tile cap
+                3 => s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 30000000\r\n\r\n").unwrap(),
                 _ => {
                     // chunked, past the cap without announcing it
                     s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
@@ -478,6 +480,9 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
     assert!(
         matches!(t.get(&format!("{base}/1/0/1.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap_err(), TransportError::TooLarge(m) if m.contains("larger"))
     );
+    // the throttling reaches the service, though the error page is over the cap
+    let r = t.get(&format!("{base}/1/1/0.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap();
+    assert_eq!((r.status, r.header("retry-after"), r.body.len()), (429, Some("120"), 0));
     assert!(
         matches!(t.get(&format!("{base}/1/1/1.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap_err(), TransportError::TooLarge(m) if m.contains("larger"))
     );
