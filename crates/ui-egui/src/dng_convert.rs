@@ -182,8 +182,12 @@ fn selection_to_convert(app: &LightcraftApp, id: PhotoId) -> Vec<PhotoId> {
     selected.into_iter().filter(|s| matches!(status(app, *s), Some(Status::Ready | Status::Failed(_)))).collect()
 }
 
-/// How many photos the notice's Convert on photo `id` converts ([`convert_selection`]): at least 1.
-pub fn convert_count(app: &LightcraftApp, id: PhotoId) -> usize {
+/// How many photos the notice's Convert on photo `id` converts ([`convert_selection`]): at least 1. Counted only when
+/// its status (`shown`) shows the button, as it runs every frame.
+pub fn convert_count(app: &LightcraftApp, id: PhotoId, shown: Option<&Status>) -> usize {
+    if !matches!(shown, Some(Status::Ready | Status::Failed(_))) {
+        return 1;
+    }
     selection_to_convert(app, id).len().max(1)
 }
 

@@ -325,7 +325,16 @@ pub(crate) fn as_shot_wb_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_cat
 /// look, keeps its settings.
 pub(crate) fn converted_defaults_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
     let converted = info.converted_dng && info.preview_only.is_none();
-    if converted == ph.converted_dng() || ph.is_edited() || ph.import_look.is_some() {
+    if converted == ph.converted_dng() || ph.import_look.is_some() {
+        return None;
+    }
+    // untouched: its settings are its defaults (As Shot white balance counts as default whatever its numbers). Not
+    // `!is_edited()`, which also passes plain default settings with a white balance the user set.
+    let mut defaults_now = ph.import_defaults();
+    if ph.develop.wb.mode == lightcraft_develop::WbMode::AsShot && defaults_now.wb.mode == lightcraft_develop::WbMode::AsShot {
+        defaults_now.wb = ph.develop.wb;
+    }
+    if !ph.develop.matches_default_look(defaults_now) {
         return None;
     }
     let mut after = ph.clone();

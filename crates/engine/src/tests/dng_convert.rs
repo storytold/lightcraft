@@ -418,9 +418,12 @@ fn adobe_dng_converter_converts_a_real_high_efficiency_nef() {
 }
 
 /// Photo ▸ Convert with Adobe DNG Converter is enabled for a selection that holds a High Efficiency NEF shown from its
-/// preview (also in the grid, where the Edit panel shows no notice), and not for other photos.
+/// preview (also in the grid, where the Edit panel shows no notice), and not for other photos; a call that names its
+/// photos does not depend on the selection.
+#[cfg(unix)]
 #[test]
 fn the_photo_menu_item_is_enabled_for_a_high_efficiency_selection() {
+    let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut x = setup("menu");
     let spec = crate::command_specs().iter().find(|c| c.id == "photo.convertHighEfficiency").unwrap();
     assert_eq!(spec.menu, ["Photo"]);
@@ -428,4 +431,29 @@ fn the_photo_menu_item_is_enabled_for_a_high_efficiency_selection() {
     assert!((spec.enabled)(&x.s).is_ok());
     x.s.execute("library.select", &json!({"ids": [], "active": null})).unwrap();
     assert!((spec.enabled)(&x.s).is_err());
+    let conv = copying(&x.dir, &x.dng);
+    dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
+    let r = x.s.execute("photo.convertHighEfficiency", &json!({"ids": [x.id.0], "wait": true}));
+    dc::set_settings(dc::Settings::default());
+    assert_eq!(r.unwrap()["converted"], json!([x.id.0]), "named photos convert with nothing selected");
+}
+
+/// A white balance the user set is an edit, also on a photo whose other settings are the plain defaults (no embedded
+/// lens data): converting keeps it.
+#[cfg(unix)]
+#[test]
+fn converting_keeps_a_white_balance_the_user_set() {
+    let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = setup("wb");
+    x.s.execute("library.select", &json!({"ids": [x.id.0], "active": x.id.0})).unwrap();
+    x.s.execute("develop.set", &json!({"control": "wb.temp", "value": 3300.0})).unwrap();
+    let wb = x.s.catalog.photo(x.id).unwrap().develop.wb;
+    assert_ne!(wb.mode, lightcraft_develop::WbMode::AsShot);
+    let conv = copying(&x.dir, &x.dng);
+    dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
+    x.s.execute("photo.convertHighEfficiency", &json!({"ids": [x.id.0], "wait": true})).unwrap();
+    dc::set_settings(dc::Settings::default());
+    let after = x.s.catalog.photo(x.id).unwrap();
+    assert!(after.converted_dng());
+    assert_eq!(after.develop.wb, wb, "the white balance stays");
 }

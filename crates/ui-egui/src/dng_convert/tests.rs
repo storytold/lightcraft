@@ -255,9 +255,9 @@ fn the_notice_counts_the_selection_and_a_command_waits_for_a_running_batch() {
     let c = third(&app);
     let ctx = egui::Context::default();
     app.session.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
-    assert_eq!(super::convert_count(&app, a), 3);
+    assert_eq!(super::convert_count(&app, a, Some(&Status::Ready)), 3);
     app.session.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
-    assert_eq!(super::convert_count(&app, a), 1, "a photo outside the selection converts alone");
+    assert_eq!(super::convert_count(&app, a, Some(&Status::Ready)), 1, "a photo outside the selection converts alone");
 
     super::convert(&mut app, &ctx, a);
     let r = super::command(&mut app, &json!({"ids": [b.0, c.0]}));

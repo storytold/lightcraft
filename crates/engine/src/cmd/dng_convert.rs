@@ -210,15 +210,18 @@ fn clear_cache(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            "photo.convertHighEfficiency",
-            "Convert with Adobe DNG Converter",
-            ["Photo"],
-            None,
-            "{ids?, wait?} — Nikon High Efficiency (HE / HE★) NEFs shown from their embedded preview are converted to DNG by Adobe DNG Converter, when the user installed it (a separate free program; LightCraft has no licence for the codec), and then developed from that DNG; the DNG is kept in LightCraft's cache (`app.dngConverter` → cacheDir), the NEF stays the photo's file and is never changed; in the app the conversion runs in the background (activity row `dngConvert`, cancellable) and the reply is {background: true, count} (with `queued: true` when it waits for the conversion running now) unless `wait: true` → {converted: [ids], failed: [{id, error}], reloaded: [ids]}",
-            has_high_efficiency,
-            convert
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.convertHighEfficiency",
+                "Convert with Adobe DNG Converter",
+                ["Photo"],
+                None,
+                "{ids?, wait?} — Nikon High Efficiency (HE / HE★) NEFs shown from their embedded preview are converted to DNG by Adobe DNG Converter, when the user installed it (a separate free program; LightCraft has no licence for the codec), and then developed from that DNG; the DNG is kept in LightCraft's cache (`app.dngConverter` → cacheDir), the NEF stays the photo's file and is never changed; in the app the conversion runs in the background (activity row `dngConvert`, cancellable) and the reply is {background: true, count} (with `queued: true` when it waits for the conversion running now) unless `wait: true` → {converted: [ids], failed: [{id, error}], reloaded: [ids]}",
+                has_high_efficiency,
+                convert
+            )
+        },
         cmd!(
             query "app.dngConverter",
             "Adobe DNG Converter",
