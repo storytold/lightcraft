@@ -44,7 +44,8 @@ lightcraft-denoise = { workspace = true, features = ["runtime"] }
 lightcraft-codecs = { workspace = true }
 lightcraft-faces = { workspace = true }
 lightcraft-merge = { workspace = true }
-# a device for the GPU-resident view test (`render.rs`)
+# a device for the GPU-resident view test (`render.rs`): the render device (`shared_device`)
+lightcraft-gpu = { workspace = true, features = ["test-support"] }
 pollster = { workspace = true }
 
 [build-dependencies]

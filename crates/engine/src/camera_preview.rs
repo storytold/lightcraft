@@ -97,7 +97,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// dark, with skewed colour. The same for a DNG's tone fit; a CR3 proxy gets the gain where its framed pixels come from.
 /// 27: geometry-gated external lens and camera framing for JPEG calibration correspondences.
 /// 28: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
-pub const LOOK_VERSION: u32 = 28;
+/// 29: resolved lens geometry can align CR3 camera-JPEG colour and tone samples against the existing framing fallback.
+pub const LOOK_VERSION: u32 = 29;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

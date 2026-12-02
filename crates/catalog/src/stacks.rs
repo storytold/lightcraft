@@ -132,11 +132,13 @@ impl Catalog {
 
     /// Ops that dissolve every stack containing one of `photos`.
     pub fn ungroup_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks.values().filter(|s| s.photos.iter().any(|p| photos.contains(p))).map(|s| Op::RemoveStack { id: s.id }).collect()
     }
 
     /// Ops that take `photos` out of their stacks (a stack left with one photo is dissolved).
     pub fn remove_from_stacks_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks
             .values()
             .filter(|s| s.photos.iter().any(|p| photos.contains(p)))
