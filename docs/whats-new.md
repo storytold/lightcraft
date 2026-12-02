@@ -1,5 +1,19 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### Brush Feather works on strokes (process 16)
+- A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
+  almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
+  now 50 %, as one dab is. Below Flow 100 a soft brush's centre builds up as a hard one's does, and Feather shapes only
+  the edge. Auto Mask strokes, whose edge follows the photo's, are unchanged. New photos (and Reset) get it;
+  photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
+### Brush Flow as in Lightroom (process 15)
+- Flow now builds up the way it does in Lightroom: one stroke at Flow 25 covers a little under half, at Flow 50 about
+  three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
+  New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
 ## 2026-10-31
 
 ### Filter for unrated photos
