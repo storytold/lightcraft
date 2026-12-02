@@ -5,11 +5,9 @@ use super::{LightcraftApp, RichText, StartupView, Tokens, json, register};
 
 pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, crate::i18n::tr("Language"), |ui| {
-        let languages: Vec<_> = crate::i18n::Locale::for_picker().into_iter().map(|language| (language, language.name())).collect();
-        // Thirteen language names do not fit one line in a narrow window: wrap them.
-        ui.horizontal_wrapped(|ui| {
-            choices(ui, "settingsLanguage", &languages, &mut app.ui.language);
-        });
+        // each language by its own name (the catalogs keep the names as they are), keyed by its code
+        let languages: Vec<_> = crate::i18n::Locale::for_picker().into_iter().map(|language| (language, language.name(), language.code())).collect();
+        super::super::frame::combo(ui, "settingsLanguage", "Language", &languages, &mut app.ui.language);
         crate::i18n::set_language(app.ui.language);
     });
     heading(ui, t, "Library");
@@ -53,12 +51,14 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     ui.label(RichText::new(crate::i18n::tr("When importing a Lightroom catalog")).color(t.text_label));
     row(ui, t, "", |ui| {
         use crate::state::LightroomImport;
-        choices(
-            ui,
-            "settingsLightroomImport",
-            &[(LightroomImport::Ask, "Ask where to import it"), (LightroomImport::AlwaysMerge, "Always merge into the open library")],
-            &mut app.ui.settings.lightroom_import,
-        );
+        let modes = [
+            (LightroomImport::Ask, "Ask where to import it", "ask"),
+            (LightroomImport::AlwaysMerge, "Always merge into the open library", "alwaysMerge"),
+        ];
+        let name = "When importing a Lightroom catalog";
+        if let Some(m) = crate::widgets::menu_dropdown(ui, "settingsLightroomImport", name, "", &modes, app.ui.settings.lightroom_import) {
+            app.ui.settings.lightroom_import = m;
+        }
     });
     heading(ui, t, "Startup");
     row(ui, t, crate::i18n::tr("Open in"), |ui| {
