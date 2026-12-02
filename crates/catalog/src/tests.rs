@@ -1306,10 +1306,10 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
 }
 
-/// `contains_folded` answers as lower-casing both sides and searching does, for ASCII and other text.
+/// `contains_lowered` answers as lower-casing the haystack and searching for a lower-cased needle does, for ASCII and other text.
 #[test]
-fn contains_folded_matches_lowercase_contains() {
-    use crate::query::contains_folded;
+fn contains_lowered_matches_lowercase_contains() {
+    use crate::query::contains_lowered;
     fn reference(hay: &str, needle: &str) -> bool {
         hay.to_lowercase().contains(&needle.to_lowercase())
     }
@@ -1328,10 +1328,10 @@ fn contains_folded_matches_lowercase_contains() {
         ("Ärger", "ÄR"),
     ];
     for (hay, needle) in pairs {
-        assert_eq!(contains_folded(hay, needle), reference(hay, needle), "{hay:?} / {needle:?}");
+        assert_eq!(contains_lowered(hay, &needle.to_lowercase()), reference(hay, needle), "{hay:?} / {needle:?}");
     }
-    assert!(contains_folded("Canon EOS R5", "eos"));
-    assert!(!contains_folded("Canon", "canonx"));
-    assert!(contains_folded("abc", ""));
-    assert!(contains_folded("\u{212A}ODAK", "kodak"));
+    assert!(contains_lowered("Canon EOS R5", "eos"));
+    assert!(!contains_lowered("Canon", "canonx"));
+    assert!(contains_lowered("abc", ""));
+    assert!(contains_lowered("\u{212A}ODAK", "kodak"));
 }
