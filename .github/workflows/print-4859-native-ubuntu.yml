@@ -36,8 +36,9 @@ jobs:
           # Only the printer panel takes the candidate's Bind in this two-revision QA worktree.
           sed -i 's/^use craft_ui::contract::Bind;$/use craft_ui_print::contract::Bind;/' crates/ui-egui/src/print_queue.rs
           grep -Fxq 'use craft_ui_print::contract::Bind;' crates/ui-egui/src/print_queue.rs
-          cargo test -p lightcraft-ui-egui --lib print_queue::tests
-          cargo test -p lightcraft-ui-egui --lib print_to_pdf_picks_a_file_and_runs_in_the_background
-          cargo test -p lightcraft-ui-egui --lib printing_shows_a_row_in_the_activity_stack_and_stops
-          cargo test -p lightcraft-engine --lib print::
-          cargo check -p lightcraft --bin lightcraft
+          cargo update -p rustix@1.1.5 --precise 1.1.6
+          cargo test --locked -p lightcraft-ui-egui --lib print_queue::tests
+          cargo test --locked -p lightcraft-ui-egui --lib print_to_pdf_picks_a_file_and_runs_in_the_background
+          cargo test --locked -p lightcraft-ui-egui --lib printing_shows_a_row_in_the_activity_stack_and_stops
+          cargo test --locked -p lightcraft-engine --lib print::
+          cargo check --locked -p lightcraft --bin lightcraft
