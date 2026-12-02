@@ -114,12 +114,17 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
     painter.galley(r.center() - galley.size() / 2.0, galley, foreground);
     // a toast reports a change away from the focus (a key's result, a finished job): one polite live
-    // node with its text, so screen readers read it out; it takes no pointer and no focus
-    egui::Area::new(egui::Id::unique("toast-live")).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(ctx, |ui| {
-        let resp = ui.allocate_rect(r, egui::Sense::hover());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
-        crate::widgets::announce_live(&resp);
-    });
+    // node with its text, so screen readers read it out; it takes no pointer and no focus. Each toast
+    // shown is a new node (keyed by its expiry, set once when it is shown): screen readers announce a
+    // live node when it appears, so the same text shown again is read again, and a repaint is not.
+    egui::Area::new(egui::Id::unique("toast-live").with(until.to_bits())).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(
+        ctx,
+        |ui| {
+            let resp = ui.allocate_rect(r, egui::Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+            crate::widgets::announce_live(&resp);
+        },
+    );
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
 }
 
