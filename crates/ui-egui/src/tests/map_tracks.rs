@@ -269,6 +269,15 @@ fn recent_tracklogs_list_what_loaded_and_load_it_again() {
     frames(&mut h, 3);
     click(&mut h, "map:tracklog:recent:1");
     assert_eq!(state(&mut h)["trackLog"]["path"], path(&a), "nothing loaded from a missing file");
+    // Clear Recent Tracklogs empties the list, and it stays empty (the map frame's write-back
+    // must not put it back)
+    click(&mut h, "map:tracklog");
+    let sub = widget(&h, "map:tracklog:recent").unwrap().center();
+    h.app.synthetic.push(egui::Event::PointerMoved(sub));
+    frames(&mut h, 3);
+    click(&mut h, "map:tracklog:recentClear");
+    frames(&mut h, 3);
+    assert!(h.app.ui.map.recent_tracks.is_empty(), "cleared: {:?}", h.app.ui.map.recent_tracks);
     for p in [a, b, bad] {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
