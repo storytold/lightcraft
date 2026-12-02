@@ -256,10 +256,11 @@ fn a_locations_file_that_cant_be_read_is_never_overwritten() {
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
     assert!(listed(&mut s).is_empty());
-    // the change stays for the session and the command says why it wasn't saved
-    let l = add(&mut s, json!({"name": "Home", "lat": 1.0, "lon": 1.0}));
-    assert!(l["notSaved"].is_string(), "{l}");
-    assert_eq!(listed(&mut s).len(), 1);
+    // a change is refused before anything changes (it could never be saved), and says why
+    let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
+    assert!(e.to_string().contains("reopen the library"), "{e}");
+    assert!(listed(&mut s).is_empty(), "nothing lives only in memory");
+    assert!(dir.join("locations.json").is_dir(), "never overwritten");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -361,10 +362,11 @@ fn locations_json_wins_over_old_prefs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// locations.json damaged while the old field is there too: the damaged file is set aside, the
-/// library opens with no locations, and the old field is not used to overwrite anything.
+/// locations.json damaged while the old field is there too: the damaged file is set aside and the
+/// old copy is taken over as when there is no file (confirmed in a new locations.json), so a
+/// location saved later can't leave the old ones behind in a prefs.json that drops them.
 #[test]
-fn a_corrupt_locations_json_is_kept_aside_even_with_old_prefs() {
+fn a_corrupt_locations_json_with_old_prefs_takes_the_old_copy_over() {
     let dir = temp_dir("locations-corrupt-migrate");
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
@@ -373,17 +375,18 @@ fn a_corrupt_locations_json_is_kept_aside_even_with_old_prefs() {
     std::fs::write(dir.join("locations.json"), b"{ not json").unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
-    assert!(listed(&mut s).is_empty());
+    let names = |s: &mut Session| listed(s).iter().map(|l| l["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&mut s), ["Home", "Office"], "the old copy, taken over");
     assert!(!corrupt_copies(&dir).is_empty(), "the damaged file is kept aside");
-    // the old field stays in prefs.json (it was never confirmed elsewhere)
-    s.save_prefs().unwrap();
-    let prefs: Value = serde_json::from_slice(&std::fs::read(dir.join("prefs.json")).unwrap()).unwrap();
-    assert_eq!(prefs["savedLocations"].as_array().map(Vec::len), Some(3), "{prefs}");
-    // a location saved now writes a locations.json without the old ones: they stay in prefs.json
+    let file: Value = serde_json::from_slice(&std::fs::read(dir.join("locations.json")).unwrap()).unwrap();
+    assert_eq!(file["locations"].as_array().map(Vec::len), Some(2), "confirmed in a new locations.json");
+    // a location saved now keeps them, and reopening finds all three
     s.execute("map.location.add", &serde_json::json!({"name": "New", "lat": 1.0, "lon": 2.0})).unwrap();
-    assert_eq!(listed(&mut s).len(), 1, "the old entries aren't merged into the active list");
-    let prefs: Value = serde_json::from_slice(&std::fs::read(dir.join("prefs.json")).unwrap()).unwrap();
-    assert_eq!(prefs["savedLocations"].as_array().map(Vec::len), Some(3), "{prefs}");
+    s.save_prefs().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(names(&mut s), ["Home", "Office", "New"]);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -438,7 +441,33 @@ fn hostile_entries_are_never_dropped_without_a_copy() {
     let w = s.take_library_warnings();
     assert!(w.iter().any(|w| w.contains("couldn't be set aside") && w.contains("won't overwrite")), "{w:?}");
     assert_eq!(files.files.get("locations.json"), Some(text), "the file with the rejected entry is left as it was");
-    // and a later save says why it doesn't write
-    let l = add(&mut s, json!({"name": "Home", "lat": 1.0, "lon": 1.0}));
-    assert!(l["notSaved"].is_string(), "{l}");
+    // and a later change is refused, saying why (the file is never overwritten)
+    let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
+    assert!(e.to_string().contains("isn't overwritten"), "{e}");
+    assert_eq!(listed(&mut s).len(), 1, "nothing lives only in memory");
+}
+
+/// prefs.json unreadable at open is never written; a change that needs it (which photos' GPS is
+/// LightCraft's) is reported as unsaved rather than dropped silently, and closing still works
+/// (retrying can't help, so it doesn't hold the library open).
+#[test]
+fn a_change_for_an_unreadable_prefs_json_is_reported_not_silently_dropped() {
+    let dir = temp_dir("prefs-unreadable");
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        s.close_library().unwrap();
+    }
+    let _ = std::fs::remove_file(dir.join("prefs.json"));
+    std::fs::create_dir_all(dir.join("prefs.json")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 1.0, "lon": 2.0})).unwrap();
+    let (_, why) = s.unsaved().expect("reported as unsaved");
+    assert!(why.contains("prefs.json"), "{why}");
+    s.close_library().unwrap();
+    assert!(dir.join("prefs.json").is_dir(), "never overwritten");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
 }

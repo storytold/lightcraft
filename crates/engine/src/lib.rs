@@ -423,6 +423,9 @@ pub struct Session {
     /// from sidecars). Kept with the library's preferences (`prefs.json` `gpsOwned`), so it
     /// survives a reopen; another library brings its own (photo ids are per library).
     pub gps_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
+    /// `prefs.json` until it is ([`Session::own_gps`]).
+    pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -598,6 +601,7 @@ impl Session {
             lut_profiles: Vec::new(),
             target_album: None,
             gps_edited: Default::default(),
+            gps_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
