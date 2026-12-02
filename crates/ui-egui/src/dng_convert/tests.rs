@@ -177,3 +177,26 @@ fn another_library_does_not_inherit_failures_or_tries() {
     assert!(app.session.activity.list().iter().any(|r| r.kind == "dngConvert"), "tried again in this library");
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
 }
+
+/// The notice's Convert on one of several selected photos converts every selected High Efficiency NEF in one batch
+/// (review of #4051: convert a whole shoot with one click); a photo outside the selection converts alone.
+#[test]
+fn convert_takes_the_selected_high_efficiency_nefs_in_one_batch() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-dngconv-selection-{}", std::process::id())));
+    let (mut app, a, b) = app_with_he_photos(&dir.0);
+    let ctx = egui::Context::default();
+    app.session.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    super::convert_selection(&mut app, &ctx, a);
+    assert_eq!(super::status(&app, a), Some(Status::Converting));
+    assert_eq!(super::status(&app, b), Some(Status::Converting), "the other selected photo is in the same batch");
+    assert_eq!(app.session.activity.list().iter().filter(|r| r.kind == "dngConvert").count(), 1, "one batch");
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+
+    // a photo that isn't selected converts alone
+    app.session.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    super::convert_selection(&mut app, &ctx, b);
+    assert_eq!(super::status(&app, b), Some(Status::Converting));
+    assert!(matches!(super::status(&app, a), Some(Status::Failed(_))), "{:?}", super::status(&app, a));
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+}

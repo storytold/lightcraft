@@ -112,7 +112,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             reload_preview_only(app, ui.ctx(), id);
         }
         if clicks.convert {
-            crate::dng_convert::convert(app, ui.ctx(), id);
+            crate::dng_convert::convert_selection(app, ui.ctx(), id);
         }
     }
     let n = app.session.selection.ids.len();

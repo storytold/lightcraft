@@ -307,10 +307,14 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&cr
                 None => {}
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            // (wrapped: in a narrow panel the Convert button goes to the next line instead of past the edge)
+            ui.horizontal_wrapped(|ui| {
                 clicks.reload = text_button(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
                 if matches!(dng, Some(Status::Ready | Status::Failed(_))) {
-                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), "Convert with Adobe DNG Converter", false).clicked();
+                    // (a short label: the line above names the converter, and the whole name would not fit a narrow panel)
+                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), "Convert to DNG", false)
+                        .on_hover_text(crate::i18n::tr("Convert with Adobe DNG Converter"))
+                        .clicked();
                 }
             });
         })
@@ -1181,6 +1185,28 @@ pub fn picked(ui: &Ui, trigger: egui::Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #3921 (review of #4051): in a narrow panel the notice's buttons stay inside it; Convert goes to its own line.
+    #[test]
+    fn the_preview_only_notice_buttons_stay_inside_a_narrow_panel() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_kind(&ctx, crate::theme::ThemeKind::default());
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 800.0))), ..Default::default() };
+        let mut panel = Rect::NOTHING;
+        let mut rects = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            panel = ui.max_rect();
+            preview_only_notice(ui, "edit", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Ready));
+            rects = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.clone());
+        });
+        out.textures_delta.clear();
+        let find = |id: &str| rects.iter().find(|(n, _)| n == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {id}: {rects:?}"));
+        let (reload, convert) = (find("button:reloadPreviewOnly:edit"), find("button:convertHighEfficiency:edit"));
+        for (name, r) in [("Reload", reload), ("Convert", convert)] {
+            assert!(r.right() <= panel.right() + 0.5, "{name} ends at {} past the panel's {}", r.right(), panel.right());
+        }
+        assert!(convert.top() >= reload.bottom(), "Convert is on the next line");
+    }
 
     #[test]
     fn high_efficiency_nef_explains_the_codec_limit_and_workarounds() {

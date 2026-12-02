@@ -15,7 +15,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
             }
             if clicks.convert {
-                crate::dng_convert::convert(app, ui.ctx(), id);
+                crate::dng_convert::convert_selection(app, ui.ctx(), id);
             }
             ui.add_space(6.0);
         }

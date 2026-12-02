@@ -163,6 +163,35 @@ pub fn convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     }
 }
 
+/// The notice's Convert button on photo `id`: when `id` is one of several selected photos, every selected High
+/// Efficiency NEF that can be converted (not converted, converting or waiting already) goes in one batch, so a whole
+/// shoot converts with one click; otherwise [`convert`] for `id` alone.
+pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+    app.dng.for_library(app.session.library_generation());
+    let selected = app.session.selected();
+    if !selected.contains(&id) {
+        return convert(app, ctx, id);
+    }
+    let ids: Vec<PhotoId> = selected.into_iter().filter(|s| matches!(status(app, *s), Some(Status::Ready | Status::Failed(_)))).collect();
+    if ids.len() <= 1 || !app.dng.running.is_empty() {
+        // (one photo, or a batch runs: each waits for it, as a click on each would)
+        for i in if ids.is_empty() { vec![id] } else { ids } {
+            convert(app, ctx, i);
+        }
+        return;
+    }
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    match command(app, &json!({ "ids": ids })) {
+        Some(Err(e)) => app.toast_error(ctx, e),
+        None => {
+            if let Err(e) = app.run("photo.convertHighEfficiency", json!({"ids": ids, "wait": true})) {
+                app.toast_error(ctx, e);
+            }
+        }
+        Some(Ok(_)) => {}
+    }
+}
+
 /// The next queued photo that still needs converting, once nothing runs.
 fn start_queued(app: &mut LightcraftApp, ctx: &egui::Context) {
     while app.dng.running.is_empty() && !app.dng.queue.is_empty() {
