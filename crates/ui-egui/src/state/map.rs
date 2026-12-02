@@ -48,6 +48,16 @@ pub struct MapUi {
     /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
     #[serde(skip)]
     pub copied_gps: Option<(f64, f64)>,
+    /// The search field's text, the places it found (listed under it) or why none were. Not saved.
+    #[serde(skip)]
+    pub search: String,
+    #[serde(skip)]
+    pub search_hits: Vec<crate::panels::map::search::Hit>,
+    #[serde(skip)]
+    pub search_error: Option<String>,
+    /// The place the last search went to, drawn as the search pin until Esc or the next search. Not saved.
+    #[serde(skip)]
+    pub search_pin: Option<crate::panels::map::search::Hit>,
     /// The area Visible on Map narrows the photos to (the view's, once it rested). Not saved.
     #[serde(skip)]
     pub applied_area: Option<lightcraft_catalog::rules::GpsArea>,
@@ -133,6 +143,10 @@ impl Default for MapUi {
             menu_at: None,
             zoom_box: None,
             copied_gps: None,
+            search: String::new(),
+            search_hits: Vec::new(),
+            search_error: None,
+            search_pin: None,
             applied_area: None,
             seen_area: None,
             active_location: None,

@@ -98,6 +98,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.setView", "Set Map View", None, ""),
     ("map.zoomIn", "Zoom In on Map", None, ""),
     ("map.zoomOut", "Zoom Out on Map", None, ""),
+    ("map.find", "Find on Map", None, ""),
     ("map.style1", "Map Style 1", None, ""),
     ("map.style2", "Map Style 2", None, ""),
     ("map.style3", "Map Style 3", None, ""),

@@ -34,6 +34,21 @@ right of the bottom bar, which in the Map view takes the place of the grid's thu
 **Performance.** Clustering 50,000 photos in view (spread over Europe, zoom 5, 240 clusters) took 1.7 ms in a
 release build on the machine this was measured on (the `many_photos_cluster_quickly` test prints it).
 
+## Search
+
+The field at the map's top right (under the location filter bar) finds a place and centres the map on it:
+
+- **Coordinates** go there as typed, in any form the Info panel's GPS field takes (`48.8584, 2.2945`,
+  `48°51'30"N 2°17'40"E`, `40.7484 N 73.9857 W`).
+- **Place names** are looked up in the offline GeoNames list that Fill Location from GPS uses (towns of 15 000
+  people or more): places whose name starts with what you type come first, then those with a later word that does
+  (`par` finds Paris, then Cormeilles-en-Parisis), the most populous first. The accent-free spelling also matches
+  (`montreal` finds Montréal). Without the list, the field offers Download Place Names.
+- Return goes to the first place listed, a click to another; the map shows it with a **search pin** in the theme's
+  accent colour until Esc in the field or the next search. Nothing you type leaves the machine.
+
+`map.search {query, limit?}` (engine) lists what a query finds; `map.find {query}` (app) goes to the first.
+
 ## Geotagging
 
 As in Lightroom Classic's Map module:
@@ -430,6 +445,8 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.fit` | Fit the view to the photos with a position (app only) |
 | `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 0…24 shown within the source's own range (`zoom: 22` on OpenStreetMap shows 19); anything else is refused (app only) |
 | `map.zoomIn` / `map.zoomOut` | One zoom level in / out (app only) |
+| `map.search` | `{query, limit?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name starts with the query (then those with a later word that does), most populous first, from the offline place names → `{places: [{name, state, country, iso, lat, lon, population}]}`; at most 200 characters, no control characters |
+| `map.find` | `{query}`: centres the map on the first place `map.search` finds and shows the search pin; `""` removes the pin (app only) |
 | `map.lockMarkers` | `{on?}`: Lock Markers on / off, toggles without `on` (app only) |
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
 | `photo.setGps` | `{ids?, lat, lon}`: sets the position of the photos (default: the selection), one undo step; lat −90…90, lon wrapped into −180…180; unknown ids are refused |

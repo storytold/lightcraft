@@ -8,7 +8,7 @@ use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_sele
 use crate::{LibrarySource, Result, Selection, Session};
 
 mod filters;
-mod gps;
+pub(super) mod gps;
 mod import;
 mod selection;
 mod specs;
