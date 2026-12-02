@@ -2360,6 +2360,48 @@ fn only_native_photo_pixels_use_nearest_magnification() {
     }
 }
 
+// The curve diagnostic is a histogram-only slot: even when its render is native-size it makes no
+// texture, and it must not change the sampler of the photo view beside it.
+#[test]
+fn a_native_size_curve_histogram_leaves_the_photo_views_sampler_alone() {
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    let (mut app, work, ctx) = fixture();
+    let native_job = |app: &mut crate::LightcraftApp| {
+        let mut job = app.session.render_job(PhotoId(1), 8, 8, false, true).unwrap();
+        job.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
+            Arc::new(lightcraft_raster::Rgb32f::new(8, 8)),
+            Some(Default::default()),
+        )));
+        job.level = lightcraft_engine::SourceLevel::Full;
+        job.info = lightcraft_pipeline::SourceInfo { native_long: Some(8), ..Default::default() };
+        job.key = lightcraft_preview::next_tick();
+        job
+    };
+    app.renderer.set_texture_zoom(Slot::Main, crate::state::Zoom::Percent(200.0));
+    let job = native_job(&mut app);
+    app.renderer.request(Slot::Main, job, 100);
+    let (_, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, Slot::Main, job.run());
+    assert!(app.renderer.textures[&Slot::Main].full_res);
+    let main_id = app.renderer.textures[&Slot::Main].tex.id();
+    let main_key = app.renderer.textures[&Slot::Main].key;
+    ctx.tex_manager().write().take_delta().clear();
+
+    let job = native_job(&mut app).with_curve_input(CurveInput::Master);
+    let key = job.key;
+    app.renderer.request(Slot::CurveHistogram, job, 90);
+    let (_, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, Slot::CurveHistogram, job.run());
+
+    assert_eq!(app.renderer.curve_histogram.as_ref().map(|h| h.1), Some(key), "the diagnostic keeps its result");
+    assert!(!app.renderer.textures.contains_key(&Slot::CurveHistogram), "a histogram-only slot shows no texture");
+    let main = &app.renderer.textures[&Slot::Main];
+    assert_eq!((main.key, main.full_res), (main_key, true), "the photo view is untouched");
+    let delta = ctx.tex_manager().write().take_delta();
+    assert!(delta.set.get(&main_id).is_none(), "the photo view's texture and sampler were not rewritten");
+    assert_eq!(app.renderer.cpu_textures()[&main_id].magnification, egui::TextureFilter::Nearest);
+}
+
 /// A small original can fill its Thumb cache entry without reduction, but a scaled grid or
 /// filmstrip still needs smooth magnification. Check texture creation and same-slot updates,
 /// including the CPU mirrors used by the software painter.
