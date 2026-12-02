@@ -159,30 +159,37 @@ pub(super) fn choice_menu<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, i
 /// A labelled row with a boxed dropdown (as Resize to has) for one of `options` (value, label,
 /// key): `combo:{id}`, items `{id}:{key}`. True when the value changed.
 pub(super) fn choice_combo<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str, &str)], value: &mut V) -> bool {
+    field(ui, label, |ui| combo(ui, id, label, options, value))
+}
+
+/// The boxed dropdown of [`choice_combo`] without its label, for a row that draws the label itself
+/// (a Settings row): screen readers still hear `name` as its name. True when the value changed.
+pub(super) fn combo<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, name: &str, options: &[(V, &str, &str)], value: &mut V) -> bool {
     let before = *value;
-    field(ui, label, |ui| {
-        let shown = options.iter().find(|o| o.0 == *value).or(options.first()).map_or("", |o| crate::i18n::tr(o.1));
-        let mut picked = false;
-        let c = crate::widgets::combo_box(id).width(150.0).selected_text(shown).show_ui(ui, |ui| {
-            for (v, l, key) in options {
-                let item = ui.selectable_label(*value == *v, crate::i18n::tr(l));
-                crate::widgets::register(ui, format!("{id}:{key}"), item.rect);
-                if item.clicked() {
-                    *value = *v;
-                    picked = true;
-                    ui.close();
-                }
+    let shown = options.iter().find(|o| o.0 == *value).or(options.first()).map_or("", |o| crate::i18n::tr(o.1));
+    let mut picked = false;
+    // tall enough for every option, so a list such as the languages shows whole instead of scrolling
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let height = (options.len() as f32 * row).max(ui.spacing().combo_height);
+    let c = crate::widgets::combo_box(id).width(150.0).height(height).selected_text(shown).show_ui(ui, |ui| {
+        for (v, l, key) in options {
+            let item = ui.selectable_label(*value == *v, crate::i18n::tr(l));
+            crate::widgets::register(ui, format!("{id}:{key}"), item.rect);
+            if item.clicked() {
+                *value = *v;
+                picked = true;
+                ui.close();
             }
-        });
-        if picked {
-            // as `widgets::picked`: the menu closed, the focus goes back to the combo box
-            c.response.request_focus();
         }
-        crate::widgets::name_combo(&c.response, crate::i18n::tr(label));
-        let open = craft_ui::ComboBox::is_open(ui.ctx(), c.response.id);
-        ui.ctx().accesskit_node_builder(c.response.id, |node| node.set_expanded(open));
-        crate::widgets::register(ui, format!("combo:{id}"), c.response.rect);
     });
+    if picked {
+        // as `widgets::picked`: the menu closed, the focus goes back to the combo box
+        c.response.request_focus();
+    }
+    crate::widgets::name_combo(&c.response, crate::i18n::tr(name));
+    let open = craft_ui::ComboBox::is_open(ui.ctx(), c.response.id);
+    ui.ctx().accesskit_node_builder(c.response.id, |node| node.set_expanded(open));
+    crate::widgets::register(ui, format!("combo:{id}"), c.response.rect);
     *value != before
 }
 
@@ -270,5 +277,6 @@ pub(super) fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::Welcome { .. }
             | Dialog::ManageEffects { .. }
             | Dialog::ViewOptions
+            | Dialog::MergeResult { .. }
     ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
 }
