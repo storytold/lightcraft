@@ -106,7 +106,7 @@ use std::sync::Arc;
 fn denoise_manifest_help_copies_a_valid_example() {
     let mut h = demo([1400.0, 900.0]);
     let t = Duration::from_secs(10);
-    assert_eq!(h.request("engine.execute", json!({"command": "app.language.russian"}), t)["ok"], true);
+    assert_eq!(h.request("engine.execute", json!({"command": "app.language.english"}), t)["ok"], true);
     let dir = std::env::temp_dir().join(format!("lc-manifest-help-{}", std::process::id()));
     h.app.session.set_denoise_models_dir(Some(dir));
     h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "denoise".into() });
@@ -114,7 +114,7 @@ fn denoise_manifest_help_copies_a_valid_example() {
     let r = h.request("ui.clickWidget", json!({"id": "denoise:manifestHelp"}), t);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(h.painted_text().iter().any(|s| s.contains("Сохраните denoise-model.json")));
+    assert!(h.painted_text().iter().any(|s| s.contains("Save denoise-model.json")));
     h.request("ui.scroll", json!({"dy": -500.0}), t);
     h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "denoise:copyManifestExample"}), t);
