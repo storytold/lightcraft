@@ -54,10 +54,33 @@ pub(crate) struct CacheState {
     left: Option<(&'static str, usize, usize)>,
 }
 
-pub(crate) type SharedCacheState = Arc<Mutex<CacheState>>;
+/// [`CacheState`], shared with the threads that count or remove, and told when a count ends.
+#[derive(Default)]
+pub(crate) struct CacheShared {
+    state: Mutex<CacheState>,
+    /// Told whenever a count ends ([`CacheState::counting`] is false again): `library.previewCacheInfo {wait}` waits
+    /// for one running on another thread.
+    count_ended: std::sync::Condvar,
+}
+
+pub(crate) type SharedCacheState = Arc<CacheShared>;
 
 fn lock(state: &SharedCacheState) -> std::sync::MutexGuard<'_, CacheState> {
-    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    state.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tests: a count begins (on a thread the test runs); returns its revision, for [`count_ended`].
+#[cfg(test)]
+pub(crate) fn count_begun(state: &SharedCacheState) -> u64 {
+    let mut s = lock(state);
+    s.counting = true;
+    s.revision
+}
+
+/// A count begun at `revision` ended with `counted` ([`keep_count`]): whoever waits for it is told.
+pub(crate) fn count_ended(state: &SharedCacheState, revision: u64, counted: Option<Counted>) {
+    keep_count(&mut lock(state), revision, counted);
+    state.count_ended.notify_all();
 }
 
 /// Forget the last count, so the next look counts again (after files went, or a clear).
@@ -85,7 +108,8 @@ fn keep_count(s: &mut CacheState, revision: u64, counted: Option<Counted>) {
 impl Session {
     /// What `library.previewCacheInfo` reports: the cache's files and bytes as last counted (`null` until counted),
     /// whether a count, a removal or a clear runs, and where the cache is. A count older than [`COUNT_KEPT`], or none,
-    /// is started on a thread of its own (or made here with `wait`). Without a cache on disk: `{disk: false}`.
+    /// is started on a thread of its own (or made here with `wait`, after waiting for one running on another thread).
+    /// Without a cache on disk: `{disk: false}`.
     pub fn preview_cache_info(&self, wait: bool) -> Value {
         let cache = self.media.rendered.clone();
         let Some(disk) = cache.disk() else { return json!({"disk": false}) };
@@ -94,6 +118,10 @@ impl Session {
             let state = self.cache_state.clone();
             let due = {
                 let mut s = lock(&state);
+                // (`wait` counts before it returns: a count running elsewhere is waited for, then kept or made again)
+                while wait && s.counting {
+                    s = state.count_ended.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
                 let due = !s.counting && s.counted.is_none_or(|(_, at)| at.elapsed() >= COUNT_KEPT);
                 s.counting |= due;
                 due.then_some(s.revision)
@@ -102,14 +130,14 @@ impl Session {
                 let count = move |cache: &lightcraft_preview::PreviewCache, state: &SharedCacheState| {
                     // (given up when the library is closed or another is opened: its cache is retired then)
                     let counted = cache.disk().and_then(|d| d.count(&|| cache.generation() == u64::MAX));
-                    keep_count(&mut lock(state), revision, counted);
+                    count_ended(state, revision, counted);
                 };
                 if wait {
                     count(&cache, &state);
                 } else {
                     let (c, st) = (cache.clone(), state.clone());
                     if std::thread::Builder::new().name("lc-thumbs-count".into()).spawn(move || count(&c, &st)).is_err() {
-                        lock(&state).counting = false;
+                        count_ended(&state, revision, None);
                     }
                 }
             }
@@ -195,13 +223,19 @@ impl Session {
     /// `library.clearPreviews`: every cached picture goes at once, memory and disk. The disk files are deleted on a
     /// thread of its own with a row in the activity stack (with `wait`, here, as before), while new ones are written
     /// as usual ([`lightcraft_preview::PreviewCache::begin_clear`]). `rebuild`: a preview build starts again in the
-    /// background for the photos in view (a build running now could keep nothing it renders, and is stopped).
+    /// background for the photos in view (a build running now could keep nothing it renders, and is stopped); one that
+    /// can't start is reported in `rebuild.error`, the clear having happened all the same.
     pub(crate) fn clear_previews(&mut self, wait: bool, rebuild: bool) -> Result<Value> {
         let deleting = if wait || cfg!(target_arch = "wasm32") {
             self.media.rendered.clear();
             false
         } else {
-            self.media.rendered.begin_clear()
+            let deleting = self.media.rendered.begin_clear();
+            // (no mark could be made, say on a full disk: the files are deleted here, as before #4689, not kept)
+            if !deleting && self.media.rendered.disk().is_some() {
+                self.media.rendered.clear();
+            }
+            deleting
         };
         self.media.clear_sources();
         recount(&self.cache_state);
@@ -216,7 +250,8 @@ impl Session {
             if let Some(b) = self.preview_build.as_ref().filter(|b| b.running()) {
                 b.cancel.store(true, Ordering::Relaxed);
             }
-            out["rebuild"] = crate::cmd::previews::build(self, &json!({"background": true, "queue": true}))?;
+            out["rebuild"] =
+                crate::cmd::previews::build(self, &json!({"background": true, "queue": true})).unwrap_or_else(|e| json!({"error": e.to_string()}));
         }
         Ok(out)
     }
@@ -300,6 +335,19 @@ impl Session {
         Ok(stop)
     }
 
+    /// The tidying of the cache when a library opens (its sweep for unused files, issue #4690) as the cache's job, as a
+    /// removal of unused previews, unless another job runs (a clear's deleting left from before): Remove Unused and Clear
+    /// see it, like one asked for. Returns the flag that stops it; [`job_done`] when it ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tidy_job(&self) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut s = lock(&self.cache_state);
+        if s.job.is_none() {
+            s.job = Some(("prune", stop.clone()));
+        }
+        stop
+    }
+
     /// Run `work`, the job stopped by `stop`, on a thread named `name`. Returns whether it started; when it can't, the
     /// job is over (and logged).
     #[cfg(not(target_arch = "wasm32"))]
@@ -318,8 +366,19 @@ impl Session {
 /// The job stopped by `stop` ended: it is no longer the cache's job (unless another took its place), and the files
 /// are counted again at the next look.
 #[cfg(not(target_arch = "wasm32"))]
-fn job_done(state: &SharedCacheState, stop: &Arc<AtomicBool>) {
+pub(crate) fn job_done(state: &SharedCacheState, stop: &Arc<AtomicBool>) {
     end_job(&mut lock(state), stop);
+}
+
+/// Ends the job stopped by its flag ([`job_done`]) when dropped, however the thread that runs it ends.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct JobEnds(pub(crate) SharedCacheState, pub(crate) Arc<AtomicBool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for JobEnds {
+    fn drop(&mut self) {
+        job_done(&self.0, &self.1);
+    }
 }
 
 /// [`job_done`], with the state already locked.

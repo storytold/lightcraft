@@ -481,7 +481,7 @@ impl Session {
     fn tidy_thumbnail_cache(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::Ordering;
             if self.media.rendered.disk().is_some_and(lightcraft_preview::DiskCache::clearing) {
                 self.finish_clear_in_background("Clearing the preview cache");
             }
@@ -491,11 +491,16 @@ impl Session {
             if !take_over && sweep.is_none() {
                 return;
             }
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            // (the cache's job while it runs, so Remove Unused and Clear see it: issue #4689)
+            let stop = self.tidy_job();
+            let state = self.cache_state.clone();
             let task = self.activity.start("cache", "Tidying the thumbnail cache", crate::activity::Cancel::Flag(stop.clone()));
+            let (ended, stop_spawn) = (stop.clone(), stop.clone());
             let spawned = std::thread::Builder::new().name("lc-thumbs-tidy".into()).spawn(move || {
                 // the row stays while this runs (it is dropped with the closure, however that ends)
                 let _row = task;
+                // (the job ends however this does)
+                let _ended = crate::thumbs_cache::JobEnds(state, ended);
                 let Some(disk) = cache.disk() else { return };
                 // (also given up when the library is closed or another is opened: the cache is retired then, and it
                 // is gone on with when this library opens again)
@@ -516,6 +521,7 @@ impl Session {
             // (not started: the thumbnails are still found one by one, and it is tried at the next open)
             if let Err(e) = spawned {
                 log::warn!("thumbnail cache: could not be tidied: {e}");
+                crate::thumbs_cache::job_done(&self.cache_state, &stop_spawn);
             }
         }
     }

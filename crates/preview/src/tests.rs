@@ -1453,6 +1453,25 @@ fn a_read_while_a_clear_finishes_never_gets_the_picture_of_before() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #4689 (review of #4919): removing the pictures of photos that left while a clear's files are being deleted
+/// takes off the size only what is still counted in it: a file the clear left is out of it already.
+#[test]
+fn a_removal_while_a_clear_deletes_keeps_the_size_right() {
+    let dir = temp_dir("remove-during-clear");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let (old, new) = (hash_bytes(b"of before"), hash_bytes(b"made since"));
+    assert!(d.put(old, &gradient(64, 64, 1)));
+    let p = dir.join(files_under(&dir).into_iter().find(|f| f.ends_with(&format!(".{}", disk::EXT))).unwrap());
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    assert!(d.begin_clear());
+    assert!(d.put(new, &gradient(16, 16, 2)));
+    let size = d.known_size().expect("counted");
+    assert!(size > 0);
+    assert_eq!(d.remove(&[old]), 1, "the file of before is removed");
+    assert_eq!(d.known_size(), Some(size), "nothing taken off for a file the clear left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #4689 (CodeRabbit on #4919): a read that opened a file before a clear began never gets the picture of
 /// before, though that clear began, deleted every file and ended before the read looked at what it opened, or
 /// between its look at the clear's line and its look at the count of clears: no line was there before it opened the

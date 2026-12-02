@@ -117,8 +117,7 @@ pub struct DiskCache {
     /// Tests: run once, at the point of a read it names: `"open"`, between its open of a file and its look at whether
     /// the file is gone; `"count"`, between its look at the clear's line and its look at the count of clears.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) hook: Mutex<Option<(&'static str, Box<dyn FnOnce(&DiskCache) + Send>)>>,
+    pub(crate) hook: Mutex<Option<(&'static str, TestHook)>>,
     /// The latest date this cache gave a file itself (a write while a clear's files are deleted, a read that brings
     /// a date forward): a clear begun after it has its line no earlier ([`Self::begin_clear`]).
     dated: Mutex<Option<std::time::SystemTime>>,
@@ -731,7 +730,10 @@ impl DiskCache {
                 let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
                 if m.is_file() && std::fs::remove_file(&p).is_ok() {
                     files += 1;
-                    bytes = bytes.saturating_add(m.len());
+                    // (a file a clear left to delete is not in the size any more: nothing to take off for it)
+                    if !self.gone(m.modified().ok()) {
+                        bytes = bytes.saturating_add(m.len());
+                    }
                 }
             }
         }
@@ -988,6 +990,10 @@ impl DiskCache {
         self.clears.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+/// Tests: what [`DiskCache::hook`] runs.
+#[cfg(test)]
+pub(crate) type TestHook = Box<dyn FnOnce(&DiskCache) + Send>;
 
 /// What a read notes before it opens a file ([`DiskCache::seen`]).
 #[derive(Clone, Copy)]

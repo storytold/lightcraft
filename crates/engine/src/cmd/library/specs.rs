@@ -1626,7 +1626,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_library,
             |s, p| s.prune_previews(bool_or(p, "wait", false))
         ),
-        cmd!(query "library.previewCacheInfo", "Preview Cache Info", [], None, "{wait?: bool} → {disk: false} without a cache on disk, else {disk, dir, files, bytes (null until counted; counted on a thread of its own, again when the last count is over 30 s old; `wait`: counted before this returns), counting, clearing (a clear's files are still being deleted), running: prune|clear|null}", always, |s, p| {
+        cmd!(query "library.previewCacheInfo", "Preview Cache Info", [], None, "{wait?: bool} → {disk: false} without a cache on disk, else {disk, dir, files, bytes (null until counted; counted on a thread of its own, again when the last count is over 30 s old; `wait`: counted before this returns, after waiting for a count already running), counting, clearing (a clear's files are still being deleted), running: prune|clear|null, left: {job: prune|clear, unread, failed} when the last removal or clear's deleting could not read or remove all of the cache, else null}", always, |s, p| {
             Ok(s.preview_cache_info(bool_or(p, "wait", false)))
         }),
     ]

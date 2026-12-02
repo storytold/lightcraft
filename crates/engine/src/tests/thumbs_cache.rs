@@ -108,6 +108,61 @@ fn a_clear_while_the_one_before_is_deleted_is_deleted_too() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #4689 (review of #4919): the sweep when a library opens is the cache's job while it runs, like Remove Unused:
+/// a second removal isn't started over the same folder, and Settings shows the cache busy.
+#[test]
+fn the_sweep_at_open_is_the_caches_job() {
+    let (mut s, root, ids) = library("open-sweep-job", 1);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    // (as if never swept: due at the next open)
+    let _ = std::fs::remove_file(thumbs.join(".lightcraft-swept"));
+    // (the sweep waits, at its first look for the photo on screen, until this is dropped)
+    let hold = crate::prep::TestHold::new();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert!(s.preview_cache_busy(), "the sweep at open is the cache's job");
+    assert!(s.execute("library.prunePreviews", &json!({})).is_err(), "a second removal is refused meanwhile");
+    drop(hold);
+    wait_idle(&s);
+    assert!(!s.preview_cache_busy(), "the job ends with the sweep");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (review of #4919): a clear whose mark can't be made (a full disk; here something else under its name)
+/// deletes the files on the spot, as before #4689, rather than say it cleared and leave them all.
+#[test]
+fn a_clear_without_its_mark_deletes_the_files_at_once() {
+    let (mut s, root, ids) = library("clear-no-mark", 1);
+    build(&mut s, &ids);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    assert!(!pictures(&thumbs).is_empty());
+    std::fs::create_dir(thumbs.join(".lightcraft-clearing")).unwrap();
+    let r = s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!((r["cleared"].as_bool(), r["deleting"].as_bool()), (Some(true), Some(false)), "{r}");
+    assert!(pictures(&thumbs).is_empty(), "every file went");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (review of #4919): `library.previewCacheInfo {wait: true}` counts before it returns, also when a count
+/// runs on another thread already (Settings open starts one): it waits for that one.
+#[test]
+fn a_waiting_look_at_the_cache_waits_for_a_count_running_elsewhere() {
+    let (s, root, _) = library("info-wait", 1);
+    let state = s.cache_state.clone();
+    let revision = crate::thumbs_cache::count_begun(&state);
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        crate::thumbs_cache::count_ended(&state, revision, Some(lightcraft_preview::Counted { files: 3, bytes: 300 }));
+    });
+    let info = s.preview_cache_info(true);
+    other.join().unwrap();
+    assert_eq!((info["files"].as_u64(), info["counting"].as_bool()), (Some(3), Some(false)), "{info}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Issue #4689 (CodeRabbit on #4919): Remove Unused Previews says what it could not read or remove (nothing here).
 #[test]
 fn removing_unused_previews_reports_what_it_could_not_do() {

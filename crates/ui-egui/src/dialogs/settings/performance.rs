@@ -160,10 +160,16 @@ fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         let r = ui.add_enabled(free, egui::Button::new(crate::i18n::tr("Clear and Rebuild")));
         register(ui, "button:settingsClearCache", r.rect);
-        if r.clicked()
-            && let Err(e) = app.run("library.clearPreviews", json!({"rebuild": true}))
-        {
-            app.toast(ui.ctx(), e);
+        if r.clicked() {
+            // (the clear happened even when the rebuild could not start: that is said too)
+            match app.run("library.clearPreviews", json!({"rebuild": true})) {
+                Err(e) => app.toast(ui.ctx(), e),
+                Ok(r) => {
+                    if let Some(e) = r["rebuild"]["error"].as_str() {
+                        app.toast(ui.ctx(), e);
+                    }
+                }
+            }
         }
     });
     hint(
