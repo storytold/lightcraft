@@ -266,12 +266,16 @@ the `map.tileSource` command:
 
 The credit of the source in use is always painted at the bottom right of the map, never behind a toggle.
 A stored source is checked again when the library opens: one that is damaged or not `https://` falls back
-to OpenStreetMap and the rest of `prefs.json` is kept.
+to OpenStreetMap and the rest of `prefs.json` is kept. A custom source that points at OpenStreetMap's own
+tile servers (`tile.openstreetmap.org`, whatever its id) is the OpenStreetMap source, with its credit and
+zoom 19: another credit, or a higher zoom, is refused.
 
 **Cache.** Tiles are cached on disk in the per-user cache folder: `~/Library/Caches/LightCraft/maptiles` on
 macOS, `%LOCALAPPDATA%\LightCraft\Cache\maptiles` on Windows, `$XDG_CACHE_HOME/lightcraft/maptiles` (else
 `~/.cache/lightcraft/maptiles`) elsewhere, `<exe dir>/LightCraftData/Cache/maptiles` in portable mode, or
-`$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. The cache follows the server's
+`$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. Clearing and trimming the cache only
+delete files named as LightCraft names its tiles (`<source>/<z>/<x>/<y>.tile`, with numeric `z`, `x` and
+`y`, and their temporary files); point `$LIGHTCRAFT_MAP_CACHE` at a folder of its own. The cache follows the server's
 `Cache-Control` / `Expires` headers (7 days when there are none), refreshes an expired tile with a
 conditional request (`If-None-Match` / `If-Modified-Since`; a `304` only renews it) while still showing it,
 writes atomically (a temporary file renamed into place), deletes and fetches again an entry that is
