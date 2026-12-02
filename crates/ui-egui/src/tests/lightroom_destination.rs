@@ -494,6 +494,40 @@ fn a_refused_batch_leaves_the_running_batchs_queue_alone() {
     import_ends(&mut h, &f.lrcat);
 }
 
+/// A `paths` that isn't a list of text is refused whole, before anything starts: no catalog is skipped silently, no
+/// destination window opens and no import (or queue) is started for the entries that were fine.
+#[test]
+fn a_paths_value_with_a_bad_entry_is_refused_and_starts_nothing() {
+    let f = Fixture::new("bad-paths");
+    let second = second_catalog(&f, "Second.lrcat");
+    let mut h = f.app(false);
+    for bad in [
+        json!([f.lrcat(), 7, second.clone()]),
+        json!([f.lrcat(), null]),
+        json!([[f.lrcat()]]),
+        json!(f.lrcat()),
+        json!({"0": f.lrcat()}),
+        json!(true),
+    ] {
+        for into in [json!("open"), Value::Null] {
+            let e = h.app.run("file.importLightroom", json!({"paths": bad.clone(), "into": into})).unwrap_err();
+            assert!(e.contains("`paths`") || e.contains("`paths["), "the error names the argument: {e}");
+            h.step();
+            assert!(h.app.lightroom.is_none() && h.app.lightroom_last.is_none(), "no import started for {bad}");
+            assert!(queued(&h).is_none() && destination(&h).is_none(), "nothing was queued or asked for {bad}");
+        }
+    }
+    // the same request over the control channel answers with the error too
+    let r = h.request("command", json!({"command": "file.importLightroom", "params": {"paths": [f.lrcat(), 7], "into": "open"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("`paths[1]`")), "{r}");
+    assert!(h.app.lightroom.is_none() && queued(&h).is_none(), "the control request started nothing");
+    // a list of text is still taken whole
+    h.app.run("file.importLightroom", json!({"paths": [f.lrcat(), second.clone()], "into": "open"})).unwrap();
+    assert_eq!(queued(&h), Some((f.lrcat(), vec![second])));
+    import_ends(&mut h, &f.lrcat);
+}
+
 /// The destination window: confirmed, the other catalogs follow the first; closed without importing, they are
 /// dropped and nothing imports them later.
 #[test]
