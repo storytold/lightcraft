@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A key for Constrain Crop
+- Constrain Crop in the Geometry panel can now be given a keyboard shortcut in Settings › Shortcuts. The key turns it on
+  or off for the photo you are editing and says which, even with the Geometry panel closed. Scripts can run it as
+  `geometry.constrainCrop` (issue #4874).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is

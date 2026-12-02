@@ -627,6 +627,12 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         "photo.unflag" => flag_toast(app, ctx, lightcraft_catalog::Flag::None),
         "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
         "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
+        // the Geometry panel may be closed: say what the key did
+        "geometry.constrainCrop" => {
+            if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id)) {
+                app.toast(ctx, crate::i18n::tr(if d.geometry.constrain_crop { "Constrain Crop On" } else { "Constrain Crop Off" }));
+            }
+        }
         _ => {}
     }
 }
@@ -866,6 +872,10 @@ mod relative_rating_tests;
 #[cfg(test)]
 #[path = "shortcuts/tests_clear_label.rs"]
 mod clear_label_tests;
+
+#[cfg(test)]
+#[path = "shortcuts/tests_constrain_crop.rs"]
+mod constrain_crop_tests;
 
 #[cfg(test)]
 #[path = "shortcuts/tests_flag_cycle.rs"]

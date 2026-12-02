@@ -145,3 +145,29 @@ fn an_unrelated_section_eye_leaves_a_hand_drawn_crop() {
     s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": true})).unwrap();
     assert!(fits(&s), "the Geometry eye is one: the crop fits again");
 }
+
+fn constrained(s: &Session) -> bool {
+    s.develop_of(s.active().unwrap()).unwrap().geometry.constrain_crop
+}
+
+/// Issue #4874: Constrain Crop is a command of its own, so a key or a script can turn it on and off
+/// without a panel. With no `enabled` it toggles; each run is one undo step.
+#[test]
+fn the_constrain_crop_command_toggles_and_tightens_the_crop() {
+    let mut s = Session::with_demo();
+    let full = crop(&s).rect;
+    vertical(&mut s, -60.0);
+    let on = s.execute("geometry.constrainCrop", &json!({})).unwrap();
+    assert_eq!(on["enabled"], true);
+    assert!(constrained(&s) && smaller(crop(&s).rect, full) && fits(&s), "{:?}", crop(&s).rect);
+    let off = s.execute("geometry.constrainCrop", &json!({})).unwrap();
+    assert_eq!(off["enabled"], false);
+    assert!(!constrained(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(constrained(&s), "undo turns it back on");
+    // a value sets it rather than toggling
+    s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
+    assert!(constrained(&s));
+    assert!(s.execute("geometry.constrainCrop", &json!({"enabled": "no"})).is_err(), "only true or false");
+    assert!(constrained(&s), "a refused value changes nothing");
+}
