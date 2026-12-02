@@ -5,9 +5,12 @@
 **Settings → General → Language**에서 **한국어**를 선택합니다. 한국어 화면에서는
 **설정 → 일반 → 언어**로 표시됩니다.
 선택한 언어는 `ui.json`에 `"language": "ko"`로 저장되며, 다음 실행에도 유지됩니다.
-다른 언어로 돌아갈 때도 같은 설정을 사용합니다. 시스템 언어가 한국어라고 해서 자동으로
-한국어로 바뀌지는 않습니다. `LIGHTCRAFT_LANGUAGE=ko`는 설정이 없는 실행이나 headless
-화면 검증에 사용할 수 있습니다.
+다른 언어로 돌아갈 때도 같은 설정을 사용합니다.
+
+저장된 언어 설정이 없을 때 데스크톱 앱은 기본으로 영어를 사용합니다.
+`LIGHTCRAFT_LANGUAGE=ko`로 실행하면 한국어로 시작합니다.
+웹에서는 브라우저의 선호 언어를 순서대로 확인해 LightCraft가 지원하는 첫 번째 언어를 사용합니다.
+예를 들어 `ko-KR`가 첫 번째 지원 언어이면 한국어로 열리고, 지원하는 언어가 없으면 영어로 열립니다.
 
 ## 번역 기준
 
@@ -80,4 +83,8 @@ CRAFT_FONTS_DIR=../craft-fonts cargo xtask ci
 
 검사는 언어 선택과 설정 저장·복원, `ko-KR` 등 언어 태그, 한국어 날짜와 개수 표현,
 고유 이름 보존, 모든 카탈로그의 placeholder와 실제 한글 글리프를 확인합니다.
-번역 누락은 `i18n::tests::translation_gaps_report --nocapture`로 확인할 수 있습니다.
+저장소 루트에서 다음 명령을 실행하면 언어별로 빠진 번역을 볼 수 있습니다.
+
+```sh
+cargo test -p lightcraft-ui-egui --lib i18n::tests::translation_gaps_report -- --exact --nocapture
+```
