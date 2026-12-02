@@ -3661,6 +3661,7 @@
   "{n} photo(s) were lens-corrected in Capture One but have no lens profile in LightCraft yet; the correction applies once LightCraft finds one": "Fotos, die in Capture One objektivkorrigiert sind, aber in LightCraft noch kein Objektivprofil haben: {n}; die Korrektur greift, sobald LightCraft eines findet",
   "a perspective skew": "Neigung der Perspektivkorrektur",
   "a perspective aspect change or a straighten together with a perspective correction and a crop": "Perspektiv-Seitenverhältnis oder Begradigung zusammen mit Perspektivkorrektur und Zuschnitt",
+  "a perspective correction with a crop that can't be placed": "Perspektivkorrektur mit einem Zuschnitt, der sich nicht übertragen lässt",
   "a crop reaching past the photo": "Zuschnitt über den Bildrand hinaus",
   "distortion correction with the generic lens profile": "Verzeichnungskorrektur mit dem generischen Objektivprofil",
   "a lens profile chosen by hand": "Von Hand gewähltes Objektivprofil",

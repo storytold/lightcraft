@@ -2546,6 +2546,7 @@
   "{n} photo(s) were lens-corrected in Capture One but have no lens profile in LightCraft yet; the correction applies once LightCraft finds one": "Capture One でレンズ補正されたが、LightCraft にまだレンズプロファイルがない写真: {n}。LightCraft がプロファイルを見つけると補正が適用されます",
   "a perspective skew": "遠近補正の傾斜",
   "a perspective aspect change or a straighten together with a perspective correction and a crop": "遠近補正と切り抜きに加えた縦横比の変更または傾き補正",
+  "a perspective correction with a crop that can't be placed": "配置できない切り抜きを伴う遠近補正",
   "a crop reaching past the photo": "写真の端を越える切り抜き",
   "distortion correction with the generic lens profile": "汎用レンズプロファイルによる歪曲補正",
   "a lens profile chosen by hand": "手動で選んだレンズプロファイル",

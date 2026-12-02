@@ -98,7 +98,8 @@ const KNOWN: &[&str] = &[
 ];
 
 /// One layer's values as stored; `None` where the layer leaves a value to the one below.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Layer {
     /// Degrees, clockwise, including the file's orientation.
     pub rotation: Option<f64>,
@@ -116,7 +117,8 @@ pub struct Layer {
 }
 
 /// Perspective ("keystone") values.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Keystone {
     pub tilt_x: Option<f64>,
     pub tilt_y: Option<f64>,
@@ -128,7 +130,8 @@ pub struct Keystone {
 }
 
 /// Lens correction values.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Lens {
     pub profile: Option<String>,
     /// The distortion amount (100 by default with a lens's own profile).
@@ -144,8 +147,9 @@ pub struct Lens {
     pub lcc: Option<bool>,
 }
 
-/// A variant's geometric settings.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A variant's geometric settings (as the recovery archive keeps them, too).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Geometry {
     pub default: Layer,
     pub adjusted: Layer,
@@ -419,18 +423,23 @@ pub(super) fn develop(photo: &CatalogPhoto) -> Option<Develop> {
     };
     let own_crop = shown.crop.filter(|c| c[2] > 0.0 && c[3] > 0.0).filter(|_| w > 0.0 && h > 0.0);
     let keystoned = shown.keystone.is_set().then(|| keystone(&shown.keystone, quarters(turns), w, h, own_crop)).flatten();
-    // a skew (LightCraft's Transform has no shear), or a crop of its own with an aspect change or
-    // a straighten on top (not measured yet): not carried, and nothing else of the photo's
-    // geometry either, as its crop, turn and flip were set on the corrected photo
+    // a skew (LightCraft's Transform has no shear), a crop of its own with an aspect change or a
+    // straighten on top (not measured yet), or one that can't be placed on the corrected photo: not
+    // carried, and nothing else of the photo's geometry either, as its crop, turn and flip were set
+    // on the corrected photo
     let unmeasured = own_crop.is_some() && (shown.keystone.aspect.is_some_and(|a| a.abs() > NONE) || straighten.abs() > NONE);
-    if shown.keystone.is_set() && (keystoned.is_none() || unmeasured) {
+    let unplaced = own_crop.is_some() && matches!(keystoned, Some((_, None)));
+    if shown.keystone.is_set() && (keystoned.is_none() || unmeasured || unplaced) {
         let mut p = Map::new();
         lens(&shown, def, adj, corrected, &mut p, &mut left_out);
         out.partial = p;
-        out.shown_as_file = Some(if keystoned.is_none() { notice::PERSPECTIVE } else { notice::TILT_WITH_CROP });
+        out.shown_as_file = Some(match keystoned {
+            None => notice::PERSPECTIVE,
+            Some(_) if unmeasured => notice::TILT_WITH_CROP,
+            Some(_) => notice::TILT_CROP_UNPLACED,
+        });
         return Some(out);
     }
-    let keystoned = keystoned.filter(|(_, crop)| own_crop.is_none() || crop.is_some());
     let tilt = keystoned.map(|(t, _)| t);
     let (sin, cos) = theta.to_radians().sin_cos();
     let rect = match own_crop {
@@ -455,7 +464,7 @@ pub(super) fn develop(photo: &CatalogPhoto) -> Option<Develop> {
         None => None,
     };
     let rect = fitted.map(|(r, _)| r).or(rect);
-    let rect = rect.map(|r| {
+    let rect = rect.and_then(|r| {
         // Capture One can let a crop reach past the photo; LightCraft keeps it on the turned photo
         let crop = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect::new(r[0], r[1], r[2], r[3]), angle: straighten };
         if !crop.is_within_image(ow, oh) && shown.crop_outside == Some(true) {
@@ -464,7 +473,13 @@ pub(super) fn develop(photo: &CatalogPhoto) -> Option<Develop> {
         // within the bounding box of the photo turned by the straighten, which holds every crop
         // that stays on it (as `CropGeometry::bounded` keeps one)
         let (bx, by) = ((ow * abs_cos + oh * abs_sin) / ow / 2.0, (ow * abs_sin + oh * abs_cos) / oh / 2.0);
-        [r[0].clamp(0.5 - bx, 0.5 + bx), r[1].clamp(0.5 - by, 0.5 + by), r[2].clamp(0.5 - bx, 0.5 + bx), r[3].clamp(0.5 - by, 0.5 + by)]
+        let kept = [r[0].clamp(0.5 - bx, 0.5 + bx), r[1].clamp(0.5 - by, 0.5 + by), r[2].clamp(0.5 - bx, 0.5 + bx), r[3].clamp(0.5 - by, 0.5 + by)];
+        // a crop wholly beside the photo keeps nothing of it: left out, the photo shown whole
+        if kept[2] - kept[0] <= NONE || kept[3] - kept[1] <= NONE {
+            left_out(notice::CROP_OUTSIDE);
+            return None;
+        }
+        Some(kept)
     });
     let cropped = changed(&adj.crop, &def.crop) || straighten.abs() > NONE;
 
@@ -567,8 +582,9 @@ impl Transform {
 }
 
 /// Capture One's keystone as LightCraft's Transform, for a `w × h` stored image turned by `turn`
-/// (the quarter turns as shown); `None` when it holds a skew, which LightCraft's Transform has no
-/// counterpart for.
+/// (the quarter turns as shown), with the user's `crop` placed on the corrected photo (`None`
+/// when it can't be); `None` when it holds a skew, which LightCraft's Transform has no counterpart
+/// for.
 ///
 /// Measured on exports (see the module): a tilt turns a virtual camera about an axis of the stored
 /// image, with a focal length of `focal` (the keystone's) times the diagonal, by an angle whose
@@ -654,23 +670,21 @@ fn keystone(k: &Keystone, turn: Turn, w: f64, h: f64, crop: Option<[f64; 4]>) ->
     // its size is in pixels as Capture One shows them, with the camera turn's homography scaled to
     // keep its last entry 1 (by cos ax · cos ay). Through the scale and shift fitted above it lands
     // in LightCraft's frame: `[cx, cy, half width, half height]`, pixels about the frame's centre.
-    let crop = match crop {
-        Some([x, y, cw, ch]) => {
-            let (scale, (lx, ly), (mx, my)) = similarity(&warped(&pairs, t))?;
-            let (px, py, pz) = project(x - w / 2.0, y - h / 2.0);
-            if !(pz > NONE && px.is_finite() && py.is_finite()) {
-                return None;
-            }
-            let (sx, sy) = apply(turn, px, py);
-            let r33 = cx * cy;
-            let centre = (lx + (sx * wx - mx) / scale, ly + (sy * wy - my) / scale);
-            let size = (cw / r33 / scale / 2.0, ch / r33 / scale / 2.0);
-            let out = [centre.0 * half, centre.1 * half, size.0 * half, size.1 * half];
-            Some(out).filter(|o| o.iter().all(|v| v.is_finite()) && o[2] > 0.0 && o[3] > 0.0)
+    // `None` when it can't be placed (its centre goes behind the camera turn)
+    let placed = |[x, y, cw, ch]: [f64; 4]| {
+        let (scale, (lx, ly), (mx, my)) = similarity(&warped(&pairs, t))?;
+        let (px, py, pz) = project(x - w / 2.0, y - h / 2.0);
+        if !(pz > NONE && px.is_finite() && py.is_finite()) {
+            return None;
         }
-        None => None,
+        let (sx, sy) = apply(turn, px, py);
+        let r33 = cx * cy;
+        let centre = (lx + (sx * wx - mx) / scale, ly + (sy * wy - my) / scale);
+        let size = (cw / r33 / scale / 2.0, ch / r33 / scale / 2.0);
+        let out = [centre.0 * half, centre.1 * half, size.0 * half, size.1 * half];
+        Some(out).filter(|o| o.iter().all(|v| v.is_finite()) && o[2] > 0.0 && o[3] > 0.0)
     };
-    Some((t, crop))
+    Some((t, crop.and_then(placed)))
 }
 
 /// `pairs` (a point before LightCraft's Transform, its target) with each point through `t`.

@@ -2130,6 +2130,29 @@ fn a_catalog_brings_its_crops_turns_and_lens_corrections() {
     }
 }
 
+/// On a first import a local original's sidecar can bring develop settings of its own: the record
+/// is new to the library, so Capture One's flip still comes in (only edits the library had before
+/// the import are kept).
+#[test]
+fn a_new_photo_with_edits_in_its_sidecar_gets_capture_one_s_geometry() {
+    let scratch = Scratch::new("sidecar-geometry");
+    let jpeg = scratch.0.join("Photos").join("2024").join("Trip").join("referenced.jpg");
+    write_jpeg(&jpeg);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.50"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(jpeg.with_extension("xmp"), xmp).unwrap();
+    let mut tables = sample(&scratch.0.join("Photos"));
+    let layer = |ent: i64, pk: i64, flip: i64| {
+        vec![("Z_ENT", V::I(ent)), ("Z_PK", V::I(pk)), ("ZVARIANT", V::I(2)), ("ZROTATION", V::R(0.0)), ("ZFLIP", V::I(flip))]
+    };
+    tables.push(spec("ZVARIANTLAYER", &["Z_ENT", "Z_PK", "ZVARIANT", "ZROTATION", "ZFLIP"], vec![layer(18, 30, 0), layer(17, 31, 1)]));
+    let mut s = crate::Session::new().with_fs();
+    let report = s.execute("library.importLightroom", &serde_json::json!({ "path": scratch.catalog(&tables) })).unwrap();
+    let photo = by_name(&s, "referenced.jpg", false);
+    assert!(photo.develop.crop.flip_h, "{:?} {report}", photo.develop.crop);
+    assert_eq!(report["preservedExistingEdits"], 0);
+}
+
 /// A keystone tilt becomes LightCraft's Vertical / Horizontal Transform widening the same edge of
 /// the photo as shown, with the crop Capture One shows inside the corrected photo; what was not
 /// measured (skew, aspect, a tilt with a crop of its own) is named instead of guessed.
@@ -2226,6 +2249,59 @@ fn a_keystone_that_cant_be_carried_leaves_the_whole_geometry_out() {
     let plain = geometry::develop(&photo(geometry::Keystone::default())).unwrap();
     assert_eq!(plain.shown_as_file, None);
     assert!(plain.partial.contains_key("orientation") && plain.partial.contains_key("crop"), "{:?}", plain.partial);
+
+    // what was left out stays in the recovery archive, with the photo's row
+    let scratch = Scratch::new("geometry-archive");
+    let mut catalog = read(&scratch.catalog(&sample(&scratch.0))).unwrap();
+    catalog.photos[0].geometry = photo(keystone(30.0)).geometry;
+    let data = convert::to_import(catalog);
+    let kept = &data.photos[0].image["captureOne"]["geometry"]["adjusted"];
+    assert_eq!((kept["keystone"]["skew"].as_f64(), kept["rotation"].as_f64()), (Some(30.0), Some(100.0)), "{kept}");
+    assert!(!data.photos[0].image.contains_key("developPartial"));
+}
+
+/// A tilt whose crop can't be placed on the corrected photo (its centre goes behind the camera
+/// turn) leaves the whole geometry out too, rather than put the crop on the photo untilted.
+#[test]
+fn a_tilt_whose_crop_cant_be_placed_leaves_the_whole_geometry_out() {
+    let keystone = geometry::Keystone { tilt_x: Some(30.0), amount: Some(100.0), focal: Some(1.0), ..Default::default() };
+    let photo = CatalogPhoto {
+        width: 6000,
+        height: 4000,
+        geometry: Some(geometry::Geometry {
+            default: layer(0.0, 0, None),
+            adjusted: geometry::Layer { keystone, ..layer(0.0, 1, Some([-1.0e9, 2000.0, 100.0, 100.0])) },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let d = geometry::develop(&photo).unwrap();
+    assert_eq!(d.shown_as_file, Some(notice::TILT_CROP_UNPLACED));
+    for key in ["orientation", "crop", "geometry"] {
+        assert!(!d.partial.contains_key(key), "{key}: {:?}", d.partial);
+    }
+}
+
+/// A crop wholly beside the photo keeps nothing of it: it is left out, with a warning, and the
+/// photo's flip still comes in.
+#[test]
+fn a_crop_wholly_beside_the_photo_is_left_out() {
+    let photo = CatalogPhoto {
+        width: 6000,
+        height: 4000,
+        geometry: Some(geometry::Geometry {
+            default: layer(0.0, 0, None),
+            adjusted: layer(0.0, 1, Some([8000.0, 2000.0, 1000.0, 1000.0])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let d = geometry::develop(&photo).unwrap();
+    assert!(d.left_out.contains(&notice::CROP_OUTSIDE), "{:?}", d.left_out);
+    let s = developed(&photo);
+    assert!(s.crop.flip_h);
+    let r = s.crop.geometry.rect;
+    assert!(r.width() > 0.99 && r.height() > 0.99, "the photo is shown whole: {r:?}");
 }
 
 /// A crop of the user's own on a tilted photo shows what Capture One shows: its centre on the

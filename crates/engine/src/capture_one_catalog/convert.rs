@@ -302,6 +302,8 @@ fn kept(photo: &CatalogPhoto) -> Value {
         "iptc": photo.iptc.other,
         "exif": photo.exif,
         "annotated": photo.annotated,
+        // as read, also what the import left out of the photo's develop settings
+        "geometry": photo.geometry,
     })
 }
 
