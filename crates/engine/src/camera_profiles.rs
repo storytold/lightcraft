@@ -75,9 +75,12 @@ impl CameraProfile {
         Mat3(self.matrix)
     }
 
-    /// Whether the data is usable (bounded matrix, table shape matching its data).
+    /// Whether the data is usable (bounded matrix that a fit would keep, table shape matching its
+    /// data). A profile saved before the fit refused implausible matrices (#3973) may hold one.
     fn valid(&self) -> bool {
-        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0) && Mat3(self.matrix).inverse().is_some();
+        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0)
+            && Mat3(self.matrix).inverse().is_some()
+            && crate::camera_preview::plausible_matrix(&Mat3(self.matrix));
         let table = self.hue_sat.as_ref().is_none_or(|t| {
             let dims = (1..=4096).contains(&t.hue_divisions) && (2..=4096).contains(&t.sat_divisions) && (1..=4096).contains(&t.val_divisions);
             let len = t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions));
@@ -324,7 +327,7 @@ fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {
 impl Pool {
     /// Add one raw file's colour pairs and tone samples. A photo too dark or colourless for colour pairs still gives
     /// its tone samples (the shadows the pooled curve needs) without counting toward the profile's photos. `Ok(None)`
-    /// when the file can't contribute (not an ARW, NEF or RAF without colour matrices, no usable or a black-and-white
+    /// when the file can't contribute (not a supported RAW without colour matrices, no usable or a black-and-white
     /// camera JPEG).
     pub fn add(&mut self, bytes: &[u8]) -> Result<Option<Added>, String> {
         let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
@@ -480,6 +483,10 @@ mod tests {
         let mut p = profile();
         p.version = 99;
         assert!(bad(p), "unknown version");
+        let mut p = profile();
+        // #3973's refused fit: blue led by red and blue together, an orange turns magenta
+        p.matrix[2] = [2.97, -4.50, 2.57];
+        assert!(bad(p), "a matrix the fit would refuse");
         // a pooled tone curve round-trips; a broken one (knots going backwards) is a damaged file
         let toned = profile().with_tone(lightcraft_pipeline::tone::default_raw_camera_tone());
         let path = save(&toned, &dir).unwrap();
