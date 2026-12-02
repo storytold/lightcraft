@@ -48,6 +48,8 @@ pub(crate) fn region_key(r: &Rect) -> [i32; 4] {
 pub(crate) struct Index {
     /// Changes even when replacing an existing embedding leaves the entry count unchanged.
     pub generation: u64,
+    /// Changes that invalidate previously indexed faces.
+    pub edit_generation: u64,
     /// `<model id>@<sha256>` of the model the embeddings belong to.
     pub tag: String,
     pub dim: usize,
@@ -95,6 +97,7 @@ impl Index {
     /// again, and the cache file is rewritten without them at the next save.
     pub fn forget_photo(&mut self, photo: u64) {
         self.generation = self.generation.wrapping_add(1);
+        self.edit_generation = self.edit_generation.wrapping_add(1);
         let before = self.entries.len();
         self.entries.retain(|k, _| k.0 != photo);
         self.unsaved.retain(|(k, _)| k.0 != photo);
@@ -112,7 +115,9 @@ impl Index {
         self.generation = self.generation.wrapping_add(1);
         let entry: Entry = (embedding.into(), region_key(view));
         let key = (photo, region_key(rect));
-        self.entries.insert(key, entry.clone());
+        if self.entries.insert(key, entry.clone()).is_some() {
+            self.edit_generation = self.edit_generation.wrapping_add(1);
+        }
         self.unsaved.push((key, entry));
     }
 
@@ -125,6 +130,7 @@ impl Index {
     /// previous model's index had not written yet is written first, so switching models loses nothing.
     pub fn reset(&mut self, tag: &str, dim: usize, path: Option<PathBuf>) {
         self.generation = self.generation.wrapping_add(1);
+        self.edit_generation = self.edit_generation.wrapping_add(1);
         let _ = self.save();
         self.tag = tag.to_string();
         self.dim = dim;

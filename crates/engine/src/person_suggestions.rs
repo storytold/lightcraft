@@ -70,6 +70,7 @@ impl Candidate {
 pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
+    pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
     gallery: Vec<Face>,
     candidates: Vec<Candidate>,
@@ -85,6 +86,7 @@ impl Suggestions {
         Self {
             name,
             tag,
+            index_edits: 0,
             stamp: None,
             gallery: Vec::new(),
             candidates: Vec::new(),
@@ -107,7 +109,11 @@ impl Suggestions {
         self.refresh_with(gallery, candidates, stamp, true);
     }
 
-    pub fn refresh_needed(&self, stamp: (u64, u64), synchronous: bool) -> bool {
+    pub fn refresh_needed(&mut self, stamp: (u64, u64), synchronous: bool) -> bool {
+        if !synchronous && !self.complete() && self.stamp.is_some_and(|old| old.0 == stamp.0 && old.1 != stamp.1) {
+            self.deferred = true;
+            return false;
+        }
         self.stamp != Some(stamp) || (self.deferred && (self.complete() || synchronous))
     }
 
@@ -279,9 +285,13 @@ mod tests {
         let mut first_published = None;
         let mut completed = None;
         let mut count = 10;
+        let mut rebuilds = 1;
         for frame in 1..=64 {
             count = 10 + frame * 5;
-            job.refresh_incremental(gallery(), candidates(count), (1, frame));
+            if job.refresh_needed((1, frame + 1), false) {
+                rebuilds += 1;
+                job.refresh_incremental(gallery(), candidates(count), (1, frame + 1));
+            }
             for _ in 0..64 {
                 job.compare_next();
             }
@@ -298,7 +308,8 @@ mod tests {
         assert!(first_published.is_some_and(|frame| frame <= 2), "publish fully scored faces before the full ranking finishes");
         assert!(completed.is_some_and(|frame| frame <= 16), "new arrivals must not extend the active cohort indefinitely");
         assert!(!job.current_complete(), "newly indexed faces still need their next pass");
-        let stamp = job.stamp.unwrap();
+        assert_eq!(rebuilds, 1);
+        let stamp = (1, completed.unwrap() + 1);
         assert!(job.refresh_needed(stamp, false), "deferred faces must be picked up even if scanning now stops");
         job.refresh_incremental(gallery(), candidates(count), stamp);
         job.step(None);

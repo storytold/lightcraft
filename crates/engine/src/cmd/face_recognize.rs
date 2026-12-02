@@ -404,7 +404,14 @@ mod imp {
         for rect in found {
             meta.regions.push(Region { rect: *rect, kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
         }
+        let before = s.catalog.revision;
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
+            // Only unnamed regions were appended. Preserve any intervening user edit as a stale stamp.
+            if let Some((revision, _)) = s.faces.suggestions.as_mut().and_then(|job| job.stamp.as_mut())
+                && *revision == before
+            {
+                *revision = s.catalog.revision;
+            }
             // regions are not written to XMP, so no sidecar may be rewritten for this
             s.skip_auto_write = true;
         }
@@ -736,7 +743,11 @@ mod imp {
         if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
             s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
         }
-        if s.faces.suggestions.as_ref().is_some_and(|job| job.refresh_needed(stamp, budget.is_none())) {
+        if s.faces
+            .suggestions
+            .as_mut()
+            .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
+        {
             let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
             for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
                 for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
@@ -759,6 +770,7 @@ mod imp {
                 }
             }
             if let Some(job) = &mut s.faces.suggestions {
+                job.index_edits = s.faces.index.edit_generation;
                 if budget.is_some() {
                     job.refresh_incremental(gallery, candidates, stamp);
                 } else {
