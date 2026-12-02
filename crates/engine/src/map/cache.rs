@@ -314,8 +314,26 @@ struct Entry {
     used: i64,
 }
 
-/// Every `.tile` under `root` at `<source>/<z>/<x>/<file>` (sources with valid ids only; no
-/// symlinks followed). Stale `.part` files met on the way are deleted when `sweep`.
+/// A name LightCraft gives a tile: `<y>.tile` (digits only before it).
+fn owned_tile(name: &str) -> bool {
+    name.strip_suffix(".tile").is_some_and(digits)
+}
+
+/// A name LightCraft gives a tile being written ([`write_entry`]): `<y>.tile.<pid>-<seq>.part`.
+fn owned_part(name: &str) -> bool {
+    name.strip_suffix(".part")
+        .and_then(|n| n.split_once(".tile."))
+        .is_some_and(|(y, rest)| digits(y) && rest.split_once('-').is_some_and(|(pid, seq)| digits(pid) && digits(seq)))
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Every tile under `root` at `<source>/<z>/<x>/<y>.tile` (sources with valid ids only; no
+/// symlinks followed; names LightCraft doesn't give left alone, so a cache folder pointed at a
+/// folder that holds other files loses none of them). Stale `.part` files of LightCraft's met on
+/// the way are deleted when `sweep`.
 fn walk(root: &Path, sweep: bool) -> Vec<Entry> {
     let now = crate::map::now_secs();
     let mut out = Vec::new();
@@ -346,11 +364,11 @@ fn walk(root: &Path, sweep: bool) -> Vec<Entry> {
                     let name = e.file_name();
                     let name = name.to_string_lossy();
                     let used = md.modified().ok().map_or(0, secs_of);
-                    if name.ends_with(".part") {
+                    if owned_part(&name) {
                         if sweep && now.saturating_sub(used) > STALE_PART_SECS {
                             let _ = fs::remove_file(e.path());
                         }
-                    } else if name.ends_with(".tile") {
+                    } else if owned_tile(&name) {
                         out.push(Entry { path: e.path(), len: md.len(), used });
                     }
                 }
@@ -420,14 +438,16 @@ pub fn clear(root: &Path) -> Result<CacheInfo, MapError> {
 }
 
 fn evict_parts(root: &Path) -> std::io::Result<()> {
+    // the same folders as `walk`: <source>/<z>/<x> with numeric z and x
+    let numeric_dir = |e: &fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_str().is_some_and(digits);
     for source in fs::read_dir(root)?.filter_map(Result::ok) {
         if source.file_name().to_str().is_none_or(|n| validate_id(n).is_err()) || !source.file_type()?.is_dir() {
             continue;
         }
-        for z in fs::read_dir(source.path())?.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-            for x in fs::read_dir(z.path())?.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        for z in fs::read_dir(source.path())?.filter_map(Result::ok).filter(numeric_dir) {
+            for x in fs::read_dir(z.path())?.filter_map(Result::ok).filter(numeric_dir) {
                 for f in fs::read_dir(x.path())?.filter_map(Result::ok) {
-                    if f.file_name().to_string_lossy().ends_with(".part") && f.file_type().is_ok_and(|t| t.is_file()) {
+                    if owned_part(&f.file_name().to_string_lossy()) && f.file_type().is_ok_and(|t| t.is_file()) {
                         let _ = fs::remove_file(f.path());
                     }
                 }
@@ -607,11 +627,19 @@ mod tests {
         fs::write(root.join("notes.txt"), b"not ours").unwrap();
         fs::create_dir_all(root.join("Not An Id/1/1")).unwrap();
         fs::write(root.join("Not An Id/1/1/1.tile"), b"not ours either").unwrap();
+        // inside a source's folders, but names LightCraft never gives
+        fs::write(root.join("osm/2/1/notes.tile"), b"not ours").unwrap();
+        fs::write(root.join("osm/2/1/backup.part"), b"not ours").unwrap();
+        fs::create_dir_all(root.join("osm/downloads/pending")).unwrap();
+        fs::write(root.join("osm/downloads/pending/download.part"), b"not ours").unwrap();
         let gone = clear(&root).unwrap();
         assert_eq!(gone.tiles, 2);
         assert_eq!(info(&root), CacheInfo::default());
-        assert!(!root.join("osm").exists() && !root.join("custom-1").exists());
+        assert!(!root.join("custom-1").exists() && !root.join("osm/2/1/1.tile.1-1.part").exists(), "ours are gone");
         assert!(root.join("notes.txt").exists() && root.join("Not An Id/1/1/1.tile").exists());
+        for theirs in ["osm/2/1/notes.tile", "osm/2/1/backup.part", "osm/downloads/pending/download.part"] {
+            assert!(root.join(theirs).exists(), "{theirs} kept");
+        }
         assert_eq!(clear(&root.join("missing")).unwrap(), CacheInfo::default());
         let _ = fs::remove_dir_all(&root);
     }
