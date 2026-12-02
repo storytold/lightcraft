@@ -8,7 +8,8 @@ All algorithms are our own implementations from published papers (cited in the m
 
 - **App:** select the photos, then *Photo Merge ▸ HDR…* (`Ctrl+H`), *Panorama…* (`Ctrl+M`) or
   *HDR Panorama…* from the photo context menu (or the `dialog.merge*` commands). The dialog previews
-  the merge at ≤ 1024 px and re-runs the preview when an option changes; *Merge* runs the full merge
+  the merge at ≤ 1024 px and re-runs the preview when an option changes; as in Lightroom, a click on the preview
+  zooms in on that point (drag to pan, click again to fit), and it stays there while options change; *Merge* runs the full merge
   in the background (a row in the activity stack shows its progress, with ✕ to stop it). The result is written next to the first photo as
   `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set*
   merges many brackets in one go with the last HDR options: one HDR per stack among the selected photos, then per
@@ -23,11 +24,48 @@ All algorithms are our own implementations from published papers (cited in the m
   among the files, e.g. a whole folder);
   `lightcraft-cli synth-merge hdr|panorama -o DIR` writes synthetic inputs (procedural scene).
 
+## Panorama inclusion diagnostics
+
+Panorama and HDR panorama results include `used` (source photo IDs, in source order),
+`omitted` (`{id, path, reason: "notRegistered"}`), and `pairs`. Each pair has `a` and `b`
+(source photo ID arrays), `matches`, `inliers` (null if no fit was returned), and `status`:
+`insufficientMatches`, `noModel`, `rejected`, or `accepted`. HDR panorama expands each
+stitched bracket to all of its source photos. The result keeps the first 1,024 pairs in
+input order. `pairsTruncated` is true when there are more pairs. All pairs are still
+verified, and the `used` and `omitted` lists cover every source photo. A preview and a full
+merge can use different photos because they run at different resolutions.
+
+The preview lists omitted filenames and the included count. The completion message uses
+the final merge's count. When the final merge omits photos, a Photo Merge Result dialog lists
+the final result's omitted filenames, because they can differ from the preview's: the preview
+registers copies at most 1,024 pixels on the long side, and the final merge registers the
+full-size photos again. Pair measurements also appear at debug log level, including when
+registration fails entirely. An accepted pair can belong to a component that is not used.
+`notRegistered` means the photo has no camera in the final registered set. It does not
+establish missing overlap, moving water, or parallax as the cause.
+
+Issue [#1765](https://github.com/storytold/lightcraft/issues/1765) and @aterveus's
+[logging prototype](https://github.com/aterveus/lightcraft/commit/49054c2b94) prompted these
+diagnostics. Their [lower-slope experiment](https://github.com/aterveus/lightcraft/commit/e7ed794c72)
+identified a useful test regime. The verification threshold remains `inliers > 8 + 0.3 * matches`:
+original procedural correspondence tests recover known homographies with 30 to 36 inliers
+among 100 to 140 matches, then reproduce their rejection. A slope of 0.15 also accepts the
+tests' coherent wrong panel match and translated-camera parallax. Spatial spread and a
+small reprojection error alone do not distinguish all of these cases.
+
+The [waterfall registration report](https://github.com/storytold/lightcraft/issues/1765#issuecomment-7026674014)
+found two groups in the original raws. No pair between the groups reached the minimum
+inlier count for a model, so changing the verification slope would leave those groups
+apart. A separate three-frame moving-texture experiment fails registration, while its
+clean control registers all three frames.
+
 ## What it does
 
 **HDR** (`hdr.rs`): frames ordered by EXIF exposure (or median luminance); the middle one is the
 reference. Auto Align: features on exposure-normalised luminance, RANSAC translation / similarity /
-homography (the simplest model that explains ≥ 97 % of the matches). Exposure ratios are measured
+homography (the simplest model that explains ≥ 97 % of the matches). Frames are resampled with Lanczos-3, held to
+the range of their 4 × 4 neighbours so edges don't ring (`lightcraft_raster::sample`); bilinear lost a third of the
+finest detail. Exposure ratios are measured
 (median log ratio of well-exposed pixels between brightness neighbours), EXIF is the fallback.
 Radiance is a weighted mean in linear light, weight `k · (1 − smoothstep(0.8·clip, 0.96·clip, max
 channel within 1 px))`: a pixel next to clipped photosites was demosaiced from them and reads low in the clipped
@@ -55,9 +93,10 @@ Warp: a separable stretch of the smoothed valid-area edges to the canvas edges. 
 largest rectangle of image data (set as the develop crop, so it stays adjustable). Fill Edges:
 push–pull diffusion. Output: 16-bit integer DNG (16-bit float for HDR panoramas).
 
-**DNG output** (`output.rs`): LinearRaw, 3 samples, Deflate tiles; values scaled below 1.0 with the
-scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB), other sources get
-`ColorMatrix1`/`ForwardMatrix1` of their RGB space.
+**DNG output** (`output.rs`): LinearRaw, 3 samples; Deflate tiles for float samples, lossless JPEG
+tiles for 16-bit integer; values scaled below 1.0 with the scale in `BaselineExposure`; raw sources
+keep their DNG colour tags (camera RGB), other sources get `ColorMatrix1`/`ForwardMatrix1` of their
+RGB space.
 
 ## Measured (synthetic tests, `cargo test -p lightcraft-merge`)
 
@@ -71,6 +110,9 @@ scale in `BaselineExposure`; raw sources keep their DNG colour tags (camera RGB)
   BA RMS ≈ 0.35 px; median log error vs ground truth < 0.02; no seam steps.
 
 ## Limits (known gaps)
+
+- Pair verification can reject genuine overlaps in moving scenes (#1765). Omitted photos are
+  reported, but a safer acceptance policy still needs validation on real inputs.
 
 - No lens-distortion model in the panorama bundle adjustment (rectilinear lenses assumed); no
   360° wrap-around; flat (translating-camera) scans are fitted with the rotation model. Panoramas and HDR

@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
-pub use segmask::SegMask;
+pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -27,6 +27,7 @@ impl DevelopSettings {
         s.wb.tint = as_shot_tint;
         s.detail.sharpen_amount = 40.0;
         s.detail.nr_color = 25.0;
+        s.detail.nr_outliers = true;
         s
     }
 
@@ -38,6 +39,36 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
+    /// default value when copying it must clear the target's setting. The stored JSON leaves
+    /// these defaults out so existing settings keep their hashes.
+    pub fn to_json_for_merge(&self) -> Value {
+        let mut v = self.to_json();
+        if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
+            detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+        }
+        if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
+            enhance.entry("denoise_on").or_insert(Value::Null);
+            enhance.entry("denoise_model").or_insert(Value::Null);
+        }
+        // AI Defringe's Amount and switch are left out at their defaults too: a paste from a photo without it must
+        // switch it off
+        if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
+            optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
+            optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        v
+    }
+
+    /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
+    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        let mut s = DevelopSettings::from_json(v)?;
+        s.keep_in_range(&DevelopSettings::default());
+        Ok(s)
+    }
+
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
     /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
     /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
@@ -45,6 +76,13 @@ impl DevelopSettings {
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut v = self.to_json();
         presets::deep_merge(&mut v, partial);
+        // An exact model identity is a single choice; a partial must never retain the
+        // previous model's SHA when the new identity has no SHA.
+        if let Some(model) = partial.get("enhance").and_then(|e| e.get("denoise_model"))
+            && let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut)
+        {
+            enhance.insert("denoise_model".into(), model.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
@@ -58,8 +96,9 @@ impl DevelopSettings {
 
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
     /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves in 0..1, and a
-    /// crop with no area left as it was in `before`. Unrotated, the crop is clipped to the photo first; a turned crop
-    /// may reach past 0..1 and is left to the crop tools, which know the photo's size.
+    /// crop with no area left as it was in `before`. The angle is kept within ±45° (not finite: 0). Unrotated, the crop
+    /// is clipped to the photo first; a turned crop may reach past 0..1 and is bounded where the photo's size is known
+    /// (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
@@ -71,6 +110,7 @@ impl DevelopSettings {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
         let g = &mut self.crop.geometry;
+        g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lightcraft_geom::Rect::UNIT);
         }
@@ -91,14 +131,23 @@ impl DevelopSettings {
         h
     }
 
-    /// True if nothing differs from a fresh default (ignoring white balance "as shot" values, and
-    /// the rendering process: that is not an edit).
+    /// True if nothing differs from a fresh default, ignoring as-shot white balance, the
+    /// rendering process and a denoiser choice on its own.
     pub fn is_unedited(&self) -> bool {
         let mut a = self.clone();
         let d = DevelopSettings::default();
         a.wb = d.wb;
         a.process = d.process;
+        a.enhance.denoise_model = None;
         a == d
+    }
+
+    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    pub fn matches_default_look(&self, mut defaults: Self) -> bool {
+        if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
+            defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
+        }
+        self == &defaults
     }
 
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -131,11 +180,23 @@ impl DevelopSettings {
         std::borrow::Cow::Owned(d)
     }
 
+    /// Whether a raw is decoded with its single outlier photosites replaced: Remove Hot Pixels is on and the Detail
+    /// section's eye is too (an Edit-panel section that is off contributes nothing, as in [`Self::effective`]).
+    pub fn removes_hot_pixels(&self) -> bool {
+        self.detail.nr_outliers && self.section_enabled("detail")
+    }
+
     /// How much of the AI-denoised picture to mix in, 0 (none) to 1 (all of it): the Denoise amount, unless the Detail
     /// section is switched off or the value is not a number.
     pub fn denoise_amount(&self) -> f32 {
         let a = self.enhance.denoise;
         if a.is_finite() && self.enhance.denoise_enabled() && self.section_enabled("detail") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+
+    /// How much of AI Defringe's correction a render uses, 0..1 (0 when it is off or Optics is disabled).
+    pub fn ai_defringe_amount(&self) -> f32 {
+        let a = self.optics.ai_defringe;
+        if a.is_finite() && self.optics.ai_defringe_enabled() && self.section_enabled("optics") { (a / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
 
     pub fn set_section_enabled(&mut self, section: &str, on: bool) {
@@ -145,7 +206,8 @@ impl DevelopSettings {
         }
     }
 
-    /// Reset every control in `section` to its default.
+    /// Reset every control in `section` to its default, and the settings of the section that are not
+    /// controls (the creative profile, the curve, the white balance mode).
     pub fn reset_section(&mut self, section: Section) {
         for c in controls::in_section(section) {
             controls::set(self, c.id, c.default);
@@ -156,14 +218,44 @@ impl DevelopSettings {
                 self.curve = d;
             }
             Section::Color => self.wb.mode = WbMode::AsShot,
-            Section::Detail => self.enhance.denoise_on = None,
+            Section::Optics => self.optics.ai_defringe_on = None,
+            Section::Detail => {
+                self.enhance.denoise_on = None;
+                self.enhance.denoise_model = None;
+                // not a slider: reset like them, to the general default (off)
+                self.detail.nr_outliers = false;
+            }
+            // the creative profile is not a control: the chosen look goes back to the default one,
+            // and so does the camera's own local tone mapping
+            Section::Profile => {
+                self.profile = Profile::default();
+            }
             _ => {}
         }
     }
 
-    /// Next free mask id.
+    /// The middle of the crop, in normalized photo coordinates (the photo's middle when the crop
+    /// isn't a usable rectangle).
+    pub fn crop_center(&self) -> lightcraft_geom::Point {
+        let r = self.crop.geometry.rect;
+        let (x, y) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+        if x.is_finite() && y.is_finite() { lightcraft_geom::Point::new(x, y) } else { lightcraft_geom::Point::new(0.5, 0.5) }
+    }
+
+    /// Next free mask id: one past the highest, or, when that is `u32::MAX` (ids come from files,
+    /// pastes and agents), the lowest one no mask uses.
     pub fn next_mask_id(&self) -> u32 {
-        self.masks.iter().map(|m| m.id).max().map_or(1, |m| m + 1)
+        match self.masks.iter().map(|m| m.id).max() {
+            None => 1,
+            // fewer masks than ids: one of the first `masks.len() + 1` is free
+            Some(max) => max
+                .checked_add(1)
+                .or_else(|| {
+                    let used: std::collections::HashSet<u32> = self.masks.iter().map(|m| m.id).collect();
+                    (1..=u32::MAX).find(|id| !used.contains(id))
+                })
+                .unwrap_or(0),
+        }
     }
 }
 
@@ -174,6 +266,37 @@ mod tests_process;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Remove Hot Pixels (#1345) is on for a newly imported raw and off for everything else, and an edit saved
+    /// before the box existed reads as off, so it renders as it did.
+    #[test]
+    fn hot_pixel_box_is_on_for_new_raws_only() {
+        assert!(DevelopSettings::for_raw(5500.0, 10.0).detail.nr_outliers);
+        assert!(!DevelopSettings::default().detail.nr_outliers);
+        let mut saved = DevelopSettings::for_raw(5500.0, 10.0).to_json();
+        let detail = saved.get_mut("detail").and_then(|d| d.as_object_mut()).unwrap();
+        assert!(detail.remove("nr_outliers").is_some());
+        let read = DevelopSettings::from_json(&saved).unwrap();
+        assert!(!read.detail.nr_outliers);
+        assert_eq!(read.detail.nr_color, 25.0, "the rest of the saved edit is kept");
+        assert_ne!(read.hash64(), DevelopSettings::for_raw(5500.0, 10.0).hash64(), "cached renders are told apart");
+        // off is omitted: an edit saved before the box keeps its JSON, and so its hash and cached thumbnails
+        assert_eq!(read.to_json(), saved);
+        // copying Detail still carries the box when it is off
+        let copied = crate::extract_groups(&read, &[crate::SettingsGroup::Detail]);
+        assert_eq!(copied["detail"]["nr_outliers"], false);
+        let mut target = DevelopSettings::for_raw(5500.0, 10.0).to_json();
+        crate::presets::deep_merge(&mut target, &copied);
+        assert!(!DevelopSettings::from_json(&target).unwrap().detail.nr_outliers);
+        // the Detail eye switches it off for the decode too, and Reset Detail resets it like the sliders
+        let mut raw = DevelopSettings::for_raw(5500.0, 10.0);
+        assert!(raw.removes_hot_pixels());
+        raw.set_section_enabled("detail", false);
+        assert!(!raw.removes_hot_pixels());
+        raw.set_section_enabled("detail", true);
+        raw.reset_section(Section::Detail);
+        assert!(!raw.detail.nr_outliers && !raw.removes_hot_pixels());
+    }
 
     #[test]
     fn serde_roundtrip_default_and_edited() {
@@ -271,6 +394,54 @@ mod tests {
         assert_eq!(s.grading.blending, 50.0);
     }
 
+    /// Settings with one colour-range mask of `n` distinct samples (built in code, so not capped).
+    fn color_range_settings(n: usize) -> DevelopSettings {
+        let samples = (0..n).map(|i| [i as f64 / 1000.0, 0.1, -0.1]).collect();
+        let mut s = DevelopSettings::default();
+        s.masks.push(Mask {
+            id: 1,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::ColorRange { samples, refine: 50.0 } }],
+            ..Default::default()
+        });
+        s
+    }
+
+    fn color_range_samples(s: &DevelopSettings) -> &[[f64; 3]] {
+        match s.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape) {
+            Some(MaskShape::ColorRange { samples, .. }) => samples,
+            other => panic!("expected a colour range, got {other:?}"),
+        }
+    }
+
+    /// Issue #2556: `mask.add`/`mask.update` capped a colour range's samples, but a sidecar `lc:settings`, a
+    /// preset, `develop.merge`, `render --settings` or a catalog / history load took any number (render cost is
+    /// pixels x samples). Every load now keeps the first [`MAX_COLOR_RANGE_SAMPLES`], in order.
+    #[test]
+    fn color_range_samples_are_capped_however_settings_load() {
+        let big = color_range_settings(1000);
+        let want = &color_range_samples(&big)[..MAX_COLOR_RANGE_SAMPLES];
+        let v = big.to_json();
+        let loaded = DevelopSettings::from_json(&v).unwrap();
+        assert_eq!(color_range_samples(&loaded).len(), MAX_COLOR_RANGE_SAMPLES);
+        assert_eq!(color_range_samples(&loaded), want);
+        let from_str: DevelopSettings = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(color_range_samples(&from_str), want);
+        // `develop.merge`, `render --settings` and presets merge a partial
+        let merged = DevelopSettings::default().merged(&json!({"masks": v["masks"]})).unwrap();
+        assert_eq!(color_range_samples(&merged), want);
+        let preset =
+            Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: json!({"masks": v["masks"]}), favorite: false, builtin: false };
+        assert_eq!(color_range_samples(&preset.apply(&DevelopSettings::default(), 1.0)), want);
+        // a capped list round-trips, and a short one is unchanged
+        assert_eq!(DevelopSettings::from_json(&loaded.to_json()).unwrap(), loaded);
+        let few = color_range_settings(2);
+        assert_eq!(DevelopSettings::from_json(&few.to_json()).unwrap(), few);
+        // a list that isn't samples is still refused
+        let mut bad = v.clone();
+        bad["masks"][0]["components"][0]["shape"]["samples"] = json!([[0.1, 0.2]]);
+        assert!(DevelopSettings::from_json(&bad).is_err());
+    }
+
     #[test]
     fn merge_partial() {
         let s = DevelopSettings::default();
@@ -314,6 +485,48 @@ mod tests {
         assert!(!s.is_unedited());
         s.reset_section(Section::Light);
         assert!(s.is_unedited());
+    }
+
+    #[test]
+    fn resetting_the_profile_section_restores_the_default_profile() {
+        // the chosen creative profile is not a control, so resetting the section must restore it too
+        let mut s = DevelopSettings::default();
+        s.profile.id = "lc.muted.matte-soft".into();
+        s.profile.amount = 40.0;
+        s.reset_section(Section::Profile);
+        assert_eq!(s.profile.id, "lc.color", "the creative profile is reset to the default one");
+        assert_eq!(s.profile.amount, 100.0);
+    }
+
+    #[test]
+    fn resetting_the_profile_section_clears_the_camera_local_tone() {
+        // the camera's local tone mapping is not a control either: a Profile reset switches it off
+        let mut s = DevelopSettings::default();
+        s.profile.camera_local_tone = true;
+        s.reset_section(Section::Profile);
+        assert!(!s.profile.camera_local_tone);
+    }
+
+    #[test]
+    fn resetting_optics_clears_the_ai_defringe_switch() {
+        // switched off by hand, then Optics reset: a later Amount turns it on, as on a fresh photo
+        let mut s = DevelopSettings::default();
+        s.optics.ai_defringe = 60.0;
+        s.optics.ai_defringe_on = Some(false);
+        s.reset_section(Section::Optics);
+        assert_eq!((s.optics.ai_defringe, s.optics.ai_defringe_on), (0.0, None));
+        s.optics.ai_defringe = 30.0;
+        assert!(s.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn pasting_from_a_photo_without_ai_defringe_switches_it_off() {
+        let mut target = DevelopSettings::default();
+        target.optics.ai_defringe = 60.0;
+        target.optics.ai_defringe_on = Some(true);
+        let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
+        assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
+        assert!(!pasted.optics.ai_defringe_enabled());
     }
 
     #[test]
@@ -362,5 +575,46 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    #[test]
+    fn detail_copies_the_entire_denoiser_identity_or_clears_it() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        assert!(saved["enhance"].get("denoise_model").is_none());
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut target = original.clone();
+        target.enhance.denoise_model = Some(DenoiseModelPin { id: "external".into(), version: "1".into(), sha256: Some("a".repeat(64)) });
+        assert!(target.is_unedited());
+        assert_ne!(target.hash64(), original.hash64());
+        target.enhance.denoise_on = Some(false);
+
+        let mut picked = original.clone();
+        picked.enhance.denoise_model = Some(DenoiseModelPin { id: "builtin".into(), version: "5".into(), sha256: None });
+        let groups = &[SettingsGroup::Detail];
+        let patch = extract_groups(&picked, groups);
+        assert_eq!(apply_partial(&target, &patch, 0.25).enhance.denoise_model, target.enhance.denoise_model);
+        for amount in [0.5, 1.0] {
+            let applied = apply_partial(&target, &patch, amount);
+            assert_eq!(applied.enhance.denoise_model, picked.enhance.denoise_model);
+            assert!(applied.enhance.denoise_on.is_none());
+        }
+        let cleared = apply_partial(&target, &extract_groups(&original, groups), 1.0);
+        assert_eq!(cleared.enhance, original.enhance);
+        picked.reset_section(Section::Detail);
+        assert!(picked.enhance.denoise_model.is_none());
+    }
+
+    #[test]
+    fn next_mask_id_after_the_highest_id_is_unused() {
+        // ids come from files, pastes and agents: one at the limit must not overflow (a panic in
+        // debug builds) or wrap to an id another mask has
+        let mut s = DevelopSettings::default();
+        assert_eq!(s.next_mask_id(), 1);
+        s.masks = vec![Mask { id: u32::MAX, ..Default::default() }, Mask { id: 1, ..Default::default() }];
+        let next = s.next_mask_id();
+        assert!(!s.masks.iter().any(|m| m.id == next), "{next}");
+        assert_eq!(next, 2);
     }
 }

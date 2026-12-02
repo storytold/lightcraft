@@ -40,14 +40,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let vid = egui::ViewportId::from_hash_of("lightcraft-second-window");
-    let builder = egui::ViewportBuilder::default().with_title("LightCraft — Second Window").with_inner_size([960.0, 640.0]);
-    ctx.show_viewport_immediate(vid, builder, |ctx, class| {
+    let builder = egui::ViewportBuilder::default().with_title(crate::i18n::tr("LightCraft — Second Window")).with_inner_size([960.0, 640.0]);
+    ctx.show_viewport_immediate(vid, builder, |ui, class| {
+        // 0.37 passes the viewport's root `Ui` (not a `Context`). Do not enter `root_ui` from it.
         // (without native windows — web, headless — egui wraps this in a floating window, whose
         // keys belong to the main window)
         let own_keys = class != egui::ViewportClass::EmbeddedWindow;
-        app.second_focused = own_keys && ctx.input(|i| i.viewport().focused.unwrap_or(false));
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui, own_keys));
-        if class != egui::ViewportClass::EmbeddedWindow && ctx.input(|i| i.viewport().close_requested()) {
+        app.second_focused = own_keys && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| body(app, ui, own_keys));
+        if own_keys && ui.ctx().input(|i| i.viewport().close_requested()) {
             app.ui.second_window = false;
         }
     });
@@ -78,7 +79,7 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
     let Some(id) = app.session.active() else {
-        register(ui.ctx(), "view:secondWindow", full);
+        register(ui, "view:secondWindow", full);
         ui.painter().text(
             full.center(),
             egui::Align2::CENTER_CENTER,
@@ -91,13 +92,13 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_H.min(full.height())));
     let area = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
-    register(ui.ctx(), "view:secondWindow", area);
+    register(ui, "view:secondWindow", area);
     let frame = lightcraft_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,
         photo.height.max(1) as usize,
         &photo.develop,
         true,
-        photo.embedded_lens.as_ref(),
+        photo.embedded_lens.as_deref(),
     );
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
@@ -123,18 +124,18 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     }
 
     // where the photo is drawn: eased toward its zoom after a click-zoom or Toggle Zoom
-    let anim = egui::Id::new("second-window-anim");
+    let anim = egui::Id::unique("second-window-anim");
     let drawn = |app: &mut LightcraftApp, ctx: &egui::Context| {
         let target = super::detail::fit_rect(area, display_aspect, app.ui.second_zoom, native, ppp, app.ui.second_pan);
         (target, super::detail::animated_rect(ctx, &mut app.ui.second_zoom_anim, target, anim))
     };
 
     // the wheel, a pinch, a click or a drag over the photo
-    let resp = ui.interact(area, egui::Id::new("second-window-view"), Sense::click_and_drag());
+    let resp = ui.interact(area, egui::Id::unique("second-window-view"), Sense::click_and_drag());
     let (_, img) = drawn(app, ui.ctx());
     let larger = img.width() > area.width() + 0.5 || img.height() > area.height() + 0.5;
     if let Some((zoom, pan)) =
-        super::detail::gesture_view(ui, &resp, area, img, native, app.ui.second_zoom, egui::Id::new("second-window-wheel-zoom"))
+        super::detail::gesture_view(ui, &resp, area, img, native, app.ui.second_zoom, egui::Id::unique("second-window-wheel-zoom"))
     {
         let _ = app.run("view.secondZoom", json!({"zoom": zoom, "pan": pan}));
         hold(app, ui, now);
@@ -184,11 +185,11 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
 
     let p = ui.painter_at(area);
     if let Some(t) = shown_texture(app, id) {
-        p.image(t.tex.id(), display, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(t.id(), display, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         if window.is_some() {
             draw_window(&p, app, id, photo.develop.hash64(), display);
         }
-        register(ui.ctx(), "second:image", display);
+        register(ui, "second:image", display);
     }
 }
 
@@ -237,7 +238,7 @@ fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, f
     let span = (MAX_PERCENT / lo).ln();
     let (r, resp) = child.allocate_exact_size(vec2(120.0, 20.0), if span > 0.0 { Sense::click_and_drag() } else { Sense::hover() });
     crate::widgets::announce(&resp, crate::i18n::tr("Zoom"));
-    register(child.ctx(), "slider:secondZoom", r);
+    register(&child, "slider:secondZoom", r);
     let shown = match zoom {
         Zoom::Fit => lo,
         Zoom::Fill => app.second_scale.map_or(lo, |s| s.1),
@@ -404,5 +405,5 @@ fn draw_window(p: &egui::Painter, app: &LightcraftApp, id: PhotoId, look: u64, d
     let (fw, fh) = (tile.full.0.max(1) as f32, tile.full.1.max(1) as f32);
     let at = display.min + vec2(tile.window.x as f32 / fw * display.width(), tile.window.y as f32 / fh * display.height());
     let dst = Rect::from_min_size(at, vec2(tile.window.w as f32 / fw * display.width(), tile.window.h as f32 / fh * display.height()));
-    p.image(tex.tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
