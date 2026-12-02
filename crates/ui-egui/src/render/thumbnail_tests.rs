@@ -497,15 +497,22 @@ fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
 ) -> Option<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame)> {
     use lightcraft_engine::gpu::wgpu;
-    let device = (|| {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = lightcraft_engine::gpu::backend::window_backends();
-        desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
-    })();
-    let (device, queue) = device?;
+    // The render device when there is one, else one device for the whole process, never dropped.
+    // A Vulkan instance created (and a device destroyed) per test, while other tests render on
+    // other threads, crashed Vulkan loaders before 1.4.345 with SIGSEGV (Vulkan-Loader#1863:
+    // `vkEnumeratePhysicalDevices` unloads drivers that another thread's device call is walking).
+    static OWN: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    let (device, queue) = lightcraft_engine::gpu::shared_device().or_else(|| {
+        OWN.get_or_init(|| {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = lightcraft_engine::gpu::backend::window_backends();
+            desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
+            let instance = wgpu::Instance::new(desc);
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
+        })
+        .clone()
+    })?;
     let (w, h) = (5usize, 3usize);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,

@@ -342,6 +342,20 @@ pub(crate) fn existing_device() -> Option<&'static ctx::Gpu> {
     GPU.get().and_then(|g| g.as_ref().ok())
 }
 
+/// For tests only: the render device and its queue (creating it, like [`available`]), so a test
+/// that needs a device draws on this one instead of creating another. Creating another Vulkan
+/// instance while this device is in use on another thread crashes Vulkan loaders before 1.4.345
+/// (KhronosGroup/Vulkan-Loader#1863: `vkEnumeratePhysicalDevices` unloads drivers, and frees loader
+/// state, that a device call on another thread is walking). Work a test submits on it isn't counted
+/// by [`wait_idle`], and an uncaptured error on it marks the whole process's GPU broken. While GPU
+/// rendering is turned off this returns the device only if it already exists. `None` without a
+/// usable render device.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    device().map(|g| (g.device.clone(), g.queue.clone()))
+}
+
 /// Create the device and compile the kernels on a background thread now (once the window is up),
 /// so the first render doesn't wait ~0.3–0.4 s for it and the UI thread never does. Does nothing
 /// while GPU rendering is turned off. Repeated calls start one thread at most.
