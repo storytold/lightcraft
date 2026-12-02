@@ -142,11 +142,12 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     state.poll(ui.ctx());
     let grayscale = app.session.print.job.grayscale;
     state.settings.grayscale = grayscale;
-    let layout = if matches!(state.settings.destination, Destination::Printer(_)) { PrintPanelLayout::Full } else { PrintPanelLayout::PrinterOnly };
+    let layout = if matches!(&state.settings.destination, Destination::Printer(_)) { PrintPanelLayout::Full } else { PrintPanelLayout::PrinterOnly };
+    let discovering = state.discovering();
     let output = PrintPanel::new(Bind::bound(&mut state.settings), &state.printers)
         .destinations(Destinations::PrintersAndFile)
         .layout(layout)
-        .discovering(state.discovering())
+        .discovering(discovering)
         .busy(app.export.is_some())
         .show(ui);
     if output.refresh {
