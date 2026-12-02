@@ -443,7 +443,29 @@ the pending name. `ui.dialog.confirm` starts the same import into the selected a
 
 ## Panel docking
 
-Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences as a craft-ui docking workspace (`docking`: `version`, `layout`, `hidden`, `saved`, `locked`); settings written before workspaces had a `version` load as version 1. These operations do not edit document contents.
+Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
+
+In the interface, the double chevrons collapse a column to icons; they do not close its panels.
+Right-click a panel's tab and choose **Close** to remove it. The fixed right-hand tool icons
+offer **Close panel**, including while Tools is collapsed or behind the Presets tab. Edit,
+Crop, Remove, Masking, Red Eye, Versions, History & Activity, Keywords and Info are modes of the
+single **Tools** panel, not separate dockable panels. Their context menus all act on that same
+panel. Closing Tools leaves Presets open, and closing Presets leaves Tools open.
+Click the **Presets** icon to reopen Presets; click **Edit** or the desired tool icon to reopen Tools
+in that mode, at its recorded place. The existing panel shortcuts also reopen them. Photo tools
+need a selected photo; History & Activity remains available without one.
+
+With both panels open, right-click an Edit/Crop/other tool icon and choose **Move to group → Presets**
+to share one tab group. The Presets icon offers the reverse destination, **Tools**. Dragging a panel
+tab onto the middle of the other panel is still supported. These context-menu actions are disabled
+when the workspace is locked or the icon's panel is closed; grouping is also disabled when the
+other panel is closed. Only layout changes: no preset is applied and no photo or undo entry is changed.
+If clicking the current tool would restore a previous tool in the same column, it still does so
+while locked. A click that would close the column or Presets leaves the panel open. Open and
+activate operations remain available. `panel.close` closes both Tools and Presets together; if a
+locked workspace has either panel visible, the command returns an error and preserves both.
+To lock an existing arrangement through the control channel, send
+`{"method":"ui.set","params":{"docking":{"locked":true}}}`. Set `locked` to `false` to unlock it.
 
 Panel IDs: `library`, `tools`, `presets`. The protected center is `canvas`.
 

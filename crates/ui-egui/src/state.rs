@@ -651,8 +651,28 @@ impl UiState {
         if let Some(back) = self.untoggle() {
             return back;
         }
-        let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
+        let back = self.tool_fallback();
+        self.tool_return = None;
+        back
+    }
+
+    fn tool_fallback(&self) -> RightPanel {
+        let back = self.tool_return.unwrap_or(RightPanel::Edit);
         if back.is_tool() { RightPanel::Edit } else { back }
+    }
+
+    fn recorded_panel(&self) -> Option<RightPanel> {
+        self.toggle_return.last().filter(|&&(opened, ..)| opened == self.right).map(|&(_, before, ..)| before)
+    }
+
+    /// A locked workspace may switch back to the previous tool. Refuse only a toggle that
+    /// would remove the Tools column, before consuming its return history or editing visibility.
+    pub(crate) fn refuses_panel_toggle(&mut self, p: RightPanel, exposed: bool) -> bool {
+        if self.docking.as_ref().is_none_or(|w| !w.locked) || self.right != p || !exposed {
+            return false;
+        }
+        self.note_right();
+        self.recorded_panel().unwrap_or_else(|| if p.is_tool() { self.tool_fallback() } else { RightPanel::None }) == RightPanel::None
     }
 
     /// A panel toggle (`panel.info`, `panel.masking`…) for `p`: when `p` is on show (`exposed`: not hidden behind
@@ -688,11 +708,9 @@ impl UiState {
     /// What the toggle that opened the panel on show replaced (see [`UiState::toggle_panel`]), with its own tool
     /// memory and on-canvas tool put back, or `None` when that panel wasn't opened by a toggle.
     fn untoggle(&mut self) -> Option<RightPanel> {
-        let &(opened, before, tool_return, _) = self.toggle_return.last()?;
-        if opened != self.right {
-            return None;
-        }
-        if let Some((.., Some(tool))) = self.toggle_return.pop() {
+        let before = self.recorded_panel()?;
+        let (_, _, tool_return, tool) = self.toggle_return.pop()?;
+        if let Some(tool) = tool {
             self.tool = tool;
         }
         self.tool_return = tool_return;
