@@ -238,9 +238,9 @@ impl PreviewCache {
     /// waiting in line would otherwise bring back, without holding up the caller. Nothing is done without a disk,
     /// or once the cache is [`Self::retire`]d (its folder may be another cache's by then).
     ///
-    /// Work may queue more work from the writer thread. That is why the generation is not looked at here: the writer
-    /// holds it while the work runs, and asking for it again would wait for good behind a clear or retire that is
-    /// waiting for it. The writer looks at it before each piece of work instead.
+    /// The writer looks at the generation before each piece of work, not here, and doesn't hold it while the work
+    /// runs: a clear or retire doesn't wait for it, so work that goes on for a while asks [`Self::generation`] for
+    /// itself whether the cache was retired meanwhile. Work may queue more work from the writer thread.
     pub fn after_writes(self: &Arc<Self>, work: DiskWork) {
         let Some(d) = &self.disk else { return };
         #[cfg(target_arch = "wasm32")]
@@ -309,11 +309,10 @@ impl PreviewCache {
                     }
                     Job::Run(work) => {
                         if let Some(me) = cache.upgrade() {
-                            // (not while a clear or retire is under way; none once retired)
-                            let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if current.is_some()
-                                && let Some(d) = &me.disk
-                            {
+                            // none once retired; and run without the generation held, so a clear or retire from the
+                            // interface thread doesn't wait for the work (a turn of removals on a network drive)
+                            let live = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+                            if live && let Some(d) = &me.disk {
                                 work(d);
                             }
                         }

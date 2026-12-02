@@ -90,14 +90,19 @@ impl ContentIndex {
     }
 }
 
-/// How many keys a turn of [`remove_in_turns`] removes before the writes that came meanwhile go first.
-const REMOVE_TURN: usize = 256;
+/// How many keys a turn of [`remove_in_turns`] removes before the writes that came meanwhile go first (and a
+/// retired cache is noticed: on a network drive each removal is a round trip).
+const REMOVE_TURN: usize = 64;
 
 /// Remove the first [`REMOVE_TURN`] of `keys` from `disk` now, and the rest in turns after the writes queued
 /// meanwhile: the writer thread also saves new thumbnails, and deleting a large folder is many thousands of
 /// removals (each a round trip on a network drive), which must not keep those waiting. `removed` files went in the
 /// turns before, of `photos` photos.
 fn remove_in_turns(disk: &lightcraft_preview::DiskCache, cache: Weak<PreviewCache>, mut keys: Vec<Hash128>, removed: usize, photos: usize) {
+    // (the work doesn't hold the cache: one retired since, whose folder may be another cache's by now, is left alone)
+    if cache.upgrade().is_none_or(|c| c.generation() == u64::MAX) {
+        return;
+    }
     let rest = keys.split_off(keys.len().min(REMOVE_TURN));
     let removed = removed + disk.remove(&keys);
     if rest.is_empty() {
