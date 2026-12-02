@@ -94,6 +94,7 @@ mod open_lightroom;
 mod panel_keys;
 mod panel_restore;
 pub(super) mod panels;
+mod paste_feedback;
 mod preset_favorites;
 mod preset_import;
 mod preview_limit;
