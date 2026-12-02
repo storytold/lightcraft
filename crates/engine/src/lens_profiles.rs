@@ -158,9 +158,7 @@ fn camera_named<'a>(db: &'a LensDb, camera: &str) -> Option<&'a lightcraft_lensd
 /// mount marks a fixed lens and has a profile. Which profile, if any, [`lookup`] decides from the file, whose lens
 /// specification picks among several (the lens alone, the lens with a converter).
 pub fn has_built_in_lens(db: &LensDb, camera: &str) -> bool {
-    camera_named(db, camera).is_some_and(|cam| {
-        cam.mount.starts_with(char::is_lowercase) && db.lenses.iter().any(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
-    })
+    camera_named(db, camera).is_some_and(|cam| cam.mount.starts_with(char::is_lowercase) && db.lenses.iter().any(|l| l.mounts.contains(&cam.mount)))
 }
 
 /// The database's name for the lens a photo's file calls `lens` (taken with `camera`, the make and model as the
@@ -439,7 +437,7 @@ mod tests {
         assert!(at(&changed, &unnamed).is_none(), "no camera means no fixed mount");
         let specified = lightcraft_meta::Metadata { lens_spec: Some([18.0, 55.0, 3.5, 5.6]), ..unnamed };
         assert_eq!(at(&db, &specified), Some(expected), "the mount identifies the lens, also when its profile is named by focal length");
-        for spec in [[100.0, 400.0, 4.5, 5.6], [18.0, 55.0, 2.8, 4.0]] {
+        for spec in [[100.0, 400.0, 4.5, 5.6], [18.0, 55.0, 2.8, 4.0], [18.0, 18.0, 3.5, 3.5], [18.0, 55.0, 3.5, 3.5]] {
             let misfit = lightcraft_meta::Metadata { lens_spec: Some(spec), ..specified.clone() };
             assert!(at(&db, &misfit).is_none(), "unmatched specification does not fall back to a fixed mount: {spec:?}");
         }

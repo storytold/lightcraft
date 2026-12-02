@@ -198,7 +198,7 @@ impl LensDb {
     /// The profile of `camera`'s built-in lens, for a file that names no lens. `spec` is the lens text the file does
     /// have, a [`spec_name`] ("8.8-36.8mm f/1.8-2.8") or nothing: with several profiles on the camera's mount (the
     /// lens alone, the lens with a converter) its focal range picks one, and without it only a sole profile is taken.
-    /// A profile named by focal length ("18-46mm f/3.5-6.4") must name all of `spec`.
+    /// A profile named by focal length ("18-46mm f/3.5-6.4") must have the words of `spec`, whole.
     /// Profiles that fit the focal range equally well are ambiguous, and none is taken, nor is a profile whose mount
     /// is not exactly the camera's, case included. `None` for a body whose lens can be changed, since any lens of its
     /// mount could be on it: the database starts the mount name of a camera with a fixed lens with a lower-case letter
@@ -207,13 +207,10 @@ impl LensDb {
         if !camera.mount.starts_with(char::is_lowercase) {
             return None;
         }
-        let spec = tokens(spec);
-        let names_spec = |model: &String| {
-            let model = tokens(model);
-            spec.iter().all(|t| model.contains(t))
-        };
+        let spec_words = words(spec);
+        let names_spec = |model: &String| spec_words.is_empty() || words(model).windows(spec_words.len()).any(|w| w == spec_words);
         let eligible = |l: &Profile| l.mounts.contains(&camera.mount) && (!l.named_by_focal_length() || l.models.iter().any(names_spec));
-        self.fixed_lens_match(&spec, eligible).filter(|&(_, unique)| unique).map(|(p, _)| p)
+        self.fixed_lens_match(&tokens(spec), eligible).filter(|&(_, unique)| unique).map(|(p, _)| p)
     }
 
     fn best_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>, eligible: impl Fn(&Profile) -> bool) -> Option<&Profile> {
@@ -337,6 +334,11 @@ fn read_capped(path: &Path) -> Result<String, Error> {
         return Err(Error::TooLarge);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The [`tokens`] of each word, the "mm" belonging to its focal length ("18-46 mm f/3.5" → [18, 46, mm], [f, 3.5]).
+fn words(s: &str) -> Vec<Vec<String>> {
+    s.to_lowercase().replace(" mm", "mm").split_whitespace().map(tokens).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").

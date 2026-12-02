@@ -458,7 +458,7 @@ fn built_in_lens_matches_by_camera_mount_and_focal_range() {
 }
 
 /// A file that names no lens gets its camera's built-in lens, and only a camera with a fixed lens has one: on a
-/// body's mount a lone profile whose name the fixed-lens match accepts (no "mm") is some lens, not the lens (#3855).
+/// body's mount a lone profile is some lens, not the lens (#3855).
 #[test]
 fn a_built_in_lens_needs_a_fixed_lens_camera() {
     let xml = r#"<lensdatabase>
@@ -485,6 +485,18 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     // nor does such a profile make the camera's own ambiguous
     cased.lenses.push(db.lenses[0].clone());
     assert_eq!(cased.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).unwrap().mounts, ["testcamC1"]);
+    // a profile named by focal length has to name the whole specification, whatever number its camera has
+    for (name, found) in [
+        ("Testcam C 1 8.8-36.8 mm f/1.8-2.8", true),
+        ("Testcam 8.8-36.8mm f/1.8-2.8 & compatibles", true),
+        ("Testcam 8.8-36.8mm f/1.8-4", false),
+        ("Testcam 4-8.8-36.8mm f/1.8-2.8", false),
+        ("Testcam 36.8mm f/1.8-2.8", false),
+    ] {
+        let mut named = db.clone();
+        named.lenses[0].models = vec![name.into()];
+        assert_eq!(named.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_some(), found, "{name}");
+    }
     // a second profile on the compact's mount (the lens with a converter): the focal range picks, and nothing does without it
     let mut converter = db.lenses[0].clone();
     converter.models = vec!["Testcam Compact C1 with tele converter".into()];
