@@ -1655,8 +1655,8 @@ fn curve_input_native_worker_keeps_request_identity_through_failure_and_recovery
     assert!(app.renderer.pool.wait(timeout));
     app.renderer.poll(&ctx, &mut app.session);
     let message = app.renderer.failure_messages.last().unwrap();
-    assert!(message.contains(replacement.to_str().unwrap()), "{message}");
-    assert!(!message.contains(later.to_str().unwrap()), "the catalog changed after submission: {message}");
+    assert!(message.contains(&format!("{:?}", replacement.to_str().unwrap())), "{message}");
+    assert!(!message.contains(&format!("{:?}", later.to_str().unwrap())), "the catalog changed after submission: {message}");
     assert!(!app.renderer.requests.contains_key(&slot));
     assert!(!app.renderer.is_pending(slot));
     app.session.media.file_loader =
@@ -1717,7 +1717,7 @@ fn curve_input_relink_retries_current_file_with_retained_content_hash() {
     app.renderer.poll(&ctx, &mut app.session);
     assert_eq!(paths.recv_timeout(timeout).unwrap(), original.to_str().unwrap());
     assert!(app.renderer.failure_of(slot, id).is_some());
-    assert!(app.renderer.failure_messages.last().unwrap().contains(original.to_str().unwrap()));
+    assert!(app.renderer.failure_messages.last().unwrap().contains(&format!("{:?}", original.to_str().unwrap())));
     assert!(app.renderer.curve_histogram.is_none());
 
     app.session.execute("photo.relink", &serde_json::json!({"id": id.0, "path": replacement})).unwrap();
