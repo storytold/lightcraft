@@ -1607,8 +1607,8 @@ fn soft_proofs_match() {
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
 /// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
-/// spots cut by the image edge; on process V13 by the device kernels, on V14 (the pinned heal) on the
-/// CPU between the device stages.
+/// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
+/// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]
 fn spots_match() {
     if !gpu() {
@@ -1632,6 +1632,7 @@ fn spots_match() {
         ("remove near the edge (auto)", vec![spot(SpotMode::Remove, &[(0.04, 0.5)], 0.03, 50.0, None)]),
         ("brushed heal stroke", vec![spot(SpotMode::Heal, &[(0.2, 0.7), (0.3, 0.72), (0.4, 0.69)], 0.02, 30.0, Some((0.0, -0.15)))]),
         ("feather 0, half opacity", vec![Spot { opacity: 50.0, ..spot(SpotMode::Clone, &[(0.7, 0.3)], 0.04, 0.0, Some((-0.2, 0.0))) }]),
+        ("source past the edge", vec![spot(SpotMode::Heal, &[(0.1, 0.5)], 0.04, 50.0, Some((-0.2, 0.0)))]),
         ("cut by the edge", vec![spot(SpotMode::Heal, &[(0.99, 0.02)], 0.05, 50.0, Some((-0.2, 0.2)))]),
         (
             "overlapping, auto after manual",
