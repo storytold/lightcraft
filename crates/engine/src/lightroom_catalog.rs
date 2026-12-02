@@ -1599,8 +1599,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
 /// What a catalog's reader may add to a photo's row besides Lightroom's columns (Capture One's
 /// does): `labelText`, a colour the library has no label for, kept with the photo instead of
 /// lost (the row's label replaces the photo's, so a row without one, Lightroom's, drops a colour
-/// kept before); `camera`, see [`fill_camera`].
+/// kept before); `captureTimeFallback`, the capture time for a photo whose file gives none;
+/// `camera`, see [`fill_camera`].
 pub(crate) fn reader_extras(p: &mut Photo, row: &Row) {
+    if p.captured.is_none()
+        && let Some(captured) = row.get("captureTimeFallback").and_then(Value::as_str).filter(|c| !c.trim().is_empty())
+    {
+        p.captured = Some(captured.to_string());
+    }
     let kept = row.get("labelText").and_then(Value::as_str).filter(|_| p.label.is_none());
     p.meta.label_text = kept.map(|k| k.trim().to_string()).unwrap_or_default();
     if let Some(camera) = row.get("camera") {
