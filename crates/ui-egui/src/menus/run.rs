@@ -317,8 +317,8 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return Some(Err(e));
             }
             app.ui.keyword_painter = keyword;
-            if app.ui.keyword_painter.is_some() && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.keyword_painter.is_some() && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             if let Some(k) = app.ui.keyword_painter.clone() {
                 app.ui.keyword_painter_text = k.clone();
@@ -421,7 +421,12 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
         }
         "view.gridToggle" => {
-            app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
+            // between the grids; from any other view, back to the grid last on show
+            app.ui.view = match app.ui.view {
+                ViewMode::PhotoGrid => ViewMode::SquareGrid,
+                ViewMode::SquareGrid => ViewMode::PhotoGrid,
+                _ => app.ui.grid(),
+            };
             Ok(Value::Null)
         }
         _ => return None,
@@ -1085,8 +1090,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
-            if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.filter_bar && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
@@ -1713,13 +1718,13 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
     } else if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
         app.ui.view = ViewMode::Detail;
     } else if app.ui.view == ViewMode::Detail {
-        // a photo opened from a person's page (or the unnamed faces) goes back there, any other to the grid
+        // a photo opened from a person's page (or the unnamed faces) goes back there, any other to the grid it came from
         match app.ui.person_from.take() {
             Some((name, photo)) if app.session.active().is_some_and(|a| a.0 == photo) => {
                 app.ui.view = ViewMode::People;
                 app.ui.person_page = name;
             }
-            _ => app.ui.view = ViewMode::PhotoGrid,
+            _ => app.ui.view = app.ui.grid(),
         }
     }
     Ok(Value::Null)
