@@ -180,6 +180,8 @@ struct Tree<'a> {
     held_folders: &'a HashMap<u64, Vec<u64>>,
     selected: &'a HashSet<u64>,
     t: &'a Tokens,
+    /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
+    carrying: bool,
 }
 
 impl Tree<'_> {
@@ -321,6 +323,13 @@ impl Tree<'_> {
             resp.dnd_set_drag_payload(Moving::Location(l.id));
             if resp.clicked() {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
+            }
+            if self.carrying && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p)) {
+                ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Outside);
+                crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at “{name}”", name = l.name));
+                if ui.input(|i| i.pointer.primary_released()) {
+                    *ask = Some(Ask::Location(l.id, "dropPhotos", Value::Null));
+                }
             }
             resp.context_menu(|ui| {
                 for (key, label) in
@@ -484,6 +493,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         held_folders: &app.map_points.folder_inside,
         selected: &selected,
         t: &t,
+        carrying: app.ui.dragging_photos.is_some(),
     };
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
         if locations.is_empty() && folders.is_empty() {
@@ -669,6 +679,14 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut
             }
             app.run("map.location.remove", json!({"id": id}))
         }
+        // photos carried from the filmstrip and let go on the row: they get its centre (one undo step)
+        "dropPhotos" => match (app.ui.dragging_photos.take(), app.session.map.locations.get(id)) {
+            (Some(ids), Some(l)) => {
+                let (lat, lon) = (l.lat, l.lon);
+                app.run("photo.setGps", json!({"ids": ids, "lat": lat, "lon": lon}))
+            }
+            _ => Ok(Value::Null),
+        },
         _ => Ok(Value::Null),
     };
     if let Err(e) = r {
