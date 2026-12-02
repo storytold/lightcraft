@@ -35,12 +35,14 @@ the unshaded colour pairs and tone samples from that framing.
 The loaded database semantic identity also invalidates camera render/view keys, Smart-preview
 headers and scan markers. Fresh original decodes retain the photo’s hot-pixel setting; offline
 proxies remain readable and cannot be relabelled as freshly fitted pixels.
-Embedded vignetting is still applied at the source before geometry. No camera allowlist,
-new profile matching rules, or weaker acceptance gate is introduced. Other RAW formats continue to use the existing correspondence and fixed-mount lookup rules.
+Embedded vignetting is still applied at the source before geometry.
 
-Profile resolution uses the shared lens resolver, including the downloaded database or
-`LIGHTCRAFT_LENSFUN_DIR` override and its reload support. Unknown crop factors remain
-unknown under the upstream optional-crop API; this change adds no crop-factor fallback.
+Profile resolution follows the [shared lens lookup rules](lens-profiles.md). With neither a
+lens model nor a lens specification, a CR3 can propose the only profile on its camera’s exact,
+lowercase-initial fixed mount. An ambiguous mount or an unmatched specification keeps the
+framing fallback. A fixed-mount match must pass the same JPEG edge checks as a named lens or
+an explicit specification alias. The lookup uses the downloaded database or `LIGHTCRAFT_LENSFUN_DIR`
+override and supports reloading. Unknown crop factors remain unknown.
 
 Synthetic tests cover lens-only and lens-plus-framing acceptance, unrelated/flat/already aligned
 rejection, crop-relative profile orientation at multiple resolutions, clip-mask contributions,

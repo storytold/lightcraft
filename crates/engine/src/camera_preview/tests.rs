@@ -1363,8 +1363,8 @@ fn assert_file_owned_dng_vignette_contract(
 #[test]
 fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop() {
     const DB: &str = r#"<lensdatabase>
-      <camera><maker>Synthetic</maker><model>Uncalibrated</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>
-      <lens><maker>Synthetic</maker><model>Synthetic 18mm</model><mount>T</mount><cropfactor>1.5</cropfactor>
+      <camera><maker>Synthetic</maker><model>Uncalibrated</model><mount>compact</mount><cropfactor>1.5</cropfactor></camera>
+      <lens><maker>Synthetic</maker><model>Synthetic 18mm</model><model>18mm f/3.5</model><mount>compact</mount><cropfactor>1.5</cropfactor>
         <calibration><distortion model="poly5" focal="18" k1="-0.24" k2="0.08" /></calibration>
       </lens></lensdatabase>"#;
     const CHILD: &str = "LIGHTCRAFT_TEST_COLOUR_TAG_LOOKUP_CHILD";
@@ -1409,14 +1409,19 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     let mut target = profile_geometry_target(&sensor, &lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
     target.map_in_place(|p| p.map(|v| v.powf(0.7)));
     use craft_tiff::{IfdBuilder, Value, tags};
-    let mut ifd = IfdBuilder::new();
-    ifd.set(tags::MAKE, Value::Ascii("Synthetic".into()));
-    ifd.set(tags::MODEL, Value::Ascii("Uncalibrated".into()));
-    let mut exif = IfdBuilder::new();
-    exif.set(tags::FOCAL_LENGTH, Value::Rational(vec![(18, 1)]));
-    exif.set(tags::LENS_MODEL, Value::Ascii("Synthetic 18mm".into()));
-    ifd.set_child(tags::EXIF_IFD, exif);
-    let file = profile_geometry_file(&target, ifd);
+    let shot = |jpeg: &Rgb32f, identity: Option<(u16, Value)>| {
+        let mut ifd = IfdBuilder::new();
+        ifd.set(tags::MAKE, Value::Ascii("Synthetic".into()));
+        ifd.set(tags::MODEL, Value::Ascii("Uncalibrated".into()));
+        let mut exif = IfdBuilder::new();
+        exif.set(tags::FOCAL_LENGTH, Value::Rational(vec![(18, 1)]));
+        if let Some((tag, value)) = identity {
+            exif.set(tag, value);
+        }
+        ifd.set_child(tags::EXIF_IFD, exif);
+        profile_geometry_file(jpeg, ifd)
+    };
+    let file = shot(&target, Some((tags::LENS_MODEL, Value::Ascii("Synthetic 18mm".into()))));
     let mut cr3 = raw.clone();
     cr3.format = RawFormat::Cr3;
     let (plain, reference, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
@@ -1466,7 +1471,26 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..resolved };
     let expected = super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, Some(&warp_only));
     assert_ne!(expected, super::colour::starting_colour_tags_with_correction(&mut cr3.clone(), &file, None));
-    assert_eq!(starting_colour_tags(&mut cr3, &file), expected, "public CR3 DNG lookup keeps the warp and excludes database shading");
+    assert_eq!(starting_colour_tags(&mut cr3.clone(), &file), expected, "public CR3 DNG lookup keeps the warp and excludes database shading");
+
+    // Both the unique fixed mount and an explicit specification alias identify this same lens.
+    let spec = |aperture| Some((tags::LENS_SPECIFICATION, Value::Rational(vec![(18, 1), (18, 1), (aperture, 10), (aperture, 10)])));
+    for identity in [None, spec(35)] {
+        let variant = shot(&target, identity);
+        assert_eq!(correspondence_correction(&cr3, &variant), Some(resolved));
+        assert_eq!(starting_colour_tags(&mut cr3.clone(), &variant), expected);
+    }
+    assert!(correspondence_correction(&cr3, &shot(&target, spec(28))).is_none(), "an unmatched specification prevents mount fallback");
+
+    // The unnamed lens still resolves when the JPEG uses plain sensor geometry. Its warp and
+    // database shading must then leave the pooled samples identical to the no-profile fallback.
+    let plain_file = shot(&sensor, None);
+    let correction = correspondence_correction(&cr3, &plain_file).unwrap();
+    let fallback = profile_samples(&cr3, &plain_file, None, None).unwrap();
+    let selected = profile_samples(&cr3, &plain_file, None, Some(&correction)).unwrap();
+    assert!(!fallback.colour.is_empty() && !fallback.tone.is_empty());
+    assert_eq!(selected.colour, fallback.colour);
+    assert_eq!(selected.tone, fallback.tone);
 }
 
 #[test]
