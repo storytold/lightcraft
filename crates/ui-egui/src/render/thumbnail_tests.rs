@@ -2398,7 +2398,7 @@ fn a_native_size_curve_histogram_leaves_the_photo_views_sampler_alone() {
     let main = &app.renderer.textures[&Slot::Main];
     assert_eq!((main.key, main.full_res), (main_key, true), "the photo view is untouched");
     let delta = ctx.tex_manager().write().take_delta();
-    assert!(delta.set.get(&main_id).is_none(), "the photo view's texture and sampler were not rewritten");
+    assert!(!delta.set.contains_key(&main_id), "the photo view's texture and sampler were not rewritten");
     assert_eq!(app.renderer.cpu_textures()[&main_id].magnification, egui::TextureFilter::Nearest);
 }
 
