@@ -791,6 +791,9 @@ fn large_tiles_are_kept_within_the_memory_budget() {
     let in_memory = svc.stats().in_memory;
     assert!(in_memory <= MEMORY_BYTES / (1024 * 1024 * 4), "{in_memory} tiles of 4 MB");
     assert!(in_memory > 0);
+    // the arrivals waiting for the UI's first poll are bounded too, not every image decoded
+    let waiting: usize = svc.poll().iter().filter_map(|e| if let TileEvent::Ready { image, .. } = e { Some(image.rgba.len()) } else { None }).sum();
+    assert!(waiting <= MEMORY_BYTES + 1024 * 1024 * 4, "{waiting} bytes waiting");
 }
 
 /// A view wanting more than the memory holds: the tiles evicted are looked for again when the same
