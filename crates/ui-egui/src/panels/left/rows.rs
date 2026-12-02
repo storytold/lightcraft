@@ -839,7 +839,14 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     }
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
-    let (rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    let (mut rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    // Distinguish the selected source without a new paint or hit owner. Change its text
+    // role before constructing SideRows so both the count pin and the real row agree.
+    if let Some(selected) = spec.selected
+        && let Some(row) = rows.iter_mut().find(|row| row.register && row.key == selected)
+    {
+        row.strong = true;
+    }
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
