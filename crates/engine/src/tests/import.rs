@@ -1764,6 +1764,16 @@ fn cube_profiles_follow_a_moved_library() {
     s.execute("develop.profile", &json!({"id": id, "amount": 0})).unwrap();
     let plain = s.render_now(photo, 48, 32).unwrap().image;
     assert_ne!(looked.data, plain.data, "the photo still renders with its LUT");
+    // a path saved on Windows or on macOS / Linux: the copy is found under its name on either
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    for saved in [format!(r"C:\Old\Lib\Profiles\{name}"), format!("/old/lib/Profiles/{name}")] {
+        s.lut_profiles.iter_mut().find(|p| p.id == id).unwrap().file = saved.clone();
+        s.save_prefs().unwrap();
+        s.close_library().unwrap();
+        lightcraft_pipeline::lut::unregister(&id);
+        s.open_library(&new, false).unwrap();
+        assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT saved as {saved} is found");
+    }
     s.close_library().unwrap();
     drop(s);
 
