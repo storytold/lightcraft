@@ -316,7 +316,15 @@ const PAIRS_PER_FILE: usize = 4000;
 /// Extensions (lower case) of the raw formats [`Pool::add`] can read a look from: the ones whose own
 /// camera JPEG the profile fit reads. `lightcraft-cli calibrate` collects these, so a format the fit
 /// supports is not silently left out of a calibration run.
-pub const CALIBRATION_EXTENSIONS: &[&str] = &["arw", "nef", "nrw", "rw2", "rwl", "raf", "cr3", "cr2", "pef", "srw", "orf", "crw", "mrw", "erf"];
+pub const CALIBRATION_EXTENSIONS: &[&str] =
+    &["arw", "nef", "nrw", "rw2", "rwl", "raf", "cr3", "cr2", "pef", "srw", "orf", "crw", "mrw", "erf", "raw"];
+
+/// Whether these bytes are a Panasonic raw container: `.RAW` is Panasonic's extension, but other
+/// vendors use it too, so the calibrate collector sniffs the header before handing the bytes to
+/// [`Pool::add`]. This is the same `Rw2` the RW2/RWL files probe as.
+pub fn is_panasonic_raw(bytes: &[u8]) -> bool {
+    matches!(lightcraft_raw::probe(bytes), Some(lightcraft_raw::RawFormat::Rw2))
+}
 
 /// Every `n`-th item, `n` chosen to keep at most [`PAIRS_PER_FILE`].
 fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {

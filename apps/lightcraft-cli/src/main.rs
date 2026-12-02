@@ -298,13 +298,22 @@ fn calibrate(args: &[String]) -> Result<(), String> {
                 scope.spawn(|| {
                     let mut pool = lightcraft_engine::camera_profiles::Pool::default();
                     while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| pool.add(&bytes));
+                        // `.RAW` is Panasonic's extension but other vendors use it too. Sniff the
+                        // header so a non-Panasonic file is skipped cleanly, not reported as a
+                        // decode failure by `Pool::add`.
+                        let named_raw = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+                        let (result, not_panasonic) = match std::fs::read(path) {
+                            Ok(bytes) if named_raw && !lightcraft_engine::camera_profiles::is_panasonic_raw(&bytes) => (Ok(None), true),
+                            Ok(bytes) => (pool.add(&bytes), false),
+                            Err(e) => (Err(e.to_string()), false),
+                        };
                         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         match result {
                             Ok(Some(added)) if added.colour => eprintln!("[{n}/{}] {} ({})", files.len(), path.display(), added.model),
                             Ok(Some(added)) => {
                                 eprintln!("[{n}/{}] {} ({}, tone only: too dark or colourless)", files.len(), path.display(), added.model)
                             }
+                            Ok(None) if not_panasonic => eprintln!("[{n}/{}] {}: skipped (not a Panasonic raw)", files.len(), path.display()),
                             Ok(None) => eprintln!("[{n}/{}] {}: skipped (no usable or a black-and-white camera JPEG)", files.len(), path.display()),
                             Err(e) => eprintln!("[{n}/{}] {}: {e}", files.len(), path.display()),
                         }

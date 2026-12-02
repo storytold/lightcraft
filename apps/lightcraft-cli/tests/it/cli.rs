@@ -183,6 +183,24 @@ fn calibrate_reads_raf_inputs_and_reports_bad_files() {
     assert!(!out.join("X-T4.json").exists(), "bad input must not produce a profile");
 }
 
+#[test]
+fn calibrate_collects_dot_raw_and_skips_a_non_panasonic_one() {
+    let out = tmp("raw-collector-profiles");
+    let panasonic_raw = tmp("collect.RAW");
+    let raf = tmp("collect.RAF");
+    std::fs::write(&panasonic_raw, b"\x89PNG\r\n\x1a\nnot a raw").unwrap();
+    std::fs::write(&raf, b"FUJIFILMCCD-RAW").unwrap();
+    let result = Command::new(binary()).args(["calibrate", "--out"]).arg(&out).arg(&panasonic_raw).arg(&raf).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("2 of 2 raw files"), ".RAW or .RAF was filtered out: {stderr}");
+    assert!(stderr.contains("collect.RAW: skipped (not a Panasonic raw)"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.contains("collect.RAW:") && !line.contains("skipped")),
+        "a non-Panasonic .RAW was reported as a failure: {stderr}"
+    );
+    assert!(stderr.contains("collect.RAF:") && stderr.contains("no profile written"), "{stderr}");
+}
+
 fn mean(path: &std::path::Path) -> f64 {
     let d = lightcraft_codecs::decode(&std::fs::read(path).unwrap(), Default::default()).unwrap();
     let img = d.to_srgb8();
