@@ -1211,6 +1211,20 @@ fn orange_and_pink_are_kept_found_by_a_keyword_and_replaced_by_a_label_set_here(
     assert_eq!(kept(&s, "referenced.jpg"), (None, "Orange".to_string(), vec!["Capture One|Orange".to_string()]));
 }
 
+/// A catalog row's label replaces the photo's, also when the row keeps no colour (Lightroom's
+/// rows never do): the colour kept before is not written to the photo's XMP afterwards.
+#[test]
+fn a_catalog_row_without_a_kept_colour_drops_the_one_kept_before() {
+    use lightcraft_catalog::{Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01T00:00:00");
+    p.meta.label_text = "Orange".into();
+    let row = |v: serde_json::Value| serde_json::from_value(v).unwrap();
+    crate::lightroom_catalog::reader_extras(&mut p, &row(serde_json::json!({ "colorLabels": "" })));
+    assert_eq!(p.meta.label_text, "");
+    crate::lightroom_catalog::reader_extras(&mut p, &row(serde_json::json!({ "labelText": "Pink" })));
+    assert_eq!(p.meta.label_text, "Pink");
+}
+
 #[test]
 fn the_keyword_list_is_read_with_parents_first_and_without_loops_or_synonyms() {
     let scratch = Scratch::new("keyword-list");

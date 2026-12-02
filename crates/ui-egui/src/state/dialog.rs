@@ -20,7 +20,7 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
-        Dialog::SmartRules { id, name, rules, parent, instance: new_smart_rules_instance() }
+        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, instance: new_smart_rules_instance() }
     }
 }
 
@@ -46,6 +46,12 @@ pub enum Dialog {
         /// The catalog was Capture One's: the window says so.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capture_one: bool,
+    },
+    /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
+    /// result (the preview registered smaller copies and can leave out other photos).
+    MergeResult {
+        summary: String,
+        omitted: Vec<String>,
     },
     /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
     /// and the selected cell are [`UiState::print`].
@@ -81,8 +87,8 @@ pub enum Dialog {
         params: serde_json::Value,
         key: String,
     },
-    /// Edit Capture Time: `mode` "set" (`time`; the others shift along), "shift" (by `days`,
-    /// `hours`, `minutes`) or "zone" (time-zone shift by `zone` hours).
+    /// Edit Capture Time: `mode` "set" (`time`; the others shift along, or with `each` every photo gets
+    /// `time`), "shift" (by `days`, `hours`, `minutes`) or "zone" (time-zone shift by `zone` hours).
     CaptureTime {
         mode: String,
         time: String,
@@ -90,6 +96,10 @@ pub enum Dialog {
         hours: i32,
         minutes: i32,
         zone: f32,
+        /// "set" with several photos: every one gets `time` instead of moving by the active photo's change
+        /// (issue #4205).
+        #[serde(default)]
+        each: bool,
     },
     /// The import review (File → Import Photos…).
     Import {
@@ -225,6 +235,9 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
+        /// For an explicit no-match album, allow its original saved criteria to match again.
+        #[serde(skip)]
+        allow_matching: bool,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,

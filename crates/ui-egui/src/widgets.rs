@@ -1370,6 +1370,14 @@ pub(crate) fn announce_selected(resp: &egui::Response, name: impl Into<String>, 
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, name.clone()));
 }
 
+/// Makes the text `resp` shows a polite live region, for a status that changes away from focus (a
+/// background job's state): screen readers read the new text when it changes, and the focus stays
+/// where it is. The platform adapters compare each frame's tree with the one before, so text that
+/// stays the same is not read again.
+pub(crate) fn announce_live(resp: &egui::Response) {
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
+}
+
 /// `r`, named `name` for screen readers: a plain egui field or slider whose caption is drawn
 /// beside it, or whose hint is all it shows.
 pub(crate) fn named(r: egui::Response, name: &str) -> egui::Response {
