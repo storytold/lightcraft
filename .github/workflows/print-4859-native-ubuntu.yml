@@ -1,0 +1,36 @@
+name: LightCraft native print verification
+
+on:
+  push:
+    branches: [verify/lightcraft-print-native-4859]
+
+permissions:
+  contents: read
+
+jobs:
+  native-print:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@main
+        with:
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev libdbus-1-dev libudev-dev
+      - name: Test native queue delegation and existing guarded PDF printing
+        run: |
+          set -euo pipefail
+          cargo test -p lightcraft-ui-egui --lib print_queue::tests
+          cargo test -p lightcraft-ui-egui --lib print_to_pdf_picks_a_file_and_runs_in_the_background
+          cargo test -p lightcraft-ui-egui --lib printing_shows_a_row_in_the_activity_stack_and_stops
+          cargo test -p lightcraft-engine --lib print::
+          cargo check -p lightcraft --bin lightcraft
