@@ -40,6 +40,7 @@ use lightcraft_geom::{LatLon, Point};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
+use crate::icons::Icon;
 use crate::state::ViewMode;
 use crate::theme::Tokens;
 
@@ -199,6 +200,16 @@ impl LocationFilterChoice {
     ];
 }
 
+/// The hover card shown over a pin: its photos, the one shown, where its pin is, and the area that
+/// keeps it open (the card and the gap down to the pin), so the pointer can reach its buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverCard {
+    pub ids: Vec<u64>,
+    pub index: usize,
+    pub at: Pos2,
+    pub keep: Rect,
+}
+
 /// A single photo's pin being dragged to a new place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PinDrag {
@@ -224,6 +235,8 @@ pub struct MapDrawn {
     pub moving: Option<(u64, Pos2)>,
     /// The photos of the pin under the pointer (its thumbnail is shown).
     pub hovered: Option<Vec<u64>>,
+    /// The photo the hover card shows (a cluster's card steps through its photos).
+    pub hover_photo: Option<u64>,
     /// The photo hovered in the filmstrip whose pin is highlighted, and where that pin is.
     pub strip_hover: Option<(u64, Pos2)>,
     /// Where the search pin was drawn (in view).
@@ -305,6 +318,8 @@ pub fn state(app: &LightcraftApp) -> Value {
             "tiles": {"drawn": m.tiles.tiles, "fromParent": m.tiles.from_parent, "missing": m.tiles.missing, "offline": m.tiles.offline},
         })),
     });
+    out["hoverPhoto"] = json!(d.hover_photo);
+    out["hoverCard"] = json!(app.ui.map.hover_card.as_ref().map(|c| json!({"ids": c.ids, "index": c.index})));
     tracks::state(app, &mut out);
     out
 }
@@ -657,17 +672,30 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     locations::draw(app, &painter, canvas_rect, &vp, &map_ui);
     tracks::draw(app, &painter, &t, canvas_rect, &vp);
 
-    // the hovered pin's thumbnail, else the focused one's (not while something is carried)
+    // the hovered pin's thumbnail, else the focused one's (not while something is carried); it
+    // stays while the pointer is on it, so a cluster's photos can be stepped through
     // (the focused one's not when its loupe is drawn: the card already shows it)
+    let pointer = ui.input(|i| i.pointer.hover_pos());
     let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
-    let preview = match (&hovered, focused) {
+    let pin_card = match (&hovered, focused) {
         (Some(ids), _) => app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)),
         // where the focused copy is (the world repeats at low zoom)
         (None, focused) => focused,
     };
-    if let Some((ids, at)) = preview.filter(|_| !carrying && map_ui.pin_drag.is_none()) {
-        hover_thumbnail(app, ui, &t, at, &ids);
-    }
+    // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
+    let kept = map_ui
+        .hover_card
+        .as_ref()
+        .filter(|c| pointer.is_some_and(|p| c.keep.contains(p)))
+        .and_then(|c| app.map_drawn.pins.iter().find(|p| p.ids == c.ids).map(|p| (c.ids.clone(), p.at)));
+    map_ui.hover_card = match pin_card.or(kept).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
+        Some((ids, at)) => {
+            let index = map_ui.hover_card.as_ref().filter(|c| c.ids == ids).map_or(0, |c| c.index);
+            let (index, keep) = hover_thumbnail(app, ui, &t, at, &ids, index);
+            Some(HoverCard { ids, index, at, keep })
+        }
+        None => None,
+    };
     app.map_drawn.hovered = hovered;
     // the photo hovered in the filmstrip: its pin (or cluster) pulses
     app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| app.map_drawn.pins.iter().find(|p| p.ids.contains(&id)).map(|p| (id, p.at)));
@@ -1294,16 +1322,21 @@ fn pin_menu(
     }
 }
 
-/// The hovered pin's first photo as a thumbnail card above it (with the pin's photo count).
-fn hover_thumbnail(app: &mut LightcraftApp, ui: &egui::Ui, t: &Tokens, at: Pos2, ids: &[u64]) {
-    let Some(&first) = ids.first() else { return };
-    crate::panels::grid::request_thumb(app, PhotoId(first), 256, 6);
+/// The hovered pin's photo number `index` as a thumbnail card above it; a cluster's card says which
+/// of its photos it shows ("2 of 7") and has buttons to the previous and next one. Returns the
+/// index after a button click and the area that keeps the card open.
+fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: Pos2, ids: &[u64], index: usize) -> (usize, Rect) {
     let card = Rect::from_center_size(pos2(at.x, at.y - 34.0 - 60.0), vec2(124.0, 96.0));
+    let keep = card.union(Rect::from_center_size(at, vec2(24.0, 24.0)));
+    let mut index = index.min(ids.len().saturating_sub(1));
+    let Some(&shown) = ids.get(index) else { return (index, keep) };
+    crate::panels::grid::request_thumb(app, PhotoId(shown), 256, 6);
+    app.map_drawn.hover_photo = Some(shown);
     let p = ui.painter();
     p.rect_filled(card, 6.0, t.chrome);
     p.rect_stroke(card, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
     let area = card.shrink(6.0);
-    match app.renderer.thumb(PhotoId(first)) {
+    match app.renderer.thumb(PhotoId(shown)) {
         Some(tex) => {
             let [tw, th] = tex.size;
             let s = (area.width() / tw.max(1) as f32).min(area.height() / th.max(1) as f32);
@@ -1314,13 +1347,28 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &egui::Ui, t: &Tokens, at: Pos2,
             p.rect_filled(area, 2.0, t.skeleton);
         }
     }
+    crate::widgets::register(ui, "map:hoverThumb", card);
     if ids.len() > 1 {
-        let text = ids.len().to_string();
-        let b = Rect::from_min_size(pos2(card.right() - 30.0, card.top() + 4.0), vec2(26.0, 16.0));
+        let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
+        let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
         p.rect_filled(b, 8.0, t.map_selected_bubble);
         p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
+        // over the card: the next frame shows the photo stepped to
+        for (icon, key, step, x) in
+            [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
+        {
+            let r = Rect::from_min_size(pos2(x, card.bottom() - 24.0), vec2(20.0, 20.0));
+            let tip = if key == "prev" { "Previous photo" } else { "Next photo" };
+            let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                crate::widgets::icon_button(ui, &format!("map:hoverThumb:{key}"), icon, vec2(20.0, 20.0), false, true, tip)
+            });
+            if b.inner.clicked() {
+                index = (index + step) % ids.len();
+                ui.ctx().request_repaint();
+            }
+        }
     }
-    crate::widgets::register(ui, "map:hoverThumb", card);
+    (index, keep)
 }
 
 /// A click on a pin selects its photos (a cluster: all of them, the first active), so the

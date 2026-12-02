@@ -570,3 +570,53 @@ fn an_alt_drag_box_zooms_the_map_to_it() {
     drag(&mut h, c.center(), c.center() + egui::vec2(50.0, 0.0));
     assert!((state(&mut h)["zoom"].as_f64().unwrap() - zoom).abs() < 1e-9);
 }
+
+/// Given a cluster of three photos, When its hover card's next button is clicked twice and previous
+/// once, Then the card shows the third, then the second photo ("n of 3"); the card stays while the
+/// pointer is on it, closes when it leaves, and the clicks select nothing.
+#[test]
+fn a_clusters_hover_card_steps_through_its_photos() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    let selected = h.app.session.selection.ids.clone();
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    assert_eq!(s["hoverCard"]["index"], 0, "{}", s["hoverCard"]);
+    let card: Vec<u64> = s["hoverCard"]["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(card.len(), 3);
+    let press = |h: &mut Headless, id: &str| {
+        let at = widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        frames(h, 2);
+    };
+    press(&mut h, "icon:map:hoverThumb:next");
+    press(&mut h, "icon:map:hoverThumb:next");
+    let s = state(&mut h);
+    assert_eq!((s["hoverCard"]["index"].as_u64(), s["hoverPhoto"].as_u64()), (Some(2), Some(card[2])), "the third: {s}");
+    press(&mut h, "icon:map:hoverThumb:prev");
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[1]));
+    assert_eq!(h.app.session.selection.ids, selected, "the card's buttons select nothing");
+    // its pins hidden (H): the card closes though the pointer is still on it
+    h.app.run("map.showPins", json!({"on": false})).unwrap();
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_null(), "no pin, no card");
+    h.app.run("map.showPins", json!({"on": true})).unwrap();
+    // the pointer leaves: the card closes
+    let away = canvas(&state(&mut h)).left_bottom() + egui::vec2(40.0, -80.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(away));
+    frames(&mut h, 3);
+    assert!(state(&mut h)["hoverCard"].is_null());
+}
