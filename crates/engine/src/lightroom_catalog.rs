@@ -14,7 +14,7 @@ use lightcraft_geom::{Affine, Orientation, Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-type Row = BTreeMap<String, Value>;
+pub(crate) type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
@@ -773,13 +773,7 @@ fn is_catalog_video(p: &CatalogPhoto) -> bool {
 /// Called where the catalog is read and again where its photos become records, so neither route
 /// can keep one; the second pass finds nothing left to say.
 pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
-    // masters first: a virtual copy may come before its master in the table
-    let refused: HashSet<i64> = data
-        .photos
-        .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
-        .map(|p| p.source_id)
-        .collect();
+    let refused = refused_masters(&data.photos);
     if refused.is_empty() {
         return;
     }
@@ -802,6 +796,30 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
         false
     });
     data.warnings.extend(warnings);
+}
+
+/// The masters [`refuse_non_media`] refuses.
+fn refused_masters(photos: &[CatalogPhoto]) -> HashSet<i64> {
+    // masters first: a virtual copy may come before its master in the table
+    photos
+        .iter()
+        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .map(|p| p.source_id)
+        .collect()
+}
+
+/// The source ids of the photos [`refuse_non_media`] leaves out: the masters it refuses and their
+/// virtual copies.
+pub(crate) fn refused_sources(photos: &[CatalogPhoto]) -> HashSet<i64> {
+    let masters = refused_masters(photos);
+    photos
+        .iter()
+        .filter(|p| match number(&p.image, "masterImage") {
+            0 => masters.contains(&p.source_id),
+            master => masters.contains(&master),
+        })
+        .map(|p| p.source_id)
+        .collect()
 }
 
 fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
@@ -1365,6 +1383,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
@@ -1530,6 +1549,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
         }
+        s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
         let was_local = p.local;
@@ -1604,11 +1624,17 @@ fn capture_one_develop(p: &mut Photo, row: &Row, now: &str) -> bool {
 
 /// What a catalog's reader may add to a photo's row besides Lightroom's columns (Capture One's
 /// does): `labelText`, a colour the library has no label for, kept with the photo instead of
-/// lost; `camera`, see [`fill_camera`].
-fn reader_extras(p: &mut Photo, row: &Row) {
-    if let Some(kept) = row.get("labelText").and_then(Value::as_str) {
-        p.meta.label_text = if p.label.is_none() { kept.trim().to_string() } else { String::new() };
+/// lost (the row's label replaces the photo's, so a row without one, Lightroom's, drops a colour
+/// kept before); `captureTimeFallback`, the capture time for a photo whose file gives none;
+/// `camera`, see [`fill_camera`].
+pub(crate) fn reader_extras(p: &mut Photo, row: &Row) {
+    if p.captured.is_none()
+        && let Some(captured) = row.get("captureTimeFallback").and_then(Value::as_str).filter(|c| !c.trim().is_empty())
+    {
+        p.captured = Some(captured.to_string());
     }
+    let kept = row.get("labelText").and_then(Value::as_str).filter(|_| p.label.is_none());
+    p.meta.label_text = kept.map(|k| k.trim().to_string()).unwrap_or_default();
     if let Some(camera) = row.get("camera") {
         fill_camera(&mut p.meta, camera);
     }

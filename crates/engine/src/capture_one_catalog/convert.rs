@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -33,7 +33,11 @@ pub(super) const KEYWORD_PARENT: &str = "Capture One";
 
 /// Read the Capture One catalog at `path` for the catalog import.
 pub(crate) fn read_for_import(path: &Path, cancel: &AtomicBool) -> Result<CatalogImport, String> {
-    let mut data = super::read_with_cancel(path, cancel).map(to_import).map_err(|e| e.to_string())?;
+    let mut data = super::read_with_cancel(path, cancel).map(|catalog| to_import_until(catalog, cancel)).map_err(|e| e.to_string())?;
+    // the smart albums stop early when cancelled: what they hold then is not the catalog's
+    if cancel.load(Ordering::Relaxed) {
+        return Err(super::ReadError::Cancelled.to_string());
+    }
     // before the import reads any original: a catalog must not name a program as a photo (#2135)
     crate::lightroom_catalog::refuse_non_media(&mut data);
     Ok(data)
@@ -49,7 +53,13 @@ pub(crate) fn is_capture_one(data: &CatalogImport) -> bool {
     data.catalog_id.as_deref().is_some_and(|id| id.starts_with(PREFIX)) || super::locate::is_database_name(&data.source)
 }
 
+#[cfg(test)]
 pub(crate) fn to_import(catalog: CaptureOneCatalog) -> CatalogImport {
+    to_import_until(catalog, &AtomicBool::new(false))
+}
+
+/// [`to_import`], leaving the remaining smart albums out once `cancel` is set.
+fn to_import_until(catalog: CaptureOneCatalog, cancel: &AtomicBool) -> CatalogImport {
     let mut warnings = catalog.warnings;
     if catalog.trashed > 0 {
         warnings.push(Notice::new(notice::TRASHED).count("n", catalog.trashed));
@@ -130,7 +140,10 @@ pub(crate) fn to_import(catalog: CaptureOneCatalog) -> CatalogImport {
         warnings.push(Notice::new(notice::MORE_NOT_OPENED).count("n", refused - MAX_NAMED));
     }
 
-    let (collections, members) = collections(&catalog.collections, &catalog.photos, &catalog.metadata_columns, &mut warnings);
+    // a smart album's count leaves out the photos the import refuses (not a type LightCraft reads)
+    let refused = crate::lightroom_catalog::refused_sources(&photos);
+    let selection = Selection { photos: &catalog.photos, columns: &catalog.metadata_columns, refused: &refused, cancel };
+    let (collections, members) = collections(&catalog.collections, &selection, &mut warnings);
     CatalogImport {
         source: catalog.database,
         catalog_id: catalog.document_uuid.map(|id| format!("{PREFIX}{id}")),
@@ -175,9 +188,10 @@ fn import_photo(photo: &CatalogPhoto, source_id: i64, master: i64, rows_of: &str
     // (always there, so a tag Capture One has since changed replaces what an earlier import kept)
     set("labelText", json!(kept_label(photo.color_tag).unwrap_or("")));
     // Capture One keeps the camera's clock as the file gives it and has no command to change it,
-    // so a file that is there says it better (with its zone, when it has one)
-    if !here && let Some(captured) = &photo.captured {
-        set("captureTime", json!(captured));
+    // so a file that is there says it better (with its zone, when it has one); the catalog's is
+    // kept for a file that has none
+    if let Some(captured) = &photo.captured {
+        set(if here { "captureTimeFallback" } else { "captureTime" }, json!(captured));
     }
     // what the file says when it is there; the catalog's camera and exposure fill what it leaves
     // empty, so an offline original keeps them too
@@ -314,12 +328,21 @@ fn iptc_packet(photo: &CatalogPhoto) -> String {
 /// memberships. A smart album whose rule LightCraft can express keeps it (`smartRules`); one whose
 /// rule tests something LightCraft has no rule for holds the photos its rule selects now; one
 /// whose rule can't be read or evaluated is named in a warning instead.
+/// What a smart album's rule is evaluated against.
+struct Selection<'a> {
+    photos: &'a [CatalogPhoto],
+    columns: &'a smart::Columns,
+    /// The source ids of the photos the import refuses.
+    refused: &'a std::collections::HashSet<i64>,
+    cancel: &'a AtomicBool,
+}
+
 fn collections(
     all: &[Collection],
-    photos: &[CatalogPhoto],
-    columns: &smart::Columns,
+    selection: &Selection<'_>,
     warnings: &mut Vec<Notice>,
 ) -> (Vec<BTreeMap<String, Value>>, Vec<BTreeMap<String, Value>>) {
+    let Selection { photos, columns, refused, cancel } = *selection;
     let row = |pairs: &[(&str, Value)]| pairs.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect::<BTreeMap<_, _>>();
     let (mut rows, mut members) = (Vec::new(), Vec::new());
     let mut named = 0usize;
@@ -365,7 +388,7 @@ fn collections(
                     }
                 };
                 album.insert("captureOneRule".into(), smart::archived(&rule));
-                match smart::outcome(&rule, photos, columns) {
+                match smart::outcome(&rule, photos, columns, cancel) {
                     smart::Outcome::Smart(rules) => {
                         album.insert("smartRules".into(), json!(rules));
                         let exact = smart::exact_keywords(&rule);
@@ -374,18 +397,21 @@ fn collections(
                         }
                         // what it shows now, should the library refuse the rules; when that can't
                         // be told, the album says so rather than pass an empty one off as it
-                        match smart::select(&rule, photos, columns) {
-                            Some(selected) => photos_in = selected,
-                            None => {
+                        match smart::select(&rule, photos, columns, cancel) {
+                            Ok(selected) => photos_in = selected,
+                            Err(smart::Stop::Cancelled) => break,
+                            Err(smart::Stop::Unread(_)) => {
                                 album.insert("selectionUnknown".into(), json!(true));
                                 photos_in = Vec::new();
                             }
                         }
                     }
                     smart::Outcome::Selected(selected, missing) => {
-                        warn(Notice::new(notice::SMART_AS_ALBUM).text_value("name", name).count("n", selected.len()).notices("fields", missing));
+                        let imported = selected.iter().filter(|at| !refused.contains(&source_id(**at))).count();
+                        warn(Notice::new(notice::SMART_AS_ALBUM).text_value("name", name).count("n", imported).notices("fields", missing));
                         photos_in = selected;
                     }
+                    smart::Outcome::Cancelled => break,
                     smart::Outcome::Skipped(why) => {
                         warn(Notice::new(notice::SMART_LEFT_OUT).text_value("name", name).notice("why", why));
                         left_out(album);

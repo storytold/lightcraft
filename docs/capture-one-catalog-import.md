@@ -41,7 +41,7 @@ Capture One 21, and EIP packages.
 | The keyword list, also keywords no photo carries | the Keyword List, with "include on export" |
 | Title, description, creator, copyright, usage terms, location, city, state, country | the same fields |
 | Make, model, serial, lens, ISO, aperture, shutter, focal length, exposure compensation, GPS | what the file says; the catalog fills what it leaves empty |
-| Capture time | the file's; the catalog's (the camera's clock) for an original that isn't there |
+| Capture time | the file's; the catalog's (the camera's clock) for an original that isn't there or gives none |
 | Albums | albums |
 | Projects and groups | album folders, with their albums inside |
 | Smart albums | smart albums with the same rules; else albums with the photos the rule selects (see below) |
@@ -58,22 +58,23 @@ photo has no label of its own, and the keyword finds the photo. Setting a label 
 colour (Edit → Undo brings it back); importing the catalog again brings it back too.
 
 **Smart albums.** A smart album whose every condition has a LightCraft smart album rule comes in as a smart album
-with those rules: rating, colour tag, keywords, capture date (also its year or month), orientation,
-lens, serial number, ISO, aperture, shutter speed, focal length, exposure compensation, has GPS, title,
-description, creator, copyright, location, city, state and country. Orange and pink are found by their keyword,
-and "no colour tag" leaves out the photos with that keyword; "is not" on keywords and dates becomes a "none of"
-group. Conditions switched off in Capture One are left out.
+with those rules: rating, colour tag (red, yellow, green, blue, purple), keywords, capture date (also its year or
+month), orientation, lens, serial number, ISO, aperture, shutter speed, focal length, exposure compensation, has
+GPS, title, description, creator, copyright, location, city, state and country. "Is not" on keywords and dates
+becomes a "none of" group. Conditions switched off in Capture One are left out, also one without an operator.
 
 Where LightCraft has no rule that means the same (file size, pixel width or height, adjusted, annotated, flash
 mode, the camera owner, the camera's make or model, the IPTC fields LightCraft has no field for, Capture One's
-text search, which reads other fields than LightCraft's, …), the smart
+text search, which reads other fields than LightCraft's, orange, pink and "no colour tag", …), the smart
 album comes in as a plain album holding the photos its rule selects in the catalog at the time of the import, and
-the import's result names it and the fields. The camera's make or model is one of these because LightCraft's camera
+the import's result names it, the fields and how many of those photos it imports. Orange and pink have no label
+in LightCraft, and the keyword they are given could be on another photo or come with a later import, so a rule on
+them or on "no colour tag" would select other photos. The camera's make or model is one of these because LightCraft's camera
 is both together. Capture One's "is" on keywords tells upper and lower case apart and LightCraft's doesn't, so such
 a condition stays a rule only while the catalog and the library have its keyword in one spelling. Its "starts
 with" on keywords tests each level of a keyword (`Nature|Lake` starts with "Lake"), LightCraft's the whole keyword,
 so it counts as one LightCraft has no rule for. A keyword condition that the keyword given to orange and pink
-photos would meet in LightCraft ("is Orange", "contains capture") does too, while the catalog has such photos.
+photos would meet in LightCraft ("is Orange", "contains capture") does too.
 Orientation is
 taken as Capture One shows the photo, turned by the file's orientation or by hand; LightCraft turns a photo only as
 its file says, so an orientation condition stays a rule only while no photo of the catalog was turned by hand. A

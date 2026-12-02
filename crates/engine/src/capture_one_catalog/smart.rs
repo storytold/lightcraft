@@ -9,6 +9,7 @@
 //! there are not guessed, and a rule that uses one is named in a warning.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lightcraft_catalog::{Match, Rule as LcRule, RuleSet};
 use serde_json::{Value, json};
@@ -59,7 +60,19 @@ pub(super) enum Outcome {
     Selected(Vec<usize>, Vec<Notice>),
     /// Neither; the reason.
     Skipped(Notice),
+    /// The import was cancelled while the rule was evaluated.
+    Cancelled,
 }
+
+/// Why [`select`] stopped before the last photo.
+pub(super) enum Stop {
+    /// A condition tests something the catalog import doesn't read for the photo at this index.
+    Unread(usize),
+    Cancelled,
+}
+
+/// How many photos [`select`] tests between looks at the cancel flag.
+const CANCEL_EVERY: usize = 1024;
 
 /// Read a rule. An error says why it can't be.
 pub(super) fn parse(xml: &str) -> Result<Group, Notice> {
@@ -94,18 +107,22 @@ fn group(el: &craft_xml::El, depth: usize) -> Result<Group, Notice> {
 
 fn condition(el: &craft_xml::El) -> Result<Condition, Notice> {
     let text = |name: &str| el.child_text(name).map(|t| t.trim().to_string()).unwrap_or_default();
-    let operator = text("Operator").parse::<i64>().map_err(|_| Notice::new(notice::RULE_NO_OPERATOR))?;
-    Ok(Condition {
-        enabled: !el.attr("Enabled").is_some_and(|e| e.trim().eq_ignore_ascii_case("NO")),
-        key: text("Key"),
-        operator,
-        criterion: text("Criterion"),
-    })
+    let enabled = !el.attr("Enabled").is_some_and(|e| e.trim().eq_ignore_ascii_case("NO"));
+    // a condition switched off tests nothing: one without an operator doesn't keep the album out
+    let operator = match text("Operator").parse::<i64>() {
+        Ok(operator) => operator,
+        Err(_) if !enabled => NO_OPERATOR,
+        Err(_) => return Err(Notice::new(notice::RULE_NO_OPERATOR)),
+    };
+    Ok(Condition { enabled, key: text("Key"), operator, criterion: text("Criterion") })
 }
+
+/// The operator of a switched-off condition that has none (Capture One's are not negative).
+const NO_OPERATOR: i64 = -1;
 
 /// What `rule` becomes against the catalog's `photos`: LightCraft rules when every condition has a
 /// LightCraft field, else the photos it selects when every condition can be told from the catalog.
-pub(super) fn outcome(rule: &Group, photos: &[CatalogPhoto], columns: &Columns) -> Outcome {
+pub(super) fn outcome(rule: &Group, photos: &[CatalogPhoto], columns: &Columns, cancel: &AtomicBool) -> Outcome {
     if !has_enabled(rule) {
         return Outcome::Skipped(Notice::new(notice::RULE_ALL_OFF));
     }
@@ -115,36 +132,39 @@ pub(super) fn outcome(rule: &Group, photos: &[CatalogPhoto], columns: &Columns) 
         // LightCraft shows a photo turned as its file says, not as the user turned it; and when
         // the catalog doesn't say how a photo is turned, an aspect rule can't be told to match
         turned_by_hand: photos.iter().any(|p| p.turned_by_hand || p.turned.is_none()),
-        colour_keywords: [ColorTag::Orange, ColorTag::Pink]
-            .into_iter()
-            .filter(|tag| photos.iter().any(|p| p.color_tag == *tag))
-            .filter_map(super::convert::colour_keyword)
-            .collect(),
     };
     let mut missing = Vec::new();
     let rules = to_rules(rule, &seen, &mut missing);
     if missing.is_empty() {
         return Outcome::Smart(rules);
     }
-    match select(rule, photos, columns) {
-        Some(selected) => Outcome::Selected(selected, missing),
-        None => {
-            let sample = photos.first().cloned().unwrap_or_default();
-            Outcome::Skipped(Notice::new(notice::RULE_NOT_READ).notices("fields", unknown(rule, &sample, columns)))
+    match select(rule, photos, columns, cancel) {
+        Ok(selected) => Outcome::Selected(selected, missing),
+        Err(Stop::Cancelled) => Outcome::Cancelled,
+        Err(Stop::Unread(at)) => {
+            // named by the photo it couldn't be told for
+            let none = CatalogPhoto::default();
+            let photo = photos.get(at).unwrap_or(&none);
+            Outcome::Skipped(Notice::new(notice::RULE_NOT_READ).notices("fields", unknown(rule, photo, columns)))
         }
     }
 }
 
-/// The photos (indexes into `photos`) the rule selects; `None` when a condition tests something
-/// the catalog import doesn't read.
-pub(super) fn select(rule: &Group, photos: &[CatalogPhoto], columns: &Columns) -> Option<Vec<usize>> {
+/// The photos (indexes into `photos`) the rule selects; [`Stop::Unread`] when a condition tests
+/// something the catalog import doesn't read.
+pub(super) fn select(rule: &Group, photos: &[CatalogPhoto], columns: &Columns, cancel: &AtomicBool) -> Result<Vec<usize>, Stop> {
     let mut selected = Vec::new();
     for (at, photo) in photos.iter().enumerate() {
-        if matches(rule, photo, columns)? {
-            selected.push(at);
+        if at % CANCEL_EVERY == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        match matches(rule, photo, columns) {
+            Some(true) => selected.push(at),
+            Some(false) => {}
+            None => return Err(Stop::Unread(at)),
         }
     }
-    Some(selected)
+    Ok(selected)
 }
 
 fn has_enabled(group: &Group) -> bool {
@@ -162,9 +182,12 @@ struct Seen<'a> {
     spellings: HashSet<&'a str>,
     /// A photo is shown turned by hand, or how it is turned wasn't read.
     turned_by_hand: bool,
-    /// The keywords the import gives orange and pink photos (`Capture One|Orange`): LightCraft's
-    /// rules see them, Capture One's didn't.
-    colour_keywords: Vec<String>,
+}
+
+/// The keywords the import gives orange and pink photos (`Capture One|Orange`): LightCraft's rules
+/// see them, Capture One's didn't. Any import may add them, so a rule is checked against both.
+fn colour_keywords() -> impl Iterator<Item = String> {
+    [ColorTag::Orange, ColorTag::Pink].into_iter().filter_map(super::convert::colour_keyword)
 }
 
 /// The rule as LightCraft rules; the names of the conditions that have no LightCraft field go to
@@ -195,6 +218,8 @@ fn to_rules(group: &Group, seen: &Seen<'_>, missing: &mut Vec<Notice>) -> RuleSe
                         Notice::new(notice::KEYWORDS_BY_CASE)
                     } else if turned_by_hand(c, seen) {
                         Notice::new(notice::ORIENTATION_BY_HAND)
+                    } else if kept_colour(c) {
+                        Notice::new(notice::COLOUR_TAG_KEPT)
                     } else {
                         name(c)
                     };
@@ -221,7 +246,9 @@ fn to_rule(c: &Condition, seen: &Seen<'_>) -> Option<LcRule> {
     let key = KEYS.iter().find(|k| k.key == c.key)?;
     let lc = key.lightcraft?;
     let value = c.criterion.as_str();
-    if same_but_case(c, &seen.spellings) || turned_by_hand(c, seen) || finds_colour_keyword(c, seen) {
+    // Capture One's text search reads other fields than LightCraft's (no camera or lens, but the
+    // headline, creator and copyright)
+    if c.key == "_textSearch" || same_but_case(c, &seen.spellings) || turned_by_hand(c, seen) || finds_colour_keyword(c) {
         return None;
     }
     match key.kind {
@@ -232,7 +259,7 @@ fn to_rule(c: &Condition, seen: &Seen<'_>) -> Option<LcRule> {
         }
         Kind::Date(_) => date_rule(lc, c.operator, value),
         Kind::Bool => Some(field(lc, "is", json!(bool_value(c.operator)?))),
-        Kind::Label => label_rule(c.operator, value, seen),
+        Kind::Label => label_rule(c.operator, value),
         Kind::Aspect => {
             let aspect = match value {
                 "0" => "landscape",
@@ -258,11 +285,11 @@ fn turned_by_hand(c: &Condition, seen: &Seen<'_>) -> bool {
 
 /// A keyword condition that a keyword the import adds (`Capture One|Orange`) meets in LightCraft:
 /// there it would select (or, negated, drop) the orange or pink photos Capture One's rule didn't.
-fn finds_colour_keyword(c: &Condition, seen: &Seen<'_>) -> bool {
+fn finds_colour_keyword(c: &Condition) -> bool {
     let want = c.criterion.trim().to_lowercase();
     c.key == "IB_S_CONTENT_KEYWORDS"
         && !want.is_empty()
-        && seen.colour_keywords.iter().map(|k| k.to_lowercase()).any(|k| match c.operator {
+        && colour_keywords().map(|k| k.to_lowercase()).any(|k| match c.operator {
             // LightCraft's "is" takes the whole keyword or any level of it, in either case
             0 | 1 | 16 | 17 => k == want || k.split('|').any(|level| level.trim() == want),
             6 | 8 => want.split_whitespace().all(|word| k.contains(word)),
@@ -350,30 +377,33 @@ fn date_criterion(value: &str) -> Option<&str> {
     ok.then_some(value)
 }
 
-/// A colour tag rule: a LightCraft label, or for orange and pink the keyword the import gives
-/// them. "No colour tag" leaves out the orange and pink photos the library shows without a label.
-fn label_rule(operator: i64, value: &str, seen: &Seen<'_>) -> Option<LcRule> {
+/// A colour tag condition on orange, pink or no tag, which [`label_rule`] leaves to the photos it
+/// selects.
+fn kept_colour(c: &Condition) -> bool {
+    KEYS.iter().any(|k| k.key == c.key && k.kind == Kind::Label)
+        && c.criterion
+            .parse()
+            .ok()
+            .and_then(ColorTag::from_index)
+            .is_some_and(|tag| matches!(tag, ColorTag::Orange | ColorTag::Pink | ColorTag::None))
+}
+
+/// A colour tag rule as a LightCraft label rule, for the colours the library has a label for.
+/// Orange and pink have none, and "no colour tag" would take in the photos that have them (the
+/// library shows them without a label): those rules hold the photos Capture One's rule selects. A
+/// rule on the keywords the import gives them could be met by a photo that has that keyword
+/// otherwise, and couldn't tell the colours a later import brings.
+fn label_rule(operator: i64, value: &str) -> Option<LcRule> {
     let tag = ColorTag::from_index(value.parse().ok()?)?;
-    let negated = match operator {
-        0 => false,
-        1 => true,
+    if matches!(tag, ColorTag::Orange | ColorTag::Pink | ColorTag::None) {
+        return None;
+    }
+    let op = match operator {
+        0 => "is",
+        1 => "isNot",
         _ => return None,
     };
-    if matches!(tag, ColorTag::Orange | ColorTag::Pink) {
-        let is = field("keywords", "is", json!(format!("{}|{}", super::convert::KEYWORD_PARENT, tag.name()?)));
-        return Some(if negated { not(is) } else { is });
-    }
-    let label = tag.name().map_or_else(|| "none".to_string(), str::to_lowercase);
-    let rule = field("label", if negated { "isNot" } else { "is" }, json!(label));
-    if tag != ColorTag::None || seen.colour_keywords.is_empty() {
-        return Some(rule);
-    }
-    let coloured = seen.colour_keywords.iter().map(|k| field("keywords", "is", json!(k)));
-    Some(if negated {
-        LcRule::Group { group: RuleSet { mode: Match::Any, rules: std::iter::once(rule).chain(coloured).collect() } }
-    } else {
-        LcRule::Group { group: RuleSet { mode: Match::All, rules: std::iter::once(rule).chain(coloured.map(not)).collect() } }
-    })
+    Some(field("label", op, json!(tag.name()?.to_lowercase())))
 }
 
 /// How a condition is named in a warning: by its field's name, LightCraft's where it has the
@@ -479,6 +509,9 @@ fn matches_condition(c: &Condition, photo: &CatalogPhoto, columns: &Columns) -> 
             }
         }
         Kind::Aspect => {
+            if !matches!(c.criterion.as_str(), "0" | "1" | "2") {
+                return None;
+            }
             // as Capture One shows the photo: turned by the file's orientation or the user
             let (width, height) = if photo.turned? { (photo.height, photo.width) } else { (photo.width, photo.height) };
             let have = match width.cmp(&height) {
@@ -583,6 +616,9 @@ fn number_matches(op: &str, have: Option<f64>, want: f64) -> bool {
 }
 
 fn date_matches(operator: i64, have: Option<&str>, want: &str, part: Part) -> Option<bool> {
+    if !matches!(operator, 0 | 1 | 14 | 15) {
+        return None;
+    }
     let Some(have) = have.filter(|h| h.len() >= 10) else { return Some(operator == 1) };
     let have = match part {
         Part::Day => have.get(..10)?,
@@ -723,8 +759,8 @@ pub(super) fn exact_keywords(group: &Group) -> Vec<String> {
 
 /// Every key seen in Capture One's rule dialog that the import understands.
 const KEYS: &[Key] = &[
-    // LightCraft's text search reads other fields (camera and lens, not the headline or creator)
-    own("_textSearch", Kind::Text, "Any Searchable Text"),
+    // named as LightCraft's text search, which reads other fields (see `to_rule`)
+    key("_textSearch", Some("text"), Kind::Text),
     key("IB_I_BASIC_RATING", Some("rating"), Kind::Number),
     key("IB_S_BASIC_URGENCY", Some("label"), Kind::Label),
     key("IB_S_CONTENT_KEYWORDS", Some("keywords"), Kind::Keywords),
@@ -771,10 +807,14 @@ pub(super) fn archived(group: &Group) -> Value {
         .map(|item| match item {
             Item::Group(g) => archived(g),
             Item::Condition(c) => {
-                let row: BTreeMap<&str, Value> =
-                    [("enabled", json!(c.enabled)), ("key", json!(c.key)), ("operator", json!(c.operator)), ("criterion", json!(c.criterion))]
-                        .into_iter()
-                        .collect();
+                let row: BTreeMap<&str, Value> = [
+                    ("enabled", json!(c.enabled)),
+                    ("key", json!(c.key)),
+                    ("operator", json!((c.operator != NO_OPERATOR).then_some(c.operator))),
+                    ("criterion", json!(c.criterion)),
+                ]
+                .into_iter()
+                .collect();
                 json!(row)
             }
         })
