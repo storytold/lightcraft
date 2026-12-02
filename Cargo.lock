@@ -4188,6 +4188,7 @@ dependencies = [
  "craft-plist",
  "craft-sqlite",
  "craft-tiff",
+ "craft-xml",
  "craft-zip",
  "crc32fast",
  "fs4",
