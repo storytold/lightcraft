@@ -213,11 +213,11 @@ fn delete_asks_first_and_private_hides_the_info_panel_map() {
     let yes = widget(&h, "map:location:confirmDelete").expect("the confirmation").center();
     click(&mut h, yes, egui::PointerButton::Primary);
     assert!(location(&mut h, id).is_null());
-    // a new private place that reuses a deleted location's id asks again: the approval was for that spot
+    // a new private place where the deleted one was asks again: the approval was for that location
     let cabin = h.app.run("map.locations", json!({})).unwrap()["locations"][0]["id"].as_u64().unwrap();
     h.app.run("map.location.remove", json!({"id": cabin})).unwrap();
     let flat = h.app.run("map.location.add", json!({"name": "Flat", "lat": 48.8572, "lon": 2.3203, "radius": 1000.0, "private": true})).unwrap();
-    assert_eq!(flat["id"].as_u64(), Some(id), "the id is reused");
+    assert_ne!(flat["id"].as_u64(), Some(id), "a deleted location's id isn't given out again");
     frames(&mut h, 3);
     assert!(widget(&h, "info:miniMap").is_none(), "hidden: Show Map was for another place");
 }

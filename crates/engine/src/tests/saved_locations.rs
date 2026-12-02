@@ -160,9 +160,10 @@ fn locations_are_saved_with_the_library_and_reloaded() {
     let all = listed(&mut s);
     assert_eq!(all.iter().map(|l| l["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Home", "Big Park"]);
     assert_eq!(all[0]["private"], true);
-    // a new one gets a fresh id
+    // a new one gets a fresh id: not the deleted "Gone"'s 3, even after the reopen
     let l = add(&mut s, json!({"name": "New", "lat": 0.0, "lon": 0.0}));
-    assert_eq!((l["id"].as_u64(), l["radius"].as_f64()), (Some(3), Some(1000.0)));
+    assert!(l["id"].as_u64().is_some_and(|id| id > 3), "{l}");
+    assert_eq!(l["radius"].as_f64(), Some(1000.0));
     drop(s);
     // another library has its own (none)
     let other = temp_dir("locations-other");
