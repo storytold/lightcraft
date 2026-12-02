@@ -1273,9 +1273,14 @@ fn configured_lens_geometry_reaches_pool_add_after_raw_decode() {
         let step = samples.len().div_ceil(4000).max(1);
         samples.into_iter().step_by(step).collect()
     }
-    let colour = capped(corrected.colour);
+    // The shareable pool rounds each value to f32 and puts samples in value order before fitting.
+    let single = |value: f64| f64::from(value as f32);
+    let mut colour: Vec<_> = capped(corrected.colour).into_iter().map(|(rgb, jpeg)| (rgb.map(single), jpeg.map(single))).collect();
+    let mut tone_samples: Vec<_> = capped(corrected.tone).into_iter().map(|(rgb, y)| (rgb.map(single), single(y))).collect();
+    crate::camera_profiles::canonical_order(&mut colour);
+    crate::camera_profiles::canonical_tone(&mut tone_samples);
     let (matrix, hue_sat) = fit_profile(&colour).expect("synthetic scene spans enough colours for pooled calibration");
-    let tone = fit_profile_tone(&capped(corrected.tone), &matrix).expect("the camera JPEG supplies a pooled curve");
+    let tone = fit_profile_tone(&tone_samples, &matrix).expect("the camera JPEG supplies a pooled curve");
     let expected = crate::camera_profiles::CameraProfile::new("Uncalibrated", 1, colour.len(), matrix, hue_sat).with_tone(Some(tone));
     let mut pool = crate::camera_profiles::Pool::default();
     assert_eq!(pool.add(&file).unwrap(), Some(crate::camera_profiles::Added { model: "Uncalibrated".into(), colour: true }));
