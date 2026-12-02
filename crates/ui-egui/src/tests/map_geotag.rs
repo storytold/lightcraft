@@ -619,4 +619,21 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     h.app.synthetic.push(egui::Event::PointerMoved(away));
     frames(&mut h, 3);
     assert!(state(&mut h)["hoverCard"].is_null());
+    // without the pointer (automation): map.hoverCard opens it on a photo's pin, steps, closes
+    let s = h.app.run("map.hoverCard", json!({"photo": card[1]})).unwrap();
+    assert_eq!(s["hoverCard"]["index"], 1);
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[1]), "drawn and kept open with the pointer away");
+    h.app.run("map.hoverCard", json!({"step": -2})).unwrap();
+    frames(&mut h, 2);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(card[2]), "steps wrap around");
+    assert!(state(&mut h)["hoverCard"]["index"] == 2);
+    // any whole step wraps (no overflow): i64::MAX ≡ 1 (mod 3)
+    let s = h.app.run("map.hoverCard", json!({"step": i64::MAX})).unwrap();
+    assert_eq!(s["hoverCard"]["index"], 0);
+    h.app.run("map.hoverCard", json!({"close": true})).unwrap();
+    frames(&mut h, 2);
+    assert!(state(&mut h)["hoverCard"].is_null());
+    assert!(h.app.run("map.hoverCard", json!({"step": 1})).is_err(), "nothing to step");
+    assert!(h.app.run("map.hoverCard", json!({"photo": 987_654_321})).is_err(), "no such pin");
 }

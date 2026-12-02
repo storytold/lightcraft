@@ -573,3 +573,59 @@ fn the_saved_locations_tree_works_by_keys() {
     key(&mut h, "F2");
     assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
 }
+
+/// Given a 1.5 km location in Edit Radius…, When the unit is switched to miles and Apply pressed
+/// without typing, Then the field showed the same length in miles and the radius is unchanged.
+#[test]
+fn edit_radius_switching_the_unit_keeps_the_radius() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("1.5"));
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"), "the field follows the unit");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(1500.0), "unchanged");
+}
+
+/// Given more saved locations than the list shows, When photos are let go where a scrolled-out
+/// row's rect lies (under the Albums section), Then no location takes them.
+#[test]
+fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let ids: Vec<u64> = (0..40)
+        .map(|i| {
+            h.app.run("map.location.add", json!({"name": format!("Place {i:02}"), "lat": 10.0 + f64::from(i), "lon": 5.0})).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    let photo = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [photo]})).unwrap();
+    frames(&mut h, 4);
+    let gps = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(photo)).and_then(|p| p.meta.gps);
+    // (the drag works: let go on a visible row, the photo gets its centre)
+    let first = widget(&h, &format!("map:location:{}", ids[0])).expect("the first row").center();
+    let from = widget(&h, &format!("film:{photo}")).expect("the photo in the filmstrip").center();
+    drag(&mut h, from, first);
+    assert_eq!(gps(&h), Some((10.0, 5.0)), "a visible row takes the photo");
+    let header = widget(&h, "icon:map:albums:toggle").expect("the Albums header").top();
+    // a row the list scrolled out: its rect is registered, but below the list's visible part
+    // (the first such row: it lies under the Albums section, inside the window)
+    let hidden =
+        ids.iter().find_map(|id| widget(&h, &format!("map:location:{id}")).filter(|r| r.top() > header + 4.0)).expect("a row below the list's end");
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    assert!(hidden.center().y < canvas.bottom(), "the hidden row lies over the Albums section: {hidden:?}");
+    drag(&mut h, from, hidden.center());
+    assert_eq!(gps(&h), Some((10.0, 5.0)), "a hidden row takes nothing");
+}

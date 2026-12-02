@@ -20,7 +20,8 @@ valid GPS position as pins. A position that is out of range or not a number coun
   cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
-  has previous / next buttons: the card stays open while the pointer moves onto it.
+  has previous / next buttons: the card stays open while the pointer moves onto it. `map.hoverCard` does the same
+  without a pointer.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
   and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
@@ -305,6 +306,7 @@ and the ArcGIS API key. The map's offline note ("Map tiles are off (Settings ›
 | `map.showPins` | `{on?}` | Hide Pins off / on (toggles without `on`) → `{on}` (app only) |
 | `map.showLocations` | `{on?}` | The saved locations list (navigator panel) → `{on}` (app only) |
 | `map.toolbar` | `{item, on?}`: `style`, `tracklog`, `fit`, `zoom`, `pins` or `lock` | Shows or hides that toolbar item (toggles without `on`) → `{item, on, hidden}` (app only) |
+| `map.hoverCard` | `{photo?, step?, close?}`: opens the hover card on the pin holding `photo` (it stays open without the pointer until closed or another pin is hovered), steps through the open card's photos (`step` wraps), or closes it → the map state (`hoverCard`, `hoverPhoto`) (app only) |
 | `map.showAlbums` | `{on?}` | The navigator panel's Albums section, under the saved locations (toggles without `on`; saved in `ui.json`) → `{on}` (app only) |
 | `map.settings` | — | Opens Settings ▸ Map (app only) |
 

@@ -94,6 +94,9 @@ pub struct MapUi {
     /// The location whose Edit Radius… is open, and the number typed so far. Not saved.
     #[serde(skip)]
     pub editing_radius: Option<(u64, String)>,
+    /// A number was typed in Edit Radius… (so a change of unit keeps it, read in the new unit). Not saved.
+    #[serde(skip)]
+    pub radius_typed: bool,
     /// The hover card shown over a pin (kept while the pointer is on it). Not saved.
     #[serde(skip)]
     pub hover_card: Option<crate::panels::map::HoverCard>,
@@ -174,6 +177,7 @@ impl Default for MapUi {
             renaming_folder: None,
             confirm_delete_folder: None,
             editing_radius: None,
+            radius_typed: false,
             hover_card: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
