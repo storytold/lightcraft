@@ -2931,6 +2931,30 @@ fn import_preview_reports_what_the_scan_skipped() {
     let _ = std::fs::remove_dir_all(&deep);
 }
 
+/// Issue #4319: `library.import` says what its folder walk left out, as `library.importPreview` does, so a script that
+/// imports a folder directly can tell a file that was skipped from one that is missing. A file named on its own is
+/// tried (and fails), never counted as skipped; XMP sidecars aren't counted.
+#[test]
+fn import_reports_what_the_folder_walk_skipped() {
+    let src = temp_dir("import-skipped");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("sub/b.png"), 2);
+    std::fs::write(src.join("a.xmp"), b"x").unwrap();
+    std::fs::write(src.join("notes.txt"), b"not a photo").unwrap();
+    std::fs::write(src.join("sub/readme.md"), b"x").unwrap();
+    let mut s = Session::new().with_fs();
+    let preview = s.execute("library.importPreview", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "add"})).unwrap();
+    assert_eq!(ids(&r, "imported"), 2, "{r}");
+    assert_eq!(r["skipped"], json!({"unreadable": 0, "unsupported": 2}), "notes.txt and readme.md are reported: {r}");
+    assert_eq!(r["skipped"], preview["skipped"], "the import and its preview agree");
+
+    let r = s.execute("library.import", &json!({"paths": [src.join("notes.txt").to_string_lossy()], "mode": "add"})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "a file named on its own is tried: {r}");
+    assert_eq!(r["skipped"], json!({"unreadable": 0, "unsupported": 0}), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// XMP sidecars are read with their photos, so they are not "skipped": the expansion, the scan and
 /// `library.importPreview` count them (in any letter case, in subfolders too) as nothing, and still
 /// count every other file that is not a photo.
@@ -4478,6 +4502,42 @@ fn session_with_raw_probe() -> Session {
         Ok(info)
     }));
     s
+}
+
+#[test]
+fn importing_denoise_settings_pins_the_default_and_keeps_an_explicit_sidecar_model() {
+    use lightcraft_catalog::{Photo, Source};
+    use lightcraft_develop::DenoiseModelPin;
+
+    let src = temp_dir("denoise-import-pins");
+    let mut s = session_with_raw_probe();
+    let default = s.denoise_assignment_pin();
+    let custom = DenoiseModelPin { id: "sidecar-model".into(), version: "2".into(), sha256: Some("a".repeat(64)) };
+    let preset = s.execute("preset.saveRecipe", &json!({"name":"RAW denoise","recipe":[{"id":"enhance.denoise","value":25}]})).unwrap();
+    s.import_defaults.raw_preset = Some(preset["id"].as_str().unwrap().to_string());
+
+    for (seed, saved) in [(1, None), (2, Some(custom.clone()))] {
+        let name = format!("raw-{seed}.png");
+        let path = src.join(&name);
+        write_png(&path, seed);
+        let mut source = Photo::new(PhotoId(1), Source::File { path: name.clone() }, &name, "DNG", 48, 32, CLOCK);
+        let edit = std::sync::Arc::make_mut(&mut source.develop);
+        edit.enhance.denoise = 65.0;
+        edit.enhance.denoise_on = Some(false);
+        edit.enhance.denoise_model = saved.clone();
+        std::fs::write(path.with_extension("xmp"), crate::sidecar::sidecar_packet(&source, &s.catalog)).unwrap();
+
+        let result = s.execute("library.import", &json!({"paths":[path],"local":true,"recipe":[{"id":"light.exposure","value":0.5}]})).unwrap();
+        assert_eq!(result["sidecars"], 1);
+        let p = s.catalog.photo(PhotoId(result["imported"][0].as_u64().unwrap())).unwrap();
+        let expected = saved.as_ref().unwrap_or(&default);
+        assert_eq!(p.develop.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.develop.enhance.denoise_on, Some(false));
+        assert_eq!(p.history.last().unwrap().settings.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.import_look.as_ref().unwrap().enhance.denoise_model.as_ref(), Some(&default));
+        assert!(p.untouched_local(), "the browse baseline must include the imported selections");
+    }
+    let _ = std::fs::remove_dir_all(src);
 }
 
 fn import_one(s: &mut Session, path: &Path, recipe: Value) -> lightcraft_catalog::PhotoId {
