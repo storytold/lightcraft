@@ -132,55 +132,118 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     Ok(json!({"background": true, "total": total}))
 }
 
-/// Print the session's current print (`print.get`) to a PDF in the background, with the same
-/// activity row and cancellation as the other exports.
+enum PrintDestination {
+    Pdf {
+        path: String,
+        guard: lightcraft_engine::originals::OriginalGuard,
+        write: Option<crate::services::SharedWrite>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Queue {
+        request: crate::print_queue::QueueRequest,
+        host: crate::PrinterHost,
+    },
+}
+
+/// Print the session's current layout to a guarded PDF file in the background.
 pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
-    use lightcraft_engine::print::{compose, output};
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
     let guard = app.session.original_guard();
+    let write = app.services.write_shared.clone();
+    let title = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
+    start_print_work(app, params, title, "Printing to PDF", PrintDestination::Pdf { path, guard, write })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_queue_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
+    let host = app.services.print_host.clone().ok_or_else(|| crate::i18n::tr("Printing is unavailable").to_string())?;
+    let request = crate::print_queue::QueueRequest::parse(params)?;
+    start_print_work(app, params, "LightCraft".into(), "Printing", PrintDestination::Queue { host, request })
+}
+
+/// Both destinations compose and color-manage the same sheets. A queue receives bytes only
+/// after composition, encoding and the last pre-submission cancellation check.
+fn start_print_work(
+    app: &mut LightcraftApp,
+    params: &Value,
+    title: String,
+    label: &'static str,
+    destination: PrintDestination,
+) -> Result<Value, String> {
+    use lightcraft_engine::print::{compose, output};
+    if app.export.is_some() {
+        return Err("an export is already running".into());
+    }
     let settings = app.session.print.clone();
     let ids = app.session.targets(params).map_err(|e| e.to_string())?;
     let prepared = compose::prepare(&mut app.session, &settings, &ids)?;
     let total = prepared.len();
-    let title = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
-    let write = app.services.write_shared.clone();
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
     let photos = ids.len();
+    let row = app.session.activity.start("export", label, Cancel::Flag(cancel.clone()));
+    row.progress(0, total as u64);
+    #[cfg(not(target_arch = "wasm32"))]
+    let activity = row.handle();
     let work = move || {
-        let result = prepared
-            .run(&mut |done, name| {
+        let result = (|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let PrintDestination::Queue { host, request } = &destination
+                && !host.has_queue(&request.printer)?
+            {
+                return Err(crate::i18n::tr("The selected printer is no longer available").into());
+            }
+            let pages = prepared.run(&mut |done, name| {
                 if let Ok(mut g) = p.lock() {
                     *g = (done, name.to_string());
                 }
                 !c.load(Ordering::Relaxed)
-            })
-            .and_then(|pages| {
-                if c.load(Ordering::Relaxed) {
-                    return Err("Print cancelled".into());
+            })?;
+            if c.load(Ordering::Relaxed) {
+                return Err("Print cancelled".into());
+            }
+            let bytes = output::write(&pages, &settings.job, &title)?;
+            let page_count = pages.len();
+            drop(pages);
+            if c.load(Ordering::Relaxed) {
+                return Err("Print cancelled".into());
+            }
+            match destination {
+                PrintDestination::Pdf { path, guard, write } => {
+                    guard.check(std::path::Path::new(&path))?;
+                    match write {
+                        Some(write) => write(&path, &bytes)?,
+                        None => lightcraft_engine::export::write_file(&path, &bytes)?,
+                    }
+                    Ok((
+                        vec![json!({"path": path, "pages": page_count, "photos": photos, "bytes": bytes.len(), "print": true})],
+                        c.load(Ordering::Relaxed),
+                    ))
                 }
-                let bytes = output::write(&pages, &settings.job, &title)?;
-                guard.check(std::path::Path::new(&path))?;
-                match write {
-                    Some(write) => write(&path, &bytes)?,
-                    None => lightcraft_engine::export::write_file(&path, &bytes)?,
+                #[cfg(not(target_arch = "wasm32"))]
+                PrintDestination::Queue { host, request } => {
+                    let printer = request.printer.clone();
+                    let job = request.job(&title, settings.job.grayscale, settings.layout.page.size_points()?);
+                    if let Ok(mut g) = p.lock() {
+                        *g = (total, printer.clone());
+                    }
+                    let receipt = host.submit(bytes, job, &c, &activity)?;
+                    Ok((vec![json!({"printer": printer, "pages": page_count, "photos": photos, "receipt": receipt})], false))
                 }
-                Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
-            });
-        let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
+            }
+        })();
+        let _ = tx.send(result.map(|(files, cancelled)| (files, None, cancelled)));
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    let row = app.session.activity.start("export", "Printing to PDF", Cancel::Flag(cancel.clone()));
-    row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row });
     Ok(json!({"background": true, "total": total}))
 }
@@ -244,6 +307,9 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
     }
     if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
         m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
+    }
+    if let Some(printer) = files.first().and_then(|f| f["printer"].as_str()) {
+        m = crate::i18n::tr_format!("Sent to printer {printer}", printer = printer);
     }
     if skipped > 0 {
         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);

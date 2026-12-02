@@ -35,6 +35,8 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "dialog.contactSheet" | "app.contactSheet" | "dialog.print" | "app.print" => {
             !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none()
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "app.printQueue" => app.services.print_host.is_some() && app.session.active().is_some() && app.export.is_none(),
         "dialog.slideshowExport" | "app.slideshowExport" => {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
         }

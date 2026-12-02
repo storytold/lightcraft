@@ -1396,6 +1396,10 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         }
         "dialog.print" => {
             app.ui.print = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.print_destination = Default::default();
+            }
             app.ui.dialog = Some(Dialog::Print);
             Ok(Value::Null)
         }
@@ -1416,6 +1420,8 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
             crate::export_task::start_print(app, &params)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "app.printQueue" => crate::export_task::start_queue_print(app, p),
         "app.contactSheet" => {
             if app.export.is_some() {
                 return Some(Err("an export is already running".into()));

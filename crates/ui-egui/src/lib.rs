@@ -25,6 +25,10 @@ pub mod dialogs;
 pub mod docking;
 mod drop_overlay;
 pub mod export_task;
+#[cfg(not(target_arch = "wasm32"))]
+mod print_queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub use print_queue::PrinterHost;
 mod find_similar;
 mod focus_scan;
 mod frame_rate;
@@ -365,6 +369,8 @@ pub struct LightcraftApp {
     pub shown_library: Option<u64>,
     /// A background export in progress.
     pub export: Option<export_task::ExportTask>,
+    #[cfg(not(target_arch = "wasm32"))]
+    print_destination: print_queue::DestinationState,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).

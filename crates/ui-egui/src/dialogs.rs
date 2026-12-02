@@ -262,6 +262,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
     // takes Return itself. Consumed before the dialog is drawn, so nothing else sees it too.
     if !raw_blocked
         && return_confirms(&dlg)
+        && (!matches!(dlg, Dialog::Print) || can_confirm(app, &dlg, false))
         && ctx.memory(|m| m.focused().is_none())
         && !egui::Popup::is_any_open(ctx)
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
@@ -583,6 +584,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
         Dialog::SlideshowExport { .. } => "Export…",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Print if app.print_destination.uses_queue() => "Print",
         Dialog::Print => "Print to PDF…",
         Dialog::Merge { .. } => "Merge",
         Dialog::DenoiseModel { info, .. } if !informational && info["download"].is_string() => "Accept & Download",
@@ -650,6 +653,13 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
+    if matches!(dlg, Dialog::Print) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !app.print_destination.ready() {
+            return false;
+        }
+        return app.export.is_none();
+    }
     let rename_blocked = match dlg {
         Dialog::RenamePerson { from, to, merge } => {
             let plan = person_rename_plan(&app.session.catalog, from, to);

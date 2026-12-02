@@ -430,6 +430,10 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if let Some(code) = craft_print::spool::isolated::helper_main() {
+        std::process::exit(code);
+    }
     let Some(args) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]

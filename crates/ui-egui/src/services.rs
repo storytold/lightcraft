@@ -105,6 +105,9 @@ pub struct Services {
     pub write_new: Option<WriteFn>,
     /// Thread-safe writer: with it, UI-started exports run in the background (desktop only).
     pub write_shared: Option<SharedWrite>,
+    /// Desktop printer discovery and submission through the operating system spooler.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub print_host: Option<crate::PrinterHost>,
     /// PNG encoder (the host links an image encoder; the UI crate stays codec-free).
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).
