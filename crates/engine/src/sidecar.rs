@@ -316,6 +316,11 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     }
     if let Some(l) = sc.label {
         p.label = l;
+        // a colour the library has no label for stays with the photo, as a catalog import keeps it
+        p.meta.label_text = match (&sc.label_text, l) {
+            (Some(text), None) => text.trim().to_string(),
+            _ => String::new(),
+        };
     }
     let m = &mut p.meta;
     for (src, dst) in [
@@ -1835,6 +1840,26 @@ mod tests {
         assert_eq!(p.develop.color.vibrance, 12.0);
         assert_eq!(p.develop.effects.clarity, before.effects.clarity, "crs partial keeps unrelated settings");
         assert_eq!(p.meta.title, "Dune & sky", "fields the sidecar doesn't state are kept");
+    }
+
+    /// A sidecar's colour the library has no label for stays with the photo, so the next save
+    /// writes it back instead of dropping it; a label the library has replaces it.
+    #[test]
+    fn a_sidecar_colour_the_library_has_no_label_for_is_kept() {
+        let cat = lightcraft_catalog::Catalog::default();
+        let sidecar = |label: &str| {
+            let x = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="{label}"/></rdf:RDF></x:xmpmeta>"#
+            );
+            parse_sidecar(&x, crate::crs::Target::RawAbsolute).unwrap().resolve_label(&cat)
+        };
+        let mut p = photo();
+        merge_into(&mut p, &sidecar("Orange"), "t");
+        assert_eq!(p.label, None);
+        assert!(sidecar_packet(&p, &cat).contains("<xmp:Label>Orange</xmp:Label>"), "{}", sidecar_packet(&p, &cat));
+        merge_into(&mut p, &sidecar("Green"), "t");
+        assert_eq!((p.label, p.meta.label_text.as_str()), (Some(ColorLabel::Green), ""));
     }
 
     #[test]

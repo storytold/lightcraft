@@ -14,7 +14,7 @@ use lightcraft_geom::{Affine, Orientation, Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-type Row = BTreeMap<String, Value>;
+pub(crate) type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
@@ -1517,11 +1517,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
 
 /// What a catalog's reader may add to a photo's row besides Lightroom's columns (Capture One's
 /// does): `labelText`, a colour the library has no label for, kept with the photo instead of
-/// lost; `camera`, see [`fill_camera`].
-fn reader_extras(p: &mut Photo, row: &Row) {
-    if let Some(kept) = row.get("labelText").and_then(Value::as_str) {
-        p.meta.label_text = if p.label.is_none() { kept.trim().to_string() } else { String::new() };
-    }
+/// lost (the row's label replaces the photo's, so a row without one, Lightroom's, drops a colour
+/// kept before); `camera`, see [`fill_camera`].
+pub(crate) fn reader_extras(p: &mut Photo, row: &Row) {
+    let kept = row.get("labelText").and_then(Value::as_str).filter(|_| p.label.is_none());
+    p.meta.label_text = kept.map(|k| k.trim().to_string()).unwrap_or_default();
     if let Some(camera) = row.get("camera") {
         fill_camera(&mut p.meta, camera);
     }
