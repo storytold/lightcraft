@@ -125,19 +125,19 @@ fn every_tab_keeps_its_controls_inside_the_window() {
 
 #[test]
 fn a_row_of_many_choices_wraps_under_itself() {
-    // Given an app window too narrow for the languages in one line
-    let mut h = demo([900.0, 560.0]);
-    show(&mut h, "general");
-    let languages: Vec<egui::Rect> = (0..crate::i18n::Locale::ALL.len()).map(|i| rect(&h, &format!("button:settingsLanguage-{i}"))).collect();
+    // Given an app window too narrow for the cache sizes in one line
+    let mut h = demo([420.0, 560.0]);
+    show(&mut h, "performance");
+    let limits: Vec<egui::Rect> = (0..5).map(|i| rect(&h, &format!("button:settingsMemory-{i}"))).collect();
     // Then they take more than one line
-    let first = languages[0];
-    assert!(languages.iter().any(|r| r.top() > first.bottom()), "the languages wrap: {languages:?}");
+    let first = limits[0];
+    assert!(limits.iter().any(|r| r.top() > first.bottom()), "the cache sizes wrap: {limits:?}");
     // And each further line starts under the first choice, not under the row's label
-    for r in languages.iter().filter(|r| r.top() > first.bottom()) {
-        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first language {first:?}");
+    for r in limits.iter().filter(|r| r.top() > first.bottom()) {
+        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first size {first:?}");
     }
     assert!(
-        languages.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
+        limits.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
         "a wrapped line starts at the first choice"
     );
 }
@@ -392,17 +392,20 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
 }
 
 /// Settings ▸ General ▸ Language is where the interface language is chosen (Edit has no Language
-/// menu): each choice switches the app at once.
+/// menu): a dropdown, each choice of which switches the app at once.
 #[test]
 fn each_language_choice_in_general_switches_the_interface() {
     let mut h = demo([1600.0, 1000.0]);
     show(&mut h, "general");
     let picker = crate::i18n::Locale::for_picker();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("button:settingsLanguage-")), "no row of language buttons");
     for (i, language) in picker.iter().enumerate() {
-        let r = h.request("ui.clickWidget", json!({"id": format!("button:settingsLanguage-{i}")}), T);
-        assert_eq!(r["ok"], true, "{language:?}: {r}");
-        h.step();
-        h.step();
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{}", language.code())] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{language:?} {id}: {r}");
+            h.step();
+            h.step();
+        }
         assert_eq!(h.app.ui.language, *language, "choice {i}");
         assert_eq!(crate::i18n::language(), *language, "choice {i} is applied at once");
     }

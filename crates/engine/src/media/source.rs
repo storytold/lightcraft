@@ -1,13 +1,14 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 89: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
 /// 88: use eligible external lens profiles for camera-preview colour alignment (#2675).
 /// 87: a lens database's vignetting correction reaches the look fit only in the share the camera JPEG shows
 /// (#3943, which had reserved 83: taken after 86, so a later bump counting up from here can't meet an older cache).
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 88;
+pub const RENDER_CACHE_VERSION: u64 = 89;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -135,6 +136,8 @@ pub type PairLoader = Arc<dyn Fn(&str, usize, &DenoiseSpec, RawDecode<'_>) -> Re
 
 /// A photo's denoised picture next to its plain one, and the last mix of the two that was asked for.
 pub struct Twin {
+    /// Which product a render actually decoded, so a delayed render cannot replace a different model's source.
+    pub(super) product_key: String,
     pub image: Arc<Rgb32f>,
     /// The Amount (in thousandths) and the picture mixed for it, so dragging other sliders keeps one source picture.
     mix: std::sync::Mutex<Option<(u32, Arc<Rgb32f>)>>,
@@ -142,7 +145,7 @@ pub struct Twin {
 
 impl Twin {
     pub fn new(image: Arc<Rgb32f>) -> Twin {
-        Twin { image, mix: std::sync::Mutex::new(None) }
+        Twin { image, product_key: String::new(), mix: std::sync::Mutex::new(None) }
     }
 
     /// Bytes reserved for the twin and its lazy mix, before either cache cost can grow.
@@ -342,7 +345,7 @@ impl SourceRef {
                                     image: Arc::new(image),
                                     info: Some(info),
                                     camera_tone: None,
-                                    denoised: twin.map(|t| Arc::new(Twin::new(Arc::new(t)))),
+                                    denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
                                     from_proxy: false,
