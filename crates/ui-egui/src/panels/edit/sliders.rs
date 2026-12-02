@@ -1,6 +1,6 @@
 use super::{
     Align2, ControlSpec, DevelopSettings, Icon, LightcraftApp, PhotoId, Section, Sense, SliderOut, Tokens, Track, Value, controls, divider, json,
-    pos2, register, section_header, slider, vec2,
+    pos2, register, section_header, vec2,
 };
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step.
@@ -29,7 +29,7 @@ pub(crate) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
 
 /// [`control`] with the slider's `label_override`: the Channel Mixer's rows say just "Red", "Green" or
 /// "Blue" under their output's sub-title, while the control's own label ("Red from Blue") stays for
-/// menus, history and scripting.
+/// menus, history and scripting, and is what a screen reader hears.
 pub(crate) fn control_override(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
@@ -40,7 +40,10 @@ pub(crate) fn control_override(
 ) {
     let Some(spec) = controls::find(id) else { return };
     let v = controls::get(d, id).unwrap_or(spec.default);
-    let out = slider(ui, spec, v, enabled, label_override);
+    let out = match label_override {
+        Some(short) => crate::widgets::slider_short(ui, spec, v, enabled, short),
+        None => crate::widgets::slider(ui, spec, v, enabled, None),
+    };
     apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
 

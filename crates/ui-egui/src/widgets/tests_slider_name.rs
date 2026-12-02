@@ -1,6 +1,6 @@
-//! A slider's `label_override` is only painted: screen readers hear the control's own label, so
-//! the Channel Mixer's nine short-named rows ("Red" under each output) stay apart for them.
-use super::slider;
+//! [`super::slider_short`]'s short label is only painted: screen readers hear the control's own
+//! label, so the Channel Mixer's nine short-named rows ("Red" under each output) stay apart for them.
+use super::slider_short;
 use egui::{Pos2, Rect, vec2};
 use lightcraft_develop::controls;
 
@@ -15,7 +15,7 @@ fn mixer_row(id: &str, short: &str) -> (Vec<String>, Vec<String>) {
     for _ in 0..3 {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330.0, 100.0))), ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = slider(ui, spec, 0.0, true, Some(short));
+            let _ = slider_short(ui, spec, 0.0, true, short);
         });
         out.textures_delta.clear();
         let _ = super::take_registry(&ctx);
