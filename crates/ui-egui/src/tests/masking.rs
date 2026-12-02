@@ -1707,20 +1707,43 @@ fn second_window_shows_the_active_photo() {
     h.settle(SETTLE);
 }
 
-#[test]
-fn second_window_zooms_on_its_own() {
-    use crate::render::Slot;
-    use crate::state::Zoom;
+/// The demo library in Detail with the grid in the main window and the second window open at
+/// Fit, settled; and what Fit came to there (percent).
+fn second_window_open() -> (Headless, f32) {
     let mut h = detail("panel.edit");
     exec(&mut h, "view.photoGrid", json!({}));
     exec(&mut h, "view.secondWindow", json!({"show": true}));
     h.settle(SETTLE);
+    let (fit, _) = h.app.second_scale.expect("the window measured Fit");
+    (h, fit)
+}
+
+/// Act on a widget through the control channel and let the UI take it in.
+fn second_window_widget(h: &mut Headless, method: &str, params: serde_json::Value) {
+    let r = h.request(method, params, T);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// Let a second's worth of frames pass, so the next click is not a double-click.
+fn second_window_pause(h: &mut Headless) {
+    for _ in 0..60 {
+        h.step();
+    }
+}
+
+#[test]
+fn second_window_zooms_on_its_own() {
+    use crate::render::Slot;
+    use crate::state::Zoom;
+    let (mut h, fit) = second_window_open();
     let widgets = h.request("ui.widgets", json!({}), T).to_string();
     for w in ["dropdown:secondZoom", "slider:secondZoom", "icon:secondZoomIn", "icon:secondZoomOut", "second:image"] {
         assert!(widgets.contains(&format!("\"{w}\"")), "{w} is on screen");
     }
     assert_eq!(h.app.ui.second_zoom, Zoom::Fit);
-    let (fit, _) = h.app.second_scale.expect("the window measured Fit");
     assert!(fit > 0.0 && fit < 100.0, "a demo photo fits below 100 %: {fit}");
     assert!(!h.app.renderer.textures.contains_key(&Slot::SecondRegion), "fit: no window render");
 
@@ -1735,10 +1758,28 @@ fn second_window_zooms_on_its_own() {
     let tile = h.app.second_region.expect("the window asked for");
     assert!(tile.window.w < tile.full.0 || tile.window.h < tile.full.1, "only part of the frame: {tile:?}");
 
-    // − / + step through the list; out of the smallest step past Fit is Fit
-    let r = h.request("ui.clickWidget", json!({"id": "icon:secondZoomIn"}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    // bad requests change nothing
+    for bad in [json!({"zoom": {"percent": 900.0}}), json!({"pan": [2.0, 0.5]}), json!({"step": "sideways"})] {
+        let before = (h.app.ui.second_zoom, h.app.ui.second_pan);
+        let r = h.request("engine.execute", json!({"command": "view.secondZoom", "params": bad}), T);
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+        assert_eq!((h.app.ui.second_zoom, h.app.ui.second_pan), before, "{bad}");
+    }
+
+    // closing it lets the window render go
+    exec(&mut h, "view.secondWindow", json!({"show": false}));
     h.step();
+    assert!(!h.app.renderer.textures.contains_key(&Slot::SecondRegion) && h.app.second_region.is_none());
+    h.settle(SETTLE);
+}
+
+#[test]
+fn second_window_zoom_bar_steps_and_slides() {
+    use crate::state::Zoom;
+    let (mut h, fit) = second_window_open();
+    exec(&mut h, "view.secondZoom", json!({"zoom": {"percent": 100.0}}));
+    // − / + step through the list; out of the smallest step past Fit is Fit
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "icon:secondZoomIn"}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Percent(200.0));
     exec(&mut h, "view.secondZoom", json!({"step": "out"}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Percent(100.0));
@@ -1749,40 +1790,27 @@ fn second_window_zooms_on_its_own() {
     exec(&mut h, "view.secondZoom", json!({"step": "in"}));
     assert!(matches!(h.app.ui.second_zoom, Zoom::Percent(p) if p > fit), "in from Fit: the next step past it");
 
-    // bad requests change nothing
-    for bad in [json!({"zoom": {"percent": 900.0}}), json!({"pan": [2.0, 0.5]}), json!({"step": "sideways"})] {
-        let before = (h.app.ui.second_zoom, h.app.ui.second_pan);
-        let r = h.request("engine.execute", json!({"command": "view.secondZoom", "params": bad}), T);
-        assert_eq!(r["ok"], false, "{bad}: {r}");
-        assert_eq!((h.app.ui.second_zoom, h.app.ui.second_pan), before, "{bad}");
-    }
-
     // the slider: its right end is 800 %, its left end Fit
-    let widget = |h: &mut Headless, method: &str, params: serde_json::Value| {
-        let r = h.request(method, params, T);
-        assert_eq!(r["ok"], true, "{method}: {r}");
-        for _ in 0..3 {
-            h.step();
-        }
-    };
-    widget(&mut h, "ui.clickWidget", json!({"id": "slider:secondZoom", "fx": 1.0}));
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "slider:secondZoom", "fx": 1.0}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Percent(800.0));
-    widget(&mut h, "ui.clickWidget", json!({"id": "slider:secondZoom", "fx": 0.0}));
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "slider:secondZoom", "fx": 0.0}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Fit);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the loupe's zoom is untouched");
+    h.settle(SETTLE);
+}
 
-    // over the photo, as in the loupe: a click goes to the click-zoom ratio at the point clicked, a
-    // drag pans, and a click when zoomed in fits (each after a pause: clicks in quick succession
-    // count as double-clicks)
-    let pause = |h: &mut Headless| {
-        for _ in 0..60 {
-            h.step();
-        }
-    };
-    pause(&mut h);
+/// Over the photo, as in the loupe: a click goes to the click-zoom ratio at the point clicked
+/// (animated, with one window render for the whole animation), a drag pans, and a click when
+/// zoomed in fits (each after a pause: clicks in quick succession count as double-clicks).
+#[test]
+fn second_window_clicks_and_drags_as_the_loupe() {
+    use crate::render::Slot;
+    use crate::state::Zoom;
+    let (mut h, _) = second_window_open();
+    second_window_pause(&mut h);
     let r = h.request("ui.clickWidget", json!({"id": "second:image", "fx": 0.3, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.second_zoom, Zoom::Percent(100.0), "the click-zoom ratio is 1:1 by default");
-    // animated as in the loupe, with one window render (of where the zoom ends) for the whole of it
     assert!(h.app.ui.second_zoom_anim, "the click-zoom animates");
     let mut keys = std::collections::HashSet::new();
     for _ in 0..60 {
@@ -1796,25 +1824,20 @@ fn second_window_zooms_on_its_own() {
     assert!(keys.len() <= 1, "one window render for the whole animation: {keys:?}");
     let before = h.app.ui.second_pan;
     assert!(before.0 < 0.5, "centred near the point clicked: {before:?}");
-    widget(&mut h, "ui.dragWidget", json!({"id": "view:secondWindow", "dx": -150.0, "dy": 0.0}));
+    second_window_widget(&mut h, "ui.dragWidget", json!({"id": "view:secondWindow", "dx": -150.0, "dy": 0.0}));
     assert!(h.app.ui.second_pan.0 > before.0, "dragging left shows more of the right: {before:?} -> {:?}", h.app.ui.second_pan);
-    pause(&mut h);
-    widget(&mut h, "ui.clickWidget", json!({"id": "view:secondWindow"}));
+    second_window_pause(&mut h);
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "view:secondWindow"}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Fit);
     // the bottom bar's Click n:1 ratio applies here too
     exec(&mut h, "view.clickZoom", json!({"ratio": 2}));
-    pause(&mut h);
-    widget(&mut h, "ui.clickWidget", json!({"id": "second:image"}));
+    second_window_pause(&mut h);
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "second:image"}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Percent(200.0));
-    pause(&mut h);
-    widget(&mut h, "ui.clickWidget", json!({"id": "view:secondWindow"}));
+    second_window_pause(&mut h);
+    second_window_widget(&mut h, "ui.clickWidget", json!({"id": "view:secondWindow"}));
     assert_eq!(h.app.ui.second_zoom, Zoom::Fit);
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the loupe's zoom is still untouched");
-
-    // closing it lets the window render go
-    exec(&mut h, "view.secondWindow", json!({"show": false}));
-    h.step();
-    assert!(!h.app.renderer.textures.contains_key(&Slot::SecondRegion) && h.app.second_region.is_none());
+    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the loupe's zoom is untouched");
     h.settle(SETTLE);
 }
 
