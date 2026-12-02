@@ -290,7 +290,14 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
                     (n, 0) => crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n),
                     (n, f) => crate::i18n::tr_format!("{n} raws converted, {f} failed", n = n, f = f),
                 };
-                if converted == 0 { app.toast_error(ctx, message) } else { app.toast(ctx, message) }
+                // (a batch the user stopped needs no error: its photos say so in their notice)
+                if converted == 0 {
+                    if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        app.toast_error(ctx, message);
+                    }
+                } else {
+                    app.toast(ctx, message);
+                }
             }
         }
         // (a stopped batch stops what waits for it too)

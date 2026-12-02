@@ -26,8 +26,8 @@ impl Drop for Dir {
     }
 }
 
-/// An app with three photos (the third: [`third`]) whose files (PNGs, named as NEFs) the library shows as High Efficiency NEFs, and a converter
-/// that fails after a moment.
+/// An app with three photos whose files (PNGs, named as NEFs) the library shows as High Efficiency NEFs, and a converter
+/// that fails after a moment → the app and the first two photos ([`third`] finds the third).
 fn app_with_he_photos(dir: &Path) -> (LightcraftApp, PhotoId, PhotoId) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_dir_all(dir);
@@ -217,7 +217,7 @@ fn poll_until(app: &mut LightcraftApp, ctx: &egui::Context, done: impl Fn(&Light
 }
 
 /// Photos that wait for a running batch (a selection converted while one runs) convert together in one batch after
-/// it, not one batch each; stopping the running batch stops them too (Fable's review of #4051).
+/// it, not one batch each; stopping the running batch stops them too (review of #4051).
 #[test]
 fn waiting_photos_convert_in_one_batch_and_stop_with_the_running_one() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

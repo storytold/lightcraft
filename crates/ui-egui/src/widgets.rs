@@ -1197,12 +1197,23 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 800.0))), ..Default::default() };
         let mut panel = Rect::NOTHING;
         let mut rects = Vec::new();
-        let mut out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input.clone(), |ui| {
             panel = ui.max_rect();
             preview_only_notice(ui, "edit", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Ready));
             rects = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.clone());
         });
         out.textures_delta.clear();
+        // the converting line (a spinner and its text) wraps too: the notice stays as wide as the panel
+        let mut converting = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            preview_only_notice(ui, "busy", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Converting));
+            converting = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.clone());
+        });
+        out.textures_delta.clear();
+        for (list, id) in [(&rects, "notice:previewOnly:edit"), (&converting, "notice:previewOnly:busy")] {
+            let notice = list.iter().find(|(n, _)| n == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {id}"));
+            assert!(notice.right() <= panel.right() + 0.5, "{id} ends at {} past the panel's {}", notice.right(), panel.right());
+        }
         let find = |id: &str| rects.iter().find(|(n, _)| n == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {id}: {rects:?}"));
         let (reload, convert) = (find("button:reloadPreviewOnly:edit"), find("button:convertHighEfficiency:edit"));
         for (name, r) in [("Reload", reload), ("Convert", convert)] {
