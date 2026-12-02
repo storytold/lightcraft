@@ -159,6 +159,63 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
     assert!(problems.is_empty(), "{} accessibility problems:\n{}", problems.len(), problems.join("\n"));
 }
 
+/// Toggling a saved no-match album by keyboard keeps focus on the checkbox and updates one live result node.
+#[test]
+fn smart_rules_match_preview_is_live_after_keyboard_toggle() {
+    use egui::accesskit::Live;
+    use serde_json::json;
+
+    const TOGGLE: &str = "Allow saved rules to match photos";
+    const ZERO: &str = "Only 0 photos";
+    const ONE: &str = "1 photo match · updates automatically as photos change";
+
+    let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
+    let app = h.state_mut();
+    let ids: Vec<u64> = app.session.catalog.photos().map(|photo| photo.id.0).collect();
+    app.session.execute("photo.rate", &json!({"ids": ids, "rating": 0})).unwrap();
+    app.session.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 1})).unwrap();
+    let album = app.session.execute("album.createSmart", &json!({"name": "Empty view", "rules": {"onlyNone": true, "rating": 1}})).unwrap();
+    app.run("dialog.smartAlbum", json!({"id": album["id"]})).unwrap();
+    h.run_steps(6);
+
+    let focused = |h: &Harness<'_, LightcraftApp>| {
+        h.root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .any(|n| n.is_focused() && n.role() == Role::CheckBox && n.label().as_deref() == Some(TOGGLE))
+    };
+    let status_id = |h: &Harness<'_, LightcraftApp>, text: &str| {
+        let nodes: Vec<_> = h
+            .root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .filter(|n| n.live() == Live::Polite && (n.label().as_deref() == Some(text) || n.value().as_deref() == Some(text)))
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(nodes.len(), 1, "one live preview matching {text:?}");
+        nodes[0]
+    };
+    let zero = status_id(&h, ZERO);
+    for _ in 0..24 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(focused(&h), "Tab reaches the edit-album checkbox");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(focused(&h), "updating the count does not steal focus");
+    assert_eq!(status_id(&h, ONE), zero, "the live node's text changes without replacing the node");
+    h.run_steps(3);
+    assert_eq!(status_id(&h, ONE), zero, "idle redraws keep the same live node and text");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(focused(&h));
+    assert_eq!(status_id(&h, ZERO), zero, "toggling off announces the zero result on the same node");
+}
+
 fn slider_value(h: &Harness<'_, LightcraftApp>, name: &str) -> Option<f64> {
     h.root()
         .children_recursive()
@@ -188,6 +245,95 @@ fn screen_reader_increment_moves_a_slider() {
     h.run_steps(4);
     let after = slider_value(&h, "Exposure").unwrap();
     assert!(after > before, "{before} -> {after}");
+}
+
+/// A keyboard user can replace an unavailable saved version, including when the new version has the same model ID.
+#[test]
+fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use serde_json::json;
+
+    const ID: &str = "night-landscape";
+    const NAME: &str = "NightLandscapeHighISOSmoothingForFullFrameCamerasWithFineDetailPreservation";
+    let root = std::env::temp_dir().join(format!("lc-ui-denoise-method-{}", std::process::id()));
+    let model_dir = root.join("models").join(ID);
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let onnx = lightcraft_denoise::synthetic::smoothing_onnx();
+    let sha256 = lightcraft_denoise::hash::sha256_hex(&onnx);
+    std::fs::write(model_dir.join("model.onnx"), onnx).unwrap();
+    std::fs::write(model_dir.join("installed.json"), json!({"sha256": sha256}).to_string()).unwrap();
+    let install_version = |version: &str| {
+        let manifest =
+            json!({"id": ID, "name": NAME, "version": version, "domain": "bayerToRgb", "tile": 64, "overlap": 16, "gain": {"kind": "none"}});
+        std::fs::write(model_dir.join("denoise-model.json"), manifest.to_string()).unwrap();
+    };
+    install_version("1");
+    let mut session = lightcraft_engine::Session::new();
+    session.set_denoise_models_dir(Some(root.join("models")));
+    let photos = [PhotoId(1), PhotoId(2)];
+    for id in photos {
+        let name = format!("IMG_{}.dng", id.0);
+        let mut photo =
+            Photo::new(id, Source::File { path: root.join(&name).to_string_lossy().into_owned() }, &name, "DNG", 6000, 4000, "2026-10-01T00:00:00");
+        photo.kind = MediaKind::Raw;
+        session.commit("Test photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [photos[0].0]})).unwrap();
+    session.execute("denoise.photo.model", &json!({"id": photos[0].0, "model": ID})).unwrap();
+    install_version("2");
+    session.set_denoise_models_dir(Some(root.join("models")));
+
+    let mut app = LightcraftApp::new(session, Services::default());
+    app.headless_host = true;
+    app.ui.language = lightcraft_ui_egui::i18n::Locale::En;
+    app.ui.view = ViewMode::Detail;
+    app.ui.right = RightPanel::Edit;
+    app.ui.right_width = lightcraft_ui_egui::state::RIGHT_WIDTH.min;
+    app.ui.open_sections = vec!["detail".into()];
+    let mut builder = Harness::builder().with_size(vec2(1000.0, 900.0));
+    if lightcraft_engine::CRAFT_FONTS.is_empty() {
+        builder = builder.allow_missing_glyphs();
+    }
+    let mut h = builder.build_ui_state(
+        |ui, app: &mut LightcraftApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(8);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.value().is_some_and(|value| value.contains(NAME) && value.contains("(1)") && value.contains("unavailable")));
+    combo.focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").accesskit_node().data().is_expanded(), Some(true));
+    let replacement = format!("{NAME} (2)");
+    let option = h.get_by_role_and_label(Role::ListBoxOption, &replacement);
+    assert_eq!(option.accesskit_node().data().is_selected(), Some(false));
+    for _ in 0..3 {
+        if h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused() {
+            break;
+        }
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+    }
+    assert!(h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.is_focused() && combo.value().as_deref() == Some(replacement.as_str()));
+    let after = h.state().session.develop_of(photos[0]).unwrap();
+    assert_eq!(after.enhance.denoise_model.as_ref().unwrap().version, "2");
+    assert!(!after.enhance.denoise_enabled(), "choosing a method leaves the off switch alone");
+    h.state_mut().run("library.select", json!({"ids": [photos[1].0]})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").value().as_deref(), Some("Built-in"));
+    assert!(h.state().session.develop_of(photos[1]).unwrap().enhance.denoise_model.is_none());
+    drop(h);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The canvas tools' settings (crop angle and offsets, spot size, mask amount) are reachable with

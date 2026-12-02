@@ -45,6 +45,69 @@ fn the_launch_profile_hands_files_over_after_a_double_dash() {
     assert!(app_command(&["--bogus".to_string()], true).unwrap_err().contains("unknown option `--bogus`"));
 }
 
+/// Regression test for the Launcher hand-off from `launch_profile::prepare` through `app_command`:
+/// forwarded filenames spelled like options (`--library`, `--memory`, `--control`, etc.) must stay
+/// positional file paths, while direct Nightly launches keep normal CLI option parsing.
+#[test]
+fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command() {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let root = base.join(format!("lc-launcher-forwarded-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root_str = root.to_string_lossy().into_owned();
+
+    let launcher_argv = [
+        "--launch-profile",
+        craft_nightly::NIGHTLY_V1_CONTRACT,
+        "--profile-root",
+        &root_str,
+        "--",
+        "--library",
+        "--memory",
+        "--control",
+        "--version",
+        "-h",
+        "photo with spaces.dng",
+    ]
+    .map(std::ffi::OsString::from);
+
+    let launch = launch_profile::prepare(launch_profile::BuildFlavor::NightlyV1, launcher_argv).unwrap();
+    assert!(launch.has_launcher_separator());
+    let args = launch_app_args(&launch);
+    assert_eq!(args.first().map(String::as_str), Some("--"));
+    assert_eq!(
+        app_command(&args, launch.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--library", "--memory", "--control", "--version", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            library: None,
+            in_memory: false,
+            control: None,
+            seed_demo: true,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Direct Nightly launches (no Launcher `--` header) still parse CLI options normally.
+    let direct_argv = ["--library", "/tmp/custom-lib", "--no-demo", "--memory", "photo.dng"].map(std::ffi::OsString::from);
+    let direct = craft_nightly::parse_startup(
+        launch_profile::BuildFlavor::NightlyV1,
+        &profile_root::app_profile_spec(),
+        direct_argv,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(!direct.has_launcher_separator());
+    assert_eq!(
+        app_command(&launch_app_args(&direct), direct.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: vec!["photo.dng".to_string()],
+            library: Some(std::path::PathBuf::from("/tmp/custom-lib")),
+            in_memory: true,
+            control: None,
+            seed_demo: false,
+        })
+    );
+}
+
 fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("lc-app-prefs-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

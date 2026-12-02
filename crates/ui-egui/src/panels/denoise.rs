@@ -1,5 +1,5 @@
-//! AI denoise in the interface: the line under the Detail panel's Denoise slider (what the picture is doing), the
-//! Settings ▸ Denoise tab (the model and the cache) and the per-frame pump that keeps the engine's background work going.
+//! AI denoise in the interface: the method and progress under Detail, the defaults and models in Settings,
+//! and the per-frame pump that keeps the engine's background work going.
 //!
 //! The Amount slider is an ordinary develop control (`enhance.denoise`); everything here is about the cleaned picture the
 //! slider mixes in. It is cached data made in the background for the photos being looked at, and never a file in the
@@ -35,6 +35,8 @@ pub struct Ui {
     /// Models the user pressed Download for that have not been installed yet.
     dl_watch: Vec<String>,
     list: Option<(u64, f64, Value)>,
+    /// The active photo's methods, invalidated by edits and model changes.
+    photo_info: Option<(PhotoId, u64, u64, f64, Value)>,
     /// Why the last file picked with Install from file… was refused, shown under the button.
     rejected: Option<String>,
 }
@@ -112,7 +114,7 @@ fn models(app: &mut LightcraftApp, _ctx: &egui::Context) -> Value {
 }
 
 /// Follows the downloads the user started: keeps redrawing while one runs (the progress bar), and says so when a
-/// model has been installed and is in use (the engine does all of that by itself).
+/// model has been installed and set as the default (the engine does all of that by itself).
 fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.caches.denoise.dl_watch.is_empty() {
         return;
@@ -134,7 +136,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
     for id in installed {
         let _ = app.session.execute("denoise.models.downloadCancel", &json!({"id": id}));
         app.caches.denoise.epoch += 1;
-        let text = tr("The denoise model is installed and in use: the AI Denoise Amount slider under Detail now works");
+        let text = tr("The denoise model is installed. Choose a method for an individual photo under Detail.");
         app.ui.status = text.into();
         app.toast(ctx, text);
     }
@@ -151,6 +153,100 @@ pub fn detail_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, on
             let _ = app.run("denoise.toggle", json!({"id": id.0, "enabled": enabled}));
         }
     });
+}
+
+fn photo_info(app: &mut LightcraftApp, id: PhotoId) -> Value {
+    let now = app.tick_now();
+    let (revision, epoch) = (app.session.catalog.revision, app.caches.denoise.epoch);
+    if let Some((photo, rev, e, at, info)) = &app.caches.denoise.photo_info
+        && *photo == id
+        && *rev == revision
+        && *e == epoch
+        && now - at < REFRESH_SECS
+    {
+        return info.clone();
+    }
+    let info = app.session.execute("denoise.photo.info", &json!({"id": id.0})).unwrap_or(Value::Null);
+    app.caches.denoise.photo_info = Some((id, revision, epoch, now, info.clone()));
+    info
+}
+
+fn method_name(model: &Value, id: &str) -> String {
+    if id == "builtin" {
+        return tr("Built-in").into();
+    }
+    let name = model["name"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or(id);
+    match model["version"].as_str().filter(|version| !version.is_empty()) {
+        Some(version) => tr_format!("{name} ({version})", name = name, version = version),
+        None => name.to_string(),
+    }
+}
+
+/// The chosen method is an edit for this photo, including while AI Denoise is off.
+/// Returns whether to show the rendering status below the Amount slider.
+pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> bool {
+    let info = photo_info(app, id);
+    let model = &info["model"];
+    let Some(current) = model["id"].as_str() else { return true };
+    let available = model["available"] == true;
+    let name = method_name(model, current);
+    let text = if available { name } else { tr_format!("{name} (unavailable)", name = name) };
+    let label = tr("Denoise Method");
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
+        let salt = ("denoise-photo-model", id.0);
+        let trigger = ui.make_persistent_id(egui::IdSalt::new(salt));
+        let width = ui.available_width();
+        let was_open = craft_ui::ComboBox::is_open(ui.ctx(), trigger);
+        let combo = crate::widgets::combo_box(salt).width(width).truncate().selected_text(text.as_str()).show_ui(ui, |ui| {
+            ui.set_max_width(width);
+            for row in info["models"].as_array().into_iter().flatten() {
+                let Some(method) = row["id"].as_str() else { continue };
+                let selected = available && method == current;
+                let item = ui.add(egui::Button::selectable(selected, method_name(row, method)).min_size(egui::vec2(0.0, 24.0)).wrap());
+                ui.ctx().accesskit_node_builder(item.id, |node| {
+                    node.set_role(egui::accesskit::Role::ListBoxOption);
+                    node.clear_toggled();
+                    node.set_selected(selected);
+                });
+                register(ui, format!("denoise:method:{method}"), item.rect);
+                if item.clicked() {
+                    ui.close();
+                    return Some(method);
+                }
+            }
+            None
+        });
+        if was_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            combo.response.request_focus();
+        }
+        let open = craft_ui::ComboBox::is_open(ui.ctx(), combo.response.id);
+        ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+            node.set_label(label);
+            node.set_expanded(open);
+        });
+        register(ui, "denoise:method", combo.response.rect);
+        if let Some(method) = combo.inner.flatten() {
+            combo.response.request_focus();
+            if let Err(e) = app.run("denoise.photo.model", json!({"id": id.0, "model": method})) {
+                app.toast_error(ui.ctx(), sentence(&e));
+            }
+            app.caches.denoise.photo_info = None;
+            ui.ctx().request_repaint();
+        }
+        if !available {
+            let warning = ui.add(
+                egui::Label::new(
+                    RichText::new(tr("The saved method is unavailable. Choose an installed method or reinstall the saved model."))
+                        .color(t.text_label),
+                )
+                .wrap(),
+            );
+            ui.ctx().accesskit_node_builder(warning.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+    });
+    available
 }
 
 /// The bar under the Denoise slider while a photo's picture is made: at most 240 px wide, and
@@ -250,8 +346,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
          Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.",
     );
     let runtime = list["runtime"].as_bool() == Some(true);
+    hint(ui, t, "The default applies when a photo is first denoised. Photos with a saved method keep it.");
     if list["model"].is_null() {
-        hint(ui, t, "In use: the built-in denoiser. It needs nothing installed, so turning AI Denoise on just works.");
+        hint(ui, t, "Default for new denoising: the built-in denoiser.");
     }
     if !runtime {
         hint(ui, t, "This build cannot run your own denoise models.");
@@ -300,9 +397,6 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for m in &all {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
-    }
-    if all.iter().all(|m| m["selected"] != true) && all.iter().any(|m| m["installed"] == true) {
-        hint(ui, t, "The built-in denoiser is in use: press Use on a model to use that instead.");
     }
     hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
     work_section(app, ui, t, &list);
@@ -463,7 +557,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(size).color(t.text_dim));
                     }
                     if selected {
-                        ui.label(RichText::new(tr("in use")).color(t.accent));
+                        ui.label(RichText::new(tr("default")).color(t.accent));
                     } else if installed {
                         ui.label(RichText::new(tr("installed")).color(t.text_dim));
                     }
@@ -518,14 +612,14 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {
-                        let r = ui.button(tr("Stop using"));
+                        let r = ui.button(tr("Use Built-in"));
                         register(ui, format!("denoise:off:{id}"), r.rect);
                         if r.clicked() {
                             let _ = app.run("denoise.models.select", json!({"id": null}));
                             app.caches.denoise.epoch += 1;
                         }
                     } else {
-                        let r = ui.button(tr("Use"));
+                        let r = ui.button(tr("Set as Default"));
                         register(ui, format!("denoise:use:{id}"), r.rect);
                         if r.clicked() {
                             let _ = app.run("denoise.models.select", json!({"id": id}));
@@ -557,7 +651,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             if !host.is_empty() {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
-                                    "Shows the model's terms, then downloads {} from {host}, installs it and starts using it. Nothing else is sent.",
+                                    "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
                                     mb(m["sizeBytes"].as_u64()),
                                     host = host
                                 );
@@ -719,7 +813,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        let after = if info["domain"] == "denoise" { "starts using it for AI Denoise" } else { "makes AI Denoise available" };
+        let after = if info["domain"] == "denoise" { "sets it as the default for AI Denoise" } else { "makes AI Denoise available" };
         ui.add(
             egui::Label::new(
                 RichText::new(tr_format!(
@@ -731,6 +825,8 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             )
             .wrap(),
         );
+    } else if info["domain"] == "denoise" && info["alreadyInstalled"] != true {
+        hint(ui, t, "Installs this model and sets it as the default for AI Denoise.");
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
     ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
