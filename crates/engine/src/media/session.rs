@@ -63,7 +63,7 @@ impl crate::Session {
             if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
         // AI Defringe's correction, when it is on and made: its key is part of the render's
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
-        let salt = self.media.denoise_salt(id, &settings) ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
+        let salt = salt_of(self.media.denoise_salt(id, &settings), ai_defringe.as_ref().map_or(0, |a| a.key()));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let key = settings_hash
@@ -305,7 +305,7 @@ impl crate::Session {
     /// denoised picture and AI Defringe correction, its imported camera profile, the camera profiles in use.
     pub(crate) fn key_salts(&self, p: &Photo) -> KeySalts {
         KeySalts {
-            salt: self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11),
+            salt: salt_of(self.media.denoise_salt(p.id, &p.develop), self.aidefringe_salt(p)),
             profile_salt: self.media.camera_profile_salt(&p.develop.profile.id),
             profiles: crate::camera_profiles::cache_key(),
         }
@@ -674,6 +674,12 @@ pub(crate) struct KeySalts {
     pub profile_salt: u64,
     /// The camera profiles in use ([`crate::camera_profiles::cache_key`]).
     pub profiles: u64,
+}
+
+/// [`KeySalts::salt`] of a render that uses the denoised picture salted `denoise`
+/// ([`super::MediaCache::denoise_salt`]) and the AI Defringe correction keyed `defringe` (0: none of either).
+pub(crate) fn salt_of(denoise: u64, defringe: u64) -> u64 {
+    denoise ^ defringe.rotate_left(11)
 }
 
 /// The disk cache key of `p`'s grid thumbnail at `bucket` ([`THUMB_SIZES`]) developed with `settings`, whose hash

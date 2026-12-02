@@ -66,6 +66,17 @@ impl Session {
         self.denoise.dirty = true;
     }
 
+    /// What photo `p`'s renders add to their identity for its denoised picture once it is made with the model in use
+    /// ([`crate::media::MediaCache::denoise_salt`]), whether or not it is made or indexed yet. `None`: Denoise is off
+    /// for it, or no model is in use.
+    pub(crate) fn denoise_salt_once_made(&self, p: &Photo) -> Option<u64> {
+        if p.develop.denoise_amount() <= 0.0 {
+            return None;
+        }
+        let active = self.denoise.active.as_ref()?;
+        Some(crate::media::denoise_salt_of(&product_key(&active.fingerprint, p)))
+    }
+
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise.active.as_ref()?);
         let key = product_key(&active.fingerprint, p);

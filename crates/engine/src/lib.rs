@@ -340,6 +340,8 @@ pub struct Session {
     /// Ops applied since the last `drain_log` (for persistence).
     pending_log: Vec<Op>,
     pub media: media::MediaCache,
+    /// Which photos have which content, for the cached pictures of photos that leave ([`thumbs_sweep`]).
+    content_index: thumbs_sweep::ContentIndex,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
     depth: u32,
@@ -537,6 +539,7 @@ impl Session {
             journal: Vec::new(),
             pending_log: Vec::new(),
             media: media::MediaCache::default(),
+            content_index: thumbs_sweep::ContentIndex::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             depth: 0,
             starting_waiting: false,

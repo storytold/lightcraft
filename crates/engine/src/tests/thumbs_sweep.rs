@@ -51,12 +51,28 @@ fn pictures(thumbs: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
+/// Build `ids`' previews (as Build Previews does) and wait until they are saved.
+pub(super) fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
     let r = s.execute("library.buildPreviews", &json!({"ids": ids, "edge": 1024, "wait": true})).unwrap();
     // (grid thumbnails are saved by the cache's writer thread: counted once it is done)
     assert!(s.media.rendered.flush(Duration::from_secs(30)), "the thumbnails were saved");
     r
+}
+
+/// Date every picture in the cache folder `thumbs` back to before what a sweep keeps when nothing uses it.
+pub(super) fn age_all(thumbs: &Path) {
+    let long_ago = SystemTime::now() - UNUSED_FOR - Duration::from_secs(24 * 3600);
+    for p in pictures(thumbs) {
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(long_ago).unwrap();
+    }
+}
+
+/// Sweep `s`'s cache now, as a library open does when a sweep is due.
+pub(super) fn sweep_now(s: &mut Session) -> lightcraft_preview::Swept {
+    let cache = s.media.rendered.clone();
+    let photos = s.sweep_photos();
+    sweep(cache.disk().unwrap(), photos, UNUSED_FOR, &|| false, &|_, _| {}).unwrap()
 }
 
 /// Deleting photos permanently removes their pictures from the cache, except those a photo still in the library has
@@ -80,6 +96,24 @@ fn photos_that_leave_the_library_take_their_cached_pictures_with_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A photo that came after an earlier removal still keeps the pictures it shares with one that leaves: what each
+/// removal knows of which photos have which content follows the ops in between.
+#[test]
+fn a_virtual_copy_made_after_a_removal_keeps_its_pictures_when_its_original_leaves() {
+    let (mut s, root, ids) = library("later-copy", 3);
+    s.execute("photo.deletePermanently", &json!({"ids": [ids[2].0]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap()["ids"][0].as_u64().unwrap());
+    build(&mut s, &[ids[0], ids[1], copy]);
+
+    s.execute("photo.deletePermanently", &json!({"ids": [ids[0].0]})).unwrap();
+    assert!(s.catalog.photo(copy).is_some(), "the copy stays");
+    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    let r = build(&mut s, &[copy, ids[1]]);
+    assert_eq!(r["skipped"], 2, "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The sweep leaves what was used lately, whatever it shows, and once that has not been used for a while removes
 /// the earlier looks of an edited photo, never a picture of what a photo looks like now.
 #[test]
@@ -92,18 +126,13 @@ fn the_sweep_removes_earlier_looks_nobody_used_and_keeps_every_current_picture()
     }
     let thumbs = s.library.as_ref().unwrap().thumbs_dir();
     let before = pictures(&thumbs);
-    let cache = s.media.rendered.clone();
-    let disk = cache.disk().unwrap();
 
-    let swept = sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    let swept = sweep_now(&mut s);
     assert_eq!(pictures(&thumbs).len(), before.len(), "used lately: kept ({swept:?})");
 
     // as if none was used for longer than the sweep keeps them
-    let long_ago = SystemTime::now() - UNUSED_FOR - Duration::from_secs(24 * 3600);
-    for p in &before {
-        std::fs::File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
-    }
-    sweep(disk, s.sweep_photos(), UNUSED_FOR, &|| false, &|_, _| {}).unwrap();
+    age_all(&thumbs);
+    sweep_now(&mut s);
     let after = pictures(&thumbs).len();
     assert!(after < before.len(), "the earlier looks went ({} → {after})", before.len());
     // every photo's previews of its look now are still there: nothing to build

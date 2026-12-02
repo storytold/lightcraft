@@ -3,6 +3,12 @@ use super::source::{DecodedSource, DenoiseSpec, PairLoader, RENDERED_MEM_BYTES, 
 use super::{Arc, DcpProfile, DevelopSettings, HashMap, Hasher128, Lru, MediaCache, Photo, PhotoId, PreviewCache, Rgb32f, Source, SourceInfo};
 use lightcraft_preview::WriteGate;
 
+/// What a render adds to its identity for the denoised picture whose product key is `product_key`
+/// ([`MediaCache::denoise_salt`]).
+pub(crate) fn denoise_salt_of(product_key: &str) -> u64 {
+    Hasher128::new().str(product_key).finish().0 as u64 | 1
+}
+
 /// The photos that have a cached denoised picture for the denoise model in use. Only memory: nothing here touches the
 /// file system, so it can be asked on the UI thread.
 #[derive(Default)]
@@ -299,7 +305,7 @@ impl MediaCache {
     /// it uses one (the Denoise amount is above 0 and the photo has a cached denoised picture).
     pub fn denoise_salt(&self, id: PhotoId, s: &DevelopSettings) -> u64 {
         match self.denoise.spec(id) {
-            Some(spec) if s.denoise_amount() > 0.0 => Hasher128::new().str(&spec.key).finish().0 as u64 | 1,
+            Some(spec) if s.denoise_amount() > 0.0 => denoise_salt_of(&spec.key),
             _ => 0,
         }
     }

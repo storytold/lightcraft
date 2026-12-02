@@ -17,13 +17,13 @@
 //!   It has a row in the activity stack that can stop it, waits while the photo on screen is being made
 //!   (`prep::wait_for_foreground`), and goes one shard folder at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use lightcraft_catalog::{Op, Photo};
-use lightcraft_preview::{Hash128, PreviewCache};
+use lightcraft_catalog::{Op, Photo, PhotoId};
+use lightcraft_preview::{Hash128, Hasher128, PreviewCache};
 
 use crate::Session;
 use crate::media::{KeySalts, RENDER_CACHE_VERSION, content_key, disk_keys};
@@ -61,6 +61,35 @@ fn sorted(keys: Vec<Hash128>) -> Vec<u128> {
     v
 }
 
+/// Which photos have which content key ([`content_key`]), by a hash of it, kept up to date from the photos the
+/// catalog says each op changed ([`lightcraft_catalog::Catalog::photos_changed_since`]). A photo that changed or
+/// left stays listed under the content it had until it is looked up: a look-up checks each photo it finds.
+#[derive(Default)]
+pub(crate) struct ContentIndex {
+    /// The library and catalog revision it is up to date with (`None`: not built).
+    at: Option<(u64, u64)>,
+    with: HashMap<u128, Vec<PhotoId>>,
+}
+
+impl ContentIndex {
+    fn hash(content: &str) -> u128 {
+        Hasher128::new().str(content).finish().0
+    }
+
+    /// List `p` under its content now.
+    fn add(&mut self, p: &Photo) {
+        // (a photo's hash is its content key: hashed as it is, without a copy)
+        let key = match &p.content_hash {
+            Some(h) => Self::hash(h),
+            None => Self::hash(&content_key(p)),
+        };
+        let ids = self.with.entry(key).or_default();
+        if !ids.contains(&p.id) {
+            ids.push(p.id);
+        }
+    }
+}
+
 /// How many keys a turn of [`remove_in_turns`] removes before the writes that came meanwhile go first.
 const REMOVE_TURN: usize = 256;
 
@@ -91,7 +120,7 @@ impl Session {
             match op {
                 Op::RemovePhoto { id } => {
                     if let Some(p) = self.catalog.photo(*id) {
-                        out.push((p.clone(), self.key_salts(p)));
+                        self.possible_salts(p, &mut out);
                     }
                 }
                 Op::Batch { ops } => pending.extend(ops),
@@ -113,8 +142,11 @@ impl Session {
         // (a picture is named after the photo's content and look, not its id: another photo with the same content
         // can have the same one)
         let contents: HashSet<String> = gone.iter().map(|(p, _)| content_key(p)).collect();
-        let staying: Vec<(Arc<Photo>, KeySalts)> =
-            self.catalog.photos().filter(|p| contents.contains(&content_key(p))).map(|p| (p.clone(), self.key_salts(p))).collect();
+        let mut staying: Vec<(Arc<Photo>, KeySalts)> = Vec::new();
+        for p in self.photos_with_content(&contents) {
+            self.possible_salts(&p, &mut staying);
+        }
+        let photos = gone.iter().map(|(p, _)| p.id).collect::<HashSet<_>>().len();
         let cache = self.media.rendered.clone();
         let weak = Arc::downgrade(&cache);
         cache.after_writes(Box::new(move |disk| {
@@ -124,14 +156,51 @@ impl Session {
             let mut dead = Vec::new();
             keys_of(&gone, &mut dead);
             let dead: Vec<Hash128> = sorted(dead).into_iter().filter(|k| kept.binary_search(k).is_err()).map(Hash128).collect();
-            remove_in_turns(disk, weak, dead, 0, gone.len());
+            remove_in_turns(disk, weak, dead, 0, photos);
         }));
+    }
+
+    /// The photos of the library whose content key ([`content_key`]) is one of `contents`, by [`ContentIndex`]: a
+    /// look-up for each photo the ops since the last time changed, not a pass over the library (which a removal
+    /// would make on the calling thread each time).
+    fn photos_with_content(&mut self, contents: &HashSet<String>) -> Vec<Arc<Photo>> {
+        let at = (self.library_generation, self.catalog.revision);
+        let ix = &mut self.content_index;
+        let changed = ix
+            .at
+            .filter(|(library, _)| *library == at.0)
+            .and_then(|(_, revision)| self.catalog.photos_changed_since(revision, lightcraft_catalog::Aspects::ALL));
+        match changed {
+            Some(ids) => {
+                for id in ids {
+                    if let Some(p) = self.catalog.photo(id) {
+                        ix.add(p);
+                    }
+                }
+            }
+            // (not built yet, another library, or too much changed since: built again)
+            None => {
+                ix.with.clear();
+                for p in self.catalog.photos() {
+                    ix.add(p);
+                }
+            }
+        }
+        ix.at = Some(at);
+        let mut out = Vec::new();
+        for key in contents {
+            let Some(ids) = ix.with.get_mut(&ContentIndex::hash(key)) else { continue };
+            // (what left or changed since is still listed: it goes now)
+            ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| content_key(p) == *key));
+            out.extend(ids.iter().filter_map(|id| self.catalog.photo(*id)).cloned());
+        }
+        out
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// The cache's sweep, when it is due ([`lightcraft_preview::DiskCache::sweep_due`]): what it needs from the
     /// session, taken now (each photo and what its keys take from the session; an `Arc` and a few lookups each).
-    pub(crate) fn sweep_input(&self) -> Option<Vec<(Arc<Photo>, KeySalts)>> {
+    pub(crate) fn sweep_input(&mut self) -> Option<Vec<(Arc<Photo>, KeySalts)>> {
         if !self.media.rendered.disk()?.sweep_due(SWEEP_EVERY) {
             return None;
         }
@@ -139,9 +208,45 @@ impl Session {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// Every photo of the library with what its cache keys take from the session: what [`sweep`] keeps.
-    pub(crate) fn sweep_photos(&self) -> Vec<(Arc<Photo>, KeySalts)> {
-        self.catalog.photos().map(|p| (p.clone(), self.key_salts(p))).collect()
+    /// Every photo of the library with what its cache keys may take from the session ([`Self::possible_salts`]):
+    /// what [`sweep`] keeps. The denoise and AI Defringe models in use are looked up first: when a library has just
+    /// opened, nothing has asked for them yet.
+    pub(crate) fn sweep_photos(&mut self) -> Vec<(Arc<Photo>, KeySalts)> {
+        self.denoise_refresh_active(false);
+        self.aidefringe_refresh(false);
+        let mut out = Vec::with_capacity(self.catalog.len());
+        for p in self.catalog.photos() {
+            self.possible_salts(p, &mut out);
+        }
+        out
+    }
+
+    /// Push `p` with each [`KeySalts`] its cached pictures may be under. That is what its renders take from the
+    /// session now ([`Self::key_salts`]), and with Denoise or AI Defringe on for it, also without and with its
+    /// denoised picture and correction. Which of these a picture was made with depends on what was in memory when
+    /// it was made, and what is in memory now may be less than that: when a library opens, its denoised pictures
+    /// are indexed only at the next frame, and a correction is read from disk only when it is rendered.
+    fn possible_salts(&self, p: &Arc<Photo>, out: &mut Vec<(Arc<Photo>, KeySalts)>) {
+        let now = self.key_salts(p);
+        // (each with the salt in use now first, and no repeats)
+        let either = |in_use: u64, made: Option<u64>| -> ([u64; 3], usize) {
+            let mut v = [in_use, 0, 0];
+            let mut n = 1;
+            for s in made.map(|m| [0, m]).into_iter().flatten() {
+                if !v[..n].contains(&s) {
+                    v[n] = s;
+                    n += 1;
+                }
+            }
+            (v, n)
+        };
+        let (denoise, nd) = either(self.media.denoise_salt(p.id, &p.develop), self.denoise_salt_once_made(p));
+        let (defringe, na) = either(self.aidefringe_salt(p), self.aidefringe_salt_once_made(p));
+        for d in &denoise[..nd] {
+            for a in &defringe[..na] {
+                out.push((p.clone(), KeySalts { salt: crate::media::salt_of(*d, *a), ..now }));
+            }
+        }
     }
 }
 
@@ -177,7 +282,7 @@ pub(crate) fn sweep(
         disk.mark_swept();
     }
     log::info!(
-        "thumbnail cache: swept in {:.1} s ({:.2} s for the keys of {n} photos): {} unused files removed, {:.1} MB{}",
+        "thumbnail cache: swept in {:.1} s ({:.2} s for the keys of {n} looks): {} unused files removed, {:.1} MB{}",
         t0.elapsed().as_secs_f64(),
         keyed.as_secs_f64(),
         swept.files,
