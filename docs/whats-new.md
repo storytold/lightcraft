@@ -1,5 +1,12 @@
 # What's new in LightCraft
 
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
+
 ## 2026-10-31
 
 ### Filter for unrated photos
