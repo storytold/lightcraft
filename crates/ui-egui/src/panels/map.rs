@@ -460,6 +460,18 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.map.navigator_open = on;
             Ok(json!({"on": on}))
         }
+        // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
+        "map.showAlbums" => {
+            let on = match p.get("on") {
+                None | Some(Value::Null) => !app.ui.map.albums_open,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return Some(Err("map.showAlbums: `on` is true or false".into())),
+                },
+            };
+            app.ui.map.albums_open = on;
+            Ok(json!({"on": on}))
+        }
         // Settings ▸ Map (tile source, cache, the ArcGIS key)
         "map.settings" => app.run("app.settings", json!({"tab": "map"})),
         // {on?}: without it, toggles (Cmd/Ctrl+K in the Map view, the toolbar's Lock Markers)
@@ -1742,8 +1754,48 @@ fn render_left_navigator(
         ui.painter().rect_stroke(mini_rect, 4.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
 
         ui.add_space(14.0);
-        locations::list(app, ui, map_ui, center, zoom);
+        // the saved locations above, the albums below (open: about half the space left), so the
+        // source can change without leaving the map
+        let rest = Rect::from_min_max(pos2(left_rect.left(), ui.cursor().top()), left_rect.max);
+        let albums_h = if map_ui.albums_open { (rest.height() * 0.45).max(ALBUMS_HEADER_H) } else { ALBUMS_HEADER_H };
+        let (top, bottom) = rest.split_top_bottom_at_y(rest.bottom() - albums_h);
+        let mut locations_ui = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::top_down(egui::Align::Min)));
+        locations::list(app, &mut locations_ui, map_ui, center, zoom);
+        let mut albums_ui = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(egui::Layout::top_down(egui::Align::Min)));
+        albums(app, &mut albums_ui, map_ui);
     });
+}
+
+/// Height of the Map view's Albums header.
+const ALBUMS_HEADER_H: f32 = 28.0;
+
+/// The Map view's Albums section (opened and closed with its header, saved): the sidebar's album
+/// tree, so another album's photos become the pins.
+fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state::MapUi) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().line_segment([ui.max_rect().left_top(), ui.max_rect().right_top()], Stroke::new(1.0, t.button_border));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        let open = map_ui.albums_open;
+        let name = crate::i18n::tr("Albums");
+        let toggle = crate::widgets::icon_button(
+            ui,
+            "map:albums:toggle",
+            if open { Icon::ChevronDown } else { Icon::ChevronRight },
+            vec2(16.0, 16.0),
+            false,
+            true,
+            &crate::panels::left::disclosure_name(open, name),
+        );
+        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Color32::WHITE)).sense(Sense::click()));
+        if toggle.clicked() || label.clicked() {
+            map_ui.albums_open = !open;
+        }
+    });
+    if map_ui.albums_open {
+        egui::ScrollArea::vertical().id_salt("map-albums").show(ui, |ui| crate::panels::left::albums_rows(app, ui, None));
+    }
 }
 
 #[cfg(test)]

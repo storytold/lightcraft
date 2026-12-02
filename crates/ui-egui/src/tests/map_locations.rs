@@ -509,3 +509,26 @@ fn edit_radius_applied_unedited_keeps_the_radius() {
     assert_eq!(location(&mut h, tiny)["radius"].as_f64(), Some(1.0));
     assert!(h.app.ui.map.editing_radius.is_none());
 }
+
+/// Given an album of two placed photos, When the Map view's Albums section is opened and the album
+/// clicked, Then the map shows only those two photos as pins.
+#[test]
+fn an_album_picked_in_the_map_view_becomes_the_pins() {
+    // (tall enough to list every demo album without scrolling)
+    let (mut h, ids) = demo([1200.0, 1400.0]);
+    h.app.run("library.select", json!({"ids": [ids[0], ids[3]]})).unwrap();
+    let album = h.app.run("album.create", json!({"name": "Trip", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.fit", json!({})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["withGps"], 6, "the whole library first");
+    let toggle = widget(&h, "icon:map:albums:toggle").expect("the Albums header").center();
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(h.app.ui.map.albums_open, "opened");
+    let row =
+        widget(&h, &format!("source:album:{album}")).or_else(|| widget(&h, &format!("label:album:{album}"))).expect("the album listed").center();
+    click(&mut h, row, egui::PointerButton::Primary);
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    assert_eq!(s["withGps"], 2, "the album's photos: {}", s["withGps"]);
+    assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
+}

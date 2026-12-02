@@ -150,7 +150,8 @@ release build (`narrowing_and_counting_many_photos`).
 Saved locations are named circles on the map: a centre and a radius (1 m to 1000 km), measured along the
 Earth's surface, so a circle across ±180° or around a pole holds what it should.
 
-- **The list** is in the navigator panel at the left of the map (Window ▸ Map ▸ Map Navigator). Each location
+- **The list** is in the navigator panel at the left of the map (Window ▸ Map ▸ Map Navigator), above its **Albums**
+  section: open it (its header) to pick another album without leaving the map, and the pins follow. Each location
   shows how many photos in view are inside it. A click goes to it (the map centres and zooms to show it) and
   makes it the active one. Its checkbox selects its photos in view, or takes them out of the selection. Its
   right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
@@ -300,6 +301,7 @@ and the ArcGIS API key. The map's offline note ("Map tiles are off (Settings ›
 |---|---|---|
 | `map.showPins` | `{on?}` | Hide Pins off / on (toggles without `on`) → `{on}` (app only) |
 | `map.showLocations` | `{on?}` | The saved locations list (navigator panel) → `{on}` (app only) |
+| `map.showAlbums` | `{on?}` | The navigator panel's Albums section, under the saved locations (toggles without `on`; saved in `ui.json`) → `{on}` (app only) |
 | `map.settings` | — | Opens Settings ▸ Map (app only) |
 
 `map.state` also reports `showPins` and `showLocations`. Widgets: `map:hidePins`, `settings:mapSource:<id>`,
