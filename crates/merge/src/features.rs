@@ -288,8 +288,11 @@ pub fn match_features(a: &Features, b: &Features, ratio: f32) -> Vec<(usize, usi
             || (Vec::new(), Vec::new()),
             |(mut ra, ca), (rb, cb)| {
                 ra.extend(rb);
+                // (an empty side is the identity: zipping with it would drop every column)
                 let cols = if ca.is_empty() {
                     cb
+                } else if cb.is_empty() {
+                    ca
                 } else {
                     ca.into_iter().zip(cb).map(|(x, y)| if y.0 < x.0 || (y.0 == x.0 && y.1 < x.1) { y } else { x }).collect()
                 };
