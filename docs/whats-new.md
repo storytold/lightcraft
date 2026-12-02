@@ -88,6 +88,10 @@
   edited change along such edges and in fine detail. Even areas change by about 0.5 ΔE on average (their noise grain is
   rendered slightly differently), with no shift in colour.
 
+### ISO for Panasonic and Leica raws
+- Panasonic and Leica raws (RW2, RWL and the older RAW files) now import with their ISO. Many bodies used to show
+  none (issue #3508). Photos imported earlier get it with Photo ▸ Reload from Disk.
+
 ### Flatpak updates
 - Help ▸ Check for Updates can now reach the release service and update standalone Flatpak bundles.
   This permissions repair must first arrive through your existing host-side update method. Flatpaks
