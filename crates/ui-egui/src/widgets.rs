@@ -248,10 +248,11 @@ pub struct NoticeClicks {
 /// A panel notice for a raw shown from its embedded preview (Edit, Info): an amber info icon,
 /// "Preview only", the explanation and a Reload from Disk button (`button:reloadPreviewOnly:{key}`:
 /// for a file a newer version can decode that was offline when its library opened). Registered as
-/// `notice:previewOnly:{key}`. For a Nikon High Efficiency NEF, `dng` says where Adobe DNG Converter stands: a line
+/// `notice:previewOnly:{key}`. For a Nikon High Efficiency NEF, `dng` says where Adobe DNG Converter stands (`count`: how
+/// many photos its Convert button converts, [`crate::dng_convert::convert_count`]): a line
 /// while it converts or after it failed, and a Convert button (`button:convertHighEfficiency:{key}`) when it is
 /// installed, or how to get it.
-pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&crate::dng_convert::Status>) -> NoticeClicks {
+pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&crate::dng_convert::Status>, count: usize) -> NoticeClicks {
     use crate::dng_convert::Status;
     let mut clicks = NoticeClicks::default();
     let t = Tokens::get(ui.ctx());
@@ -296,13 +297,18 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&cr
                 }
                 Some(Status::Ready) => {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr(
+                    let text = if count > 1 {
+                        crate::i18n::tr_format!(
+                            "Adobe DNG Converter is installed: convert the {n} selected files to develop them from their raw data. Edits made on the embedded JPEG may look different on the raw data.",
+                            n = count
+                        )
+                    } else {
+                        crate::i18n::tr(
                             "Adobe DNG Converter is installed: convert this file to develop it from its raw data. Edits made on the embedded JPEG may look different on the raw data.",
-                        ))
-                        .size(11.5)
-                        .color(t.text_label),
-                    );
+                        )
+                        .to_string()
+                    };
+                    ui.label(egui::RichText::new(text).size(11.5).color(t.text_label));
                 }
                 None => {}
             }
@@ -313,7 +319,8 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str, dng: Option<&cr
                 if matches!(dng, Some(Status::Ready | Status::Failed(_))) {
                     // (a short label that fits a narrow panel, not "Convert to DNG": that is Photo ▸ Convert to DNG, which
                     // relinks the photo to a DNG beside it)
-                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), "Convert with Adobe", false)
+                    let label = if count > 1 { crate::i18n::tr_format!("Convert {n} with Adobe", n = count) } else { "Convert with Adobe".to_string() };
+                    clicks.convert = text_button(ui, &format!("convertHighEfficiency:{key}"), &label, false)
                         .on_hover_text(crate::i18n::tr("Convert with Adobe DNG Converter"))
                         .clicked();
                 }
@@ -1199,14 +1206,14 @@ mod tests {
         let mut rects = Vec::new();
         let mut out = ctx.run_ui(input.clone(), |ui| {
             panel = ui.max_rect();
-            preview_only_notice(ui, "edit", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Ready));
+            preview_only_notice(ui, "edit", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Ready), 12);
             rects = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.clone());
         });
         out.textures_delta.clear();
         // the converting line (a spinner and its text) wraps too: the notice stays as wide as the panel
         let mut converting = Vec::new();
         let mut out = ctx.run_ui(input, |ui| {
-            preview_only_notice(ui, "busy", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Converting));
+            preview_only_notice(ui, "busy", "Nikon High Efficiency NEF (test)", Some(&crate::dng_convert::Status::Converting), 1);
             converting = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.clone());
         });
         out.textures_delta.clear();

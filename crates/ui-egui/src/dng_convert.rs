@@ -159,11 +159,7 @@ pub fn convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
 /// for `id` alone.
 pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
     app.dng.for_library(app.session.library_generation());
-    let selected = app.session.selected();
-    if !selected.contains(&id) {
-        return convert(app, ctx, id);
-    }
-    let ids: Vec<PhotoId> = selected.into_iter().filter(|s| matches!(status(app, *s), Some(Status::Ready | Status::Failed(_)))).collect();
+    let ids = selection_to_convert(app, id);
     if ids.len() <= 1 {
         return convert(app, ctx, id);
     }
@@ -174,6 +170,21 @@ pub fn convert_selection(app: &mut LightcraftApp, ctx: &egui::Context, id: Photo
         return;
     }
     start_batch(app, ctx, &ids);
+}
+
+/// The photos the notice's Convert on photo `id` converts with it: the selected High Efficiency NEFs that can be
+/// converted, when `id` is selected (empty otherwise).
+fn selection_to_convert(app: &LightcraftApp, id: PhotoId) -> Vec<PhotoId> {
+    let selected = app.session.selected();
+    if !selected.contains(&id) {
+        return Vec::new();
+    }
+    selected.into_iter().filter(|s| matches!(status(app, *s), Some(Status::Ready | Status::Failed(_)))).collect()
+}
+
+/// How many photos the notice's Convert on photo `id` converts ([`convert_selection`]): at least 1.
+pub fn convert_count(app: &LightcraftApp, id: PhotoId) -> usize {
+    selection_to_convert(app, id).len().max(1)
 }
 
 /// Photo `id` waits for the batch running now; [`start_queued`] converts every waiting photo in one batch after it.
@@ -237,6 +248,13 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let planned: Vec<_> = planned.into_iter().filter(|p| !app.dng.running.contains(&p.item.id)).collect();
     if planned.is_empty() {
         return Some(Ok(json!({"background": true, "count": 0})));
+    }
+    // (one batch at a time: a command while one runs, from the Photo menu or an agent, waits for it)
+    if !app.dng.running.is_empty() {
+        for p in &planned {
+            enqueue(app, p.item.id);
+        }
+        return Some(Ok(json!({"background": true, "count": planned.len(), "queued": true})));
     }
     let converter = match converter(app) {
         Some(c) => c,

@@ -244,3 +244,26 @@ fn waiting_photos_convert_in_one_batch_and_stop_with_the_running_one() {
     // (they waited and never ran: Convert is offered again)
     assert_eq!((super::status(&app, b), super::status(&app, c)), (Some(Status::Ready), Some(Status::Ready)));
 }
+
+/// The notice counts the photos its Convert takes (review of #4051: "Convert 3 with Adobe"), and a command while a
+/// conversion runs (Photo menu, an agent) waits for it instead of starting a second batch.
+#[test]
+fn the_notice_counts_the_selection_and_a_command_waits_for_a_running_batch() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-dngconv-count-{}", std::process::id())));
+    let (mut app, a, b) = app_with_he_photos(&dir.0);
+    let c = third(&app);
+    let ctx = egui::Context::default();
+    app.session.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    assert_eq!(super::convert_count(&app, a), 3);
+    app.session.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    assert_eq!(super::convert_count(&app, a), 1, "a photo outside the selection converts alone");
+
+    super::convert(&mut app, &ctx, a);
+    let r = super::command(&mut app, &json!({"ids": [b.0, c.0]}));
+    assert_eq!(r, Some(Ok(json!({"background": true, "count": 2, "queued": true}))));
+    assert_eq!(app.session.activity.list().iter().filter(|r| r.kind == "dngConvert").count(), 1, "no second batch");
+    assert_eq!((super::status(&app, b), super::status(&app, c)), (Some(Status::Queued), Some(Status::Queued)));
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+    assert!(matches!(super::status(&app, c), Some(Status::Failed(_))), "it ran after the first: {:?}", super::status(&app, c));
+}

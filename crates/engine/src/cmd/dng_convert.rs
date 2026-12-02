@@ -28,6 +28,16 @@ pub fn is_candidate(p: &lightcraft_catalog::Photo) -> bool {
         && matches!(&p.source, Source::File { path } if dc::is_nef_path(Path::new(path)))
 }
 
+/// Enabled (Photo menu) when the selection holds a Nikon High Efficiency NEF that can be converted.
+fn has_high_efficiency(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    if s.selected().iter().any(|id| s.catalog.photo(*id).is_some_and(|p| is_candidate(p))) {
+        Ok(())
+    } else {
+        Err("no Nikon High Efficiency NEF shown from its embedded preview is selected".into())
+    }
+}
+
 /// A photo to convert: what Reload needs, and the content hash its DNG is cached under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
@@ -203,10 +213,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.convertHighEfficiency",
             "Convert with Adobe DNG Converter",
-            [],
+            ["Photo"],
             None,
-            "{ids?, wait?} — Nikon High Efficiency (HE / HE★) NEFs shown from their embedded preview are converted to DNG by Adobe DNG Converter, when the user installed it (a separate free program; LightCraft has no licence for the codec), and then developed from that DNG; the DNG is kept in LightCraft's cache (`app.dngConverter` → cacheDir), the NEF stays the photo's file and is never changed; in the app the conversion runs in the background (activity row `dngConvert`, cancellable) and the reply is {background: true, count} unless `wait: true` → {converted: [ids], failed: [{id, error}], reloaded: [ids]}",
-            has_selection,
+            "{ids?, wait?} — Nikon High Efficiency (HE / HE★) NEFs shown from their embedded preview are converted to DNG by Adobe DNG Converter, when the user installed it (a separate free program; LightCraft has no licence for the codec), and then developed from that DNG; the DNG is kept in LightCraft's cache (`app.dngConverter` → cacheDir), the NEF stays the photo's file and is never changed; in the app the conversion runs in the background (activity row `dngConvert`, cancellable) and the reply is {background: true, count} (with `queued: true` when it waits for the conversion running now) unless `wait: true` → {converted: [ids], failed: [{id, error}], reloaded: [ids]}",
+            has_high_efficiency,
             convert
         ),
         cmd!(

@@ -319,6 +319,29 @@ pub(crate) fn as_shot_wb_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_cat
     ((converted || (ph.develops_raw() && !ph.relative_wb())) && ph.as_shot_wb != Some(read)).then_some(Op::SetAsShotWb { id, wb: Some(read) })
 }
 
+/// The op that keeps an unedited photo unedited when it starts or stops developing from a converted DNG (issue #3921):
+/// what it develops from changes its defaults (As Shot white balance on the DNG's Kelvin scale, or back to the
+/// embedded preview's), so its settings become the new defaults. A photo the user edited, or one with a default-preset
+/// look, keeps its settings.
+pub(crate) fn converted_defaults_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
+    let converted = info.converted_dng && info.preview_only.is_none();
+    if converted == ph.converted_dng() || ph.is_edited() || ph.import_look.is_some() {
+        return None;
+    }
+    let mut after = ph.clone();
+    after.preview_checked = if converted { lightcraft_catalog::CONVERTED_DNG_STAMP.to_string() } else { ph.preview_stamp(&info.preview_only) };
+    after.preview_only = info.preview_only.clone();
+    after.as_shot_wb = info.as_shot_wb.filter(|(t, tint)| t.is_finite() && tint.is_finite()).or(ph.as_shot_wb);
+    after.embedded_lens = info.embedded_lens.map(Box::new);
+    let defaults = after.camera_defaults();
+    (defaults != *ph.develop).then(|| Op::SetDevelop {
+        id,
+        settings: std::sync::Arc::new(defaults),
+        label: "Reload Changed Files".into(),
+        edited: ph.edited.clone(),
+    })
+}
+
 /// The ops that bring photo `id` and its virtual copies up to date with what their file is now
 /// (`info`, a fresh probe), appended to `ops`; the photos they change are appended to `changed`.
 /// Reload and the preview-only recheck (`library.recheckPreviewOnly`) share it.
@@ -333,8 +356,13 @@ pub(crate) fn reload_ops(
     // camera fields the catalog lacks (e.g. a raw imported before its format was read) are filled in;
     // nothing already set is overwritten
     let meta_ops = fill_missing_meta(id, ph, info);
-    let mut mine: Vec<Op> =
-        content_op(id, ph, info.clone()).into_iter().chain(meta_ops).chain(lens_ops(id, ph, info)).chain(as_shot_wb_op(id, ph, info)).collect();
+    let mut mine: Vec<Op> = content_op(id, ph, info.clone())
+        .into_iter()
+        .chain(meta_ops)
+        .chain(lens_ops(id, ph, info))
+        .chain(as_shot_wb_op(id, ph, info))
+        .chain(converted_defaults_op(id, ph, info))
+        .collect();
     if !mine.is_empty() {
         ops.append(&mut mine);
         changed.push(id);
@@ -350,6 +378,7 @@ pub(crate) fn reload_ops(
             .chain(shutter_op)
             .chain(lens_ops(c.id, c, info))
             .chain(as_shot_wb_op(c.id, c, info))
+            .chain(converted_defaults_op(c.id, c, info))
             .collect();
         if !theirs.is_empty() {
             ops.extend(theirs);

@@ -104,9 +104,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // opened in Edit: converted now when the user turned that on (Settings ▸ Performance)
         crate::dng_convert::auto_convert(app, ui.ctx(), id);
         let dng = crate::dng_convert::status(app, id);
+        let count = crate::dng_convert::convert_count(app, id);
         let clicks = egui::Frame::NONE
             .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 12 })
-            .show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why, dng.as_ref()))
+            .show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why, dng.as_ref(), count))
             .inner;
         if clicks.reload {
             reload_preview_only(app, ui.ctx(), id);

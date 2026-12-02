@@ -339,5 +339,7 @@
   "Found: {path}": "Gefunden: {path}",
   "Adobe DNG Converter failed: {why}": "Adobe DNG Converter ist fehlgeschlagen: {why}",
   "{n} raws converted, {f} failed": "{n} RAWs konvertiert, {f} fehlgeschlagen",
-  "{n} converted DNGs could not be deleted (see the log)": "{n} konvertierte DNGs konnten nicht gelöscht werden (siehe Protokoll)"
+  "{n} converted DNGs could not be deleted (see the log)": "{n} konvertierte DNGs konnten nicht gelöscht werden (siehe Protokoll)",
+  "Convert {n} with Adobe": "{n} mit Adobe konvertieren",
+  "Adobe DNG Converter is installed: convert the {n} selected files to develop them from their raw data. Edits made on the embedded JPEG may look different on the raw data.": "Adobe DNG Converter ist installiert: Konvertieren Sie die {n} ausgewählten Dateien, um sie aus ihren Rohdaten zu entwickeln. Am eingebetteten JPEG vorgenommene Bearbeitungen können auf den Rohdaten anders aussehen."
 }

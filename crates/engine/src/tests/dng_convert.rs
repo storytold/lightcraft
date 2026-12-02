@@ -104,6 +104,16 @@ fn hash_of(x: &Setup) -> String {
 fn a_converted_dng_develops_the_photo_and_the_nef_stays_its_file() {
     let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut x = setup("develop");
+    // as a real HE NEF imports: embedded lens data (lens corrections on), and the defaults of a rendered file (no
+    // sharpening or colour noise reduction, which a raw's defaults have)
+    x.s.catalog
+        .apply(lightcraft_catalog::Op::SetEmbeddedLens { id: x.id, lens: Some(Box::new(lightcraft_develop::EmbeddedLens::default())) })
+        .unwrap();
+    let defaults = x.s.catalog.photo(x.id).unwrap().camera_defaults();
+    assert!(defaults.optics.lens_profile && !defaults.is_unedited());
+    x.s.catalog
+        .apply(lightcraft_catalog::Op::SetDevelop { id: x.id, settings: std::sync::Arc::new(defaults), label: "Import".into(), edited: None })
+        .unwrap();
     let before = x.s.catalog.photo(x.id).unwrap().clone();
     let conv = copying(&x.dir, &x.dng);
     dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
@@ -125,6 +135,7 @@ fn a_converted_dng_develops_the_photo_and_the_nef_stays_its_file() {
     assert_eq!(after.format, "NEF");
     assert_eq!(after.content_hash, before.content_hash, "the NEF's hash");
     assert!(after.as_shot_wb.is_some(), "the DNG's as-shot white");
+    assert!(!before.is_edited() && !after.is_edited(), "converting is not an edit: {:?}", after.develop.wb);
     assert!(dc::photo_dng(&after).is_some_and(|d| d.is_file()));
     assert!(x.s.render_now(x.id, 32, 24).is_ok());
 
@@ -152,6 +163,27 @@ fn a_converted_dng_develops_the_photo_and_the_nef_stays_its_file() {
     x.s.execute("photo.reload", &json!({"ids": [x.id.0], "wait": true})).unwrap();
     let back = x.s.catalog.photo(x.id).unwrap().clone();
     assert!(back.preview_only.is_some() && !back.converted_dng());
+    assert!(!back.is_edited(), "back on its preview, still unedited");
+}
+
+/// Converting a photo the user edited keeps the edits (only an unedited photo takes the DNG's defaults).
+#[cfg(unix)]
+#[test]
+fn converting_keeps_the_edits_of_an_edited_photo() {
+    let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = setup("edited");
+    x.s.execute("library.select", &json!({"ids": [x.id.0], "active": x.id.0})).unwrap();
+    x.s.execute("develop.set", &json!({"values": {"light.exposure": 0.7}})).unwrap();
+    let edited = x.s.catalog.photo(x.id).unwrap().develop.clone();
+    assert!(x.s.catalog.photo(x.id).unwrap().is_edited());
+    let conv = copying(&x.dir, &x.dng);
+    dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
+    x.s.execute("photo.convertHighEfficiency", &json!({"ids": [x.id.0], "wait": true})).unwrap();
+    dc::set_settings(dc::Settings::default());
+    let after = x.s.catalog.photo(x.id).unwrap().clone();
+    assert!(after.converted_dng());
+    assert_eq!(after.develop.light.exposure, edited.light.exposure, "the edit stays");
+    assert!(after.is_edited());
 }
 
 /// Deleting the converted DNGs keeps the smart preview of a photo whose NEF is offline: nothing else could develop it.
@@ -361,5 +393,39 @@ fn adobe_dng_converter_converts_a_real_high_efficiency_nef() {
     let tone = info.camera_tone.expect("a tone fitted to the NEF's camera JPEG");
     let plain = lightcraft_pipeline::tone::ToneMap::new(0.0, 0.0, 0.0);
     assert!(tone.apply(0.18) > plain.apply(0.18), "midtones: fitted {} vs plain {}", tone.apply(0.18), plain.apply(0.18));
+
+    // imported and converted in a library, the photo is not marked as edited
+    dc::set_cache_dir(Some(dir.join("library-cache")));
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [nef.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(!s.catalog.photo(id).unwrap().is_edited());
+    dc::set_settings(dc::Settings { path: Some(converter.clone()), ..Default::default() });
+    let r = s.execute("photo.convertHighEfficiency", &json!({"ids": [id.0], "wait": true}));
+    dc::set_settings(dc::Settings::default());
+    dc::set_cache_dir(None);
+    assert_eq!(r.unwrap()["converted"], json!([id.0]));
+    let p = s.catalog.photo(id).unwrap();
+    assert!(
+        p.converted_dng() && !p.is_edited(),
+        "converting is not an edit: {:?}, lens profile {}, embedded lens {}",
+        p.develop.wb,
+        p.develop.optics.lens_profile,
+        p.embedded_lens.is_some()
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Photo ▸ Convert with Adobe DNG Converter is enabled for a selection that holds a High Efficiency NEF shown from its
+/// preview (also in the grid, where the Edit panel shows no notice), and not for other photos.
+#[test]
+fn the_photo_menu_item_is_enabled_for_a_high_efficiency_selection() {
+    let mut x = setup("menu");
+    let spec = crate::command_specs().iter().find(|c| c.id == "photo.convertHighEfficiency").unwrap();
+    assert_eq!(spec.menu, ["Photo"]);
+    x.s.execute("library.select", &json!({"ids": [x.id.0], "active": x.id.0})).unwrap();
+    assert!((spec.enabled)(&x.s).is_ok());
+    x.s.execute("library.select", &json!({"ids": [], "active": null})).unwrap();
+    assert!((spec.enabled)(&x.s).is_err());
 }
