@@ -180,6 +180,22 @@ opt-level = 1
 [profile.dev.package.lightcraft-engine]
 opt-level = 1
 
+# Keep core image/tile pipeline crates at opt-level = 1 so UI tile-rendering tests stay fast.
+[profile.dev.package.lightcraft-pipeline]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raster]
+opt-level = 1
+
+[profile.dev.package.lightcraft-color]
+opt-level = 1
+
+[profile.dev.package.lightcraft-develop]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raw]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
