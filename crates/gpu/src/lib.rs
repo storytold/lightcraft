@@ -320,6 +320,13 @@ pub(crate) fn device() -> Option<&'static ctx::Gpu> {
     if WINDOW_PENDING.load(Ordering::Acquire) {
         return None;
     }
+    create_device()
+}
+
+/// Create the device (once; later calls return the first outcome), or `None` when creating it
+/// failed or the process is ending.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_device() -> Option<&'static ctx::Gpu> {
     // creating the device is a long call into the driver: not once the process is ending
     let _work = exit::enter()?;
     GPU.get_or_init(|| {
@@ -342,18 +349,55 @@ pub(crate) fn existing_device() -> Option<&'static ctx::Gpu> {
     GPU.get().and_then(|g| g.as_ref().ok())
 }
 
-/// For tests only: the render device and its queue (creating it, like [`available`]), so a test
-/// that needs a device draws on this one instead of creating another. Creating another Vulkan
-/// instance while this device is in use on another thread crashes Vulkan loaders before 1.4.345
+/// For tests (hidden, like [`inject_fault`]): the render device and its queue, so a test that needs
+/// a device draws on this one instead of creating another. Creating another Vulkan instance while
+/// this device is in use on another thread crashes Vulkan loaders before 1.4.345
 /// (KhronosGroup/Vulkan-Loader#1863: `vkEnumeratePhysicalDevices` unloads drivers, and frees loader
-/// state, that a device call on another thread is walking). Work a test submits on it isn't counted
-/// by [`wait_idle`], and an uncaptured error on it marks the whole process's GPU broken. While GPU
-/// rendering is turned off this returns the device only if it already exists. `None` without a
-/// usable render device.
+/// state, that a device call on another thread is walking).
+///
+/// Unlike a render, this creates the device while GPU rendering is turned off by the preference
+/// (which other tests switch: `app.gpu`), and waits while the window's device is being adopted. So
+/// `None` means no render device can exist in this process any more: the environment switches the
+/// GPU off, creating the device failed, or the process is ending. Only then may a test create a
+/// device of its own without racing this one.
+///
+/// What the caller does on the device is its own: [`wait_idle`] doesn't count it, and an error
+/// outside the caller's error scopes stops GPU rendering for the whole process.
+///
+/// When the process is ending ([`shutting_down`]) a test must not create a device of its own either:
+/// it would be created during teardown.
+///
+/// The wait for the window's device has a deadline (60 s): past it this panics rather than return
+/// `None`, which would let the test create a device that races the window's.
+///
+/// Never call this from the app: it overrides the switch that keeps the GPU off, including after a
+/// launch that crashed while creating the device (#136). So it exists only in this crate's tests and
+/// with the `test-support` feature, which only dev-dependencies turn on.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[allow(clippy::panic, reason = "a window device that stays pending fails the test that waits for it")]
 pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    device().map(|g| (g.device.clone(), g.queue.clone()))
+    if env_disabled() {
+        return None;
+    }
+    // (the adoption clears it whatever the outcome, and the window's device may become this one;
+    // it creates a device and builds the kernels, which can take a while on a slow or busy machine)
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + WAIT;
+    while WINDOW_PENDING.load(Ordering::Acquire) && GPU.get().is_none() {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "gpu::shared_device: the window's device was still pending after {WAIT:?} \
+                 (set_window_device_pending(true) without an adoption or set_window_device_pending(false))"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let g = match GPU.get() {
+        Some(g) => g.as_ref().ok(),
+        None => create_device(),
+    };
+    g.map(|g| (g.device.clone(), g.queue.clone()))
 }
 
 /// Create the device and compile the kernels on a background thread now (once the window is up),
