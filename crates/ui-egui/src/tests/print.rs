@@ -639,3 +639,31 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+
+/// Runs only on the dedicated scheduler after the workflow has checked its file-device URI.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the isolated CUPS file queue"]
+fn selected_photo_reaches_the_private_cups_queue() {
+    let case = std::env::var("LIGHTCRAFT_CAPTURE_CASE").unwrap();
+    let (paper, gray) = match case.as_str() {
+        "letter-color" => ("letter", false),
+        "a4-gray" => ("a4", true),
+        _ => panic!("unknown capture case"),
+    };
+    let library = SyntheticLibrary::new(&format!("private-print-{case}"));
+    let mut app = library.app();
+    app.services.print_host = Some(crate::PrinterHost::default());
+    app.run("print.set", json!({"layout":{"page":{"paper":paper}},"job":{"ppi":100.0,"grayscale":gray}})).unwrap();
+    let result = app.run("app.printQueue", json!({"printer":"craft-print-capture"})).unwrap();
+    assert_eq!(result["background"], true);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    assert!(h.step_until(Duration::from_secs(90), |h| h.app.export.is_none()));
+    let result = h.app.last_export_result.as_ref().expect("print finished without reporting a successful result");
+    assert_eq!(result["cancelled"], false);
+    let job = &result["files"][0];
+    assert_eq!(job["pages"], 1);
+    assert_eq!(job["photos"], 1);
+    assert_eq!(job["printer"], "craft-print-capture");
+    println!("LIGHTCRAFT_RECEIPT={}", job["receipt"].as_str().unwrap());
+}
