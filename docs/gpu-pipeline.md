@@ -385,9 +385,10 @@ the threads of a workgroup read pixels 16 apart, and it took 9–15× as long as
 Summing each pixel's window instead (adjacent threads, adjacent pixels): 1.9–2.0 s, with the GPU's
 NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`LIGHTCRAFT_PROFILE`). Summing the window
 costs 2r + 1 reads per pixel, though: at Dehaze's radius (sigma = 2 % of the long edge) one
-horizontal pass took 1.8 s on an Intel iGPU at 6000 × 4000, and 8.8 s at radius 500. So from radius 8
-(`TRANSPOSE_FROM`) the horizontal passes run as vertical passes on the transposed image (`transpose`
-in `blur.wgsl`: two transposes, then a running sum with coalesced reads), and the vertical pass's run
+horizontal pass took 1.8 s on an Intel iGPU at 6000 × 4000, and 8.8 s at radius 500. So when any of
+a blur's box radii is 8 or more (`TRANSPOSE_FROM`), all of its horizontal passes run as vertical
+passes on the transposed image (`transpose` in `blur.wgsl`: two transposes, then a running sum with
+coalesced reads), including passes whose own radius is below 8, and the vertical pass's run
 grows with the radius, so the work per pixel is bounded at any radius. Whole blur at sigma 120, before
 → after: 2482 → 120 ms (one channel) and 9192 → 404 ms (three) on the Intel iGPU; 75.6 → 9.3 ms and
 118 → 46.5 ms on an RTX 4060. The ignored test `bench_kernels` (`crates/gpu/src/render.rs`) times the
