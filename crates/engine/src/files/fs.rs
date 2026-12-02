@@ -84,15 +84,13 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
     let loader: FileLoader =
         Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with.dng, |bytes| load_vec(bytes, max_edge, with)));
     let probe: FileProbe = Arc::new(|path: &str| {
-        use std::io::Read;
         // one open, then everything from the open file: its size and modification time are not
         // round trips of their own (on a network share each of them is one)
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
         let meta = file.metadata().ok();
         let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
         let _permit = crate::memory::work_gate().acquire(len);
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
         let mut info = probe_bytes(path, &bytes)?;
         if info.preview_only.is_some() {
             with_converted_dng(path, &mut info);
@@ -128,14 +126,14 @@ fn fs_load<T>(path: &str, max_edge: usize, dng: Option<&std::path::Path>, load: 
 /// other file is read: a photo the catalog doesn't mark as converted never looks for a DNG.
 fn read_source(path: &str, dng: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
     if let Some(dng) = dng {
-        match std::fs::read(dng) {
+        match crate::read_file::read_regular(dng, crate::read_file::MAX_MEDIA_BYTES) {
             Ok(bytes) => return Ok(bytes),
             // (a cleared or purged cache: the photo shows its embedded preview until it is converted again)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("converted DNG {} can't be read, developing {path} instead: {e}", dng.display()),
         }
     }
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
 }
 
 /// A preview-only NEF whose converted DNG is cached (a High Efficiency NEF, issue #3921) is described from the DNG: its size, orientation,
@@ -150,7 +148,7 @@ pub(super) fn with_converted_dng(path: &str, info: &mut crate::media::ProbeInfo)
     }
     let Some(hash) = info.content_hash.as_deref() else { return };
     let Some(dng) = crate::dng_converter::dng_path(std::path::Path::new(path), hash).filter(|d| d.is_file()) else { return };
-    let Ok(bytes) = std::fs::read(&dng) else { return };
+    let Ok(bytes) = crate::read_file::read_regular(&dng, crate::read_file::MAX_MEDIA_BYTES) else { return };
     let Ok(d) = probe_bytes(path, &bytes) else { return };
     if d.preview_only.is_some() || d.kind != info.kind {
         return;
@@ -165,11 +163,12 @@ pub(super) fn with_converted_dng(path: &str, info: &mut crate::media::ProbeInfo)
 }
 
 /// The modification time in `meta` as ISO 8601 (see [`ProbeInfo::file_modified`]); `None` when the
-/// filesystem doesn't say or the time is before 1970.
+/// filesystem doesn't say or the time is before 1970. In the host's time zone, like every date the
+/// catalog stores: this is the capture date of a file that carries none of its own.
 fn modified_iso(meta: &std::fs::Metadata) -> Option<String> {
     let t = meta.modified().ok()?;
     let secs = i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
-    Some(crate::import::civil(secs))
+    Some(crate::import::local_civil(secs))
 }
 
 impl crate::Session {

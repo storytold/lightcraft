@@ -342,7 +342,7 @@ pub fn check_dng(path: &Path) -> Result<(), String> {
     }
     let usize_len = usize::try_from(len).unwrap_or(usize::MAX);
     let _permit = crate::memory::work_gate().acquire(usize_len);
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = crate::read_file::read_regular(path, MAX_DNG).map_err(|e| format!("{}: {e}", path.display()))?;
     if lightcraft_raw::probe(&bytes) != Some(lightcraft_raw::RawFormat::Dng) {
         return Err("Adobe DNG Converter wrote a file that is not a DNG".into());
     }

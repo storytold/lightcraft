@@ -2,12 +2,16 @@ use serde_json::{Value, json};
 
 use crate::{Selection, Session, command_specs};
 
+#[cfg(feature = "denoise")]
+mod aidefringe;
 mod album_loops;
 mod album_missing;
 mod album_order;
 mod album_remove;
 mod albums_local;
 mod autosync_wb;
+mod batch_sidebar;
+mod bursts;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -37,10 +41,13 @@ mod lens_refresh;
 mod libops;
 mod library;
 mod lightroom_folder;
+mod lightroom_history;
 mod mask_effects;
 mod mask_geometry;
 mod merge;
 mod move_to_share;
+#[cfg(unix)]
+mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
@@ -49,6 +56,7 @@ mod preview_prep;
 mod print;
 mod process;
 mod recheck;
+mod relocate;
 mod segment;
 mod settings_files;
 mod shelved_folder;
@@ -58,6 +66,7 @@ mod slideshow_export;
 mod slow_drive;
 mod spots;
 mod sync;
+mod task_queue;
 mod view_follow;
 pub(super) mod xmp;
 
@@ -386,6 +395,84 @@ fn permanently_deleting_explicit_targets_keeps_the_surviving_selection() {
     assert_eq!(s.catalog.to_snapshot(), snapshot);
 }
 
+/// `lensBlur.brushStroke` adds a stroke to the Focus or the Blur brush (clamped, undoable); hostile
+/// input is an error; `lensBlur.brushReset` clears one brush or both.
+#[test]
+fn lens_blur_brush_strokes_and_reset() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    s.execute(
+        "lensBlur.brushStroke",
+        &json!({"mode": "focus", "points": [[0.2, 0.3], [0.25, 0.3]], "size": 9.0, "amount": 40, "feather": f64::NAN, "autoMask": true}),
+    )
+    .unwrap();
+    s.execute("lensBlur.brushStroke", &json!({"mode": "blur", "points": [[0.7, 0.6]]})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    let (f, b) = (&d.lens_blur.focus_strokes, &d.lens_blur.blur_strokes);
+    assert_eq!((f.len(), b.len()), (1, 1));
+    assert_eq!(f[0].points.len(), 2);
+    assert!(f[0].size == 0.5 && f[0].density == 40.0 && f[0].feather == lightcraft_develop::BrushStroke::default().feather && f[0].auto_mask);
+    for bad in [
+        json!({"mode": "sideways", "points": [[0.5, 0.5]]}),
+        json!({"mode": "focus", "points": []}),
+        json!({"mode": "focus"}),
+        json!({"mode": "blur", "points": [[0.5, 0.5]], "pressure": [0.5, 0.5]}),
+    ] {
+        assert!(s.execute("lensBlur.brushStroke", &bad).is_err(), "{bad}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.develop_of(id).unwrap().lens_blur.blur_strokes.is_empty(), "a stroke is one undo step");
+    s.execute("lensBlur.brushStroke", &json!({"mode": "blur", "points": [[0.7, 0.6]]})).unwrap();
+    s.execute("lensBlur.brushReset", &json!({"mode": "blur"})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert!(d.lens_blur.blur_strokes.is_empty() && d.lens_blur.focus_strokes.len() == 1);
+    assert!(s.execute("lensBlur.brushReset", &json!({"mode": "nope"})).is_err());
+    s.execute("lensBlur.brushReset", &json!({})).unwrap();
+    assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
+}
+
+/// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
+/// leaves the photo as it was: no empty mask, the blur not switched on.
+#[test]
+fn find_subject_without_the_model_changes_nothing() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    // (never the machine's own model: a folder that has none)
+    s.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-no-sam3-{}", std::process::id())));
+    let before = s.develop_of(id).unwrap();
+    let e = s.execute("lensBlur.findSubject", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("SAM 3") || e.to_string().contains("AI masks"), "{e}");
+    let after = s.develop_of(id).unwrap();
+    assert!(after.masks.is_empty() && !after.lens_blur.enabled);
+    assert_eq!(*before, *after);
+}
+
+/// Deleting the mask that is the Lens Blur focus clears the focus, so a new mask that gets the same
+/// id doesn't become the focus; undo brings both back.
+#[test]
+fn deleting_the_focus_mask_clears_the_lens_blur_focus() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let radial = json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2});
+    s.execute("mask.add", &radial).unwrap();
+    let mid = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"enabled": true, "amount": 50, "focus_mask": mid}}})).unwrap();
+    s.execute("mask.delete", &json!({"id": mid})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.focus_mask, None);
+    // a new mask takes the freed id, and stays an ordinary mask
+    s.execute("mask.add", &radial).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert_eq!(d.masks[0].id, mid);
+    assert_eq!(d.lens_blur.focus_mask, None);
+    // undoing the add and the delete brings the focus back with its mask
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.focus_mask, Some(mid));
+    // other mask edits keep it
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.focus_mask, Some(mid));
+}
+
 /// `mask.brushStroke {connect: true}` (a ⇧-click) starts from the last point of the mask's last stroke: one straight
 /// stroke when the brush is unchanged, pieces whose size, feather and flow step from the last stroke's to the new
 /// values when it changed, and a plain dab when there is nothing to connect to.
@@ -422,6 +509,24 @@ fn connected_brush_strokes_start_where_the_last_one_ended() {
     // all of it is one undo step
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(strokes(&s).len(), 2);
+}
+
+/// A stroke sent again as it grows (its effect shows while painting) replaces itself; earlier strokes stay.
+#[test]
+fn a_stroke_sent_again_as_it_grows_replaces_itself() {
+    let mut s = demo();
+    s.execute("mask.add", &json!({"kind": "brush"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.1, 0.1]]})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]]})).unwrap();
+    for n in [3, 4] {
+        let pts: Vec<[f64; 2]> = (0..n).map(|i| [0.2 + 0.1 * i as f64, 0.2]).collect();
+        s.execute("mask.brushStroke", &json!({"points": pts, "continue": true})).unwrap();
+    }
+    let dev = active_dev(&s);
+    let Some(lightcraft_develop::MaskShape::Brush { strokes }) = dev.masks.first().and_then(|m| m.components.first()).map(|c| &c.shape) else {
+        panic!("a brush mask")
+    };
+    assert_eq!(strokes.iter().map(|s| s.points.len()).collect::<Vec<_>>(), vec![1, 4], "the earlier stroke stays, the live one is replaced");
 }
 
 #[test]
@@ -565,6 +670,9 @@ fn op_log_replay_reproduces_catalog() {
 #[test]
 fn command_sweep() {
     let mut s = demo();
+    // `aiDefringe.models.remove` would delete the model installed in the real defringe models folder
+    let models = std::env::temp_dir().join(format!("lc-sweep-defringe-models-{}", std::process::id()));
+    s.set_aidefringe_models_dir(Some(models.clone()));
     let mut ids = std::collections::HashSet::new();
     for c in command_specs() {
         assert!(ids.insert(c.id), "duplicate {}", c.id);
@@ -578,6 +686,7 @@ fn command_sweep() {
     // empty params must never start a download from the internet
     assert!(!s.place_names.download_started(), "the sweep started a place names download");
     assert!(s.commands().len() >= 70, "{}", s.commands().len());
+    let _ = std::fs::remove_dir_all(&models);
 }
 
 #[test]
@@ -1475,6 +1584,52 @@ fn find_similar_of_a_flat_photo_shows_an_empty_view_and_counts_zero() {
     assert_eq!(s.visible_cloned().len(), s.catalog.len());
 }
 
+/// Issue #3417: "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in
+/// Lightroom, instead of switching the rating rule off; "at least" no stars still shows all.
+#[test]
+fn rating_exactly_or_at_most_zero_shows_the_unrated_photos() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    s.execute("photo.rate", &json!({"rating": 0, "ids": ids})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 2, "ids": [ids[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5, "ids": [ids[1]]})).unwrap();
+    let unrated = ids.len() - 2;
+    for op in ["exactly", "atMost"] {
+        s.execute("library.filter", &json!({"rating": 0, "ratingOp": op})).unwrap();
+        let shown = s.visible_cloned();
+        assert_eq!(shown.len(), unrated, "{op} 0");
+        assert!(shown.iter().all(|id| s.catalog.photo(*id).unwrap().rating == 0), "{op} 0 shows only unrated photos");
+        assert_eq!(s.catalog.count(&s.filter), unrated);
+        let chips = crate::filter_chips(&s.filter, &s.catalog);
+        assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Unrated"], "{op}");
+        s.execute("library.filter", &chips[0].clear).unwrap();
+        assert_eq!(s.filter, Default::default(), "the chip clears the rule and its operator");
+        assert_eq!(s.visible_cloned().len(), ids.len());
+    }
+    s.execute("library.filter", &json!({"rating": 0, "ratingOp": "atLeast"})).unwrap();
+    assert_eq!(s.visible_cloned().len(), ids.len(), "at least no stars is every photo");
+    assert!(crate::filter_chips(&s.filter, &s.catalog).is_empty());
+
+    // A saved zero-star view must not widen an album that already excludes unrated photos.
+    for (name, rating, album_op, bar_op, expected) in [
+        ("Rated", 1, "atLeast", "exactly", 0),
+        ("Existing high scalar", 7, "exactly", "atMost", 0),
+        ("Includes unrated", 3, "atMost", "exactly", unrated),
+    ] {
+        let r = s.execute("album.createSmart", &json!({"name": name, "rules": {"rating": rating, "ratingOp": album_op}})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": r["id"]})).unwrap();
+        s.execute("library.filter", &json!({"rating": 0, "ratingOp": bar_op})).unwrap();
+        let expected_ids = s.visible_cloned();
+        assert_eq!(expected_ids.len(), expected, "{name}: active view");
+        let saved = s.execute("album.createSmart", &json!({"name": format!("Saved {name}")})).unwrap();
+        assert_eq!(saved["count"], json!(expected), "{name}: save from filter");
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": saved["id"]})).unwrap();
+        assert_eq!(s.visible_cloned(), expected_ids, "{name}: reopen saved view");
+    }
+}
+
 #[test]
 fn find_similar_values_stay_within_zero_and_one() {
     let mut s = demo();
@@ -2107,4 +2262,27 @@ fn auto_sync_hdr_enabled_preserves_per_photo_tuning() {
         assert_eq!(s.selection, selection, "selection and active photo must survive enabled={enabled}");
         assert!(s.auto_sync, "Auto Sync must remain enabled");
     }
+}
+
+/// Upright that finds nothing to correct says why instead of silently doing nothing.
+#[test]
+fn upright_says_why_it_found_nothing_to_correct() {
+    let mut s = demo();
+    let mut noted = 0;
+    for id in s.visible().iter().copied().take(4).collect::<Vec<_>>() {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
+        let identity = r["transform"] == serde_json::to_value(lightcraft_geom::Homography::IDENTITY).unwrap();
+        match r["note"].as_str() {
+            Some(note) => {
+                noted += 1;
+                assert!(identity || note.contains(" instead."), "a correction was applied but the note doesn't say which: {r}");
+                assert!(note.starts_with("No vertical correction: "), "{note}");
+            }
+            None => assert!(!identity, "a vertical correction was found: {r}"),
+        }
+    }
+    assert!(noted > 0, "the demo's natural scenes have no verticals to correct");
+    let r = s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    assert!(r["note"].is_null());
 }

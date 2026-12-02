@@ -51,6 +51,7 @@ const MODULES: &[Module] = &[
             "guided_pre",
             "guided_ab",
             "guided_apply",
+            "clamp_between_k",
             "wb_k",
             "nr_lum",
             "chroma_k",
@@ -197,7 +198,11 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            // Only the median kernels (`blur.wgsl`, `med_tile`) use workgroup memory, and they
+            // load every element they read before the barrier, so wgpu's default zeroing is not
+            // needed. On DX12 it is written out as one assignment per element, which made FXC take
+            // about 87 s over these kernels at every start of a release build.
+            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
         let kernel = Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf };
@@ -321,6 +326,19 @@ impl Drop for Tracked {
     fn drop(&mut self) {
         ALLOCATED.fetch_sub(self.0.size(), Ordering::Relaxed);
     }
+}
+
+/// Whether an uncaptured error on the renderer's device stops the GPU renderer. The renderer's own
+/// work runs inside error scopes, so on the window's device ([`Gpu::adopt`]) an uncaptured
+/// `Surface::configure` error is the window's swapchain. One of them passes: a resize or a desktop
+/// switch can time out waiting for the GPU to come idle (wgpu-core's `GpuWaitTimeout`) with the
+/// device fine, and eframe configures it again. That is logged, not a reason to render on the CPU for
+/// the rest of the session (#4029). Every other configure error (a format, usage or size the surface
+/// can't take) fails the same way again, so it stops the renderer as before; a device that is really
+/// gone is reported by the device-lost callback.
+pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
+    const GPU_WAIT_TIMEOUT: &str = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+    !(window && error.contains("Surface::configure") && error.contains(GPU_WAIT_TIMEOUT))
 }
 
 #[cfg(test)]
@@ -526,10 +544,16 @@ impl Gpu {
         // Only a device the renderer keeps gets these: a window's device declined above keeps the
         // window's own handler, so a later error of the window's can't stop the renderer's device
         // (review of PR #1065).
-        // Errors outside a render's error scopes (see `ErrorScopes`): log, and stop using the GPU.
-        device.on_uncaptured_error(std::sync::Arc::new(|e| {
-            log::error!("gpu: {e}");
-            crate::mark_broken(&format!("device error: {e}"));
+        // Errors outside a render's error scopes (see `ErrorScopes`): log, and stop using the GPU,
+        // unless it is the window's own surface failing on the window's device (#4029).
+        device.on_uncaptured_error(std::sync::Arc::new(move |e| {
+            let text = e.to_string();
+            if stops_renderer(window, &text) {
+                log::error!("gpu: {text}");
+                crate::mark_broken(&format!("device error: {text}"));
+            } else {
+                log::warn!("gpu: the window's surface: {text}");
+            }
         }));
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
         // error — so without this callback a lost device went unnoticed.
@@ -1153,6 +1177,21 @@ pub fn groups1(n: usize) -> [u32; 3] {
 
 #[cfg(test)]
 mod tests {
+    /// #4029: on the window's device, the window's surface failing to configure is logged, not a reason to stop
+    /// the GPU renderer; any other uncaptured error still stops it, and on a device of the renderer's own every one does.
+    #[test]
+    fn only_the_window_surface_failing_leaves_the_renderer_on_the_gpu() {
+        let surface =
+            "Validation Error\n\nCaused by:\n  In Surface::configure\n    Failed to wait for GPU to come idle before reconfiguring the Surface";
+        assert!(!super::stops_renderer(true, surface), "the window's surface on the window's device");
+        assert!(super::stops_renderer(false, surface), "on a device of the renderer's own every error counts");
+        let other = "Validation Error\n\nCaused by:\n  In Queue::submit\n    Buffer is destroyed";
+        assert!(super::stops_renderer(true, other), "anything else on the window's device still stops it");
+        // a configure error that retrying the same configuration can't mend still stops it (review of #4032)
+        let format = "Validation Error\n\nCaused by:\n  In Surface::configure\n    Requested format Rgba16Float is not in list of supported formats: [Bgra8Unorm]";
+        assert!(super::stops_renderer(true, format), "an unsupported format is not passed over");
+    }
+
     /// Every kernel module, as it is handed to the device (the generated constants, the bindings, `common.wgsl`, the
     /// module), parses and validates without a GPU.
     #[test]
