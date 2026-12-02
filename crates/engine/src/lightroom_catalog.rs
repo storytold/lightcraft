@@ -773,13 +773,7 @@ fn is_catalog_video(p: &CatalogPhoto) -> bool {
 /// Called where the catalog is read and again where its photos become records, so neither route
 /// can keep one; the second pass finds nothing left to say.
 pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
-    // masters first: a virtual copy may come before its master in the table
-    let refused: HashSet<i64> = data
-        .photos
-        .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
-        .map(|p| p.source_id)
-        .collect();
+    let refused = refused_masters(&data.photos);
     if refused.is_empty() {
         return;
     }
@@ -802,6 +796,30 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
         false
     });
     data.warnings.extend(warnings);
+}
+
+/// The masters [`refuse_non_media`] refuses.
+fn refused_masters(photos: &[CatalogPhoto]) -> HashSet<i64> {
+    // masters first: a virtual copy may come before its master in the table
+    photos
+        .iter()
+        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .map(|p| p.source_id)
+        .collect()
+}
+
+/// The source ids of the photos [`refuse_non_media`] leaves out: the masters it refuses and their
+/// virtual copies.
+pub(crate) fn refused_sources(photos: &[CatalogPhoto]) -> HashSet<i64> {
+    let masters = refused_masters(photos);
+    photos
+        .iter()
+        .filter(|p| match number(&p.image, "masterImage") {
+            0 => masters.contains(&p.source_id),
+            master => masters.contains(&master),
+        })
+        .map(|p| p.source_id)
+        .collect()
 }
 
 fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {

@@ -1417,6 +1417,7 @@ fn told(outcome: smart::Outcome) -> String {
         smart::Outcome::Smart(_) => "smart".into(),
         smart::Outcome::Selected(photos, fields) => format!("{photos:?}: {}", texts(&fields).join(", ")),
         smart::Outcome::Skipped(why) => why.text(),
+        smart::Outcome::Cancelled => "cancelled".into(),
     }
 }
 
@@ -1426,7 +1427,7 @@ fn known() -> smart::Columns {
 }
 
 fn smart_outcome(all: bool, conditions: &[(&str, i64, &str)], photos: &[CatalogPhoto]) -> smart::Outcome {
-    smart::outcome(&smart::parse(&rule(all, conditions)).unwrap(), photos, &known())
+    smart::outcome(&smart::parse(&rule(all, conditions)).unwrap(), photos, &known(), &std::sync::atomic::AtomicBool::new(false))
 }
 
 fn lightcraft_rules(all: bool, conditions: &[(&str, i64, &str)]) -> serde_json::Value {
@@ -1469,17 +1470,16 @@ fn smart_album_rules_become_lightcraft_rules() {
     assert_eq!(one("IB_S_EXP_DATE", 1, "2000-11-19"), none(json!({"field": "captureDate", "op": "is", "value": "2000-11-19"})));
     assert_eq!(one("_date_year", 14, "2021"), json!({"field": "captureDate", "op": "after", "value": "2021"}));
     assert_eq!(one("_date_yearMonth", 15, "1991-11"), json!({"field": "captureDate", "op": "before", "value": "1991-11"}));
-    // colour tags: a label, or the keyword that finds orange and pink
+    // colour tags the library has a label for (orange, pink and no tag: see below)
     assert_eq!(one("IB_S_BASIC_URGENCY", 1, "1"), json!({"field": "label", "op": "isNot", "value": "red"}));
-    assert_eq!(one("IB_S_BASIC_URGENCY", 0, "0"), json!({"field": "label", "op": "is", "value": "none"}));
-    assert_eq!(one("IB_S_BASIC_URGENCY", 0, "6"), json!({"field": "keywords", "op": "is", "value": "Capture One|Pink"}));
+    assert_eq!(one("IB_S_BASIC_URGENCY", 0, "7"), json!({"field": "label", "op": "is", "value": "purple"}));
     // orientation, yes/no fields
     assert_eq!(one("orientation", 1, "1"), json!({"field": "aspect", "op": "isNot", "value": "portrait"}));
     assert_eq!(one("isGeoTagged", 13, "0"), json!({"field": "hasGps", "op": "is", "value": false}));
     // a condition switched off is left out
     let mut off = rule(true, &[("IB_I_ISO", 0, "100"), ("IB_I_BASIC_RATING", 0, "1")]);
     off = off.replacen("Enabled=\"YES\"", "Enabled=\"NO\"", 1);
-    match smart::outcome(&smart::parse(&off).unwrap(), &[], &known()) {
+    match smart::outcome(&smart::parse(&off).unwrap(), &[], &known(), &Default::default()) {
         smart::Outcome::Smart(rules) => {
             assert_eq!(serde_json::to_value(rules).unwrap()["rules"], json!([{"field": "rating", "op": "is", "value": 1.0}]))
         }
@@ -1535,8 +1535,15 @@ fn a_smart_album_lightcraft_has_no_rule_for_holds_the_photos_it_selects() {
         told(smart_outcome(true, &[("commentsKeys", 8, "x"), ("IB_S_CAMERA_OWNER", 17, "x")], &photos)),
         "its rule tests Live Comments, Camera Owner, which the catalog import can't read"
     );
+    // named by the photo that can't be told: here the second, which lacks the column
+    let mut drive = CatalogPhoto::default();
+    drive.exif.insert("EXP_DRIVEMODE".into(), "1".into());
+    assert_eq!(
+        told(smart_outcome(true, &[("IB_I_EXP_DRIVEMODE", 0, "1")], &[drive, CatalogPhoto::default()])),
+        "its rule tests “EXP_DRIVEMODE”, which the catalog import can't read"
+    );
     let off = rule(true, &[("IB_I_ISO", 0, "100")]).replace("Enabled=\"YES\"", "Enabled=\"NO\"");
-    assert_eq!(told(smart::outcome(&smart::parse(&off).unwrap(), &photos, &known())), "its rule has no condition switched on");
+    assert_eq!(told(smart::outcome(&smart::parse(&off).unwrap(), &photos, &known(), &Default::default())), "its rule has no condition switched on");
 }
 
 #[test]
@@ -1592,6 +1599,10 @@ fn smart_album_rules_select_as_capture_one_does() {
     let bare = CatalogPhoto { keywords: Vec::new(), ..photo.clone() };
     let keyword_99 = smart::parse(&rule(true, &[("IB_S_CONTENT_KEYWORDS", 99, "x")])).unwrap();
     assert_eq!(smart::matches(&keyword_99, &bare, &known()), None);
+    // nor a criterion or date operator it doesn't know, also for a photo without a capture date
+    assert_eq!(selects("orientation", 1, "9"), None);
+    let date_7 = smart::parse(&rule(true, &[("IB_S_EXP_DATE", 7, "2021-06-15")])).unwrap();
+    assert_eq!(smart::matches(&date_7, &CatalogPhoto { captured: None, ..photo.clone() }, &known()), None);
     // orientation as Capture One shows the photo: turned a quarter, a wide frame is tall
     let turned = CatalogPhoto { turned: Some(true), ..photo.clone() };
     let tall = smart::parse(&rule(true, &[("orientation", 0, "1")])).unwrap();
@@ -1618,32 +1629,30 @@ fn a_rule_lightcraft_would_read_otherwise_holds_the_photos_it_selects() {
         let outcome = smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", op, value)], std::slice::from_ref(&orange));
         assert_eq!(told(outcome), format!("{selected}: Keywords"), "{op} {value}");
     }
-    // without orange or pink photos the keyword isn't there, and the rule stays
+    // also without orange or pink photos: a later import can bring them
     let plain = CatalogPhoto::default();
-    assert!(matches!(smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", 0, "Orange")], &[plain]), smart::Outcome::Smart(_)));
+    assert_eq!(told(smart_outcome(true, &[("IB_S_CONTENT_KEYWORDS", 0, "Orange")], &[plain])), "[]: Keywords");
 }
 
-/// "No colour tag" doesn't take in the orange and pink photos LightCraft shows without a label.
+/// Orange, pink and "no colour tag" hold the photos Capture One's rule selects: the library has
+/// no label for orange or pink, and the keyword the import gives them can be on another photo or
+/// come with a later import.
 #[test]
-fn a_no_colour_tag_rule_leaves_out_orange_and_pink_photos() {
-    use lightcraft_catalog::{Catalog, ColorLabel, Photo, PhotoId, Source};
-    let photos = [CatalogPhoto { color_tag: ColorTag::Pink, ..Default::default() }, CatalogPhoto::default()];
-    let rules = |op: i64| match smart_outcome(true, &[("IB_S_BASIC_URGENCY", op, "0")], &photos) {
-        smart::Outcome::Smart(rules) => rules,
-        other => panic!("{other:?}"),
-    };
-    let photo = |label: Option<ColorLabel>, keywords: &[&str]| {
-        let mut p = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 10, 10, "2026-01-01");
-        p.label = label;
-        p.meta.keywords = keywords.iter().map(|k| k.to_string()).collect();
-        p
-    };
-    let cat = Catalog::default();
-    let (pink, untagged, red) = (photo(None, &["Capture One|Pink"]), photo(None, &[]), photo(Some(ColorLabel::Red), &[]));
-    let (none, some) = (rules(0), rules(1));
-    assert_eq!([&pink, &untagged, &red].map(|p| none.matches(p, &cat)), [false, true, false]);
-    assert_eq!([&pink, &untagged, &red].map(|p| some.matches(p, &cat)), [true, false, true]);
-    assert_eq!(none.check(&cat), []);
+fn orange_pink_and_no_colour_tag_rules_hold_the_photos_they_select() {
+    let photos = [
+        CatalogPhoto { color_tag: ColorTag::Pink, ..Default::default() },
+        CatalogPhoto::default(),
+        // the keyword without the tag
+        CatalogPhoto { keywords: vec!["Capture One|Pink".into()], ..Default::default() },
+        CatalogPhoto { color_tag: ColorTag::Red, ..Default::default() },
+    ];
+    let selected = |op: i64, tag: &str| told(smart_outcome(true, &[("IB_S_BASIC_URGENCY", op, tag)], &photos));
+    assert_eq!(selected(0, "0"), "[1, 2]: Orange, pink or no colour tag");
+    assert_eq!(selected(1, "0"), "[0, 3]: Orange, pink or no colour tag");
+    assert_eq!(selected(0, "6"), "[0]: Orange, pink or no colour tag");
+    assert_eq!(selected(1, "2"), "[0, 1, 2, 3]: Orange, pink or no colour tag");
+    // also in a catalog without orange or pink photos
+    assert_eq!(told(smart_outcome(true, &[("IB_S_BASIC_URGENCY", 0, "0")], &[CatalogPhoto::default()])), "[0]: Orange, pink or no colour tag");
 }
 
 #[test]
@@ -1754,6 +1763,10 @@ fn a_smart_album_rule_that_cannot_be_read_is_an_error_not_a_panic() {
     ] {
         assert!(smart::parse(&bad).is_err(), "{}", bad.get(..80).unwrap_or(&bad));
     }
+    // a condition switched off tests nothing: without an operator it doesn't keep the album out
+    let off = r#"<Condition Enabled="NO"><Key>IB_I_ISO</Key><Operator></Operator></Condition>"#;
+    let with_off = smart::parse(&format!(r#"<MatchOperator Kind="AND">{condition}{off}</MatchOperator>"#)).unwrap();
+    assert_eq!(smart::archived(&with_off)["items"][1]["operator"], serde_json::Value::Null);
     // huge numbers and odd text are read, and evaluate without panicking
     let odd = rule(
         true,
@@ -1765,7 +1778,7 @@ fn a_smart_album_rule_that_cannot_be_read_is_an_error_not_a_panic() {
         ],
     );
     let parsed = smart::parse(&odd).unwrap();
-    assert!(matches!(smart::outcome(&parsed, &[CatalogPhoto::default()], &known()), smart::Outcome::Skipped(_)));
+    assert!(matches!(smart::outcome(&parsed, &[CatalogPhoto::default()], &known(), &Default::default()), smart::Outcome::Skipped(_)));
 }
 
 #[test]
@@ -1834,4 +1847,24 @@ fn smart_albums_come_in_as_smart_albums_plain_albums_or_warnings() {
     assert_eq!(big.photos, [by_name(&s, "managed.RAF", false).id, by_name(&s, "managed.RAF", true).id]);
     assert!(album(&s, "Five stars").is_smart());
     assert!(s.catalog.albums().all(|a| a.name != "Commented" && a.name != "Broken"));
+
+    // the count leaves out photos the import refuses (not a type LightCraft reads)
+    let mut catalog = read(&package).unwrap();
+    for photo in catalog.photos.iter_mut().filter(|p| p.file_name == "managed.RAF") {
+        photo.path = photo.path.replace("managed.RAF", "managed.txt");
+        photo.file_name = "managed.txt".into();
+    }
+    let data = convert::to_import(catalog);
+    let count = data.notices.iter().find(|n| n.values.get("name") == Some(&notice::Part::Text("Big files".into()))).map(|n| n.values["n"].clone());
+    assert_eq!(count, Some(notice::Part::Count(0)), "{:#?}", data.notices);
+}
+
+/// A cancel while the smart albums are evaluated ends the read, as one while the tables are.
+#[test]
+fn a_cancel_stops_the_smart_albums() {
+    let photos = [CatalogPhoto::default()];
+    let rule = smart::parse(&rule(true, &[("IB_S_FILE_SIZE", 2, "20000000")])).unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(matches!(smart::outcome(&rule, &photos, &known(), &cancelled), smart::Outcome::Cancelled));
+    assert!(matches!(smart::select(&rule, &photos, &known(), &cancelled), Err(smart::Stop::Cancelled)));
 }
