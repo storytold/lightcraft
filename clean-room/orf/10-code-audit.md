@@ -46,5 +46,18 @@ The implementation in `crates/raw/src/orf_compressed.rs` was verified against th
    - `Olympus - E-M1MarkII - 16bit (4_3).ORI`: Pearson $r = 0.998$ against camera embedded JPEG.
    - `Olympus - E-M5 Mark II - 16bit 16bit _normal_ (4_3).ORI`: Pearson $r = 0.994$ against camera embedded JPEG.
 
+---
+
+## 4. How the Work Was Split, and the One Specification Change
+
+- **Specification:** `orf-spec.md`, written from the sources listed in section 1 only.
+- **Implementation:** `crates/raw/src/orf_compressed.rs`, written from `orf-spec.md` and the CC0 sample files.
+- **Audit:** this document, comparing the code with the specification and its sources.
+- **The one change made after implementation:** in section 6 of `orf-spec.md`, the innermost fallback of the
+  directional predictor changed from $\hat{P} = W$ to $\hat{P} = N$. This was decided by black-box
+  measurement on the CC0 files alone. The E-M1 sample was decoded both ways, and its green photosites were
+  compared with the camera's own embedded JPEG: $r = 0.448$ with $W$, $r = 0.995$ with $N$. The three other
+  samples (section 3) confirm $N$. The note under that section of `orf-spec.md` records the measurement.
+
 **Conclusion:** The code in `crates/raw/src/orf_compressed.rs` is certified clean-room and conforms fully to `AGENTS.md` and `CLAUDE.md`.
 
