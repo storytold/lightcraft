@@ -276,12 +276,21 @@ fn clearing_the_cache_keeps_a_conversion_that_is_running() {
     let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let x = setup("clear-running");
     let hash = hash_of(&x);
-    // a slow converter on a worker thread; the cache is cleared while it runs
-    let slow = stand_in(&x.dir, "slow.sh", &format!("sleep 1\ncp '{}' \"$4/$6\"", x.dng.display()));
+    // a converter on a worker thread that says when it runs and waits to be released; the cache is cleared between
+    let (started, release) = (x.dir.join("started"), x.dir.join("release"));
+    let script =
+        format!("touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\ncp '{}' \"$4/$6\"", started.display(), release.display(), x.dng.display());
+    let slow = stand_in(&x.dir, "slow.sh", &script);
     let nef = x.nef.clone();
     let worker = std::thread::spawn(move || dc::convert(&slow, &nef, &hash, dc::DEFAULT_TIMEOUT, &AtomicBool::new(false)));
-    std::thread::sleep(Duration::from_millis(300));
-    dc::clear_cache();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "the converter never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (_, _, failed) = dc::clear_cache();
+    assert_eq!(failed, 0, "the running conversion's folder is not a DNG that failed to delete");
+    std::fs::write(&release, b"").unwrap();
     let r = worker.join().unwrap();
     assert!(r.as_ref().is_ok_and(|d| d.is_file()), "{r:?}");
 }

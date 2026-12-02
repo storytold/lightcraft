@@ -669,6 +669,11 @@ fn op_log_replay_reproduces_catalog() {
 /// Every command runs (or fails cleanly with an error) with empty params and has metadata.
 #[test]
 fn command_sweep() {
+    // `library.clearDngCache` deletes every cached DNG: the sweep uses its own cache folder, and no DNG test runs meanwhile
+    let _serial = crate::dng_converter::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dng_cache = std::env::temp_dir().join(format!("lc-sweep-dng-cache-{}", std::process::id()));
+    crate::dng_converter::set_cache_dir(Some(dng_cache.clone()));
+    let saved_dng_settings = crate::dng_converter::settings();
     let mut s = demo();
     // `aiDefringe.models.remove` would delete the model installed in the real defringe models folder
     let models = std::env::temp_dir().join(format!("lc-sweep-defringe-models-{}", std::process::id()));
@@ -687,6 +692,9 @@ fn command_sweep() {
     assert!(!s.place_names.download_started(), "the sweep started a place names download");
     assert!(s.commands().len() >= 70, "{}", s.commands().len());
     let _ = std::fs::remove_dir_all(&models);
+    crate::dng_converter::set_settings(saved_dng_settings);
+    crate::dng_converter::set_cache_dir(None);
+    let _ = std::fs::remove_dir_all(&dng_cache);
 }
 
 #[test]

@@ -30,9 +30,26 @@ pub struct DngState {
     /// Photos converted automatically once already (opened in Edit with Settings ▸ Performance ▸ Convert … when opened):
     /// a failure isn't retried on every frame.
     pub tried: BTreeSet<PhotoId>,
+    /// The library (`Session::library_generation`) that the photo ids above belong to: each library numbers its photos
+    /// from 1, so they are forgotten when another library opens ([`DngState::for_library`]).
+    library: u64,
     /// The last converter lookup ([`converter`]): the notices and Settings ask on every frame, the file system is
     /// asked again only when the setting changes or after [`LOOKUP_TTL`].
     found: std::sync::Mutex<Option<Found>>,
+}
+
+impl DngState {
+    /// Forget the photos of another library: `library` is the generation of the library open now. A batch still
+    /// running for the other library is not stopped; its result is dropped when it ends.
+    fn for_library(&mut self, library: u64) {
+        if self.library != library {
+            self.library = library;
+            self.running.clear();
+            self.queue.clear();
+            self.failed.clear();
+            self.tried.clear();
+        }
+    }
 }
 
 /// A converter lookup: for which setting, when, and what it found.
@@ -90,11 +107,13 @@ pub fn status(app: &LightcraftApp, id: PhotoId) -> Option<Status> {
     if !dng_convert::is_candidate(p) {
         return None;
     }
-    Some(if app.dng.running.contains(&id) {
+    // (entries made in another library are about other photos)
+    let here = app.dng.library == app.session.library_generation();
+    Some(if here && app.dng.running.contains(&id) {
         Status::Converting
-    } else if app.dng.queue.contains(&id) {
+    } else if here && app.dng.queue.contains(&id) {
         Status::Queued
-    } else if let Some(e) = app.dng.failed.get(&id) {
+    } else if let Some(e) = app.dng.failed.get(&id).filter(|_| here) {
         Status::Failed(e.clone())
     } else if converter(app).is_some() {
         Status::Ready
@@ -106,6 +125,7 @@ pub fn status(app: &LightcraftApp, id: PhotoId) -> Option<Status> {
 /// Start converting photo `id`, open in Edit, when the user turned automatic conversion on (once a session; a
 /// photo merely selected in the grid isn't converted, also not with the Edit panel open beside the grid).
 pub fn auto_convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+    app.dng.for_library(app.session.library_generation());
     if !app.ui.settings.dng_converter_auto || app.dng.tried.contains(&id) {
         return;
     }
@@ -122,6 +142,7 @@ pub fn auto_convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
 
 /// Convert photo `id` now (the notice's button), or after the conversion running now; says so when it can't start.
 pub fn convert(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+    app.dng.for_library(app.session.library_generation());
     if app.dng.running.contains(&id) || app.dng.queue.contains(&id) {
         return;
     }
@@ -159,6 +180,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
     }
+    app.dng.for_library(app.session.library_generation());
     let planned = match dng_convert::plan(&mut app.session, p) {
         Ok(planned) => planned,
         Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => {
@@ -201,12 +223,13 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         (planned, outcome)
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (planned, outcome): (Vec<dng_convert::Planned>, dng_convert::Outcome)| {
+        // (another library is open: its state no longer holds these photos, and their ids may be its own photos')
+        if app.session.library_generation() != library {
+            app.dng.for_library(app.session.library_generation());
+            return;
+        }
         for p in &planned {
             app.dng.running.remove(&p.item.id);
-        }
-        if app.session.library_generation() != library {
-            app.dng.queue.clear();
-            return;
         }
         for (p, r) in planned.iter().zip(&outcome.converted) {
             if let Err(e) = r {

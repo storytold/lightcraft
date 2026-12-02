@@ -138,3 +138,42 @@ fn a_command_for_photos_already_converting_is_answered_in_the_background() {
     assert_eq!(app.session.activity.list().iter().filter(|r| r.kind == "dngConvert").count(), 1, "no second conversion");
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
 }
+
+/// Each library numbers its photos from 1: a failure or an automatic try in one library is not shown or kept for a
+/// photo of another (here the same library opened again, a new generation with the same ids).
+#[test]
+fn another_library_does_not_inherit_failures_or_tries() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-dngconv-library-{}", std::process::id())));
+    let (mut app, a, _) = app_with_he_photos(&dir.0);
+    let ctx = egui::Context::default();
+    let path = dc::settings().path;
+    app.ui.settings.dng_converter_auto = true;
+    dc::set_settings(dc::Settings { auto: true, path, ..Default::default() });
+    app.ui.view = crate::state::ViewMode::Detail;
+    super::auto_convert(&mut app, &ctx, a);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+    assert!(matches!(super::status(&app, a), Some(Status::Failed(_))));
+
+    let generation = app.session.library_generation();
+    app.session.open_library(dir.0.join("lib"), false).unwrap();
+    assert_ne!(app.session.library_generation(), generation);
+    // (as in `app_with_he_photos`: the stand-in files are PNGs, so the photo is marked as a High Efficiency NEF again)
+    let p = app.session.catalog.photo(a).unwrap().clone();
+    app.session
+        .catalog
+        .apply(Op::SetContent {
+            id: a,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF (test)".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        })
+        .unwrap();
+    assert_eq!(super::status(&app, a), Some(Status::Ready), "no failure from the library opened before");
+    super::auto_convert(&mut app, &ctx, a);
+    assert!(app.session.activity.list().iter().any(|r| r.kind == "dngConvert"), "tried again in this library");
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)));
+}

@@ -386,6 +386,7 @@ fn dng_converter(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         field(
             ui,
             crate::text_field::TextField::singleline("field:dngConverterPath", &mut app.ui.settings.dng_converter_path)
+                .label(crate::i18n::tr("Adobe DNG Converter"))
                 .hint(crate::i18n::tr("Found automatically"))
                 .width(220.0),
         );

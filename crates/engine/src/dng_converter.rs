@@ -225,7 +225,9 @@ fn sweep_tmp(dir: &Path) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let running = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    // (held for the whole scan: a conversion claims its name, then makes its folder, so a claim made during the scan
+    // can't have a folder that the scan removes)
+    let running = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with(TMP_PREFIX) && !tmp_in_use(&name, e.metadata().and_then(|m| m.modified()).ok(), &running) {
@@ -441,7 +443,8 @@ pub fn clear_cache() -> (usize, u64, usize) {
     let (mut n, mut bytes, mut failed) = (0, 0u64, 0);
     for e in entries.flatten() {
         let path = e.path();
-        if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) {
+        // (a running conversion's temporary folder ends in .dng too: sweep_tmp below decides about folders)
+        if e.file_type().is_ok_and(|t| t.is_file()) && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) {
             let len = e.metadata().map(|m| m.len()).unwrap_or(0);
             match std::fs::remove_file(&path) {
                 Ok(()) => {
