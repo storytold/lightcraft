@@ -46,6 +46,16 @@ The implementation in `crates/raw/src/orf_compressed.rs` was verified against th
    - `Olympus - E-M1MarkII - 16bit (4_3).ORI`: Pearson $r = 0.998$ against camera embedded JPEG.
    - `Olympus - E-M5 Mark II - 16bit 16bit _normal_ (4_3).ORI`: Pearson $r = 0.994$ against camera embedded JPEG.
 
+5. **Agreement with a separately written decoder (2026-12-02):** storytold/craft-libs#2356 decodes the same
+   stream; its decoder was checked against LibRaw's `unprocessed_raw` run as a black box. Built at
+   trufae/craft-libs `aa9703c` and run as a black box on the 112 Olympus / OM System ORF and ORI corpus files, it
+   gives the same sensor mosaic as LightCraft's decode, to the bit (SHA-256 of every sample, borders included), on
+   all 108 files both read: the 86 compressed ones this decoder reads (all 19 ORI among them) and 22 uncompressed
+   ones `craft-raw` reads. This decoder also reads four 14-bit
+   OM-1 Mark II and OM-3 high-res captures that #2356 refuses; those have no second reference. The 90 compressed
+   files are pinned in `crates/raw/tests/it/olympus_samsung_corpus.rs`
+   (`compressed_orf_sensor_pixels_match_the_shared_decoder`). #2356's decoder source was not read.
+
 ---
 
 ## 4. How the Work Was Split, and the One Specification Change
