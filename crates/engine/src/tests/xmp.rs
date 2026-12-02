@@ -2898,3 +2898,19 @@ fn reload_turns_face_boxes_when_the_files_orientation_changed() {
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions, before, "an unchanged file turns nothing");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Review of #4997: a photo without face boxes, catalogued before its file's orientation was kept, isn't reported as
+/// reloaded (nor given an undo step) when its file hasn't changed.
+#[test]
+fn reload_of_an_unchanged_file_does_not_only_keep_its_orientation() {
+    let src = temp_dir("reload-keep");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    s.commit("Older catalog", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([]));
+    let _ = std::fs::remove_dir_all(&src);
+}
