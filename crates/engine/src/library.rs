@@ -386,6 +386,23 @@ struct PrefsFile {
     gps_owned: Vec<serde_json::Value>,
 }
 
+/// The groups `presets.json` names: those the user made, which stay while empty, and the starred
+/// ones. A function of its own to keep `open_stores` within the complexity limit.
+fn restore_preset_groups(presets: &mut crate::presets::PresetList, groups: Vec<String>, favorite_groups: Vec<String>) {
+    // the file may have been edited by hand: the same limits as `preset.createGroup`
+    for g in groups {
+        let g = g.trim();
+        if !g.is_empty() && g.chars().count() <= crate::presets::MAX_GROUP_NAME {
+            presets.add_created_group(g.to_string());
+        }
+    }
+    // as stored: the star of a group with spaces around its name stays on it
+    for g in favorite_groups {
+        presets.set_favorite_group(&g, true);
+    }
+    presets.prune_favorite_groups();
+}
+
 fn presets_json(s: &Session) -> String {
     #[cfg(test)]
     PRESETS_SERIALIZED.with(|c| c.set(c.get() + 1));
@@ -918,18 +935,7 @@ impl Session {
                     self.presets.push(u);
                 }
             }
-            // the file may have been edited by hand: the same limits as `preset.createGroup`
-            for g in f.groups {
-                let g = g.trim();
-                if !g.is_empty() && g.chars().count() <= crate::presets::MAX_GROUP_NAME {
-                    self.presets.add_created_group(g.to_string());
-                }
-            }
-            // as stored: the star of a group with spaces around its name stays on it
-            for g in f.favorite_groups {
-                self.presets.set_favorite_group(&g, true);
-            }
-            self.presets.prune_favorite_groups();
+            restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()
                     || self.lut_profiles.iter().any(|p| &p.id == id)
