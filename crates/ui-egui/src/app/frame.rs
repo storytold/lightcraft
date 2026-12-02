@@ -73,6 +73,7 @@ impl LightcraftApp {
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
+        self.drain_midi(ctx);
         self.apply_settings(ctx);
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
