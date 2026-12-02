@@ -612,20 +612,32 @@ fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) ->
             }
         }
     });
+    // each level's band partials, in band order, moved out so a level's are freed once it is summed
+    let mut parts: Vec<Vec<BandCells>> = (0..grids.len()).map(|_| Vec::with_capacity(bands.len())).collect();
+    for band in bands {
+        for (level, bc) in parts.iter_mut().zip(band) {
+            level.push(bc);
+        }
+    }
     grids
         .iter()
-        .enumerate()
-        .map(|(k, g)| {
+        .zip(parts)
+        .map(|(g, parts)| {
             let mut cells = vec![[0f32; 4]; g.lw * g.lh];
-            // a cell row is the sum of what the bands (in order) added to it
+            // one past the last cell row a band's partial holds
+            let end = |bc: &BandCells| bc.cy_lo + bc.cells.len().checked_div(g.lw).unwrap_or(0);
+            // a cell row is the sum of what the bands (in order) added to it; the bands' cell rows
+            // only grow, so the ones that reach row `cy` (one or two) are found by bisection
             crate::for_rows(&mut cells, g.lw, |cy, row| {
-                for bc in bands.iter().filter_map(|b| b.get(k)) {
+                let first = parts.partition_point(|bc| end(bc) <= cy);
+                for bc in parts.get(first..).unwrap_or(&[]).iter().take_while(|bc| bc.cy_lo <= cy) {
                     let Some(part) = cy.checked_sub(bc.cy_lo).and_then(|r| bc.cells.get(r * g.lw..(r + 1) * g.lw)) else { continue };
                     for (cell, p) in row.iter_mut().zip(part) {
                         *cell = std::array::from_fn(|c| cell[c] + p[c]);
                     }
                 }
             });
+            drop(parts);
             Level { img: disc(&cells, g.lw, g.lh, g.radius / g.f as f32), f: g.f, shift: g.shift }
         })
         .collect()
