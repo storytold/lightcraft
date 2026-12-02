@@ -28,6 +28,8 @@ pub struct MapUi {
     pub recent_tracks: Vec<String>,
     /// The unit Edit Radius… shows a saved location's radius in: m, km, ft or mi (saved).
     pub radius_unit: String,
+    /// The Map view's Albums section is open (under the saved locations; saved).
+    pub albums_open: bool,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -117,6 +119,7 @@ impl Default for MapUi {
             show_pins: true,
             recent_tracks: Vec::new(),
             radius_unit: "km".into(),
+            albums_open: false,
             fitted: false,
             last_canvas: None,
             pin_drag: None,
