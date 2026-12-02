@@ -109,7 +109,9 @@ Optional history, keyword and collection tables that exceed limits are skipped w
 required photo tables still report errors. Unrelated unsupported schemas are ignored. A needed
 WITHOUT ROWID or virtual table produces an explicit error, handled as a warning when optional.
 
-Develop settings reuse the existing XMP/preset mapper. Supported sliders, curves and supported
+Develop settings reuse the existing XMP/preset mapper. A photo Lightroom marks untouched
+(`hasDevelopAdjustmentsEx` = -1) imports with the settings a file import gives it; its catalog settings are only
+archived, since an older version's untouched defaults would otherwise read as edits. Supported sliders, curves and supported
 mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
 models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
 fields are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on

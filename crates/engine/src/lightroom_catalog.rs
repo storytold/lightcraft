@@ -206,6 +206,11 @@ pub struct CatalogPhoto {
     pub path: String,
     pub image: Row,
     pub settings: String,
+    /// Lightroom marks the settings as the photo's untouched defaults
+    /// (`Adobe_imageDevelopSettings.hasDevelopAdjustmentsEx` = -1): it imports with the settings
+    /// a file import gives it, and `settings` is only archived.
+    #[serde(default)]
+    pub untouched: bool,
     pub xmp: String,
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
@@ -564,7 +569,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
-        .map(|r| (number(&r, "image"), text(&r, "text").to_string()))
+        .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
     let (metadata_rows, metadata_warnings) = match reader.xmp_table() {
@@ -688,7 +693,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).cloned().unwrap_or_default(),
+            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
+            untouched: develops.get(&id).is_some_and(|d| d.1),
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
@@ -1418,7 +1424,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
         }
-        if !src.settings.is_empty() && !keep_develop {
+        if !src.settings.is_empty() && !src.untouched && !keep_develop {
             match mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
