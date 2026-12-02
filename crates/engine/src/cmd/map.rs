@@ -71,12 +71,15 @@ fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Opt
         })
         .collect();
     let count = ops.len();
+    // only the photos the batch changes become LightCraft's (a clear that skips a photo with no
+    // catalog position must not later strip its sidecar's GPS)
+    let changed: Vec<_> = ops.iter().filter_map(|op| if let Op::SetMeta { id, .. } = op { Some(*id) } else { None }).collect();
     if count > 0 {
         s.commit(label, Op::Batch { ops })?;
         // once it landed (a refused commit marks nothing): the sidecars, written after the
         // command, follow LightCraft's position
         let before = s.gps_edited.len();
-        s.gps_edited.extend(targets.iter().copied());
+        s.gps_edited.extend(changed);
         s.gps_owned_grew(before);
     }
     Ok(count)

@@ -188,6 +188,29 @@ fn a_429_backs_off_the_host_instead_of_retrying() {
     assert!(fake.urls().len() <= 4, "no retry storm: {}", fake.urls().len());
 }
 
+/// A `Retry-After` still running is not shortened by another request failing without one.
+#[test]
+fn a_later_failure_does_not_shorten_a_retry_after() {
+    let n = AtomicUsize::new(0);
+    let fake = Fake::new(move |_, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            // answer only once the second request is on the wire, else the backoff stops it being sent
+            let end = Instant::now() + Duration::from_secs(5);
+            while n.load(Ordering::SeqCst) < 2 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(HttpResponse { status: 503, headers: vec![("Retry-After".into(), "120".into())], body: vec![] })
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(HttpResponse { status: 503, headers: vec![], body: vec![] })
+        }
+    });
+    let svc = TileService::with_transport(source(), None, Some(fake.clone()));
+    svc.want(&[TileKey::new(1, 0, 0).unwrap(), TileKey::new(1, 1, 0).unwrap()]);
+    wait_until("both answers", 10, || svc.stats().errors == 2);
+    assert!(svc.stats().backoff_ms > 100_000, "{:?}", svc.stats());
+}
+
 #[test]
 fn retry_after_is_honoured() {
     let fake = Fake::new(|_, _| Ok(HttpResponse { status: 503, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }));

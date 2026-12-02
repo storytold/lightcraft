@@ -402,7 +402,9 @@ impl State {
         self.errors_in_row = self.errors_in_row.saturating_add(1);
         let exp = BACKOFF_START.saturating_mul(1u32 << self.errors_in_row.saturating_sub(1).min(16));
         let wait = exp.min(BACKOFF_MAX).max(retry_after.unwrap_or_default().min(RETRY_AFTER_MAX));
-        self.backoff_until = Some(Instant::now() + wait);
+        // never shorter than a wait already set (a Retry-After still running when another request fails)
+        let until = Instant::now() + wait;
+        self.backoff_until = Some(self.backoff_until.map_or(until, |t| t.max(until)));
     }
 
     /// A request let through at failure count `started` succeeded: the host is fine again, unless
