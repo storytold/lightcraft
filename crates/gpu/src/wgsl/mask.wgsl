@@ -78,7 +78,7 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
         // stroke record: dab offset, dab count, r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto,
-        // the edge feathered by stroke (process V10: build-up times the highest dab falloff)
+        // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
@@ -97,7 +97,7 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
             var keep = 1.0;
             var edge = 0.0;
             for (var j = 0u; j < cnt; j++) {
-                // dab record: centre x, y and the flow it adds (the stroke's before process V9)
+                // dab record: centre x, y and the flow it adds (the stroke's before process V15)
                 let dx = px - aux[off + 3u * j];
                 let dy = py - aux[off + 3u * j + 1u];
                 let flow = aux[off + 3u * j + 2u];

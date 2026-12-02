@@ -102,21 +102,49 @@ pub enum Process {
     /// V7, with the Highlights/Shadows base taken of log luminance without its fine detail (clamped
     /// between a fine and a 3× wider median), so gaps in dark lettering aren't lifted into bright blocks.
     V8,
-    /// V8, with brush Flow as the coverage a stroke adds per brush radius it travels, as in
-    /// Lightroom: a dab adds `1 − (1 − flow)^(distance from the previous dab / radius)`, so a
-    /// stroke's strength no longer depends on how densely its dabs lie; V1 to V8 add `flow` per dab.
-    V9,
-    /// V9, with a brush stroke's edge feathered as one dab's is: a stroke's coverage is its Flow
-    /// build-up times the highest falloff of the dabs that reach a point, so overlapping dabs no
-    /// longer pile their soft edges up into a hard one; V1 to V9 accumulate each dab's falloff.
+    /// V8, with the checked Bradford white-balance fallback (`Mat3::IDENTITY` when a source
+    /// illuminant's Bradford blue cone response is `<= 0.0`, `craft-libs#587`).
+    /// `ProcessVersion(9)` names no process: a saved 9 renders as V8.
     V10,
+    /// V10, calibrated against Lightroom exports of real edits: global Shadows answers large amounts
+    /// compressively (`lightcraft_pipeline::finish::tone_slider`), a negative Texture smooths less
+    /// (`finish::texture_slider`) and the Global grading wheel tints less (`colorops::global_wheel`).
+    /// `ProcessVersion(11)` and `ProcessVersion(12)` name no process: a saved 11 or 12 renders as V10.
+    V13,
+    /// V13, with Heal and Remove spots pinned to the photo on the spot's edge: the correction is a
+    /// membrane fill of the log ratio of photo to source, the source's fine detail is matched to its
+    /// surroundings, and every spot reads its source at whole pixels
+    /// (`lightcraft_pipeline::spots::HealMethod`).
+    V14,
+    /// V14, with brush Flow as the coverage a stroke adds per brush radius it travels, as in
+    /// Lightroom: a dab adds `1 − (1 − flow)^(distance from the previous dab / radius)`, so a
+    /// stroke's strength no longer depends on how densely its dabs lie; V1 to V14 add `flow` per dab.
+    V15,
+    /// V15, with a brush stroke's edge feathered as one dab's is: a stroke's coverage is its Flow
+    /// build-up times the highest falloff of the dabs that reach a point, so overlapping dabs no
+    /// longer pile their soft edges up into a hard one; V1 to V15 accumulate each dab's falloff.
+    V16,
 }
 
 impl Process {
-    /// Every process, oldest first.
-    pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V10];
-    pub const LATEST: Process = Process::V10;
+    /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
+    /// render as V10).
+    pub const ALL: [Process; 13] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V10,
+        Process::V13,
+        Process::V14,
+        Process::V15,
+        Process::V16,
+    ];
+    pub const LATEST: Process = Process::V16;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -128,8 +156,11 @@ impl Process {
             Process::V6 => ProcessVersion(6),
             Process::V7 => ProcessVersion(7),
             Process::V8 => ProcessVersion(8),
-            Process::V9 => ProcessVersion(9),
             Process::V10 => ProcessVersion(10),
+            Process::V13 => ProcessVersion(13),
+            Process::V14 => ProcessVersion(14),
+            Process::V15 => ProcessVersion(15),
+            Process::V16 => ProcessVersion(16),
         }
     }
 }
@@ -708,6 +739,18 @@ pub struct Optics {
     /// automatic estimate when `remove_ca` is on.
     pub ca_red: f64,
     pub ca_blue: f64,
+    /// AI Defringe's Amount, 0..100 (docs/ai-defringe.md).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ai_defringe: f64,
+    /// Whether AI Defringe is on (`None`: on when its Amount is above 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_defringe_on: Option<bool>,
+}
+
+impl Optics {
+    pub fn ai_defringe_enabled(&self) -> bool {
+        self.ai_defringe_on.unwrap_or(self.ai_defringe > 0.0)
+    }
 }
 
 impl Default for Optics {
@@ -728,6 +771,8 @@ impl Default for Optics {
             vignetting_midpoint: 50.0,
             ca_red: 0.0,
             ca_blue: 0.0,
+            ai_defringe: 0.0,
+            ai_defringe_on: None,
         }
     }
 }
@@ -1454,12 +1499,23 @@ impl Default for LensBlur {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The model identity saved with a photo's denoise settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DenoiseModelPin {
+    pub id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Enhance {
     pub denoise: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise_model: Option<DenoiseModelPin>,
     pub raw_details: bool,
     pub super_resolution: bool,
 }
@@ -1467,6 +1523,11 @@ pub struct Enhance {
 impl Enhance {
     pub fn denoise_enabled(&self) -> bool {
         self.denoise_on.unwrap_or(self.denoise > 0.0)
+    }
+
+    /// Remember the model when denoise is enabled, or when a disabled switch retains a positive amount.
+    pub fn needs_denoise_model(&self) -> bool {
+        self.denoise_model.is_none() && (self.denoise_enabled() || self.denoise > 0.0)
     }
 }
 

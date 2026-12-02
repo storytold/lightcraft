@@ -517,24 +517,24 @@ pub struct BrushDabs {
     pub auto: bool,
     /// Pen pressure (0..1) of each dab, parallel to `dabs`; empty when the stroke has no pressure data (full pressure).
     pub pressure: Vec<f32>,
-    /// What each dab adds under process V9 ([`travel_flow`], pressure applied), parallel to `dabs`;
-    /// empty before V9, where every dab adds the stroke's flow.
+    /// What each dab adds under process V15 ([`travel_flow`], pressure applied), parallel to `dabs`;
+    /// empty before V15, where every dab adds the stroke's flow.
     pub flows: Vec<f32>,
-    /// The stroke's edge is feathered as one dab's is (process V10, [`stroke_feather`]), unless it
-    /// is an Auto Mask stroke: its edge follows the photo's, not the feather, and it keeps V9's
+    /// The stroke's edge is feathered as one dab's is (process V16, [`stroke_feather`]), unless it
+    /// is an Auto Mask stroke: its edge follows the photo's, not the feather, and it keeps V15's
     /// accumulation, which its colour weighting stays stable under.
     pub feather_by_stroke: bool,
 }
 
 impl BrushDabs {
     /// Radius, hard core and flow of dab `i`, pen pressure applied ([`pressure_radius`], [`pressure_flow`]);
-    /// under process V9 the flow is what the dab adds for the distance it travelled ([`travel_flow`]).
+    /// under process V15 the flow is what the dab adds for the distance it travelled ([`travel_flow`]).
     pub fn dab(&self, i: usize) -> (f64, f64, f32) {
         let (r, hard, flow) = self.pressed(i);
         (r, hard, self.flows.get(i).copied().unwrap_or(flow))
     }
 
-    /// [`Self::dab`] with the stroke's flow for every dab, as before process V9.
+    /// [`Self::dab`] with the stroke's flow for every dab, as before process V15.
     fn pressed(&self, i: usize) -> (f64, f64, f32) {
         match self.pressure.get(i) {
             Some(&p) => {
@@ -545,7 +545,7 @@ impl BrushDabs {
         }
     }
 
-    /// Give every dab what it adds for the distance it travelled ([`travel_flow`], process V9).
+    /// Give every dab what it adds for the distance it travelled ([`travel_flow`], process V15).
     fn flow_by_travel(mut self) -> BrushDabs {
         let flows = (0..self.dabs.len())
             .map(|i| {
@@ -563,11 +563,11 @@ impl BrushDabs {
     }
 }
 
-/// Whether a brush stroke's edge is feathered as one dab's is (process V10 on): its coverage is
+/// Whether a brush stroke's edge is feathered as one dab's is (process V16 on): its coverage is
 /// [`stroke_coverage`] of its Flow build-up and its dabs' highest falloff, not every dab's falloff
 /// accumulated ([`accumulate`]), which piles the soft edges of overlapping dabs up into a hard one.
 pub fn stroke_feather(s: &lightcraft_develop::DevelopSettings) -> bool {
-    s.process.process() >= lightcraft_develop::Process::V10
+    s.process.process() >= lightcraft_develop::Process::V16
 }
 
 /// One dab's paint at a pixel of a stroke under [`stroke_feather`]: the Flow build-up `build` grows
@@ -586,20 +586,20 @@ pub fn feather_dab(build: &mut f32, edge: &mut f32, falloff: f32, flow: f32) {
 /// A stroke's coverage under [`stroke_feather`] from its Flow build-up and its edge
 /// ([`feather_dab`]), up to its density. At Flow 100 the build-up is full wherever a dab reaches,
 /// so a stroke's edge falls off over the feather exactly as one dab's does; below it, the build-up
-/// is [`travel_flow`]'s, as under V9, shaped by the same edge.
+/// is [`travel_flow`]'s, as under V15, shaped by the same edge.
 #[inline]
 pub fn stroke_coverage(build: f32, edge: f32, density: f32) -> f32 {
     (build * edge).min(density)
 }
 
-/// Whether brush Flow is the coverage a stroke adds per brush radius it travels (process V9 on), as
+/// Whether brush Flow is the coverage a stroke adds per brush radius it travels (process V15 on), as
 /// in Lightroom, rather than what every dab adds whatever the spacing of the dabs.
 pub fn flow_per_radius(s: &lightcraft_develop::DevelopSettings) -> bool {
-    s.process.process() >= lightcraft_develop::Process::V9
+    s.process.process() >= lightcraft_develop::Process::V15
 }
 
 /// What one dab adds to a stroke's coverage when Flow is coverage per brush radius travelled
-/// (process V9): `1 − (1 − flow)^(dist / r)` for a dab `dist` past the previous one, brush radius
+/// (process V15): `1 − (1 − flow)^(dist / r)` for a dab `dist` past the previous one, brush radius
 /// `r`. A stroke then covers a point it passes over for a length `L` by `1 − (1 − flow)^(L / r)`
 /// however densely its dabs lie: a straight stroke's centre (`L` = 2 r) by 44 % at Flow 25, 75 % at
 /// Flow 50 and fully at 100, as Lightroom Classic's strokes measure on a grey card (#4045).
@@ -905,6 +905,31 @@ fn guided_cross_fast(guide: &Plane, p: &mut Plane, sigma: f32, eps: f32, weight:
     });
 }
 
+/// Whether the strokes of one brush mask hold more dabs than the mask's shared budget ([`MAX_STROKE_DABS`]), so that
+/// rasterizing it would leave later strokes (an erase among them) unapplied. Callers that can fail check this and
+/// report an error rather than render a wrong mask.
+pub fn brush_over_budget(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize) -> bool {
+    let mut room = MAX_STROKE_DABS;
+    for s in strokes {
+        if s.points.is_empty() {
+            continue;
+        }
+        if room == 0 {
+            return true;
+        }
+        let n = brush_dabs_within(s, frame, w, h, room).dabs.len();
+        if n >= room {
+            // the budget is exactly filled, or the stroke was cut off at it: one more dab says which (a stroke
+            // already at its own cap [`MAX_STROKE_DABS`] is cut off, whatever it would have held)
+            if room >= MAX_STROKE_DABS || brush_dabs_within(s, frame, w, h, room + 1).dabs.len() > room {
+                return true;
+            }
+        }
+        room -= n;
+    }
+    false
+}
+
 /// The pixels stroke `bd`'s dabs can reach in a `w × h` output, `(x0, y0, x1, y1)` (end
 /// exclusive, empty when it has no dabs): its dabs' centres ± its radius (pen pressure only shrinks it).
 fn stroke_bounds(bd: &BrushDabs, w: usize, h: usize) -> (usize, usize, usize, usize) {
@@ -927,11 +952,18 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
     if w == 0 || h == 0 {
         return;
     }
+    // one dab budget for the whole mask, as the GPU path keeps: a stroke's own cap alone let a
+    // thousand far-flung two-point strokes build and stamp a billion dabs
+    let mut room = MAX_STROKE_DABS;
     for s in strokes {
-        let bd = brush_dabs(s, frame, w, h);
+        if room == 0 {
+            break;
+        }
+        let bd = brush_dabs_within(s, frame, w, h, room);
+        room = room.saturating_sub(bd.dabs.len());
         let (dens, erase, auto) = (bd.density, bd.erase, bd.auto);
         let mut stroke_alpha = Plane::new(w, h);
-        // process V10: the Flow build-up goes in `stroke_alpha`, the edge in `edge` (`feather_dab`)
+        // process V16: the Flow build-up goes in `stroke_alpha`, the edge in `edge` (`feather_dab`)
         // (the edge plane covers only the stroke's bounds: a short stroke on a big render is small)
         let bounds = stroke_bounds(&bd, w, h);
         let mut edge = bd.feather_by_stroke.then(|| Plane::new(bounds.2 - bounds.0, bounds.3 - bounds.1));

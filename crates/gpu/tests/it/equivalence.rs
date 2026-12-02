@@ -77,6 +77,52 @@ fn v3_luminance_cutoff_chroma_4() {
 }
 
 #[test]
+fn warm_green_wb_zero_crossing_gpu_matches_cpu_on_v10() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 160, 120);
+    let info = SourceInfo { as_shot_temp: 5500.0, as_shot_tint: 0.0, ..Default::default() };
+    let req = RenderRequest::fit(160, 120);
+    // Test normal WB, positive s[2] > 0, and negative s[2] <= 0 across the zero crossing on Process::V10.
+    for (temp, tint) in [(5500.0, 10.0), (2000.0, 0.0), (2000.0, 30.0), (3000.0, 100.0)] {
+        let mut s = DevelopSettings { process: Process::V10.version(), ..Default::default() };
+        assert_eq!(s.process.process(), Process::V10);
+        (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, temp, tint);
+        let cpu = render(&src, &info, &s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without CPU fallback").image;
+        let (mean, max, _) = diff(&cpu, &gpu);
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{temp} K tint {tint}: mean {mean:.3}, max {max}");
+    }
+}
+
+#[test]
+fn tone_curves_1024_lut_gpu_matches_cpu_without_fallback() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 160, 120);
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.curve.highlights = -30.0;
+    s.curve.shadows = 25.0;
+    s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.58), Point::new(1.0, 0.95)];
+    s.curve.red = vec![Point::new(0.0, 0.0), Point::new(0.4, 0.45), Point::new(1.0, 1.0)];
+    s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.42), Point::new(1.0, 1.0)];
+    s.curve.refine_saturation = 25.0;
+    let req = RenderRequest::fit(160, 120);
+    let cpu = render(&src, &info, &s, &req).image;
+    let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("1024-entry tone curves must run on GPU without CPU fallback").image;
+    let (mean, max, _) = diff(&cpu, &gpu);
+    assert!(mean < MEAN_LSB && max <= MAX_LSB, "mean {mean:.3}, max {max}");
+}
+
+#[test]
 fn camera_tone_and_relative_wb() {
     if !gpu() {
         return;
@@ -151,6 +197,37 @@ fn check_warned(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSet
 }
 
 type Edit = fn(&mut DevelopSettings);
+
+#[test]
+fn curve_input_matches_the_gpu_prefix_and_keeps_later_operations_out() {
+    use lightcraft_pipeline::curve_input::{self, CurveInput};
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(128, 64, |x, y| {
+        let v = 0.01 + x as f32 / 500.0;
+        [v, v * (0.25 + y as f32 / 100.0), v * 0.4]
+    }));
+    let mut s = DevelopSettings::default();
+    s.light.exposure = 0.5;
+    s.curve.shadows = 45.0;
+    s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.25, 0.65), Point::new(1.0, 0.95)];
+    s.curve.red = s.curve.master.clone();
+    s.curve.refine_saturation = 25.0;
+    s.grain.amount = 60.0;
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(128, 64);
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red, CurveInput::Green, CurveInput::Blue] {
+        let input = curve_input::render(&src, &info, &s, &req, None, ch).unwrap();
+        let mut previous = s.clone();
+        previous.curve = ch.predecessors(&s.curve);
+        previous.grain = Default::default();
+        let reference = lightcraft_gpu::render(&src, &info, &previous, &req, None).expect("GPU prefix");
+        let (mean, max, _) = diff(&input.image, &reference.image);
+        eprintln!("curve input {ch:?}: mean {mean:.4}, max {max} LSB");
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{ch:?}: mean {mean}, max {max}");
+    }
+}
 
 fn typical(s: &mut DevelopSettings) {
     s.light.exposure = 0.3;
@@ -434,8 +511,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 },
             ];
         }),
-        ("masks (brush, process V9: flow per radius travelled)", |s| {
-            s.process = lightcraft_develop::Process::V9.version();
+        ("masks (brush, process V15: flow per radius travelled)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
             let stroke = BrushStroke {
                 points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
                 size: 0.04,
@@ -448,8 +525,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
-        ("masks (brush, process V10: a soft stroke feathered as one dab)", |s| {
-            s.process = lightcraft_develop::Process::V10.version();
+        ("masks (brush, process V16: a soft stroke feathered as one dab)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
             let stroke = |flow: f64, erase: bool, y: f64| BrushStroke {
                 points: vec![Point::new(0.1, y), Point::new(0.5, y + 0.1), Point::new(0.8, y + 0.05)],
                 size: 0.06,
@@ -469,8 +546,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
-        ("masks (brush, process V10: an Auto Mask stroke keeps V9 accumulation)", |s| {
-            s.process = lightcraft_develop::Process::V10.version();
+        ("masks (brush, process V16: an Auto Mask stroke keeps V15 accumulation)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
             let stroke = BrushStroke {
                 points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.45), Point::new(0.85, 0.4)],
                 size: 0.06,
@@ -485,8 +562,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
-        ("masks (brush, process V9: a soft stroke's dabs accumulated)", |s| {
-            s.process = lightcraft_develop::Process::V9.version();
+        ("masks (brush, process V15: a soft stroke's dabs accumulated)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
             let stroke = BrushStroke {
                 points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
                 size: 0.06,
@@ -500,8 +577,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
-        ("masks (brush, process V8: flow per dab)", |s| {
-            s.process = lightcraft_develop::Process::V8.version();
+        ("masks (brush, process V14: flow per dab)", |s| {
+            s.process = lightcraft_develop::Process::V14.version();
             let stroke = BrushStroke {
                 points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
                 size: 0.04,
@@ -1250,6 +1327,34 @@ fn windows_of_a_big_photo_share_one_uploaded_source() {
     assert_eq!(lightcraft_gpu::source_uploads() - start, 2);
 }
 
+/// Raw decoding keeps negative channels (near-black sensor noise through a saturating camera matrix, a NIKON D780
+/// profile's): pushed and edited, the GPU renders them as the CPU does.
+#[test]
+fn negative_channels_match_cpu() {
+    if !gpu() {
+        return;
+    }
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    let src = Arc::new(Rgb32f::from_fn(320, 240, |x, y| {
+        let g = 0.0005 * 1.02f32.powi(x as i32);
+        let cam: [f32; 3] = std::array::from_fn(|c| g + noise(x, y, c));
+        std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+    }));
+    assert!(src.data.iter().flatten().any(|v| *v < 0.0));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(320, 240);
+    for (name, edit) in cases() {
+        let mut s = DevelopSettings::default();
+        edit(&mut s);
+        s.light.exposure += 4.0;
+        check(&format!("negatives +4 EV, {name}"), &src, &info, &s, &req);
+    }
+}
+
 /// A non-trivial 3D LUT (cross-process look: lifted blacks, warm highlights, swapped-ish blues).
 fn look_lut(n: usize, domain_max: f32) -> lightcraft_pipeline::lut::Lut3d {
     let mut data = Vec::with_capacity(n * n * n);
@@ -1502,13 +1607,14 @@ fn soft_proofs_match() {
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
 /// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
-/// spots cut by the image edge.
+/// spots cut by the image edge; on process V13 by the device kernels, on V14 (the pinned heal) on the
+/// CPU between the device stages.
 #[test]
 fn spots_match() {
     if !gpu() {
         return;
     }
-    use lightcraft_develop::SpotMode;
+    use lightcraft_develop::{Process, SpotMode};
     let src = scene(3, 900, 600);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let spot = |mode, pts: &[(f64, f64)], size, feather, off: Option<(f64, f64)>| Spot {
@@ -1536,11 +1642,11 @@ fn spots_match() {
             ],
         ),
     ];
-    for (name, spots) in sets {
-        let mut s = DevelopSettings::default();
+    for ((name, spots), process) in sets.into_iter().flat_map(|set| [Process::V13, Process::V14].map(|p| (set.clone(), p))) {
+        let mut s = DevelopSettings { process: process.version(), ..Default::default() };
         typical(&mut s);
         s.spots = spots;
-        check(&format!("spots: {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
     }
 }
 

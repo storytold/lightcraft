@@ -30,10 +30,10 @@ pub struct LiveParams {
     /// Flow and density, 0..1.
     pub flow: f32,
     pub density: f32,
-    /// Flow is coverage per brush radius travelled (process V9, `masks::flow_per_radius`), as the
+    /// Flow is coverage per brush radius travelled (process V15, `masks::flow_per_radius`), as the
     /// committed stroke paints it.
     pub per_radius: bool,
-    /// The stroke's edge is feathered as one dab's is (process V10, `masks::stroke_feather`), as
+    /// The stroke's edge is feathered as one dab's is (process V16, `masks::stroke_feather`), as
     /// the committed stroke paints it.
     pub by_stroke: bool,
     /// Overlay colour and its opacity (0..1) at full coverage.
@@ -275,9 +275,9 @@ mod tests {
     }
 
     /// Issue #517: two samples far apart (a fast stroke) paint a continuous band between them,
-    /// Process V9: the live stroke adds Flow per brush radius travelled, as the committed one does,
+    /// Process V15: the live stroke adds Flow per brush radius travelled, as the committed one does,
     /// so a slow drag (a sample every point) and a fast one cover a point the same; a stroke's centre
-    /// at Flow 25 is covered by 1 − 0.75² (Feather 0 here). Before V9 the slow drag built up more.
+    /// at Flow 25 is covered by 1 − 0.75² (Feather 0 here). Before V15 the slow drag built up more.
     #[test]
     fn flow_per_radius_does_not_depend_on_the_drag_speed() {
         let p = LiveParams { flow: 0.25, hard: 10.0, ..params() };
@@ -292,7 +292,7 @@ mod tests {
         let (fast, slow) = (paint(true, 360), paint(true, 1));
         assert!((fast - 0.4375).abs() < 0.03, "{fast}");
         assert!((fast - slow).abs() < 0.02, "fast {fast} vs slow {slow}");
-        assert!(paint(false, 1) > paint(false, 360), "before V9 a slow drag builds up more");
+        assert!(paint(false, 1) > paint(false, 360), "before V15 a slow drag builds up more");
     }
 
     /// not two separate dabs.
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(s.coverage(200, 111), 0.0);
     }
 
-    /// Process V10 (`by_stroke`): the live stroke's edge falls off over the feather as one dab's
+    /// Process V16 (`by_stroke`): the live stroke's edge falls off over the feather as one dab's
     /// does, as the committed stroke's does (`masks::stroke_coverage`), where accumulating every
     /// dab piles the soft edges up; stamped a frame at a time it is the same.
     #[test]
