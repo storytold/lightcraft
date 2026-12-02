@@ -30,6 +30,8 @@ pub struct MapUi {
     pub radius_unit: String,
     /// The Map view's Albums section is open (under the saved locations; saved).
     pub albums_open: bool,
+    /// The bottom toolbar's items hidden from its end menu (`TOOLBAR_ITEMS` keys; saved).
+    pub toolbar_hidden: Vec<String>,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -150,6 +152,7 @@ impl Default for MapUi {
             recent_tracks: Vec::new(),
             radius_unit: "km".into(),
             albums_open: false,
+            toolbar_hidden: Vec::new(),
             fitted: false,
             last_canvas: None,
             pin_drag: None,

@@ -472,6 +472,22 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.map.albums_open = on;
             Ok(json!({"on": on}))
         }
+        // {item, on?}: show / hide a toolbar item (toggles without `on`)
+        "map.toolbar" => {
+            let Some(item) = p.get("item").and_then(Value::as_str).filter(|i| TOOLBAR_ITEMS.iter().any(|(k, _)| k == i)) else {
+                let keys: Vec<&str> = TOOLBAR_ITEMS.iter().map(|(k, _)| *k).collect();
+                return Some(Err(format!("map.toolbar: `item` is one of {}", keys.join(", "))));
+            };
+            let on = match p.get("on") {
+                None | Some(Value::Null) => app.ui.map.toolbar_hidden.iter().any(|h| h == item),
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return Some(Err("map.toolbar: `on` is true or false".into())),
+                },
+            };
+            set_toolbar_item(&mut app.ui.map, item, on);
+            Ok(json!({"item": item, "on": on, "hidden": app.ui.map.toolbar_hidden}))
+        }
         // Settings ▸ Map (tile source, cache, the ArcGIS key)
         "map.settings" => app.run("app.settings", json!({"tab": "map"})),
         // {on?}: without it, toggles (Cmd/Ctrl+K in the Map view, the toolbar's Lock Markers)
@@ -1529,8 +1545,15 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     }
 }
 
+/// What the bottom toolbar can show, (key, label), in its order: its end menu hides and shows each
+/// (`map.toolbar`); the commands behind them work either way.
+pub const TOOLBAR_ITEMS: [(&str, &str); 6] =
+    [("style", "Map Style"), ("tracklog", "Tracklog"), ("fit", "Fit to Photos"), ("zoom", "Zoom"), ("pins", "Hide Pins"), ("lock", "Lock Markers")];
+
 fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, zoom: &mut f64) -> bool {
     let mut fit_clicked = false;
+    let hidden = map_ui.toolbar_hidden.clone();
+    let shown = |key: &str| !hidden.iter().any(|h| h == key);
     let t = Tokens::get(ui.ctx());
     let bar_h = 36.0;
     let bar_rect = Rect::from_min_max(pos2(canvas.left(), canvas.bottom() - bar_h), canvas.max);
@@ -1540,56 +1563,78 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
 
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(t.text_dim));
-
+        // first, so it stays reachable when the bar is wider than the map: what the bar shows
+        ui.add_space(6.0);
+        let menu = crate::widgets::icon_button(ui, "map:toolbar", Icon::ChevronDown, vec2(20.0, 20.0), false, true, "Choose what the toolbar shows");
+        egui::Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            for (key, label) in TOOLBAR_ITEMS {
+                let mut on = shown(key);
+                let r = ui.checkbox(&mut on, crate::i18n::tr(label));
+                crate::widgets::register(ui, format!("map:toolbar:{key}"), r.rect);
+                if r.clicked() {
+                    set_toolbar_item(map_ui, key, on);
+                }
+            }
+        });
         let current = app.session.map.effective_source();
         let max_zoom = f64::from(current.max_zoom());
-        // only the sources usable now: the Esri layers are not offered (docs/map.md)
-        let offered = app.session.map.offered();
-        let items: Vec<(usize, &str, &str)> = offered.iter().enumerate().map(|(i, p)| (i, p.label(), p.id())).collect();
-        let shown = offered.iter().position(|p| *p == current).unwrap_or(usize::MAX);
-        let chosen = crate::widgets::menu_dropdown(ui, "map:style", "Map Style", "", &items, shown)
-            .and_then(|i| offered.get(i))
-            .filter(|p| **p != current)
-            .map(|p| p.id().to_string());
-        if let Some(id) = chosen
-            && let Err(e) = app.run("map.tileSource", json!({"id": id}))
-        {
-            app.ui.toast = Some((e, app.tick_now() + 6.0, None));
+        if shown("style") {
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(t.text_dim));
+            // only the sources usable now: the Esri layers are not offered (docs/map.md)
+            let offered = app.session.map.offered();
+            let items: Vec<(usize, &str, &str)> = offered.iter().enumerate().map(|(i, p)| (i, p.label(), p.id())).collect();
+            let picked = offered.iter().position(|p| *p == current).unwrap_or(usize::MAX);
+            let chosen = crate::widgets::menu_dropdown(ui, "map:style", "Map Style", "", &items, picked)
+                .and_then(|i| offered.get(i))
+                .filter(|p| **p != current)
+                .map(|p| p.id().to_string());
+            if let Some(id) = chosen
+                && let Err(e) = app.run("map.tileSource", json!({"id": id}))
+            {
+                app.ui.toast = Some((e, app.tick_now() + 6.0, None));
+            }
         }
-
-        ui.add_space(12.0);
-        // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
-        // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
-        app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
-        tracks::button(app, ui);
-        map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
-        ui.add_space(6.0);
-        let fit = ui.button(crate::i18n::tr("Fit to Photos"));
-        crate::widgets::register(ui, "map:fit", fit.rect);
-        fit_clicked = fit.clicked();
-
-        ui.add_space(12.0);
-        if ui.button("-").clicked() {
-            *zoom = (*zoom - 1.0).max(min_zoom(max_zoom));
+        if shown("tracklog") {
+            ui.add_space(12.0);
+            // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
+            // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
+            app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
+            tracks::button(app, ui);
+            map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
         }
-        ui.add(egui::Slider::new(zoom, min_zoom(max_zoom)..=max_zoom).show_value(false));
-        if ui.button("+").clicked() {
-            *zoom = (*zoom + 1.0).min(max_zoom);
+        if shown("fit") {
+            ui.add_space(6.0);
+            let fit = ui.button(crate::i18n::tr("Fit to Photos"));
+            crate::widgets::register(ui, "map:fit", fit.rect);
+            fit_clicked = fit.clicked();
         }
-
-        ui.add_space(12.0);
-        let pins_btn = ui.selectable_label(!map_ui.show_pins, crate::i18n::tr("Hide Pins"));
-        crate::widgets::register(ui, "map:hidePins", pins_btn.rect);
-        if pins_btn.on_hover_text(crate::i18n::tr("Hide the photo pins (H); saved locations and the track log stay")).clicked() {
-            map_ui.show_pins = !map_ui.show_pins;
+        if shown("zoom") {
+            ui.add_space(12.0);
+            if ui.button("-").clicked() {
+                *zoom = (*zoom - 1.0).max(min_zoom(max_zoom));
+            }
+            let slider = ui.add(egui::Slider::new(zoom, min_zoom(max_zoom)..=max_zoom).show_value(false));
+            crate::widgets::register(ui, "map:zoom", slider.rect);
+            if ui.button("+").clicked() {
+                *zoom = (*zoom + 1.0).min(max_zoom);
+            }
         }
-        ui.add_space(6.0);
-        let lock_btn = ui.selectable_label(map_ui.locked, crate::i18n::tr("Lock Markers"));
-        crate::widgets::register(ui, "map:lockMarkers", lock_btn.rect);
-        if lock_btn.on_hover_text(crate::i18n::tr("Pins can't be dragged to move photos")).clicked() {
-            map_ui.locked = !map_ui.locked;
+        if shown("pins") {
+            ui.add_space(12.0);
+            let pins_btn = ui.selectable_label(!map_ui.show_pins, crate::i18n::tr("Hide Pins"));
+            crate::widgets::register(ui, "map:hidePins", pins_btn.rect);
+            if pins_btn.on_hover_text(crate::i18n::tr("Hide the photo pins (H); saved locations and the track log stay")).clicked() {
+                map_ui.show_pins = !map_ui.show_pins;
+            }
+        }
+        if shown("lock") {
+            ui.add_space(6.0);
+            let lock_btn = ui.selectable_label(map_ui.locked, crate::i18n::tr("Lock Markers"));
+            crate::widgets::register(ui, "map:lockMarkers", lock_btn.rect);
+            if lock_btn.on_hover_text(crate::i18n::tr("Pins can't be dragged to move photos")).clicked() {
+                map_ui.locked = !map_ui.locked;
+            }
         }
     });
     // the tile provider's credit, always visible at the map's bottom right, just above the toolbar
@@ -1764,6 +1809,14 @@ fn render_left_navigator(
         let mut albums_ui = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(egui::Layout::top_down(egui::Align::Min)));
         albums(app, &mut albums_ui, map_ui);
     });
+}
+
+/// Show or hide toolbar item `key` (one of [`TOOLBAR_ITEMS`]).
+fn set_toolbar_item(m: &mut crate::state::MapUi, key: &str, on: bool) {
+    m.toolbar_hidden.retain(|h| h != key);
+    if !on {
+        m.toolbar_hidden.push(key.to_string());
+    }
 }
 
 /// Height of the Map view's Albums header.
