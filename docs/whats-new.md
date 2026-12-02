@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place. In a locked workspace you can still open
+  panels and change tabs or tools. Closing and grouping require an unlocked workspace.
+
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,

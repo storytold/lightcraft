@@ -101,51 +101,64 @@ fn with_width(rect: egui::Rect, width: f32) -> egui::Rect {
     egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()))
 }
 
-/// The saved arrangement. Closed panels keep their last group, side, size or floating rect.
-pub type Workspace = craft::behavior::dock::Workspace<Panel>;
+type DockModel = craft::behavior::dock::Workspace<Panel>;
 
-/// The arrangement as [`crate::UiState`] keeps it: the [`Workspace`], saved as it is, whose `Debug` shows only what
-/// the arrangement is. The framework's workspace also prints its revision and generation counters, which are
-/// process-wide (a clone is a new revision), so two equal UI states would print differently.
+/// LightCraft's saved workspace. The framework edits the panel arrangement; the application
+/// keeps its lock and optional saved layout alongside it, at their existing preference keys.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Docked(pub Workspace);
+pub struct Workspace {
+    #[serde(flatten)]
+    model: DockModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Layout<Panel>>,
+    #[serde(default)]
+    pub locked: bool,
+}
 
-impl Docked {
-    /// The workspace.
-    pub fn into_inner(self) -> Workspace {
-        self.0
+/// The persisted workspace in [`crate::UiState`].
+pub type Docked = Workspace;
+
+impl Workspace {
+    pub const VERSION: u32 = DockModel::VERSION;
+
+    pub fn new(layout: Layout<Panel>) -> Self {
+        DockModel::new(layout).into()
+    }
+
+    fn replace_hidden(&mut self, hidden: Vec<(Panel, Location<Panel>)>) {
+        self.model = DockModel::from_parts(self.layout().clone(), hidden, self.floated().to_vec());
     }
 }
 
-impl From<Workspace> for Docked {
-    fn from(workspace: Workspace) -> Self {
-        Docked(workspace)
+impl From<DockModel> for Workspace {
+    fn from(model: DockModel) -> Self {
+        Self { model, saved: None, locked: false }
     }
 }
 
-impl std::ops::Deref for Docked {
-    type Target = Workspace;
-    fn deref(&self) -> &Workspace {
-        &self.0
+impl std::ops::Deref for Workspace {
+    type Target = DockModel;
+    fn deref(&self) -> &DockModel {
+        &self.model
     }
 }
 
-impl std::ops::DerefMut for Docked {
-    fn deref_mut(&mut self) -> &mut Workspace {
-        &mut self.0
-    }
-}
-
-impl std::fmt::Debug for Docked {
+impl std::fmt::Debug for Workspace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Workspace").field("layout", self.layout()).field("hidden", &self.hidden()).field("floated", &self.floated()).finish()
+        // The model's revision and generation counters are process-local.
+        f.debug_struct("Workspace")
+            .field("layout", self.layout())
+            .field("hidden", &self.hidden())
+            .field("floated", &self.floated())
+            .field("saved", &self.saved)
+            .field("locked", &self.locked)
+            .finish()
     }
 }
 
 /// The app's arrangement, or the one its panel settings make when it has none yet.
 fn current(app: &crate::LightcraftApp) -> Workspace {
-    app.ui.docking.clone().map(Docked::into_inner).unwrap_or_else(|| from_ui(app))
+    app.ui.docking.clone().unwrap_or_else(|| from_ui(app))
 }
 
 fn column(panel: Panel, width: f32) -> Column<Panel> {
@@ -193,7 +206,10 @@ fn error(error: DockError) -> String {
 /// The shared checks plus LightCraft's own: saved settings cannot float, hide, share or
 /// collapse the photo view, nor send a hidden panel back onto it.
 pub fn validate(workspace: &Workspace) -> Result<(), String> {
-    workspace.validate().map_err(error)?;
+    workspace.model.validate().map_err(error)?;
+    if let Some(saved) = &workspace.saved {
+        saved.validate().map_err(error)?;
+    }
     let mut nodes: Vec<_> = workspace.layout().root.iter().collect();
     let mut alone = false;
     while let Some(node) = nodes.pop() {
@@ -225,15 +241,10 @@ fn apply(workspace: &mut Workspace, action: Action<Panel>) -> Result<(), String>
 /// result passes [`validate`].
 fn apply_all(workspace: &mut Workspace, actions: Vec<Action<Panel>>) -> Result<(), String> {
     let mut next = workspace.clone();
-    next.apply_all(actions, false, permissions).map_err(error)?;
+    next.model.apply_all(actions, next.locked, permissions).map_err(error)?;
     validate(&next)?;
     *workspace = next;
     Ok(())
-}
-
-/// `workspace` with the closed panels' places `hidden` in place of its own.
-fn with_hidden(workspace: &Workspace, hidden: Vec<(Panel, Location<Panel>)>) -> Workspace {
-    Workspace::from_parts(workspace.layout().clone(), hidden, workspace.floated().to_vec())
 }
 
 /// Shows a panel at its recorded place, else in its dock column ([`home`]). A panel that
@@ -250,15 +261,16 @@ fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result
     // photo view takes no tabs, so that is refused and the panel goes to its home column below.
     if workspace.hidden().iter().any(|(hidden, _)| *hidden == panel) {
         let mut next = workspace.clone();
-        if next.set_visible(panel, true, Some(Panel::Canvas), false, permissions).is_ok() && validate(&next).is_ok() {
+        if next.model.set_visible(panel, true, Some(Panel::Canvas), next.locked, permissions).is_ok() && validate(&next).is_ok() {
             *workspace = next;
             return Ok(());
         }
     }
     let mut hidden: Vec<_> = workspace.hidden().iter().filter(|(hidden, _)| *hidden != panel).cloned().collect();
     hidden.push((panel, home(workspace.layout(), panel)));
-    let mut next = with_hidden(workspace, hidden);
-    next.set_visible(panel, true, Some(Panel::Canvas), false, permissions).map_err(error)?;
+    let mut next = workspace.clone();
+    next.replace_hidden(hidden);
+    next.model.set_visible(panel, true, Some(Panel::Canvas), next.locked, permissions).map_err(error)?;
     validate(&next)?;
     *workspace = next;
     Ok(())
@@ -415,7 +427,7 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
         // Activating a closed panel shows it at its last location first.
         UiDock::Operation(DockOperation::Activate { panel }) if !workspace.layout().contains(&panel) => {
             let mut next = workspace.clone();
-            next.set_visible(panel, true, None, false, permissions).map_err(error)?;
+            next.model.set_visible(panel, true, None, next.locked, permissions).map_err(error)?;
             validate(&next)?;
             *workspace = next;
             return Ok(());
@@ -431,9 +443,19 @@ fn from_ui(app: &crate::LightcraftApp) -> Workspace {
 }
 
 fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
-    set_visible(workspace, Panel::Library, app.ui.left_panel)?;
-    set_visible(workspace, Panel::Tools, app.ui.right != crate::state::RightPanel::None)?;
-    set_visible(workspace, Panel::Presets, app.ui.presets)
+    let panels =
+        [(Panel::Library, app.ui.left_panel), (Panel::Tools, app.ui.right != crate::state::RightPanel::None), (Panel::Presets, app.ui.presets)];
+    if panels.iter().all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
+        return Ok(());
+    }
+    // Apply pending visibility changes together. A refused close in a locked workspace leaves
+    // the other panels and their recorded places alone as well.
+    let mut next = workspace.clone();
+    for (panel, visible) in panels {
+        set_visible(&mut next, panel, visible)?;
+    }
+    *workspace = next;
+    Ok(())
 }
 
 fn publish_visibility(app: &mut crate::LightcraftApp, workspace: &Workspace) {
@@ -492,7 +514,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         sync(&mut workspace, app)?;
         reveal(&mut workspace, panel)?;
         cancel_replaced_gesture(app, Some(&workspace));
-        app.ui.docking = Some(Docked(workspace));
+        app.ui.docking = Some(workspace);
     }
     Ok(())
 }
@@ -530,8 +552,8 @@ fn cancel_gestures(ctx: &egui::Context) {
 /// Explicit host commands replace the snapshot before rendering. Cancel only their old
 /// gestures; actions returned by the renderer must keep continuous resizing alive.
 pub(crate) fn cancel_replaced_gesture(app: &crate::LightcraftApp, workspace: Option<&Workspace>) {
-    let replaced = match (app.ui.docking.as_deref(), workspace) {
-        (Some(old), Some(next)) => old.layout() != next.layout() || old.hidden() != next.hidden(),
+    let replaced = match (app.ui.docking.as_ref(), workspace) {
+        (Some(old), Some(next)) => old.locked != next.locked || old.layout() != next.layout() || old.hidden() != next.hidden(),
         (None, None) => false,
         _ => true,
     };
@@ -559,7 +581,7 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         cancel_replaced_gesture(app, Some(&workspace));
     }
     publish_visibility(app, &workspace);
-    app.ui.docking = Some(Docked(workspace));
+    app.ui.docking = Some(workspace);
     Ok(json!({"docking": app.ui.docking}))
 }
 
@@ -588,7 +610,7 @@ thread_local! {
     /// The workspace the dock shows, the same `Arc` while the layout and the closed panels' places stay
     /// the same, so the dock's derived values follow its revision; and the spec model in the language it
     /// was built for.
-    static SHOWN: RefCell<Option<Arc<Workspace>>> = const { RefCell::new(None) };
+    static SHOWN: RefCell<Option<Arc<DockModel>>> = const { RefCell::new(None) };
     static SPECS: RefCell<Option<Arc<Tracked<Specs>>>> = const { RefCell::new(None) };
 }
 
@@ -626,7 +648,7 @@ fn fitted(workspace: &Workspace, room: f32) -> Workspace {
 }
 
 /// `workspace` as the dock shows it: the kept `Arc` while it is equal.
-fn shown_workspace(workspace: &Workspace) -> Arc<Workspace> {
+fn shown_workspace(workspace: &DockModel) -> Arc<DockModel> {
     SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
         match shown.as_ref().filter(|kept| ***kept == *workspace) {
@@ -741,10 +763,14 @@ pub(crate) fn column_rect(ctx: &egui::Context, panel: Panel) -> Option<egui::Rec
 pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut workspace = current(app);
-    if let Err(error) = validate(&workspace).and_then(|()| sync(&mut workspace, app)) {
+    if let Err(error) = validate(&workspace) {
         app.ui.toast = Some((crate::i18n::tr_format!("Panel layout could not be restored: {error}", error = error), app.tick_now() + 8.0, None));
         workspace = from_ui(app);
-        let _ = sync(&mut workspace, app);
+    }
+    if let Err(error) = sync(&mut workspace, app) {
+        // A locked workspace can refuse a legacy visibility request. Keep the valid layout.
+        publish_visibility(app, &workspace);
+        app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
     }
     // Legacy visibility commands may replace the layout before this render starts.
     cancel_replaced_gesture(app, Some(&workspace));
@@ -761,7 +787,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     ui.data_mut(|d| d.insert_temp(stale_press_key(), stale_press));
     // Tool/Canvas callbacks dispatch app commands and must see the real workspace.
-    app.ui.docking = Some(Docked(workspace.clone()));
+    app.ui.docking = Some(workspace.clone());
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let shown = shown_workspace(&fitted(&workspace, ui.available_width()));
@@ -774,7 +800,12 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
         let mut content = Content { app: &mut *app, canvas: None };
-        let output = DockArea::new(AREA, Bind::given(Arc::clone(&shown)), &*specs, &mut content, dock_config()).show(ui);
+        let area = if workspace.locked {
+            DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
+        } else {
+            DockArea::new(AREA, Bind::given(shown), &*specs, &mut content, dock_config())
+        };
+        let output = area.show(ui);
         (output, content.canvas.take())
     };
     // what the Map view drew is this frame's only (`map.state` reports no pins once it is gone)
@@ -813,12 +844,12 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let rendered = workspace;
     let mut workspace = current(app);
     let _ = sync(&mut workspace, app);
-    let stale = workspace.layout() != rendered.layout() || workspace.hidden() != rendered.hidden();
+    let stale = workspace.locked != rendered.locked || workspace.layout() != rendered.layout() || workspace.hidden() != rendered.hidden();
     if stale {
         cancel_gestures(ui.ctx());
     }
     publish_visibility(app, &workspace);
-    app.ui.docking = Some(Docked(workspace));
+    app.ui.docking = Some(workspace);
     if stale {
         remember_rendered(ui.ctx(), app);
         return;
@@ -849,7 +880,7 @@ fn stale_press_key() -> egui::Id {
 
 /// Keeps the workspace the pass leaves, so the next pass can tell a replacement made between passes.
 fn remember_rendered(ctx: &egui::Context, app: &crate::LightcraftApp) {
-    let rendered = app.ui.docking.clone().map(|docked| Arc::new(docked.into_inner()));
+    let rendered = app.ui.docking.clone().map(Arc::new);
     ctx.data_mut(|data| data.insert_temp(rendered_key(), rendered));
 }
 
@@ -857,7 +888,7 @@ fn remember_rendered(ctx: &egui::Context, app: &crate::LightcraftApp) {
 /// replaced the layout in between. `false` before any pass drew the dock.
 fn rendered_differs(ctx: &egui::Context, workspace: &Workspace) -> bool {
     let Some(last) = ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())) else { return false };
-    last.is_none_or(|last| last.layout() != workspace.layout() || last.hidden() != workspace.hidden())
+    last.is_none_or(|last| last.locked != workspace.locked || last.layout() != workspace.layout() || last.hidden() != workspace.hidden())
 }
 
 /// Keep the established ui.set width controls connected to the panel's dock column, floating
@@ -865,7 +896,7 @@ fn rendered_differs(ctx: &egui::Context, workspace: &Workspace) -> bool {
 pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(), String> {
     state.left_width = crate::state::LEFT_WIDTH.clamp(state.left_width);
     state.right_width = crate::state::RIGHT_WIDTH.clamp(state.right_width);
-    let Some(workspace) = state.docking.as_deref_mut() else {
+    let Some(workspace) = state.docking.as_mut() else {
         return Ok(());
     };
     validate(workspace)?;
@@ -889,7 +920,7 @@ pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(
                     }
                 }
             }
-            *workspace = with_hidden(workspace, hidden);
+            workspace.replace_hidden(hidden);
             continue;
         }
         if let Some(window) = workspace.layout().floating.iter().find(|window| window.contains(&panel)) {
@@ -1001,10 +1032,10 @@ mod tests {
                 entry
             })
             .collect();
-        app.ui.docking = Some(Docked(Workspace::new(Layout::new(
+        app.ui.docking = Some(Workspace::new(Layout::new(
             Some(split(Axis::X, SplitSize::FixedSecond(350.0), tabs(Panel::Canvas), Node::stack(entries))),
             Vec::new(),
-        ))));
+        )));
         let undo = app.session.undo.len();
         app.run("panel.crop", json!({})).unwrap();
         assert_eq!(app.ui.right, crate::state::RightPanel::Crop);
@@ -1054,7 +1085,7 @@ mod tests {
         apply(&mut workspace, Action::move_beside(Panel::Tools, Panel::Canvas, DockPlacement::Split(DockSide::Top))).unwrap();
         set_visible(&mut workspace, Panel::Tools, false).unwrap();
         let height = workspace.hidden().iter().find(|(panel, _)| *panel == Panel::Tools).unwrap().1.size;
-        let mut state = crate::UiState { docking: Some(Docked(workspace)), right_width: 410.0, ..Default::default() };
+        let mut state = crate::UiState { docking: Some(workspace), right_width: 410.0, ..Default::default() };
         set_widths(&mut state, &json!({"rightWidth":410.0})).unwrap();
         assert_eq!(state.docking.as_ref().unwrap().hidden().iter().find(|(panel, _)| *panel == Panel::Tools).unwrap().1.size, height);
     }
@@ -1124,7 +1155,7 @@ mod tests {
         let workspace = docked(300.0, 310.0);
         publish_visibility(&mut app, &workspace);
         assert_eq!((app.ui.left_width, app.ui.right_width), (300.0, 310.0));
-        let mut state = crate::UiState { docking: Some(Docked(workspace)), left_width: 350.0, right_width: 400.0, ..Default::default() };
+        let mut state = crate::UiState { docking: Some(workspace), left_width: 350.0, right_width: 400.0, ..Default::default() };
         set_visible(state.docking.as_mut().unwrap(), Panel::Library, false).unwrap();
         set_widths(&mut state, &json!({"leftWidth":350.0, "rightWidth":400.0})).unwrap();
         let workspace = state.docking.as_mut().unwrap();
@@ -1145,7 +1176,7 @@ mod tests {
         // Without Tools in the end dock, Presets takes the dock's window edge.
         let mut workspace = default_workspace();
         set_visible(&mut workspace, Panel::Presets, false).unwrap();
-        workspace.forget_hidden(|_| true);
+        workspace.model.forget_hidden(|_| true);
         apply(&mut workspace, Action::float(Panel::Tools, rect4([12.0, 34.0, 390.0, 450.0]))).unwrap();
         set_visible(&mut workspace, Panel::Presets, true).unwrap();
         assert_eq!(columns(&workspace, DockEdge::End), [(PRESETS_WIDTH, vec![vec![Panel::Presets]])]);
@@ -1198,12 +1229,29 @@ mod tests {
         apply(&mut workspace, Action::resize_column(Panel::Tools, 333.0)).unwrap();
         apply(&mut workspace, Action::move_beside(Panel::Presets, Panel::Library, DockPlacement::group(true, None))).unwrap();
         set_visible(&mut workspace, Panel::Library, false).unwrap();
-        let mut fields = saved_settings(serde_json::to_value(&workspace).unwrap(), Some(DOCKING_VERSION));
-        assert!(!drop_outdated(&mut fields));
-        let ui: crate::UiState = serde_json::from_value(Value::Object(fields)).unwrap();
-        let loaded = ui.docking.unwrap().into_inner();
-        validate(&loaded).unwrap();
-        assert_eq!(loaded, workspace);
+        // The framework-only format has neither of LightCraft's optional workspace preferences.
+        let sdk_only = serde_json::to_value(&workspace.model).unwrap();
+        let mut legacy = sdk_only.clone();
+        let saved = default_workspace().layout().clone();
+        legacy["version"] = json!(2);
+        legacy["locked"] = json!(true);
+        legacy["saved"] = serde_json::to_value(&saved).unwrap();
+        for (wire, locked) in [(sdk_only, false), (legacy, true)] {
+            let mut fields = saved_settings(wire, Some(DOCKING_VERSION));
+            assert!(!drop_outdated(&mut fields));
+            let ui: crate::UiState = serde_json::from_value(Value::Object(fields)).unwrap();
+            let loaded = ui.docking.unwrap();
+            validate(&loaded).unwrap();
+            let mut again: Workspace = serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+            assert_eq!(again.model, workspace.model, "the saved arrangement uses the current dock format");
+            assert_eq!(again.locked, locked);
+            assert_eq!(again.saved.as_ref(), locked.then_some(&saved));
+            let before = again.clone();
+            assert_eq!(run(&mut again, &json!({"operation": "close", "panel": "tools"})).is_err(), locked);
+            if locked {
+                assert_eq!(again, before, "the restored lock protects the arrangement");
+            }
+        }
         assert_eq!(serde_json::to_value(crate::UiState::default()).unwrap()["dockingVersion"], DOCKING_VERSION, "saves write the version");
     }
 
@@ -1220,7 +1268,7 @@ mod tests {
             "sibling": ["presets"]
         }))
         .unwrap();
-        let mut workspace = Workspace::from_parts(Layout::new(Some(root), Vec::new()), vec![(Panel::Library, location)], Vec::new());
+        let mut workspace = DockModel::from_parts(Layout::new(Some(root), Vec::new()), vec![(Panel::Library, location)], Vec::new()).into();
         validate(&workspace).unwrap();
         set_visible(&mut workspace, Panel::Library, true).unwrap();
         validate(&workspace).unwrap();

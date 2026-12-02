@@ -4,6 +4,7 @@ use egui::vec2;
 use serde_json::json;
 
 use crate::LightcraftApp;
+use crate::docking::Panel;
 use crate::icons::Icon;
 use crate::state::RightPanel;
 use crate::theme::Tokens;
@@ -78,7 +79,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = GAP;
             let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo, "Presets (Shift+P)").clicked() {
+            let presets = icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo || app.ui.presets, "Presets (Shift+P)");
+            panel_menu(app, ui, &presets, Panel::Presets);
+            if presets.clicked() {
                 let _ = app.run("panel.presets", json!({}));
             }
             for (id, icon, panel, tip) in [
@@ -89,7 +92,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
             ] {
                 let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-                if icon_button(ui, id, icon, sz, on, has_photo, tip).clicked() {
+                let response = icon_button(ui, id, icon, sz, on, has_photo || on, tip);
+                panel_menu(app, ui, &response, Panel::Tools);
+                if response.clicked() {
                     let _ = app.run(&format!("panel.{id}"), json!({}));
                 }
                 if id == "edit" {
@@ -97,10 +102,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
             }
             separator(ui, &t);
-            if icon_button(ui, "versions", Icon::Versions, sz, app.ui.right == RightPanel::Versions, has_photo, "Versions (Shift+V)").clicked() {
+            let response = icon_button(
+                ui,
+                "versions",
+                Icon::Versions,
+                sz,
+                app.ui.right == RightPanel::Versions,
+                has_photo || app.ui.right == RightPanel::Versions,
+                "Versions (Shift+V)",
+            );
+            panel_menu(app, ui, &response, Panel::Tools);
+            if response.clicked() {
                 let _ = app.run("panel.versions", json!({}));
             }
-            if icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)").clicked() {
+            let response = icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)");
+            panel_menu(app, ui, &response, Panel::Tools);
+            if response.clicked() {
                 let _ = app.run("panel.activity", json!({}));
             }
             if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
@@ -117,14 +134,58 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         child.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = GAP;
             let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "keywords", Icon::Tag, sz, app.ui.right == RightPanel::Keywords, has_photo, "Keywords (K)").clicked() {
+            let response = icon_button(
+                ui,
+                "keywords",
+                Icon::Tag,
+                sz,
+                app.ui.right == RightPanel::Keywords,
+                has_photo || app.ui.right == RightPanel::Keywords,
+                "Keywords (K)",
+            );
+            panel_menu(app, ui, &response, Panel::Tools);
+            if response.clicked() {
                 let _ = app.run("panel.keywords", json!({}));
             }
-            if icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo, "Info (I)").clicked() {
+            let response =
+                icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo || app.ui.right == RightPanel::Info, "Info (I)");
+            panel_menu(app, ui, &response, Panel::Tools);
+            if response.clicked() {
                 let _ = app.run("panel.info", json!({}));
             }
         });
     });
+}
+
+/// The fixed tool rail remains reachable when a panel is an icon, a background tab or floating.
+/// Reuse the docking commands so closing keeps the other panel and grouping remembers its place.
+fn panel_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, response: &egui::Response, panel: Panel) {
+    let (label, open, target, target_open, target_label) = match panel {
+        Panel::Presets => ("Presets", app.ui.presets, Panel::Tools, app.ui.right != RightPanel::None, "Tools"),
+        _ => ("Tools", app.ui.right != RightPanel::None, Panel::Presets, app.ui.presets, "Presets"),
+    };
+    let can_close = open && app.ui.docking.as_ref().is_none_or(|workspace| !workspace.locked);
+    let mut action = None;
+    crate::panels::detail::host::context_menu(ui, response, crate::i18n::tr(label), |ui| {
+        let close_name = format!("menu:panel-close-{}", panel.id());
+        if crate::widgets::menu_row(ui, &close_name, Some(&close_name), crate::i18n::tr("Close panel"), None, false, can_close) {
+            action = Some(json!({"operation": "close", "panel": panel}));
+        }
+        let group = craft::ui::menu::Menu::submenu_row_enabled(ui, crate::i18n::tr("Move to group"), can_close && target_open, |ui, _| {
+            let target_name = format!("menu:panel-target-{}", target.id());
+            if crate::widgets::menu_row(ui, &target_name, Some(&target_name), crate::i18n::tr(target_label), None, false, can_close && target_open) {
+                action = Some(json!({"operation": "move", "panel": panel, "target": target, "zone": "center"}));
+            }
+        });
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::register_response(format!("menu:panel-group-{}", panel.id()), group.response.rect, &group.response);
+        }
+    });
+    if let Some(params) = action
+        && let Err(error) = app.run("ui.dock", params)
+    {
+        app.toast_error(ui.ctx(), error);
+    }
 }
 
 fn separator(ui: &mut egui::Ui, t: &Tokens) {
