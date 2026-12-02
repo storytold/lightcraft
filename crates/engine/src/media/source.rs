@@ -104,6 +104,10 @@ pub struct RawDecode<'a> {
     /// Develop this DNG instead of the file: the photo's converted DNG ([`crate::dng_converter::photo_dng`], issue
     /// #3921). The file is read when it is gone.
     pub dng: Option<&'a std::path::Path>,
+    /// The raw file whose embedded camera JPEG the look of a DNG without a usable preview of its own is fitted to: the
+    /// photo's file when it develops from its converted DNG ([`RawDecode::dng`]; the converter writes the DNG with no
+    /// preview). The file loader sets it after reading both; `None` fits to the DNG's own preview.
+    pub preview_from: Option<&'a [u8]>,
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.
@@ -316,7 +320,12 @@ impl SourceRef {
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, reduced, converted } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers, dng: converted.as_deref() };
+                let with = RawDecode {
+                    dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
+                    outliers: *outliers,
+                    dng: converted.as_deref(),
+                    preview_from: None,
+                };
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
                     (Some(l), _) => l(path, *max_edge, with).map(|(image, info, reduced)| DecodedSource {

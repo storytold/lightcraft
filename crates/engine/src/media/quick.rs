@@ -141,9 +141,10 @@ pub(super) fn decoder_key(p: &Photo) -> u64 {
     // A Nikon High Efficiency NEF developed from the DNG Adobe DNG Converter made of it (issue #3921) renders from
     // other pixels than the same file shown from its embedded JPEG: its renders, thumbnails and previews must not be
     // the ones cached before it was converted. Back on the embedded JPEG (DNG deleted, reload undone) it is 0 again,
-    // and the renders cached then are valid again.
+    // and the renders cached then are valid again. (v2: its tone is fitted to the NEF's camera JPEG; v1 renders
+    // were flat and dark.)
     if p.converted_dng() {
-        let h = Hasher128::new().str("dng-converter-v1").finish();
+        let h = Hasher128::new().str("dng-converter-v2").finish();
         return ((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1;
     }
     if !p.format.eq_ignore_ascii_case("ORF") {

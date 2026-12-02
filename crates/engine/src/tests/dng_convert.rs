@@ -347,8 +347,19 @@ fn adobe_dng_converter_converts_a_real_high_efficiency_nef() {
     let dng = dc::convert(&converter, &nef, &hash, dc::DEFAULT_TIMEOUT, &AtomicBool::new(false));
     dc::set_cache_dir(None);
     let dng = dng.unwrap();
-    let raw = lightcraft_raw::decode(&std::fs::read(&dng).unwrap()).unwrap();
+    let dng_bytes = std::fs::read(&dng).unwrap();
+    let raw = lightcraft_raw::decode(&dng_bytes).unwrap();
     assert_eq!(raw.format, lightcraft_raw::RawFormat::Dng);
     assert!(raw.width > 4000, "{}", raw.width);
+    // The DNG has no preview, so alone it has no tone to fit (and rendered flat and about 1 EV dark); developed for
+    // the photo, its tone is fitted to the NEF's camera JPEG and lifts the midtones as the camera did.
+    let (_, alone) = crate::files::load_bytes(&dng_bytes, 600).unwrap();
+    assert!(alone.camera_tone.is_none(), "the converter wrote no usable preview");
+    let (loader, _) = crate::files::fs_hooks();
+    let with = crate::media::RawDecode { dng: Some(&dng), ..Default::default() };
+    let (_, info) = loader(&nef.to_string_lossy(), 600, with).unwrap();
+    let tone = info.camera_tone.expect("a tone fitted to the NEF's camera JPEG");
+    let plain = lightcraft_pipeline::tone::ToneMap::new(0.0, 0.0, 0.0);
+    assert!(tone.apply(0.18) > plain.apply(0.18), "midtones: fitted {} vs plain {}", tone.apply(0.18), plain.apply(0.18));
     let _ = std::fs::remove_dir_all(&dir);
 }

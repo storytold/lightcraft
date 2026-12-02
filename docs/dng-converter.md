@@ -34,6 +34,12 @@ converter. It only starts the program the user installed, with Adobe's documente
   unchanged). Only a photo marked that way is developed from the DNG; undoing the reload puts it back on its embedded
   preview. Its render and thumbnail keys change, so nothing rendered from the embedded JPEG is shown for it, and its
   smart preview is removed and made again when needed.
+- The photo opens with the colour of the DNG (its matrices, white balance in Kelvin, and the profile tables Adobe's
+  converter wrote) and a tone curve fitted to the NEF's embedded camera JPEG, as for any DNG without a tone curve of
+  its own (`camera_preview::fit_dng_tone`, `docs/camera-preview-colour.md`). The DNG has no preview to fit to, so the
+  loader reads the NEF with it (`RawDecode::preview_from`). Without the fit, a DNG with Adobe Standard (no
+  `ProfileToneCurve`) rendered flat and about 1 EV darker than the camera JPEG. When the NEF is offline, the photo
+  develops from the DNG without a fitted tone.
 - The NEF stays the photo's file: metadata, XMP sidecars, the content hash and moves or renames all use the NEF. The
   NEF is never written.
 - Edits made while the photo showed its embedded JPEG are kept, but they may look different on the raw data.

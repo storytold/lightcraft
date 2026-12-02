@@ -572,7 +572,8 @@ impl Photo {
     /// WB multipliers, no colour matrices in the file; RWL and RAW are Leica's and the oldest Panasonic bodies'
     /// names for RW2 files). The engine's `camera_preview::file_local_look` covers the same formats.
     pub fn fitted_look(&self) -> bool {
-        // (a converted raw develops from a DNG: its own matrices, no fitted look)
+        // (a converted raw develops from a DNG: its own matrices and Kelvin scale; only its tone is fitted, to its
+        // file's camera JPEG, as a DNG's is to its preview)
         self.develops_raw() && relative_wb_format(&self.format) && !self.converted_dng()
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a

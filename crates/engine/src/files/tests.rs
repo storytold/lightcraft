@@ -1162,13 +1162,8 @@ fn dng_preview_corrections_leave_the_render_source_uncorrected() {
     assert_eq!(info.camera_tone, expected.camera_tone, "the file's own tone is preserved");
 }
 
-/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
-/// The source pixels stay uncorrected, including when the file is rotated.
-#[test]
-fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
-    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
-    use lightcraft_raw::{Opcode, Orientation};
-    let (w, h) = (384usize, 256usize);
+/// A synthetic linear DNG (RGGB, Rec.2020 colour, no tone curve and no preview) and its raw.
+fn plain_toneless_dng(w: usize, h: usize) -> (Vec<u8>, lightcraft_raw::RawImage) {
     let data = (0..w * h)
         .map(|i| {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
@@ -1185,19 +1180,20 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
     let mut raw = lightcraft_raw::decode(&bytes).unwrap();
     raw.color = lightcraft_raw::ColorData {
         illuminant: [21, 0],
-        color_matrix: [Some(REC2020.from_xyz()), None],
+        color_matrix: [Some(lightcraft_color::REC2020.from_xyz()), None],
         as_shot_neutral: Some([1.0; 3]),
         ..Default::default()
     };
-    let plain = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-    raw.opcodes.list3 = vec![
-        Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-        Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
-    ];
-    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-    let corrected = raw.develop(lightcraft_raw::Method::Bilinear).unwrap();
+    (lightcraft_raw::write_dng(&raw, &Default::default()).unwrap(), raw)
+}
+
+/// The camera JPEG of `raw` as developed (its opcodes applied), with the tone `1 - exp(-3 Y)`.
+fn camera_jpeg_of(raw: &lightcraft_raw::RawImage) -> Vec<u8> {
+    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
+    let t = lightcraft_raw::color::camera_transform(raw, lightcraft_raw::color::as_shot_white_xy(raw));
+    let developed = raw.develop(lightcraft_raw::Method::Bilinear).unwrap();
     let to_srgb = REC2020.to_space(&SRGB);
-    let pixels: Vec<u8> = corrected
+    let pixels: Vec<u8> = developed
         .data
         .iter()
         .flat_map(|p| {
@@ -1207,27 +1203,45 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
             to_srgb.apply_f32(p.map(|v| v * gain)).map(|v| (255.0 * linear_to_srgb(v).clamp(0.0, 1.0)).round() as u8)
         })
         .collect();
-    let image = lightcraft_codecs::EncodeImage::new(w as u32, h as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
-    let jpeg = lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let image = EncodeImage::new(developed.width as u32, developed.height as u32, 3, Samples::U8(&pixels));
+    encode_jpeg(&image, 98, ChromaSubsampling::S444, &Default::default()).unwrap()
+}
+
+/// `file`, a little-endian DNG, with a `w` × `h` preview IFD holding `jpeg` appended.
+fn with_jpeg_preview(mut file: Vec<u8>, w: usize, h: usize, jpeg: &[u8]) -> Vec<u8> {
+    let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
+    let next = root + 2 + 12 * count;
+    let start = file.len() as u32;
+    file[next..next + 4].copy_from_slice(&start.to_le_bytes());
+    let jpeg_at = start + 2 + 4 * 12 + 4;
+    file.extend(4u16.to_le_bytes());
+    for (tag, value) in [(256u16, w as u32), (257, h as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
+        file.extend(tag.to_le_bytes());
+        file.extend(4u16.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        file.extend(value.to_le_bytes());
+    }
+    file.extend(0u32.to_le_bytes());
+    file.extend(jpeg);
+    file
+}
+
+/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
+/// The source pixels stay uncorrected, including when the file is rotated.
+#[test]
+fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
+    use lightcraft_raw::{Opcode, Orientation};
+    let (w, h) = (384usize, 256usize);
+    let (plain, mut raw) = plain_toneless_dng(w, h);
+    raw.opcodes.list3 = vec![
+        Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
+        Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+    ];
+    let jpeg = camera_jpeg_of(&raw);
     for orientation in [Orientation::Normal, Orientation::Rotate90] {
         raw.orientation = orientation;
-        let mut file = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-        // Append a preview IFD to the little-endian DNG written above.
-        let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
-        let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
-        let next = root + 2 + 12 * count;
-        let start = file.len() as u32;
-        file[next..next + 4].copy_from_slice(&start.to_le_bytes());
-        let jpeg_at = start + 2 + 4 * 12 + 4;
-        file.extend(4u16.to_le_bytes());
-        for (tag, value) in [(256u16, w as u32), (257, h as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
-            file.extend(tag.to_le_bytes());
-            file.extend(4u16.to_le_bytes());
-            file.extend(1u32.to_le_bytes());
-            file.extend(value.to_le_bytes());
-        }
-        file.extend(0u32.to_le_bytes());
-        file.extend(&jpeg);
+        let file = with_jpeg_preview(lightcraft_raw::write_dng(&raw, &Default::default()).unwrap(), w, h, &jpeg);
         let (source, info) = load_bytes(&file, 96).unwrap();
         let tone = info.camera_tone.expect("one DNG look fitted to the lens-corrected preview");
         let target = 1.0 - (-3.0f32 * 0.18).exp();
@@ -1235,6 +1249,25 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
         let expected = load_bytes(&plain, 96).unwrap().0.into_oriented(orientation);
         assert_eq!(source.data, expected.data, "the editable source is not lens-corrected");
     }
+}
+
+/// Issue #3921: a DNG written without a preview (Adobe DNG Converter's `-p0`, from a Nikon High Efficiency NEF) whose
+/// profile has no tone curve (Adobe Standard) rendered flat and about 1 EV dark: its tone fit had no camera JPEG. Given
+/// the file it was made of (`RawDecode::preview_from`), the fit takes that file's camera JPEG, and only the tone changes.
+#[test]
+fn a_dng_without_a_preview_fits_its_tone_to_the_camera_jpeg_of_its_source_file() {
+    let (w, h) = (384usize, 256usize);
+    let (plain, raw) = plain_toneless_dng(w, h);
+    let source_file = with_jpeg_preview(plain.clone(), w, h, &camera_jpeg_of(&raw));
+    let (alone, alone_info) = load_bytes(&plain, 96).unwrap();
+    assert!(alone_info.camera_tone.is_none(), "no preview: nothing to fit to");
+    let with = crate::media::RawDecode { preview_from: Some(&source_file), ..Default::default() };
+    let (fitted, info) = load_bytes_decoded(&plain, 96, with).unwrap();
+    let tone = info.camera_tone.expect("the tone fitted to the source file's camera JPEG");
+    let target = 1.0 - (-3.0f32 * 0.18).exp();
+    assert!((tone.apply(0.18) - target).abs() < 0.04, "{} vs {target}", tone.apply(0.18));
+    assert_eq!(fitted.data, alone.data, "the DNG's own colour: the source pixels are the same");
+    assert_eq!((info.as_shot_temp, info.relative_wb), (alone_info.as_shot_temp, alone_info.relative_wb), "the DNG's white balance scale");
 }
 
 /// A look fitted to a camera's JPEG, as `camera_preview` makes them: its rows don't sum to one, so the camera's

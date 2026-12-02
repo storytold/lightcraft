@@ -66,8 +66,8 @@ pub fn fs_pair_loader() -> PairLoader {
         let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
-        let bytes = read_source(path, with.dng)?;
-        let r = load_vec_pair(bytes, max_edge, spec, with);
+        let (bytes, file) = read_source(path, with.dng)?;
+        let r = load_vec_pair(bytes, max_edge, spec, RawDecode { preview_from: file.as_deref(), ..with });
         crate::memory::release();
         r
     })
@@ -82,7 +82,7 @@ pub fn fs_pair_loader() -> PairLoader {
 /// yields to them.
 pub fn fs_hooks() -> (FileLoader, FileProbe) {
     let loader: FileLoader =
-        Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with.dng, |bytes| load_vec(bytes, max_edge, with)));
+        Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with, |bytes, with| load_vec(bytes, max_edge, with)));
     let probe: FileProbe = Arc::new(|path: &str| {
         // one open, then everything from the open file: its size and modification time are not
         // round trips of their own (on a network share each of them is one)
@@ -103,18 +103,18 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 
 /// The filesystem [`ReducedLoader`]: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
 pub fn fs_reduced_loader() -> ReducedLoader {
-    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with.dng, |bytes| load_vec_reduced(bytes, max_edge, with)))
+    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, with, |bytes, with| load_vec_reduced(bytes, max_edge, with)))
 }
 
-/// Read `path` (or the photo's converted DNG, `dng`: see [`read_source`]) and `load` it, waiting on
+/// Read `path` (or the photo's converted DNG, `with.dng`: see [`read_source`]) and `load` it as `with` says, waiting on
 /// [`crate::memory::work_gate`] as [`fs_hooks`] explains.
-fn fs_load<T>(path: &str, max_edge: usize, dng: Option<&std::path::Path>, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
+fn fs_load<T>(path: &str, max_edge: usize, with: RawDecode<'_>, load: impl FnOnce(Vec<u8>, RawDecode<'_>) -> Result<T, String>) -> Result<T, String> {
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
     let weight = len.saturating_mul(if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
     let gate = crate::memory::work_gate();
     let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
-    let bytes = read_source(path, dng)?;
-    let r = load(bytes);
+    let (bytes, file) = read_source(path, with.dng)?;
+    let r = load(bytes, RawDecode { preview_from: file.as_deref(), ..with });
     // the file, the samples and the intermediate images are gone: give their pages back
     crate::memory::release();
     r
@@ -124,16 +124,20 @@ fn fs_load<T>(path: &str, max_edge: usize, dng: Option<&std::path::Path>, load: 
 /// Efficiency NEF converted by Adobe DNG Converter, as the catalog records it: [`crate::dng_converter::photo_dng`];
 /// issue #3921). A DNG that is gone or can't be read falls back to the file, which shows its embedded preview. No
 /// other file is read: a photo the catalog doesn't mark as converted never looks for a DNG.
-fn read_source(path: &str, dng: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+///
+/// With the DNG comes the file itself, when it can be read: the converter writes no preview into the DNG, so the look
+/// is fitted to the file's embedded camera JPEG, as for a NEF it can decode ([`RawDecode::preview_from`]). Without it
+/// (the file is offline) the DNG develops with its own colour and no fitted tone.
+fn read_source(path: &str, dng: Option<&std::path::Path>) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     if let Some(dng) = dng {
         match crate::read_file::read_regular(dng, crate::read_file::MAX_MEDIA_BYTES) {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => return Ok((bytes, crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).ok())),
             // (a cleared or purged cache: the photo shows its embedded preview until it is converted again)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("converted DNG {} can't be read, developing {path} instead: {e}", dng.display()),
         }
     }
-    crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
+    crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map(|bytes| (bytes, None)).map_err(|e| format!("{path}: {e}"))
 }
 
 /// A preview-only NEF whose converted DNG is cached (a High Efficiency NEF, issue #3921) is described from the DNG: its size, orientation,
