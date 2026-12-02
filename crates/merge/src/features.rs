@@ -263,13 +263,18 @@ impl AnmsGrid {
             if r == 0 {
                 scan(cx, cy, &mut best);
             } else {
-                for x in (cx - r).max(0)..=(cx + r).min(self.gw as isize - 1) {
-                    scan(x, cy - r, &mut best);
-                    scan(x, cy + r, &mut best);
+                // (only the ring's edges that lie inside the grid: a long thin grid would otherwise
+                // walk the out-of-grid edges cell by cell on every ring)
+                let (xs, ys) = ((cx - r).max(0)..=(cx + r).min(self.gw as isize - 1), (cy - r + 1).max(0)..=(cy + r - 1).min(self.gh as isize - 1));
+                for y in [cy - r, cy + r].into_iter().filter(|y| (0..self.gh as isize).contains(y)) {
+                    for x in xs.clone() {
+                        scan(x, y, &mut best);
+                    }
                 }
-                for y in (cy - r + 1).max(0)..=(cy + r - 1).min(self.gh as isize - 1) {
-                    scan(cx - r, y, &mut best);
-                    scan(cx + r, y, &mut best);
+                for x in [cx - r, cx + r].into_iter().filter(|x| (0..self.gw as isize).contains(x)) {
+                    for y in ys.clone() {
+                        scan(x, y, &mut best);
+                    }
                 }
             }
             // points in rings beyond `r` are at least `r * cell` away; 1 px absorbs rounding in the cell assignment
@@ -433,6 +438,8 @@ mod tests {
         ));
         sets.push(((0..3000).map(|_| kp((rnd() * 40.0).floor(), (rnd() * 30.0).floor(), rnd())).collect(), 400));
         sets.push(((0..3000).map(|_| kp(rnd() * 2000.0, rnd() * 1500.0, (rnd() * 4.0).floor() + 1.0)).collect(), 400));
+        // one row of points: a grid one cell tall, where the rings' top and bottom edges are outside it
+        sets.push(((0..3000).map(|i| kp(32.0 + 4.0 * i as f32, 32.0, rnd())).collect(), 400));
         sets.push(((0..50).map(|_| kp(rnd() * 100.0, rnd() * 100.0, rnd())).collect(), 400));
         sets.push(((0..500).map(|_| kp(rnd() * 2000.0, rnd() * 1500.0, rnd())).collect(), 0));
         for (mut pts, max) in sets {
