@@ -36,8 +36,15 @@ pub fn same(a: &str, b: &str) -> bool {
     a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-/// `k` is `parent` or one of its descendants (`parent|…`), ignoring case.
+/// `k` is `parent` or one of its descendants (`parent|…`), ignoring case. ASCII paths compare
+/// without allocating, others are folded with `to_lowercase` (a letter's case can change its
+/// length, and a non-ASCII letter such as the Kelvin sign U+212A folds to ASCII `k`, so both
+/// sides must be ASCII for the byte comparison).
 pub fn is_under(k: &str, parent: &str) -> bool {
+    if k.is_ascii() && parent.is_ascii() {
+        let (kb, pb) = (k.as_bytes(), parent.as_bytes());
+        return kb.get(..pb.len()).is_some_and(|head| head.eq_ignore_ascii_case(pb)) && kb.get(pb.len()).is_none_or(|&b| b == SEP as u8);
+    }
     let (k, p) = (k.to_lowercase(), parent.to_lowercase());
     k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
 }
@@ -1010,8 +1017,14 @@ impl Catalog {
     /// Take off the keyword list the keywords no library photo has, nor any keyword below them — one
     /// batch.
     pub fn purge_unused_keywords_ops(&self) -> Op {
-        let used: Vec<&String> = self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()).collect();
-        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.iter().any(|k| is_under(k, &l.path)))) }
+        // the used keywords and their upper levels, folded, gathered once so the purge is linear
+        let mut used: HashSet<String> = HashSet::new();
+        for k in self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()) {
+            let folded = k.to_lowercase();
+            used.extend(upper_levels(&folded).map(str::to_string));
+            used.insert(folded);
+        }
+        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.contains(&l.path.to_lowercase()))) }
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
