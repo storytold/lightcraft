@@ -366,7 +366,7 @@ impl Fixture {
         self.click(&Self::favorite(kind));
         self.verify(wanted);
     }
-    fn mode(&mut self, index: usize, value: &str) {
+    fn select_appearance_mode(&mut self, index: usize, value: &str) {
         let mut wanted = self.state();
         wanted["settings"]["appearanceMode"] = json!(value);
         self.click(&format!("button:settingsAppearance-{index}"));
@@ -395,7 +395,7 @@ fn appearance_sdk_page_pointer_family_selections_reselection_and_modes_preserve_
         f.pick(kind);
     }
     for (index, value) in [(2, "light"), (1, "dark"), (0, "auto")] {
-        f.mode(index, value);
+        f.select_appearance_mode(index, value);
     }
     assert_eq!(f.app.ui.settings.light_theme, LightTheme::Paper);
     assert_eq!(f.app.ui.settings.dark_theme, DarkTheme::Midnight);
@@ -406,8 +406,8 @@ fn appearance_sdk_page_favorites_toggle_without_picking_or_reordering_other_ids(
     for kind in [ThemeKind::Silver, ThemeKind::Paper, ThemeKind::Charcoal, ThemeKind::Midnight, ThemeKind::Silver, ThemeKind::Paper] {
         f.toggle_favorite(kind);
     }
-    f.mode(2, "light");
-    f.mode(1, "dark");
+    f.select_appearance_mode(2, "light");
+    f.select_appearance_mode(1, "dark");
 }
 #[test]
 fn appearance_sdk_scoped_pointer_and_natural_keyboard_favorites_and_choices() {
@@ -473,7 +473,7 @@ fn appearance_sdk_page_auto_system_changes_and_external_preferences_are_authorit
     let mut f = Fixture::new(Host::Page);
     f.pick(ThemeKind::Paper);
     f.pick(ThemeKind::Midnight);
-    f.mode(0, "auto");
+    f.select_appearance_mode(0, "auto");
     for system in [1, 2] {
         f.system.store(system, Ordering::SeqCst);
         let wanted = f.state();
