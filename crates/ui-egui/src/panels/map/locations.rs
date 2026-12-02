@@ -7,6 +7,7 @@
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
@@ -202,6 +203,23 @@ struct Tree<'a> {
     t: &'a Tokens,
     /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
     carrying: bool,
+    /// The rows drawn, in order, for the keys; and the key the focused row took this frame.
+    nav: RefCell<Vec<NavRow>>,
+    key: Cell<Option<(Moving, egui::Key)>>,
+}
+
+/// Where the list keeps its rows' widget names and focus ids (egui temp data).
+pub(crate) fn rows_focus_id() -> egui::Id {
+    egui::Id::unique("map-location-rows")
+}
+
+/// A row drawn: the widget that takes the focus, what it is, the folder holding it, and whether
+/// it is an open folder.
+struct NavRow {
+    focus: egui::Id,
+    row: Moving,
+    parent: Option<u64>,
+    open: bool,
 }
 
 impl Tree<'_> {
@@ -228,6 +246,65 @@ impl Tree<'_> {
         }
         for l in locations {
             self.location_row(ui, m, l, depth, ask);
+        }
+    }
+
+    /// Keep `resp` (a row's name) for the keys; when it has the focus, the arrows and F2 are its
+    /// (not egui's move to the next widget) and the one pressed is acted on once the list is drawn.
+    fn nav_row(&self, ui: &egui::Ui, resp: &egui::Response, row: Moving, parent: Option<u64>, open: bool) {
+        self.nav.borrow_mut().push(NavRow { focus: resp.id, row, parent, open });
+        if !resp.has_focus() {
+            return;
+        }
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        ui.painter().rect_stroke(resp.rect, 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Inside);
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false })
+        });
+        use egui::Key;
+        let key = ui.input_mut(|i| {
+            [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::F2].into_iter().find(|k| i.consume_key(egui::Modifiers::NONE, *k))
+        });
+        if let Some(k) = key {
+            // egui may have picked a neighbour to focus from the same key: cancel that
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            self.key.set(Some((row, k)));
+        }
+    }
+
+    /// The key the focused row took: Up / Down move between rows, Right opens a folder (open: to its
+    /// first row), Left closes it (else to the folder holding the row), F2 renames.
+    fn keys(&self, ui: &egui::Ui, ask: &mut Option<Ask>) {
+        use egui::Key;
+        let rows = self.nav.borrow();
+        // each row's widget name and focus id, so a row can be given the focus by its name (tests)
+        let named: Vec<(String, egui::Id)> = rows
+            .iter()
+            .map(|r| match r.row {
+                Moving::Location(id) => (format!("map:location:{id}"), r.focus),
+                Moving::Folder(id) => (format!("map:folder:{id}"), r.focus),
+            })
+            .collect();
+        ui.data_mut(|d| d.insert_temp(rows_focus_id(), named));
+        let Some((row, key)) = self.key.take() else { return };
+        let Some((i, this)) = rows.iter().enumerate().find(|(_, r)| r.row == row) else { return };
+        let focus = |j: Option<usize>| {
+            if let Some(r) = j.and_then(|j| rows.get(j)) {
+                ui.memory_mut(|m| m.request_focus(r.focus));
+            }
+        };
+        match (key, row) {
+            (Key::ArrowDown, _) => focus(Some(i + 1)),
+            (Key::ArrowUp, _) => focus(i.checked_sub(1)),
+            (Key::ArrowRight, Moving::Folder(id)) if !this.open => *ask = Some(Ask::Folder(id, "open", json!(true))),
+            (Key::ArrowRight, Moving::Folder(id)) => focus(Some(i + 1).filter(|j| rows.get(*j).is_some_and(|n| n.parent == Some(id)))),
+            (Key::ArrowLeft, Moving::Folder(id)) if this.open => *ask = Some(Ask::Folder(id, "open", json!(false))),
+            (Key::ArrowLeft, _) => focus(this.parent.and_then(|p| rows.iter().position(|r| r.row == Moving::Folder(p)))),
+            (Key::F2, Moving::Location(id)) => *ask = Some(Ask::Location(id, "rename", Value::Null)),
+            (Key::F2, Moving::Folder(id)) => *ask = Some(Ask::Folder(id, "rename", Value::Null)),
+            _ => {}
         }
     }
 
@@ -278,6 +355,7 @@ impl Tree<'_> {
             let resp = ui.selectable_label(m.active_folder == Some(f.id), &f.name).interact(egui::Sense::click_and_drag());
             crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Folder(f.id));
+            self.nav_row(ui, &resp, Moving::Folder(f.id), f.parent, f.open);
             if resp.clicked() {
                 *ask = Some(Ask::Folder(f.id, "pick", Value::Null));
             }
@@ -341,6 +419,7 @@ impl Tree<'_> {
             let resp = ui.selectable_label(m.active_location == Some(l.id), label).interact(egui::Sense::click_and_drag());
             crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
             resp.dnd_set_drag_payload(Moving::Location(l.id));
+            self.nav_row(ui, &resp, Moving::Location(l.id), l.folder, false);
             if resp.clicked() {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
             }
@@ -572,6 +651,8 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         selected: &selected,
         t: &t,
         carrying: app.ui.dragging_photos.is_some(),
+        nav: RefCell::new(Vec::new()),
+        key: Cell::new(None),
     };
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
         if locations.is_empty() && folders.is_empty() {
@@ -581,6 +662,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
             });
         }
         tree.level(ui, m, None, 0, &mut ask);
+        tree.keys(ui, &mut ask);
     });
     let ctx = ui.ctx().clone();
     match ask {

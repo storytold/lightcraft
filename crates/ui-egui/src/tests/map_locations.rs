@@ -532,3 +532,44 @@ fn an_album_picked_in_the_map_view_becomes_the_pins() {
     assert_eq!(s["withGps"], 2, "the album's photos: {}", s["withGps"]);
     assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
 }
+
+/// Given Europe holding France holding Paris, both closed, When the Europe row has the focus,
+/// Then Right opens it and then goes into it, down to Paris, Enter goes to Paris, Left goes back
+/// to France and closes it, Up reaches Europe, and F2 renames it: keys only.
+#[test]
+fn the_saved_locations_tree_works_by_keys() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    let france = id(h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap());
+    let paris = id(h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.35, "radius": 3000, "folder": france})).unwrap());
+    for f in [europe, france] {
+        h.app.run("map.folder.update", json!({"id": f, "open": false})).unwrap();
+    }
+    frames(&mut h, 3);
+    let open = |h: &Headless, f: u64| h.app.session.map.locations.folder(f).is_some_and(|f| f.open);
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    // the focus on Europe's row, as Tab brings it there
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:folder:{europe}")).expect("Europe listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    key(&mut h, "Right");
+    assert!(open(&h, europe), "Right opens a closed folder");
+    key(&mut h, "Right");
+    key(&mut h, "Right");
+    assert!(open(&h, france), "the second Right went to France, the third opened it");
+    key(&mut h, "Right");
+    key(&mut h, "Enter");
+    assert_eq!(h.app.ui.map.active_location, Some(paris), "Enter on Paris goes to it");
+    key(&mut h, "Left");
+    key(&mut h, "Left");
+    assert!(!open(&h, france), "Left from Paris went to France, the next closed it");
+    key(&mut h, "Up");
+    key(&mut h, "F2");
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
+}
