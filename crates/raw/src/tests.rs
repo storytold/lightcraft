@@ -600,3 +600,13 @@ fn probe_rejects_junk() {
     assert!(decode(b"FUJIFILMCCD-RAW 0201").is_err());
     assert_eq!(decode(b"junk"), Err(RawError::NotRaw));
 }
+
+/// Issue #3921: only the High Efficiency reason is offered to a DNG converter, matched on its name.
+#[test]
+fn high_efficiency_reason_is_recognised_by_name() {
+    assert!(is_nef_high_efficiency("Nikon High Efficiency NEF"));
+    assert!(is_nef_high_efficiency("Nikon High Efficiency NEF (an older wording)"));
+    assert!(!is_nef_high_efficiency("Nikon High Efficiency NEFX"));
+    assert!(!is_nef_high_efficiency("Nikon compressed NEF with 16-bit samples"));
+    assert!(!is_nef_high_efficiency(""));
+}

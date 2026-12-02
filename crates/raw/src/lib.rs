@@ -68,6 +68,18 @@ pub use opcodes::{Opcode, OpcodeLists};
 use lightcraft_color::Xy;
 use serde::{Deserialize, Serialize};
 
+/// The name that starts the [`RawError::Unsupported`] reason `craft-raw` gives a Nikon High Efficiency NEF. The
+/// full reason adds an explanation in brackets; `craft-raw`'s unit test and `corpus_nef_high_efficiency_is_named`
+/// pin this prefix.
+const NEF_HIGH_EFFICIENCY: &str = "Nikon High Efficiency NEF";
+
+/// Whether `reason`, a [`RawError::Unsupported`] message (or a catalog's stored preview-only reason), says the file is
+/// a Nikon High Efficiency NEF (HE / HE★). The app offers to convert those with a DNG converter the user installed
+/// (issue #3921); it compares the part before " (", so a reworded explanation keeps matching.
+pub fn is_nef_high_efficiency(reason: &str) -> bool {
+    reason.strip_prefix(NEF_HIGH_EFFICIENCY).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+}
+
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed
 /// unchecked products of header values (row bytes, sample counts) without truncating on 32-bit.

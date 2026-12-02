@@ -15,6 +15,7 @@ pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
+pub mod dng_convert;
 pub(crate) use develop::{prepare_photo_for_wb_partial, wb_partial_names_one_field};
 mod edit;
 mod export;
@@ -174,6 +175,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(browse::specs());
         v.extend(missing::specs());
         v.extend(recheck::specs());
+        v.extend(dng_convert::specs());
         v.extend(lens_refresh::specs());
         v.extend(sync::specs());
         v.extend(metadata::specs());

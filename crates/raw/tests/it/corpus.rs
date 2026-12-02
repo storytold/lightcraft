@@ -247,6 +247,7 @@ fn corpus_nef_high_efficiency_is_named() {
     for result in [decode(&he).map(|_| ()), probe_info(&he).map(|_| ())] {
         let Err(RawError::Unsupported(why)) = result else { panic!("Z f HE: expected unsupported") };
         assert!(why.starts_with("Nikon High Efficiency NEF ("), "{why}");
+        assert!(lightcraft_raw::is_nef_high_efficiency(&why), "{why}");
     }
     assert!(embedded_preview(&he).is_some_and(|p| p.len() > 1 << 20), "Z f HE: no full-size preview");
     let img = decode(&lossless).unwrap();
