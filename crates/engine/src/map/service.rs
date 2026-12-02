@@ -305,6 +305,8 @@ pub struct ServiceStats {
     pub backoff_ms: u64,
     /// Server tiles reused from a recent answer instead of a request.
     pub reused: u64,
+    /// Tiles looked up in the disk cache.
+    pub disk_reads: u64,
 }
 
 /// Where the source's metadata (its credit) stands.
@@ -367,6 +369,9 @@ struct State {
     /// Worker threads that started. None (the OS refused every thread): nothing is queued, since
     /// no one would run it and the view's tiles would stay "loading" forever.
     workers: usize,
+    /// When a wanted tile missing from memory (evicted) was last looked for again: at most once a
+    /// second, so a view wanting more than the memory holds doesn't reload every frame.
+    missing_checked: Option<Instant>,
 }
 
 impl State {
@@ -573,7 +578,22 @@ impl TileService {
         let stale_in_memory = |st: &State, k: &TileKey| st.memory.get(k).is_some_and(|t| t.expires <= now_unix) && !st.revalidated.contains(k);
         // a tile whose retry delay ran out is work again, though the view didn't change
         let retry_due = |st: &State, k: &TileKey| st.failed.get(k).is_some_and(|until| *until <= now);
-        let unchanged = list == st.wanted && !list.iter().any(|k| stale_in_memory(&st, k) || retry_due(&st, k));
+        // a stale tile is work only when it can be fetched: offline (no transport) it would make every
+        // frame re-filter and re-sort the queues while nothing can change
+        let fetchable = self.shared.transport.is_some() && st.workers > 0;
+        let loadable = (fetchable || self.shared.cache.is_some()) && st.workers > 0;
+        // a wanted tile evicted from memory, not loading, queued or refused: looked for again, at most once a second
+        let missing = |st: &State, k: &TileKey| {
+            !st.memory.contains_key(k) && !st.busy.contains(k) && !st.disk_q.contains(k) && !st.net_q.contains(k) && !st.failed.contains_key(k)
+        };
+        let scan = loadable && st.missing_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+        if scan {
+            // noted whether or not a tile turns out missing, so the scan itself runs once a second
+            st.missing_checked = Some(now);
+        }
+        // and only when no download waits: disk reloads go first, so they must not hold one back
+        let recheck = scan && st.net_q.is_empty() && list.iter().any(|k| missing(&st, k));
+        let unchanged = list == st.wanted && !recheck && !list.iter().any(|k| (fetchable && stale_in_memory(&st, k)) || retry_due(&st, k));
         if unchanged {
             return;
         }
@@ -813,6 +833,7 @@ fn disk_job(sh: &Shared, k: TileKey) {
         }
     });
     let mut st = sh.lock();
+    st.stats.disk_reads += 1;
     match decoded {
         Some((img, meta)) => {
             let fresh = meta.is_fresh(now);
@@ -827,6 +848,10 @@ fn disk_job(sh: &Shared, k: TileKey) {
         None => {
             if sh.transport.is_some() && st.wanted(&k) {
                 st.net_q.push(k);
+            } else if sh.transport.is_none() {
+                // not on disk and nothing can fetch it: not looked for again before the retry delay
+                // (going online starts a new service, without this mark)
+                st.failed.insert(k, Instant::now() + FAILED_RETRY);
             }
         }
     }

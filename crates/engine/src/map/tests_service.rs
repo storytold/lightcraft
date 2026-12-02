@@ -764,3 +764,53 @@ fn large_tiles_are_kept_within_the_memory_budget() {
     assert!(in_memory <= MEMORY_BYTES / (1024 * 1024 * 4), "{in_memory} tiles of 4 MB");
     assert!(in_memory > 0);
 }
+
+/// A view wanting more than the memory holds: the tiles evicted are looked for again when the same
+/// view is asked for, but at most once a second, so the service doesn't reload them every frame.
+#[test]
+fn evicted_tiles_of_the_view_are_loaded_again_but_not_every_frame() {
+    let big = png(1024, 1024);
+    let fake =
+        Fake::new(move |_, _| Ok(HttpResponse { status: 200, headers: vec![("Cache-Control".into(), "max-age=60".into())], body: big.clone() }));
+    let svc = TileService::with_transport(source(), None, Some(fake.clone()));
+    let keys: Vec<TileKey> = (0..24).map(|x| TileKey::new(5, x, 4).unwrap()).collect();
+    svc.want(&keys);
+    wait_until("every tile", 30, || svc.is_idle() && fake.urls().len() >= keys.len());
+    assert!(svc.stats().in_memory < keys.len(), "some were evicted");
+    let first = fake.urls().len();
+    // the same view asked for frame after frame: what is missing is asked for anew
+    wait_until("an evicted tile again", 30, || {
+        svc.want(&keys);
+        fake.urls().len() > first
+    });
+    // but not every frame: 50 frames ask for one batch per second they took, at most
+    wait_until("idle", 30, || svc.is_idle());
+    let second = fake.urls().len();
+    let started = Instant::now();
+    for _ in 0..50 {
+        svc.want(&keys);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let batches = started.elapsed().as_secs() as usize + 1;
+    wait_until("idle", 30, || svc.is_idle());
+    let asked = fake.urls().len() - second;
+    assert!(asked <= keys.len() * batches, "{asked} requests in {batches} s of frames");
+}
+
+/// Offline (cache only), a tile that isn't on disk is looked up once, not again every second.
+#[test]
+fn an_offline_miss_is_not_looked_up_again_and_again() {
+    let dir = tmp("offline-miss");
+    let cache = TileCache::new(dir.clone(), &source().cache_id(), 1 << 20).unwrap();
+    let svc = TileService::with_transport(source(), Some(cache), None);
+    let keys = [TileKey::new(3, 1, 1).unwrap()];
+    svc.want(&keys);
+    wait_until("the lookup", 10, || svc.is_idle() && svc.stats().disk_reads == 1);
+    for _ in 0..15 {
+        svc.want(&keys);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_until("idle", 10, || svc.is_idle());
+    assert_eq!(svc.stats().disk_reads, 1, "no second lookup");
+    let _ = std::fs::remove_dir_all(dir);
+}
