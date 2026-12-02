@@ -22,8 +22,9 @@ valid GPS position as pins. A position that is out of range or not a number coun
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
   has previous / next buttons: the card stays open while the pointer moves onto it.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
-  zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
-  Markers. The first time the map is shown in a session it fits the photos with a position; after that it
+  zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
+  and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
+  `map.toolbar {item, on?}`); its command and keys still work. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
   that have none. Drag them onto the map from the filmstrip (below), type a position in the Info panel, or use
@@ -289,6 +290,7 @@ and the ArcGIS API key. The map's offline note ("Map tiles are off (Settings ›
 |---|---|---|
 | `map.showPins` | `{on?}` | Hide Pins off / on (toggles without `on`) → `{on}` (app only) |
 | `map.showLocations` | `{on?}` | The saved locations list (navigator panel) → `{on}` (app only) |
+| `map.toolbar` | `{item, on?}`: `style`, `tracklog`, `fit`, `zoom`, `pins` or `lock` | Shows or hides that toolbar item (toggles without `on`) → `{item, on, hidden}` (app only) |
 | `map.showAlbums` | `{on?}` | The navigator panel's Albums section, under the saved locations (toggles without `on`; saved in `ui.json`) → `{on}` (app only) |
 | `map.settings` | — | Opens Settings ▸ Map (app only) |
 
