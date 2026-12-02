@@ -165,6 +165,29 @@ enum Ask {
     Move(Moving, Option<u64>),
 }
 
+/// Edit Radius…'s units: (unit, menu label, key) and metres per unit in [`metres_per`].
+const UNITS: [(&str, &str, &str); 4] = [("m", "m", "m"), ("km", "km", "km"), ("ft", "ft", "ft"), ("mi", "mi", "mi")];
+
+/// The saved unit, or km when it isn't one of [`UNITS`].
+fn unit_of(saved: &str) -> &'static str {
+    UNITS.iter().map(|u| u.0).find(|u| *u == saved).unwrap_or("km")
+}
+
+fn metres_per(unit: &str) -> f64 {
+    match unit {
+        "m" => 1.0,
+        "ft" => 0.3048,
+        "mi" => 1609.344,
+        _ => 1000.0,
+    }
+}
+
+/// A radius in metres shown in `unit`: at most 3 decimals, no trailing zeros.
+fn radius_text(metres: f64, unit: &str) -> String {
+    let s = format!("{:.3}", metres / metres_per(unit));
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// Points of indent per folder level.
 const INDENT: f32 = 14.0;
 
@@ -329,9 +352,14 @@ impl Tree<'_> {
                 }
             }
             row_menu(ui, &resp, |ui| {
-                for (key, label) in
-                    [("goto", "Go To"), ("select", "Select Photos"), ("rename", "Rename…"), ("private", "Private"), ("delete", "Delete…")]
-                {
+                for (key, label) in [
+                    ("goto", "Go To"),
+                    ("select", "Select Photos"),
+                    ("rename", "Rename…"),
+                    ("radius", "Edit Radius…"),
+                    ("private", "Private"),
+                    ("delete", "Delete…"),
+                ] {
                     let b = if key == "private" {
                         let mut on = l.private;
                         let r = ui.checkbox(&mut on, crate::i18n::tr(label));
@@ -371,6 +399,42 @@ impl Tree<'_> {
                     m.confirm_delete = None;
                 }
             });
+        }
+        // Edit Radius…: a number in the unit picked, applied on Return or Apply
+        if let Some((id, mut text)) = m.editing_radius.clone()
+            && id == l.id
+        {
+            let unit = unit_of(&m.radius_unit);
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.add_space(24.0 + INDENT * depth as f32);
+                let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
+                    .label(crate::i18n::tr("Radius"))
+                    .width(64.0)
+                    .select_on_focus(true)
+                    .show(ui);
+                if r.ending == Some(crate::text_field::Ending::Return) {
+                    done = Some(true);
+                } else if r.cancelled() {
+                    done = Some(false);
+                }
+                if let Some(u) = crate::widgets::menu_dropdown(ui, "map:radiusUnit", "Unit", "", &UNITS, unit) {
+                    m.radius_unit = u.to_string();
+                }
+                let apply = ui.small_button(crate::i18n::tr("Apply"));
+                crate::widgets::register(ui, "map:location:radiusApply", apply.rect);
+                if apply.clicked() {
+                    done = Some(true);
+                }
+                if ui.small_button(crate::i18n::tr("Cancel")).clicked() {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => *ask = Some(Ask::Location(l.id, "setRadius", json!(text))),
+                Some(false) => m.editing_radius = None,
+                None => m.editing_radius = Some((id, text)),
+            }
         }
     }
 
@@ -681,6 +745,27 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         "rename" => {
             m.renaming = None;
             app.run("map.location.update", json!({"id": id, "name": v}))
+        }
+        "radius" => {
+            m.editing_radius = app.session.map.locations.get(id).map(|l| (id, radius_text(l.radius, unit_of(&m.radius_unit))));
+            ctx.memory_mut(|mem| mem.request_focus(crate::text_field::id("field:locationRadius")));
+            Ok(Value::Null)
+        }
+        // the number typed, in the unit picked (a decimal comma is read as a point); the engine
+        // refuses what is out of range, and the editor stays open to correct it
+        "setRadius" => {
+            let typed = v.as_str().unwrap_or_default().trim().replace(',', ".");
+            let unit = unit_of(&m.radius_unit);
+            // the radius as shown, unedited: kept as it is (its shown decimals may have rounded it)
+            let unchanged = app.session.map.locations.get(id).is_some_and(|l| radius_text(l.radius, unit) == typed);
+            match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
+                Some(_) if unchanged => {
+                    m.editing_radius = None;
+                    Ok(Value::Null)
+                }
+                None => Err(crate::i18n::tr("The radius is a number").to_string()),
+                Some(r) => app.run("map.location.update", json!({"id": id, "radius": r * metres_per(unit)})).inspect(|_| m.editing_radius = None),
+            }
         }
         "private" => app.run("map.location.update", json!({"id": id, "private": v})),
         "delete" => {
