@@ -23,8 +23,6 @@ jobs:
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      # TEMPORARY, one run only: does the Ubuntu gate complete on a 16-core/64 GB runner? Remove before landing.
-      os: '["github-ubuntu-16core"]'
       timeout-minutes: 150
       # Measured on the same runner kind: main takes 32-49 min; the UI port's suite takes about 100 min (2 920
       # UI tests, 8 of them heavy photo-rendering journeys worth ~21 min, against main's 1 982), so a hung test is
