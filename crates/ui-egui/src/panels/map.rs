@@ -1436,7 +1436,11 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
 
         ui.add_space(12.0);
+        // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
+        // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
+        app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
         tracks::button(app, ui);
+        map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
         ui.add_space(6.0);
         let fit = ui.button(crate::i18n::tr("Fit to Photos"));
         crate::widgets::register(ui, "map:fit", fit.rect);
