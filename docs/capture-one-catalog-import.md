@@ -41,7 +41,7 @@ Capture One 21, and EIP packages.
 | The keyword list, also keywords no photo carries | the Keyword List, with "include on export" |
 | Title, description, creator, copyright, usage terms, location, city, state, country | the same fields |
 | Make, model, serial, lens, ISO, aperture, shutter, focal length, exposure compensation, GPS | what the file says; the catalog fills what it leaves empty |
-| Capture time | the file's; the catalog's (the camera's clock) for an original that isn't there |
+| Capture time | the file's; the catalog's (the camera's clock) for an original that isn't there or gives none |
 | Albums | albums |
 | Projects and groups | album folders, with their albums inside |
 

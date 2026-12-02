@@ -145,9 +145,10 @@ fn import_photo(photo: &CatalogPhoto, source_id: i64, master: i64, rows_of: &str
     // (always there, so a tag Capture One has since changed replaces what an earlier import kept)
     set("labelText", json!(kept_label(photo.color_tag).unwrap_or("")));
     // Capture One keeps the camera's clock as the file gives it and has no command to change it,
-    // so a file that is there says it better (with its zone, when it has one)
-    if !here && let Some(captured) = &photo.captured {
-        set("captureTime", json!(captured));
+    // so a file that is there says it better (with its zone, when it has one); the catalog's is
+    // kept for a file that has none
+    if let Some(captured) = &photo.captured {
+        set(if here { "captureTimeFallback" } else { "captureTime" }, json!(captured));
     }
     // what the file says when it is there; the catalog's camera and exposure fill what it leaves
     // empty, so an offline original keeps them too
