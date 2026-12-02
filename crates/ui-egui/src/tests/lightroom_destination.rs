@@ -272,7 +272,7 @@ fn old_and_odd_settings_files_ask() {
     assert_eq!(odd.settings.startup_view, crate::state::StartupView::Detail, "the rest of the file still loads");
 }
 
-/// Settings ▸ General ▸ When importing a Lightroom catalog switches between the two.
+/// Settings ▸ General ▸ When importing a Lightroom catalog is a dropdown that switches between the two.
 #[test]
 fn settings_general_switches_the_question_off_and_on() {
     let f = Fixture::new("settings");
@@ -280,10 +280,12 @@ fn settings_general_switches_the_question_off_and_on() {
     h.app.run("app.settings", json!({})).unwrap();
     h.step();
     h.step();
-    click(&mut h, "button:settingsLightroomImport-1");
+    click(&mut h, "dropdown:settingsLightroomImport");
+    click(&mut h, "settingsLightroomImport:alwaysMerge");
     assert_eq!(h.app.ui.settings.lightroom_import, LightroomImport::AlwaysMerge);
     shot(&mut h, "settings-lightroom-import-2672.png");
-    click(&mut h, "button:settingsLightroomImport-0");
+    click(&mut h, "dropdown:settingsLightroomImport");
+    click(&mut h, "settingsLightroomImport:ask");
     assert_eq!(h.app.ui.settings.lightroom_import, LightroomImport::Ask);
 }
 
