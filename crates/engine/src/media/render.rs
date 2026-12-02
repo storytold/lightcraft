@@ -485,10 +485,18 @@ impl RenderJob {
                     }
                     _ => None,
                 };
-                if let Some((cache, key)) = &self.cache {
+                // A product can disappear after this job gets its key. Show the plain fallback, but
+                // keep it out of the slots reserved for the denoised render.
+                let missing_denoise = self.settings.denoise_amount() > 0.0
+                    && source.denoised.is_none()
+                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                if let Some((cache, key)) = &self.cache
+                    && !missing_denoise
+                {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
+                    && !missing_denoise
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
