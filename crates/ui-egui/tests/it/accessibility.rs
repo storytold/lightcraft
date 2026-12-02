@@ -298,7 +298,9 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     app.ui.right = RightPanel::Edit;
     app.ui.right_width = lightcraft_ui_egui::state::RIGHT_WIDTH.min;
     app.ui.open_sections = vec!["detail".into()];
-    let mut builder = Harness::builder().with_size(vec2(1000.0, 900.0));
+    let mut builder = Harness::builder()
+        .with_size(vec2(1000.0, 900.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx));
     if lightcraft_engine::CRAFT_FONTS.is_empty() {
         builder = builder.allow_missing_glyphs();
     }
@@ -319,16 +321,31 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     h.run_steps(4);
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").accesskit_node().data().is_expanded(), Some(true));
     let replacement = format!("{NAME} (2)");
+    let alias = format!("denoise:method:{ID}");
+    let (_, hit) = h.state().widget_hits.iter().find(|(name, _)| name == &alias).expect("the mounted replacement has its automation alias");
+    assert!(hit.interact_rect.is_positive(), "the alias targets the clickable popup row");
+    assert!(h.state().widget_hits.iter().any(|(name, _)| name == "denoise:method:builtin"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.is_focused());
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false));
+    assert!(!h.state().widget_hits.iter().any(|(name, _)| name == &alias), "a closing popup is no longer an automation target");
+    assert_eq!(h.state().session.develop_of(photos[0]).unwrap().enhance.denoise_model.as_ref().unwrap().version, "1");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
     let option = h.get_by_role_and_label(Role::ListBoxOption, &replacement);
     assert_eq!(option.accesskit_node().data().is_selected(), Some(false));
-    for _ in 0..3 {
-        if h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused() {
-            break;
-        }
-        h.key_press(egui::Key::ArrowDown);
-        h.run_steps(3);
-    }
-    assert!(h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused());
+    // SDK Select keeps focus on its named anchor and routes the arrow to its list. The lead
+    // is announced as the combo's preview value, but it does not change the photo until Enter.
+    h.key_down(egui::Key::ArrowDown);
+    h.step();
+    h.key_up(egui::Key::ArrowDown);
+    h.run_steps(3);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.is_focused());
+    assert_eq!(combo.value().as_deref(), Some(replacement.as_str()));
+    assert_eq!(h.state().session.develop_of(photos[0]).unwrap().enhance.denoise_model.as_ref().unwrap().version, "1");
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
     let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
@@ -340,6 +357,23 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     h.run_steps(4);
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").value().as_deref(), Some("Built-in"));
     assert!(h.state().session.develop_of(photos[1]).unwrap().enhance.denoise_model.is_none());
+
+    h.get_by_role_and_label(Role::ComboBox, "Denoise Method").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let (_, hit) = h.state().widget_hits.iter().find(|(name, _)| name == &alias).expect("the second photo has its own mounted option");
+    let at = hit.interact_rect.center();
+    assert_eq!(h.ctx.layer_id_at(at), Some(hit.layer_id), "the alias sits in the live popup, not the underlying panel");
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(4);
+    let pointer_pick = h.state().session.develop_of(photos[1]).unwrap();
+    assert_eq!(pointer_pick.enhance.denoise_model.as_ref().unwrap().version, "2");
+    assert!(!pointer_pick.enhance.denoise_enabled());
+    assert!(!h.state().widget_hits.iter().any(|(name, _)| name == &alias), "the pointer pick closes the option list");
     drop(h);
     std::fs::remove_dir_all(root).unwrap();
 }

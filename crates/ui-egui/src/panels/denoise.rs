@@ -200,46 +200,37 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
     let model = &info["model"];
     let Some(current) = model["id"].as_str() else { return true };
     let available = model["available"] == true;
-    let name = method_name(model, current);
-    let text = if available { name } else { tr_format!("{name} (unavailable)", name = name) };
     let label = tr("Denoise Method");
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
-        let salt = ("denoise-photo-model", id.0);
-        let trigger = ui.make_persistent_id(egui::IdSalt::new(salt));
-        let width = ui.available_width();
-        let was_open = craft_ui::ComboBox::is_open(ui.ctx(), trigger);
-        let combo = crate::widgets::combo_box(salt).width(width).truncate().selected_text(text.as_str()).show_ui(ui, |ui| {
-            ui.set_max_width(width);
-            for row in info["models"].as_array().into_iter().flatten() {
-                let Some(method) = row["id"].as_str() else { continue };
-                let selected = available && method == current;
-                let item = ui.add(egui::Button::selectable(selected, method_name(row, method)).min_size(egui::vec2(0.0, 24.0)).wrap());
-                ui.ctx().accesskit_node_builder(item.id, |node| {
-                    node.set_role(egui::accesskit::Role::ListBoxOption);
-                    node.clear_toggled();
-                    node.set_selected(selected);
-                });
-                register(ui, format!("denoise:method:{method}"), item.rect);
-                if item.clicked() {
-                    ui.close();
-                    return Some(method);
-                }
-            }
-            None
-        });
-        if was_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            combo.response.request_focus();
+        use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+        use craft::ui::pickers::Select;
+
+        let methods: Vec<_> = info["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str().map(|method| Entry::new(Some(method.to_owned()), method_name(row, method))))
+            .collect();
+        // If a saved version is unavailable, the installed replacement may have the same model ID.
+        // It must be an unselected, commit-capable choice, not the current entry.
+        let selected = available.then(|| current.to_owned());
+        let owner = ui.make_persistent_id(("denoise-photo-model", id.0));
+        let mut select = Select::new(label, Bind::given(selected.clone()), &methods).id(owner);
+        if !available {
+            select = select.unlisted_label(tr_format!("{name} (unavailable)", name = method_name(model, current)));
         }
-        let open = craft_ui::ComboBox::is_open(ui.ctx(), combo.response.id);
-        ui.ctx().accesskit_node_builder(combo.response.id, |node| {
-            node.set_label(label);
-            node.set_expanded(open);
-        });
-        register(ui, "denoise:method", combo.response.rect);
-        if let Some(method) = combo.inner.flatten() {
-            combo.response.request_focus();
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width().max(1.0), 24.0));
+        let (shown, record) = craft::ui::runtime::inspect::record(ui, owner.with("method-options"), |ui| select.show_at(ui, rect));
+        let live = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        if live {
+            crate::widgets::register_response("denoise:method", shown.response.rect, &shown.response);
+            if let Some(record) = record {
+                register_method_options(ui.ctx(), owner, &methods, &record);
+            }
+        }
+        if let Some(method) = shown.events.committed().filter(|next| live && ui.is_enabled() && **next != selected).and_then(|next| next.as_ref()) {
             if let Err(e) = app.run("denoise.photo.model", json!({"id": id.0, "model": method})) {
                 app.toast_error(ui.ctx(), sentence(&e));
             }
@@ -258,6 +249,51 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
         }
     });
     available
+}
+
+/// Select does not expose its list rows in `EditResponse`. Read the mounted rows from this pass,
+/// keyed by the pinned Select's entry index, so duplicate labels and clipped rows cannot alias.
+fn register_method_options(
+    ctx: &egui::Context,
+    owner: egui::Id,
+    methods: &[craft::ui::contract::Entry<Option<String>>],
+    record: &craft::ui::runtime::inspect::Recorded,
+) {
+    use craft::ui::runtime::{memory::sub, overlay};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let popup = sub(owner, ("popup", "list"));
+    let list = owner.with("options");
+    let Some(list_response) = ctx
+        .read_response(list)
+        .filter(|response| overlay::entry(ctx, popup).is_some_and(|entry| !entry.exiting) && crate::widgets::on_live_layer(response))
+    else {
+        return;
+    };
+    let mounted: egui::IdMap<_> = record
+        .elements
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.component == "ListRow" && row.part.is_none())
+        .map(|(index, row)| (row.id, index))
+        .collect();
+    for (index, method) in methods.iter().enumerate() {
+        let mut hash = DefaultHasher::new();
+        index.hash(&mut hash);
+        let row = sub(list, ("key", hash.finish()));
+        if let (Some(Some(method)), Some(&mounted)) = (method.value(), mounted.get(&row))
+            && let Some(rect) = record.rect_in(ctx, mounted, list_response.layer_id)
+        {
+            // Select handles rows in the list's arena; they have no standalone egui response.
+            // Alias the recorded row in that arena and clip it to the actual live list.
+            let mut response = list_response.clone();
+            response.id = row;
+            response.rect = rect;
+            response.interact_rect = rect.intersect(list_response.interact_rect);
+            if response.interact_rect.is_positive() {
+                crate::widgets::register_response(format!("denoise:method:{method}"), rect, &response);
+            }
+        }
+    }
 }
 
 /// The bar under the Denoise slider while a photo's picture is made: at most 240 px wide, and
