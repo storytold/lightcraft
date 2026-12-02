@@ -153,6 +153,9 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   shows how many photos in view are inside it. A click goes to it (the map centres and zooms to show it) and
   makes it the active one. Its checkbox selects its photos in view, or takes them out of the selection. Its
   right-click menu has Go To, Select Photos, Rename…, Private, and Delete…, which asks first.
+- **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
+  overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
+  `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.
 - **`+`** makes a new location around the selected photos that have a position (a radius that holds them, 10 % to
   spare, at least 100 m), or at the map's centre with a 1 km radius when none has. Its name is offered for
   editing at once.

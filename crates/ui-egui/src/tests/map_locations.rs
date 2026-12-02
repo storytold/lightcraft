@@ -418,3 +418,31 @@ fn a_saved_location_rows_menu_opens_by_keyboard() {
     key(&mut h, "F10", true);
     assert!(widget(&h, "map:location:menu:rename").is_some(), "Shift+F10 opens it too");
 }
+
+/// Given two photos selected in the filmstrip, When they are dragged onto a saved location's row,
+/// Then both get its centre in one undo step; a folder row takes nothing.
+#[test]
+fn photos_dropped_on_a_location_row_get_its_centre() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let rome = h.app.run("map.location.add", json!({"name": "Rome", "lat": 41.9, "lon": 12.5, "radius": 2000})).unwrap()["id"].as_u64().unwrap();
+    let v: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (v[0], v[1], v[2]);
+    h.app.run("library.select", json!({"ids": [a, b]})).unwrap();
+    frames(&mut h, 4);
+    let gps = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).and_then(|p| p.meta.gps);
+    let row = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let steps = h.app.session.undo.len();
+    let (from, onto) = (row(&h, &format!("film:{a}")), row(&h, &format!("map:location:{rome}")));
+    drag(&mut h, from, onto);
+    assert_eq!((gps(&h, a), gps(&h, b)), (Some((41.9, 12.5)), Some((41.9, 12.5))), "both at the location's centre");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+    // a folder isn't a place
+    h.app.run("library.select", json!({"ids": [c]})).unwrap();
+    frames(&mut h, 3);
+    let before = gps(&h, c);
+    let (from, onto) = (row(&h, &format!("film:{c}")), row(&h, &format!("map:folder:{trips}")));
+    drag(&mut h, from, onto);
+    assert_eq!(gps(&h, c), before, "dropped on a folder: unchanged");
+}
