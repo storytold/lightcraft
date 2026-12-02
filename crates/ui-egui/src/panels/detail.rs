@@ -93,6 +93,19 @@ pub enum Gesture {
         start: lightcraft_geom::Rect,
         angle: f64,
     },
+    /// Lightroom-style crop: the frame stays put and the image pans under it (the applied rect
+    /// moves opposite the pointer; the display translates by the applied delta).
+    CropPan {
+        /// The crop rect when the pan started (the display offset is measured from it).
+        start_rect: lightcraft_geom::Rect,
+        /// The display offset the pan started from (a pan resumes where the last one left).
+        pan0: egui::Vec2,
+    },
+    /// Lightroom-style crop: a new box drawn in the dimmed area, anchored at `a0`
+    /// (normalized, straightened frame).
+    CropNewBox {
+        a0: Point,
+    },
     /// Straighten tool: a line drawn along something that should be level (or plumb).
     StraightenLine {
         a: Pos2,
@@ -218,14 +231,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Diagnostic views that need whole-frame context, or reads too far for one window, still
     // render the whole frame at the size it is drawn. Mask overlays and soft proofing (both act
     // pixel by pixel) are window-safe.
-    let sizes = crate::region::ViewSizes {
-        drawn_long,
-        canvas_long: canvas.width().max(canvas.height()) * ppp,
-        native_long,
-        texture_side,
-        draft,
-        windows: overlay_supports_window(overlay),
-    };
+    let map = CanvasMap::new(&frame, img_rect);
+    let (crop_lr, crop_pan, crop_angle) = crop_display(app, &d, &map, crop_tool, id);
+    let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
+    // Window tiles use untransformed photo coordinates. While the crop moves the image,
+    // request a whole-frame render at the zoomed size instead of a canvas-sized stand-in.
+    let windows = !transformed && overlay_supports_window(overlay);
+    let sizes =
+        crate::region::ViewSizes { drawn_long, canvas_long: canvas.width().max(canvas.height()) * ppp, native_long, texture_side, draft, windows };
     let plan = loupe_plan(app, id, look, sizes);
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload
@@ -277,7 +290,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
-    let windowable_view = hover_key.is_none() && overlay_supports_window(overlay) && crate::region::same_aspect(display_aspect, aspect);
+    let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let window_ctx = WindowCtx {
         id,
         overlay,
@@ -302,7 +315,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
     let p = ui.painter_at(canvas);
-    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, slot, r, clip);
+    let turn = transformed.then_some((crop_pan, crop_angle));
+    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, &t, canvas);
@@ -329,7 +343,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw_hover(&p, &t, tex, label, [img_rect, canvas], badge_top_inset);
+        draw(Slot::Hover, img_rect, canvas);
+        let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
+        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        paint_badge(&p, bg, g);
         shown = "hover";
     } else {
         shown = draw(Slot::Main, img_rect, canvas);
@@ -339,10 +356,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(img_rect, canvas);
-    draw_wipe_before(app, &p, id, img_rect, line);
+    draw_wipe_before(app, &p, id, ppp, [img_rect, canvas], turn);
     let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
-    // frame (clipped to their pane, or their side of the line)
+    // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
     let shown = shown_after_windows(shown, camera_full_drawn, drawn);
     app.loupe_shown = Some((id, shown));
@@ -359,8 +376,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // the line of a wipe over both
     draw_wipe_line(app.ui.before_after, &p, img_rect, line);
-    let map = CanvasMap::new(&frame, img_rect);
-    let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool };
+    let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
     if !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
@@ -398,6 +414,36 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// just "Photo".
 fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft_catalog::Photo) {
     crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::cell_description(app, photo)));
+}
+
+/// The Lightroom-style crop's display transform, as `(on, pan, angle)`: the image turns with the
+/// angle and slides with the pan under the fixed frame (the offset is the applied rect's own
+/// movement; it survives the release — the photo keeps sitting where the pan left it — and the tool
+/// closing clears it). `on` is false in the Photoshop-style crop, where the image is drawn straight.
+fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, crop_tool: bool, id: PhotoId) -> (bool, egui::Vec2, f64) {
+    let lr = crop_tool && app.ui.settings.crop_lightroom() && app.ui.tool != "guidedUpright";
+    let angle = crop::display_angle(d.crop.geometry.angle, d.crop.flip_h, d.crop.flip_v);
+    if !lr {
+        app.ui.crop_pan = egui::Vec2::ZERO;
+        app.ui.crop_pan_photo = None;
+        return (false, egui::Vec2::ZERO, angle);
+    }
+    // a pan survives the release but belongs to the photo it was made on: switching photos
+    // (while the crop tool stays open) clears it, so the new photo is not drawn with the
+    // previous one's offset
+    if app.ui.crop_pan_photo != Some(id.0) {
+        app.ui.crop_pan = egui::Vec2::ZERO;
+        app.ui.crop_pan_photo = Some(id.0);
+    }
+    let pan = match &app.gesture {
+        Some(Gesture::CropPan { start_rect, pan0 }) => {
+            let (c0, c1) = (start_rect.center(), d.crop.geometry.rect.center());
+            *pan0 + (map.screen(c0) - map.screen(c1))
+        }
+        _ => app.ui.crop_pan,
+    };
+    app.ui.crop_pan = pan;
+    (true, pan, angle)
 }
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu.
@@ -471,23 +517,13 @@ fn face_boxes(
     }
 }
 
-/// A wipe shows the Before whole-frame render on its side of the line.
-fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, img_rect: Rect, line: Pos2) {
-    if app.ui.before_after == BeforeAfter::Split
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
+/// Draw the Before image with the photo's transform, then clip it at the on-screen divider.
+fn draw_wipe_before(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, [img_rect, canvas]: [Rect; 2], turn: Option<(egui::Vec2, f64)>) {
+    if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
+        && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
     {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let u = ((line.x - before_rect.left()) / before_rect.width().max(1.0)).clamp(0.0, 1.0);
-        let left = Rect::from_min_max(before_rect.min, pos2(before_rect.left() + u * before_rect.width(), before_rect.bottom()));
-        p.image(tex.id(), left, Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
-    }
-    if app.ui.before_after == BeforeAfter::SplitTopBottom
-        && let Some(tex) = app.renderer.textures.get(&Slot::Before).filter(|t| t.photo == id)
-    {
-        let before_rect = fit_texture_rect(img_rect, tex.size);
-        let v = ((line.y - before_rect.top()) / before_rect.height().max(1.0)).clamp(0.0, 1.0);
-        let top = Rect::from_min_max(before_rect.min, pos2(before_rect.right(), before_rect.top() + v * before_rect.height()));
-        p.image(tex.id(), top, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v)), Color32::WHITE);
+        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, img_rect);
+        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn });
     }
 }
 
@@ -1017,31 +1053,42 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
     }
 }
 
-/// What a view slot shows: its own render of this photo, else the stand-ins (no blank frame
-/// between photos, and the full render replaces them in place). Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot: Slot, r: Rect, clip: Rect) -> &'static str {
+/// What a slot shows and what to call it: its own render of this photo, else the stand-ins (no
+/// blank frame between photos, and the full render replaces them in place).
+fn slot_texture(app: &LightcraftApp, id: PhotoId, slot: Slot) -> Option<(&crate::render::Tex, &'static str)> {
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
-    let (tex, what) = if let Some(t) = mine(slot) {
-        (t, "render")
+    if let Some(t) = mine(slot) {
+        Some((t, "render"))
     } else if let Some(t) = mine(Slot::Preview) {
-        (t, t.quick.map(quick_name).unwrap_or("preview"))
-    } else if let Some(t) = app.renderer.thumb(id) {
-        (t, "thumb")
+        Some((t, t.quick.map(quick_name).unwrap_or("preview")))
     } else {
-        return "none";
-    };
-    let image_rect = snap_fit_rect(fit_texture_rect(r, tex.size), tex.size, ppp);
-    p.with_clip_rect(clip).image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    what
+        app.renderer.thumb(id).map(|t| (t, "thumb"))
+    }
 }
 
-/// The hovered look's render over the photo, with its label.
-fn draw_hover(p: &egui::Painter, t: &Tokens, tex: &crate::render::Tex, label: &str, [img_rect, canvas]: [Rect; 2], badge_top_inset: f32) {
-    let hover_rect = fit_texture_rect(img_rect, tex.size);
-    p.image(tex.id(), hover_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-    let bg = label_badge_rect(hover_rect, canvas, g.size(), badge_top_inset);
-    paint_badge(p, bg, g);
+/// Where a view slot is drawn: the slot, the fitted image rect, what the draw is clipped to, and the
+/// Lightroom-style crop's display transform — (pan, angle) — which turns the image under the fixed
+/// frame instead of drawing it straight.
+struct SlotDraw {
+    slot: Slot,
+    r: Rect,
+    clip: Rect,
+    turn: Option<(egui::Vec2, f64)>,
+}
+
+/// What a view slot shows, else the stand-ins. Returns what it drew.
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> &'static str {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
+    let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
+    let painter = p.with_clip_rect(v.clip);
+    match v.turn {
+        // the image turns with the crop angle; the frame around it stays put
+        Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
+        None => {
+            painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+    what
 }
 
 /// A label on a dark pill.
@@ -1086,6 +1133,7 @@ struct OverPhoto<'a> {
     img_rect: Rect,
     fullscreen: bool,
     crop_tool: bool,
+    crop_transformed: bool,
 }
 
 /// The overlays over the photo: layout image, info, filter pill, faces, focus point and
@@ -1099,7 +1147,7 @@ fn photo_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     if !o.fullscreen {
         filter_pill(app, ui, canvas);
     }
-    if app.ui.face_boxes {
+    if app.ui.face_boxes && !o.crop_transformed {
         face_boxes(app, ui, p, o.map, o.photo, o.d);
     }
     if app.ui.settings.focus_point && !o.crop_tool {

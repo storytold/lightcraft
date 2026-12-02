@@ -1380,6 +1380,19 @@ mod in_the_loupe {
         assert_eq!(h.app.region_tiles.len(), 2, "{:?}", h.app.region_tiles.keys().collect::<Vec<_>>());
     }
 
+    #[test]
+    fn rotating_the_photo_at_one_to_one_requests_a_full_resolution_frame() {
+        let (_fx, mut h, native) = detail();
+        h.app.ui.settings.crop_interaction_style = "lightroom".into();
+        for (command, params) in [("panel.crop", json!({})), ("view.zoom100", json!({})), ("crop.straighten", json!({"angle": 15.0}))] {
+            let reply = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        h.settle(SETTLE);
+        assert!(h.app.region_view.is_none(), "unrotated tiles cannot cover the rotated photo");
+        assert_eq!(rendered_long_edge(&h), native, "the whole frame supplies the detail at 100%");
+    }
+
     // Given a window the photo's spots make too big for one render (refused), the loupe falls back
     // to the whole frame at the drawn size, and tries windows again when the look changes
     #[test]
