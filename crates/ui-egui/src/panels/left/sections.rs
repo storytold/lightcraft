@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
 
@@ -242,6 +243,8 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let row = SideRow::new(format!("section:{id}"), "folder", title)
         .no_icon()
         .strong()
+        // Compact Title is the SDK’s closest semibold size to the old 13.5 pt section label.
+        .role(TypeRole::Title)
         .note(note)
         .group(open, format!("{widget}Chevron:{id}"))
         .unregistered();

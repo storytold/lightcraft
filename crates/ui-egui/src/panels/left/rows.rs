@@ -12,7 +12,7 @@ use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, TreeIndent, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::{IconSpec, StrokeWidth};
+use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, ThemeScope, with_env};
 use craft::ui::style::{StyleCx, TypeRole};
 use egui::{Pos2, Rect};
@@ -180,7 +180,7 @@ const COUNT_CELL_PAD: f32 = 14.0;
 
 /// Only the Library's source lists take this roomier type and quieter selection. Keep the
 /// window's theme, section/title rows, and the SDK's high-contrast palette and focus ring.
-fn library_row_scope(ctx: &egui::Context) -> (ThemeScope, Option<egui::Color32>) {
+fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
     use crate::theme::{ThemeKind, current, framework_theme};
     use craft::theme::{ColorToken, Contrast, Rgba, Size, ThemeDef};
 
@@ -200,24 +200,24 @@ fn library_row_scope(ctx: &egui::Context) -> (ThemeScope, Option<egui::Color32>)
     });
     let scope = ThemeScope::new().density(Size::Comfortable);
     if StyleCx::with_root(ctx, |cx| cx.contrast() == Contrast::High) {
-        return (scope, None);
+        return scope;
     }
-    let Some(at) = current(ctx).and_then(|kind| ThemeKind::ALL.iter().position(|&k| k == kind)) else { return (scope, None) };
-    let Some(theme) = THEMES[at].clone() else { return (scope, None) };
-    (scope.theme(theme), Some(Tokens::for_kind(ThemeKind::ALL[at]).ring_selected))
+    let theme = current(ctx).and_then(|kind| ThemeKind::ALL.iter().position(|&k| k == kind)).and_then(|at| THEMES[at].clone());
+    match theme {
+        Some(theme) => scope.theme(theme),
+        None => scope,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn quiet_library_selection_marks_and_text_keep_contrast() {
+fn quiet_library_selection_text_keeps_contrast() {
     use craft::theme::{Rgba, contrast_ratio};
 
     for kind in crate::theme::ThemeKind::ALL {
         let t = Tokens::for_kind(kind);
         let ratio = |ink, background| contrast_ratio(Rgba::from(ink), Rgba::from(background));
-        assert!(ratio(t.ring_selected, t.chrome) >= 3.0, "{kind:?}: selection mark against panel");
         for fill in [t.canvas, t.inset] {
-            assert!(ratio(t.ring_selected, fill) >= 3.0, "{kind:?}: selection mark against row");
             assert!(ratio(t.text, fill) >= 4.5, "{kind:?}: selected text against row");
         }
     }
@@ -849,20 +849,20 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if above > 0.0 {
         ui.add_space(above);
     }
-    let draw = |ui: &mut egui::Ui, marker| show_side_list(ui, &spec, &source, want.as_ref(), marker);
+    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source, want.as_ref());
     // Headers and the title do not register source rows and keep their original List style.
     let out = if source.rows.iter().any(|row| row.register) {
-        let (scope, marker) = library_row_scope(ui.ctx());
+        let scope = library_row_scope(ui.ctx());
         let mut out = SideOut::default();
         Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).fill_width().theme(scope).show(ui, |ui, _| {
-            let shown = draw(ui, marker);
+            let shown = draw(ui);
             if !measuring(ui) {
                 out = shown;
             }
         });
         out
     } else {
-        draw(ui, None)
+        draw(ui)
     };
     if below > 0.0 {
         ui.add_space(below);
@@ -870,7 +870,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     out
 }
 
-fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, want: Option<&String>, marker: Option<egui::Color32>) -> SideOut {
+fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, want: Option<&String>) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
     let has_marks = source.rows.iter().any(|row| row.mark.is_some());
@@ -931,13 +931,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, wan
                 }
             });
         }
-        let row = list_row(item, &pinned, tree, show_counts);
-        // The quiet fill is not enough on its own: a narrow selected mark remains visible
-        // without relying on colour alone. The SDK still owns selection, focus and painting.
-        match marker.filter(|_| icx.row.selected) {
-            Some(ink) => row.stripe(ink.into(), StrokeWidth::Medium),
-            None => row,
-        }
+        list_row(item, &pinned, tree, show_counts)
     });
     let live = !measuring(ui) && ui.is_enabled() && ui.is_visible() && out.response.enabled();
     if !live {
