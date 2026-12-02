@@ -63,7 +63,7 @@ pub(super) fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, ma
 pub fn fs_pair_loader() -> PairLoader {
     Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, with: RawDecode<'_>| {
         let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-        let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
+        let weight = gate_weight(len, with.dng, if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 });
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
         let (bytes, file) = read_source(path, with.dng)?;
@@ -110,7 +110,7 @@ pub fn fs_reduced_loader() -> ReducedLoader {
 /// [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 fn fs_load<T>(path: &str, max_edge: usize, with: RawDecode<'_>, load: impl FnOnce(Vec<u8>, RawDecode<'_>) -> Result<T, String>) -> Result<T, String> {
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
-    let weight = len.saturating_mul(if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
+    let weight = gate_weight(len, with.dng, if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 3 } else { 6 });
     let gate = crate::memory::work_gate();
     let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
     let (bytes, file) = read_source(path, with.dng)?;
@@ -120,18 +120,34 @@ fn fs_load<T>(path: &str, max_edge: usize, with: RawDecode<'_>, load: impl FnOnc
     r
 }
 
+/// The [`crate::memory::work_gate`] weight of decoding a file of `len` bytes, `factor` times its size: a converted
+/// photo (`dng`, see [`read_source`]) develops its DNG, `factor` times the DNG's size, and holds the file beside it.
+fn gate_weight(len: usize, dng: Option<&std::path::Path>, factor: usize) -> usize {
+    match dng.and_then(|d| std::fs::metadata(d).ok()) {
+        Some(m) => usize::try_from(m.len()).unwrap_or(usize::MAX).saturating_mul(factor).saturating_add(len),
+        None => len.saturating_mul(factor),
+    }
+}
+
 /// The bytes to develop the photo at `path` from: the file's, or the DNG it develops from (`dng`: a Nikon High
 /// Efficiency NEF converted by Adobe DNG Converter, as the catalog records it: [`crate::dng_converter::photo_dng`];
 /// issue #3921). A DNG that is gone or can't be read falls back to the file, which shows its embedded preview. No
 /// other file is read: a photo the catalog doesn't mark as converted never looks for a DNG.
 ///
-/// With the DNG comes the file itself, when it can be read: the converter writes no preview into the DNG, so the look
-/// is fitted to the file's embedded camera JPEG, as for a NEF it can decode ([`RawDecode::preview_from`]). Without it
-/// (the file is offline) the DNG develops with its own colour and no fitted tone.
-fn read_source(path: &str, dng: Option<&std::path::Path>) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+/// With the DNG comes the file itself: the converter writes no preview into the DNG, so the look is fitted to the
+/// file's embedded camera JPEG, as for a NEF it can decode ([`RawDecode::preview_from`]). A file that can't be read
+/// (offline) is an error, as for any photo: the DNG alone would develop without its fitted tone, and that render would
+/// be cached as the photo's.
+pub(super) fn read_source(path: &str, dng: Option<&std::path::Path>) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     if let Some(dng) = dng {
         match crate::read_file::read_regular(dng, crate::read_file::MAX_MEDIA_BYTES) {
-            Ok(bytes) => return Ok((bytes, crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).ok())),
+            Ok(bytes) => {
+                let file = crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| {
+                    log::warn!("{path} can't be read beside its converted DNG {}: {e}", dng.display());
+                    format!("{path}: {e}")
+                })?;
+                return Ok((bytes, Some(file)));
+            }
             // (a cleared or purged cache: the photo shows its embedded preview until it is converted again)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("converted DNG {} can't be read, developing {path} instead: {e}", dng.display()),

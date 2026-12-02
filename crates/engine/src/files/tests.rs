@@ -2266,3 +2266,26 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
 }
+
+/// Issue #3921 (review of #4051): a converted photo develops its DNG with the file beside it (for the fitted tone), and
+/// is not developed from the DNG alone when the file is offline; a converted DNG that is gone falls back to the file.
+#[test]
+fn a_converted_photo_reads_its_file_beside_the_dng_and_is_offline_without_it() {
+    let dir = std::env::temp_dir().join(format!("lc-read-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (nef, dng) = (dir.join("DSC_0001.NEF"), dir.join("converted.dng"));
+    std::fs::write(&nef, b"nef bytes").unwrap();
+    std::fs::write(&dng, b"dng bytes").unwrap();
+    let path = nef.to_string_lossy().to_string();
+
+    let (bytes, file) = super::fs::read_source(&path, Some(&dng)).unwrap();
+    assert_eq!((bytes.as_slice(), file.as_deref()), (&b"dng bytes"[..], Some(&b"nef bytes"[..])));
+    // no DNG (a cleared cache): the file itself, with nothing beside it
+    let (bytes, file) = super::fs::read_source(&path, Some(&dir.join("gone.dng"))).unwrap();
+    assert_eq!((bytes.as_slice(), file), (&b"nef bytes"[..], None));
+    // the file offline: an error, not a render of the DNG without its tone
+    std::fs::remove_file(&nef).unwrap();
+    assert!(super::fs::read_source(&path, Some(&dng)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
