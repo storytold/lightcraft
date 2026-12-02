@@ -48,9 +48,17 @@ jobs:
         crates/engine/src/originals.rs
         crates/engine/src/import/scan.rs
         crates/engine/src/walk.rs
-        crates/engine/src/doc_path.rs
-        crates/engine/src/doc_path/*
-        crates/engine/src/sync/tests_network.rs
+        crates/engine/src/doc_path*.rs
+        crates/engine/src/read_file.rs
+        crates/engine/src/files/fs.rs
+        crates/engine/src/files/preview.rs
+        crates/engine/src/import/job.rs
+        crates/engine/src/lightroom_catalog*.rs
+        crates/engine/src/lightroom_job.rs
+        crates/engine/src/merge.rs
+        crates/engine/src/sidecar.rs
+        crates/engine/src/sync.rs
+        crates/engine/src/sync/tests_*.rs
         crates/engine/src/rename/*
         crates/engine/src/cmd/geocode.rs
         crates/engine/src/tests/sync.rs
