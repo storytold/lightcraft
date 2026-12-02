@@ -112,10 +112,11 @@ impl DestinationState {
         if !self.state.ready() {
             return None;
         }
-        let duplex = duplex.map(|sides| match sides {
-            craft_print::ui::Duplex::Off => "oneSided",
-            craft_print::ui::Duplex::LongEdge => "longEdge",
-            craft_print::ui::Duplex::ShortEdge => "shortEdge",
+        let duplex = duplex.and_then(|sides| match sides {
+            craft_print::ui::Duplex::Off => Some("oneSided"),
+            craft_print::ui::Duplex::LongEdge => Some("longEdge"),
+            craft_print::ui::Duplex::ShortEdge => Some("shortEdge"),
+            _ => None,
         });
         Some(json!({"printer": printer, "copies": copies, "collate": collate, "duplex": duplex, "shrinkToFit": self.shrink_to_fit}))
     }
