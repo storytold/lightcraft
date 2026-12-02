@@ -129,15 +129,37 @@ fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
-/// `faces.remove {id?, index}`: delete the face region at `index`, as one undo step. A photo without that face (a
-/// missing photo, a missing index, or a region that is not a face) is refused and changes nothing.
+/// `faces.remove {id?, index, rect}`: delete the face region at `index`, as one undo step. `rect` must name the box
+/// found at that index, so a list that shifted between listing and deletion cannot remove a different face. A photo
+/// without that face (a missing photo, a missing index, a region that is not a face, or a box that no longer
+/// matches) is refused and changes nothing.
 fn remove_face(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.remove";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
     let index = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "missing or invalid `index`"))?;
+    let rect = p.get("rect").and_then(Value::as_array).ok_or_else(|| bad(C, "`rect` must be `[x, y, w, h]`"))?;
+    if rect.len() != 4 {
+        return Err(bad(C, "`rect` must be `[x, y, w, h]`"));
+    }
+    let mut xywh = [0.0f64; 4];
+    for (slot, v) in xywh.iter_mut().zip(rect.iter()) {
+        *slot = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, "`rect` must be four finite numbers `[x, y, w, h]`"))?;
+    }
+    let [x, y, w, h] = xywh;
+    let expected = lightcraft_geom::Rect::from_xywh(x, y, w, h);
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
-    if meta.regions.get(index).is_none_or(|r| r.kind != lightcraft_meta::RegionKind::Face) {
+    let Some(region) = meta.regions.get(index).filter(|r| r.kind == lightcraft_meta::RegionKind::Face) else {
         return Err(bad(C, "no such face"));
+    };
+    // Compare with a tolerance: a caller turns the listed `x1 - x0` back into a width, which can
+    // land a float epsilon away from the stored endpoint.
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9;
+    if !(same(region.rect.x0, expected.x0)
+        && same(region.rect.y0, expected.y0)
+        && same(region.rect.x1, expected.x1)
+        && same(region.rect.y1, expected.y1))
+    {
+        return Err(bad(C, format!("the face at index {index} has a different box; re-list the faces and retry")));
     }
     meta.regions.remove(index);
     s.commit("Remove Face", Op::SetMeta { id, meta: Box::new(meta) })?;
@@ -1269,7 +1291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face",
             [],
             None,
-            "{id?, index} → {id, index, removed} — delete the face region at `index`; refused when the photo, the index or the region kind is not a face, and then nothing changes; undoable; the sidecar is not touched",
+            "{id?, index, rect: [x, y, w, h]} → {id, index, removed} — delete the face region at `index` whose box is `rect` (a stale index after an earlier removal is refused); refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
             super::always,
             remove_face
         ),

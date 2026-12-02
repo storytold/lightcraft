@@ -775,7 +775,7 @@ fn face_remove_deletes_a_face_and_undoes() {
     let (a, _) = two_photos(&s);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
     let undo = s.undo.len();
-    let r = s.execute("faces.remove", &json!({"id": a.0, "index": 0})).unwrap();
+    let r = s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": [0.1, 0.2, 0.25, 0.4]})).unwrap();
     assert_eq!((r["id"].clone(), r["index"].clone(), r["removed"].clone()), (json!(a.0), json!(0), json!(true)));
     assert_eq!(s.undo.len(), undo + 1, "one undo step");
     assert_eq!(s.undo.last().map(|u| u.label.as_str()), Some("Remove Face"));
@@ -799,9 +799,38 @@ fn face_remove_rejects_anything_but_a_face() {
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet]);
     let snapshot = s.catalog.to_snapshot();
     let undo = s.undo.len();
-    for p in [json!({"id": a.0}), json!({"id": a.0, "index": 9}), json!({"id": a.0, "index": 1}), json!({"id": 999_999, "index": 0})] {
+    for p in [
+        json!({"id": a.0, "index": 0}),
+        json!({"id": a.0, "index": 9, "rect": [0.1, 0.2, 0.25, 0.4]}),
+        json!({"id": a.0, "index": 1, "rect": [0.5, 0.2, 0.25, 0.4]}),
+        json!({"id": a.0, "index": 0, "rect": [0.1, 0.2, 0.9, 0.4]}),
+        json!({"id": 999_999, "index": 0, "rect": [0.1, 0.2, 0.25, 0.4]}),
+    ] {
         assert!(s.execute("faces.remove", &p).is_err(), "{p}");
     }
     assert_eq!(s.catalog.to_snapshot(), snapshot, "a refusal changes nothing");
     assert_eq!(s.undo.len(), undo);
+}
+
+/// A recorded `index` alone can name another face after an earlier one is removed. The `rect`
+/// makes that stale request fail instead of deleting the wrong box.
+#[test]
+fn face_remove_rejects_a_box_that_moved_to_another_index() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob")), region(0.7, Some("Cid"))]);
+    // The caller listed B at index 1, then A was removed.
+    let bob = s.catalog.photo(a).unwrap().meta.regions[1].rect;
+    let bob = [bob.x0, bob.y0, bob.x1 - bob.x0, bob.y1 - bob.y0];
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": [0.1, 0.2, 0.25, 0.4]})).unwrap();
+    let snapshot = s.catalog.to_snapshot();
+    let err = s.execute("faces.remove", &json!({"id": a.0, "index": 1, "rect": bob})).unwrap_err().to_string();
+    assert!(err.contains("different box"), "{err}");
+    assert_eq!(s.catalog.to_snapshot(), snapshot, "the stale request changes nothing");
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions.len(), 2, "B and C remain");
+    // Re-listing B at its new index and removing it with its box works.
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": bob})).unwrap();
+    let regions = &s.catalog.photo(a).unwrap().meta.regions;
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].name.as_deref(), Some("Cid"));
 }
