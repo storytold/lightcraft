@@ -29,8 +29,9 @@ for merge/DNG conversion. The DNG colour fit uses the external profile for corre
 without its vignette gains: the unchanged sensor samples and the DNG writer do not carry that
 database shading correction. The file-local fit measures the share of database shading visible in the JPEG
 after registration, using each pixel’s source position under the selected framing and warp. Pooled fits apply
-the profile’s vignette to an accepted warp. A missing or rejected warp preserves both the unshaded colour
-pairs and the tone samples from the original framing.
+the profile’s vignette to the candidate warp. Its edge agreement must match or beat the framing
+estimated from the original, unshaded sensor on both splits. A missing or rejected warp preserves
+the unshaded colour pairs and tone samples from that framing.
 The loaded database semantic identity also invalidates camera render/view keys, Smart-preview
 headers and scan markers. Fresh original decodes retain the photo’s hot-pixel setting; offline
 proxies remain readable and cannot be relabelled as freshly fitted pixels.
@@ -44,11 +45,13 @@ unknown under the upstream optional-crop API; this change adds no crop-factor fa
 Synthetic tests cover lens-only and lens-plus-framing acceptance, unrelated/flat/already aligned
 rejection, crop-relative profile orientation at multiple resolutions, clip-mask contributions,
 and the complete CR3 correspondence route for EXIF orientations 1–8 with non-unity white balance.
-The opt-in `corpus_cr3_profile_geometry_diagnostics` test exports `geometry.tsv` and plain,
-selected, and JPEG proxy PNGs when `LIGHTCRAFT_CR3_DIAGNOSTICS` names an output directory.
+The opt-in `corpus_cr3_profile_geometry_diagnostics` test creates a fresh numbered directory
+under `LIGHTCRAFT_CR3_DIAGNOSTICS` for each run. Its `geometry.tsv` lists each measured file
+after all three proxy PNGs have been written. The final `artifact_id` column gives their shared
+filename prefix, followed by `-plain.png`, `-chosen.png`, or `-jpeg.png`.
 The plain diagnostic route removes only the proposed profile warp. Both routes use the same lens vignetting data.
 It reads CR3 files from `$LIGHTCRAFT_CORPUS/raw` and the normal configured lens database.
-The TSV appends `status` and `reason` columns. `measured` means both proxy calls returned
+The TSV includes `status` and `reason` columns. `measured` means both proxy calls returned
 images; acceptance or rejection is recorded separately in the existing measurement columns.
 If either call returns no proxy, the row records `missing_plain_proxy`,
 `missing_chosen_proxy`, or `missing_both_proxies`, leaves all measurement fields empty,

@@ -490,23 +490,17 @@ pub(super) fn align_cr3_geometry<'a>(
     correction: Option<&'a lightcraft_develop::EmbeddedLens>,
     candidate_sensor: Option<&Rgb32f>,
 ) -> (Rgb32f, Rgb32f, ProxyFrame<'a>) {
-    let frame = |source: &Rgb32f| {
-        let framing = estimate_cr3_framing(source, reference);
-        (framing, framing.map(|framing| apply_cr3_framing(source, framing)))
-    };
-    // Score the warp against the same shading on the original and framed baselines.
+    // The pooled proposal may include database shading. Its framing-only competitor
+    // must use the original sensor, exactly as it will be returned if the warp loses.
+    let framing = estimate_cr3_framing(&sensor, reference);
+    let fallback = framing.map(|framing| apply_cr3_framing(&sensor, framing));
     let source = candidate_sensor.unwrap_or(&sensor);
-    let (mut framing, mut fallback) = frame(source);
     let orientation = lightcraft_geom::Orientation::Normal;
     if let Some(lens) = correction
         && let Some((aligned, mask, framing)) =
-            align_profile_geometry_against(source, &clipped, reference, lens, orientation, Some(fallback.as_ref().unwrap_or(source)))
+            align_profile_geometry_against(source, &clipped, reference, lens, orientation, Some(fallback.as_ref().unwrap_or(&sensor)))
     {
         return (aligned, mask, ProxyFrame { orientation, framing: Some(framing), lens: Some(lens) });
-    }
-    if candidate_sensor.is_some() {
-        // The pooled proposal was rejected. Restore the framing selected on the original samples.
-        (framing, fallback) = frame(&sensor);
     }
     // The mask is needed only if the fallback wins; when no framing is accepted,
     // return both original allocations unchanged.

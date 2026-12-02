@@ -1542,6 +1542,28 @@ fn cr3_geometry_selects_matching_profile_with_one_search_per_geometry() {
     assert!(geometry_rms(&aligned, &expected) < 0.008, "matching proposal selected despite nonlinear JPEG tone");
 }
 
+#[test]
+fn cr3_pooled_warp_must_match_the_unshaded_framing() {
+    let sensor = profile_geometry_scene(192, 128);
+    let mask = Rgb32f::new(sensor.width, sensor.height);
+    let mut lens = synthetic_profile_lens();
+    lens.vignette =
+        Some(lightcraft_develop::EmbeddedVignette { k: [3.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    let mut shaded = sensor.clone();
+    correct_vignetting(&mut shaded, Some(&lens), lightcraft_geom::Orientation::Normal);
+    // The JPEG corrects only 53% of the profile distortion. The full proposal beats the
+    // vignette-corrected framing on both edge sets, but loses to the actual unshaded fallback.
+    let mut jpeg_lens = lens;
+    jpeg_lens.warp.as_mut().unwrap().planes = [[1.0212, -0.1272, 0.0424, 0.0, 0.0, 0.0]; 3];
+    let reference = profile_geometry_target(&sensor, &jpeg_lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
+    let (fallback, _, _) = super::proxy::align_cr3_geometry(sensor.clone(), mask.clone(), &reference, None, None);
+    let (selected, _, frame) = super::proxy::align_cr3_geometry(sensor, mask, &reference, Some(&lens), Some(&shaded));
+    assert!(frame.lens.is_none(), "the full warp is worse than the unshaded fallback");
+    let [train_before, train_after, held_before, held_after] = super::proxy::geometry_framed_scores().unwrap();
+    assert!(train_after < train_before && held_after < held_before);
+    assert_eq!(selected.data, fallback.data);
+}
+
 /// Check the full known valid crop, so the RMS cannot hide lost samples behind NaNs.
 fn assert_profile_geometry_mask(aligned: &Rgb32f, aligned_mask: &Rgb32f, expected_mask: &Rgb32f) {
     assert_eq!((aligned.width, aligned.height), (expected_mask.width, expected_mask.height));
@@ -1731,11 +1753,23 @@ fn diagnostic_tsv_field(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n")
 }
 
-/// Derive the PNG path from the native filename. Lossy text is used only for display in geometry.tsv.
-fn diagnostic_png_path(output: &std::path::Path, name: &std::ffi::OsStr, label: &str) -> std::path::PathBuf {
-    let mut png = name.to_owned();
-    png.push(format!("-{label}.png"));
-    output.join(png)
+/// Keep the PNG component bounded even when the native input name is already at its filesystem limit.
+fn diagnostic_artifact_id(name: &std::ffi::OsStr) -> String {
+    lightcraft_denoise_core::hash::sha256_hex(name.as_encoded_bytes())
+}
+
+/// Atomically claim an empty directory so a failed or concurrent run cannot alter earlier output.
+fn diagnostic_run_dir(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let mut run = 1u64;
+    loop {
+        let path = root.join(format!("run-{run}"));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => run += 1,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -1751,35 +1785,19 @@ fn cr3_diagnostics_preserve_distinct_native_filenames() {
         use std::os::windows::ffi::OsStringExt;
         [0xd800, 0xd801].map(|unit| std::ffi::OsString::from_wide(&[65, unit, 46, 67, 82, 51]))
     };
-    let output = std::path::Path::new("diagnostics");
     assert_eq!(names[0].to_string_lossy(), names[1].to_string_lossy());
-    for label in ["plain", "chosen", "jpeg"] {
-        assert_ne!(diagnostic_png_path(output, &names[0], label), diagnostic_png_path(output, &names[1], label));
-    }
-}
-
-/// Remove only this source's three owned output files; filesystem errors must stop the diagnostic.
-fn remove_diagnostic_pngs(output: &std::path::Path, name: &std::ffi::OsStr) -> std::io::Result<()> {
-    for label in ["plain", "chosen", "jpeg"] {
-        match std::fs::remove_file(diagnostic_png_path(output, name, label)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+    assert_ne!(diagnostic_artifact_id(&names[0]), diagnostic_artifact_id(&names[1]));
 }
 
 /// Preserve missing-proxy cases in the diagnostic TSV without inventing geometry or fit results.
 /// `proxies` exposes no rejection reason, so the row records only which call returned `None`.
 fn diagnostic_proxies_or_report(
-    output: &std::path::Path,
     name: impl AsRef<std::ffi::OsStr>,
     raw: &RawImage,
     profile_warp: bool,
     plain: Option<DiagnosticProxy>,
     chosen: Option<DiagnosticProxy>,
-    report: &mut String,
+    report: &mut impl std::io::Write,
 ) -> std::io::Result<Option<(DiagnosticProxy, DiagnosticProxy)>> {
     let name = name.as_ref();
     let status = match (plain, chosen) {
@@ -1788,16 +1806,15 @@ fn diagnostic_proxies_or_report(
         (Some(_), None) => "missing_chosen_proxy",
         (None, None) => "missing_both_proxies",
     };
-    remove_diagnostic_pngs(output, name)?;
-    let mut fields = vec![String::new(); 17];
+    let mut fields = vec![String::new(); 18];
     fields[0] = diagnostic_tsv_field(&name.to_string_lossy());
     fields[1] = diagnostic_tsv_field(raw.metadata.model.as_deref().unwrap_or(""));
     fields[2] = format!("{:?}", raw.orientation);
     fields[3] = profile_warp.to_string();
     fields[15] = status.to_owned();
     fields[16] = "proxies returned None; underlying cause unavailable".to_owned();
-    report.push_str(&fields.join("\t"));
-    report.push('\n');
+    fields[17] = diagnostic_artifact_id(name);
+    writeln!(report, "{}", fields.join("\t"))?;
     Ok(None)
 }
 
@@ -1814,7 +1831,6 @@ fn diagnostic_proxy_fixture() -> (RawImage, Vec<u8>) {
 /// Exercise the corpus diagnostic's actual proxy-result handling across missing and available inputs.
 #[test]
 fn cr3_diagnostics_report_missing_proxies_and_continue() {
-    let output = std::env::temp_dir().join(format!("lc-cr3-missing-{}", std::process::id()));
     let (mut raw, bytes) = diagnostic_proxy_fixture();
     let transform = lightcraft_raw::color::camera_transform(&raw, D65);
     let available = proxies(&raw, &bytes, &transform, PROXY, 0.0, None, None).unwrap();
@@ -1830,33 +1846,34 @@ fn cr3_diagnostics_report_missing_proxies_and_continue() {
     assert!(!calibrated.matrix_is_fallback);
     let missing = proxies(&raw, &bytes, &calibrated, PROXY, 0.0, None, None);
     assert!(missing.is_none());
-    let mut report = String::new();
+    let mut report = Vec::new();
     for (plain, chosen, status) in [
         (missing.clone(), missing.clone(), "missing_both_proxies"),
         (missing.clone(), Some(available.clone()), "missing_plain_proxy"),
         (Some(available.clone()), missing, "missing_chosen_proxy"),
     ] {
-        assert!(diagnostic_proxies_or_report(&output, status, &raw, true, plain, chosen, &mut report).unwrap().is_none());
+        assert!(diagnostic_proxies_or_report(status, &raw, true, plain, chosen, &mut report).unwrap().is_none());
     }
-    let (plain, chosen) =
-        diagnostic_proxies_or_report(&output, "available", &raw, false, Some(available.clone()), Some(available.clone()), &mut report)
-            .unwrap()
-            .expect("a later usable file must still reach measurement and image export");
+    let (plain, chosen) = diagnostic_proxies_or_report("available", &raw, false, Some(available.clone()), Some(available.clone()), &mut report)
+        .unwrap()
+        .expect("a later usable file must still reach measurement and image export");
     let bits = |image: &Rgb32f| image.data.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&plain.0), bits(&available.0));
     assert_eq!(chosen.1.data, available.1.data);
+    let report = String::from_utf8(report).unwrap();
     let rows: Vec<_> = report.lines().collect();
     assert_eq!(rows.len(), 3, "available proxies must not create an unavailable row");
     for row in rows {
         let fields: Vec<_> = row.split('\t').collect();
-        assert_eq!(fields.len(), 17);
+        assert_eq!(fields.len(), 18);
+        assert_eq!(fields[17], diagnostic_artifact_id(fields[0].as_ref()));
         assert_eq!(fields[0], fields[15], "all three missing cases retain distinct statuses");
         assert!(fields[4..15].iter().all(|v| v.is_empty()), "unavailable metrics, gates and fits stay empty");
         assert_eq!(fields[16], "proxies returned None; underlying cause unavailable");
     }
 }
 
-/// Tabs, line endings and literal escape sequences remain distinguishable without changing the TSV schema.
+/// Tabs, line endings and literal escape sequences remain distinguishable in the TSV.
 #[test]
 fn cr3_diagnostics_escape_text_fields_in_missing_rows() {
     let name = "A\tB\nC\rD\\t.CR3";
@@ -1865,52 +1882,40 @@ fn cr3_diagnostics_escape_text_fields_in_missing_rows() {
     assert_eq!(diagnostic_tsv_field(model), r"Camera\tmodel\nline\rreturn\\n");
     let (mut raw, _) = diagnostic_proxy_fixture();
     raw.metadata.model = Some(model.into());
-    let output = std::env::temp_dir().join(format!("lc-cr3-tsv-{}", std::process::id()));
-    let mut report = String::new();
-    assert!(diagnostic_proxies_or_report(&output, name, &raw, false, None, None, &mut report).unwrap().is_none());
+    let mut report = Vec::new();
+    assert!(diagnostic_proxies_or_report(name, &raw, false, None, None, &mut report).unwrap().is_none());
+    let report = String::from_utf8(report).unwrap();
     assert_eq!(report.lines().count(), 1);
     let fields: Vec<_> = report.trim_end_matches('\n').split('\t').collect();
-    assert_eq!(fields.len(), 17);
+    assert_eq!(fields.len(), 18);
     assert_eq!(fields[0], diagnostic_tsv_field(name));
     assert_eq!(fields[1], diagnostic_tsv_field(model));
     assert_eq!(fields[15], "missing_both_proxies");
     assert_eq!(fields[16], "proxies returned None; underlying cause unavailable");
 }
 
-/// A missing-proxy rerun removes old owned PNGs and preserves unrelated files and directories.
+/// Reusing an output root for missing or incomplete measurements preserves every earlier run.
 #[test]
-fn cr3_diagnostics_missing_rerun_removes_stale_pngs() {
-    let output = std::env::temp_dir().join(format!("lc-cr3-rerun-{}", std::process::id()));
-    std::fs::create_dir_all(&output).unwrap();
-    let pixels = [23u8, 41, 59];
-    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&pixels));
-    let png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
-    for label in ["plain", "chosen", "jpeg"] {
-        std::fs::write(output.join(format!("A.CR3-{label}.png")), &png).unwrap();
-    }
-    std::fs::write(output.join("other.png"), &png).unwrap();
-    std::fs::create_dir_all(output.join("other-directory")).unwrap();
+fn cr3_diagnostics_isolate_reruns_and_bound_png_names() {
+    let root = crate::tests_xmp::temp_dir("cr3-diagnostic-rerun");
+    let previous = diagnostic_run_dir(&root).unwrap();
+    let name = format!("{}.CR3", "x".repeat(251));
+    let id = diagnostic_artifact_id(name.as_ref());
+    let png_name = format!("{id}-chosen.png");
+    std::fs::write(previous.join(&png_name), b"previous image").unwrap();
+    std::fs::write(previous.join("geometry.tsv"), b"previous report").unwrap();
+
+    let current = diagnostic_run_dir(&root).unwrap();
     let (raw, _) = diagnostic_proxy_fixture();
-    let mut report = String::new();
-    assert!(diagnostic_proxies_or_report(&output, "A.CR3", &raw, true, None, None, &mut report).unwrap().is_none());
-    std::fs::write(output.join("geometry.tsv"), &report).unwrap();
-    assert_eq!(std::fs::read_to_string(output.join("geometry.tsv")).unwrap(), report);
-    let fields: Vec<_> = report.trim_end_matches('\n').split('\t').collect();
-    assert_eq!(fields.len(), 17);
-    assert_eq!(fields[0], "A.CR3");
-    assert_eq!(fields[15], "missing_both_proxies");
-    for label in ["plain", "chosen", "jpeg"] {
-        assert!(!output.join(format!("A.CR3-{label}.png")).exists(), "no earlier PNG can appear current");
-    }
-    assert_eq!(std::fs::read(output.join("other.png")).unwrap(), png);
-    assert!(output.join("other-directory").is_dir());
-    // A directory occupying an owned filename is an error, never a request for recursive deletion.
-    std::fs::create_dir(output.join("A.CR3-plain.png")).unwrap();
-    let before = report.clone();
-    assert!(diagnostic_proxies_or_report(&output, "A.CR3", &raw, true, None, None, &mut report).is_err());
-    assert_eq!(report, before, "failed cleanup must not publish a misleading missing-result row");
-    assert!(output.join("A.CR3-plain.png").is_dir());
-    std::fs::remove_dir_all(output).unwrap();
+    let report_path = current.join("geometry.tsv");
+    let mut report = std::fs::File::create(&report_path).unwrap();
+    assert!(diagnostic_proxies_or_report(&name, &raw, true, None, None, &mut report).unwrap().is_none());
+    let row = std::fs::read_to_string(report_path).unwrap();
+    assert_eq!(row.trim_end().split('\t').next_back(), Some(id.as_str()));
+    assert!(!current.join(&png_name).exists());
+    assert_eq!(std::fs::read(previous.join(&png_name)).unwrap(), b"previous image");
+    assert_eq!(std::fs::read(previous.join("geometry.tsv")).unwrap(), b"previous report");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Opt-in diagnostic only: never opens the app or changes a catalogue. It exports the actual
@@ -1918,13 +1923,14 @@ fn cr3_diagnostics_missing_rerun_removes_stale_pngs() {
 #[test]
 #[ignore = "explicit local corpus diagnostic; requires LIGHTCRAFT_CR3_DIAGNOSTICS and LIGHTCRAFT_CORPUS"]
 fn corpus_cr3_profile_geometry_diagnostics() {
+    use std::io::Write;
+
     let output = std::env::var_os("LIGHTCRAFT_CR3_DIAGNOSTICS").expect("explicit diagnostics require an output directory");
     let corpus = std::path::PathBuf::from(std::env::var_os("LIGHTCRAFT_CORPUS").expect("diagnostics require a corpus"));
-    let output = std::path::PathBuf::from(output);
-    std::fs::create_dir_all(&output).unwrap();
-    let mut report = String::from(
-        "file\tmodel\torientation\tprofile_warp\tgeometry_accepted\tplain_alignment\tchosen_alignment\tplain_structure\tchosen_structure\tplain_pairs\tchosen_pairs\tplain_look\tchosen_look\tframed_gate_scores\toriginal_gate_scores\tstatus\treason\n",
-    );
+    let output = diagnostic_run_dir(std::path::Path::new(&output)).unwrap();
+    eprintln!("CR3 diagnostic output: {}", output.display());
+    let mut report = std::fs::File::create(output.join("geometry.tsv")).unwrap();
+    writeln!(report, "file\tmodel\torientation\tprofile_warp\tgeometry_accepted\tplain_alignment\tchosen_alignment\tplain_structure\tchosen_structure\tplain_pairs\tchosen_pairs\tplain_look\tchosen_look\tframed_gate_scores\toriginal_gate_scores\tstatus\treason\tartifact_id").unwrap();
     let raw_dir = corpus.join("raw");
     let mut paths: Vec<_> = std::fs::read_dir(&raw_dir)
         .unwrap_or_else(|e| panic!("{}: {e}", raw_dir.display()))
@@ -1949,8 +1955,7 @@ fn corpus_cr3_profile_geometry_diagnostics() {
         let chosen = super::look_fit::look_proxies(&raw, &bytes, &transform, lens.as_ref(), correction.as_ref());
         let name = path.file_name().unwrap();
         let profile_warp = correction.as_ref().is_some_and(|l| l.warp.is_some());
-        let Some((plain, chosen)) = diagnostic_proxies_or_report(&output, name, &raw, profile_warp, plain, chosen, &mut report).unwrap() else {
-            std::fs::write(output.join("geometry.tsv"), &report).unwrap();
+        let Some((plain, chosen)) = diagnostic_proxies_or_report(name, &raw, profile_warp, plain, chosen, &mut report).unwrap() else {
             continue;
         };
         let framed_scores = super::proxy::geometry_framed_scores();
@@ -1962,19 +1967,7 @@ fn corpus_cr3_profile_geometry_diagnostics() {
         };
         let before = fit_preview(&raw, &bytes, &transform, lens.as_ref(), plain_correction.as_ref()).0.is_some();
         let after = fit_preview(&raw, &bytes, &transform, lens.as_ref(), correction.as_ref()).0.is_some();
-        report.push_str(&format!(
-            "{}\t{}\t{:?}\t{}\t{accepted}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{before}\t{after}\t{framed_scores:?}\t{original_scores:?}\tmeasured\t\n",
-            diagnostic_tsv_field(&name.to_string_lossy()),
-            diagnostic_tsv_field(raw.metadata.model.as_deref().unwrap_or("")),
-            raw.orientation,
-            profile_warp,
-            alignment(&plain.0, &plain.1),
-            alignment(&chosen.0, &chosen.1),
-            structure_agrees(&plain.0, &plain.1),
-            structure_agrees(&chosen.0, &chosen.1),
-            pairs(&plain),
-            pairs(&chosen)
-        ));
+        let id = diagnostic_artifact_id(name);
         for (label, image) in [("plain", &plain.0), ("chosen", &chosen.0), ("jpeg", &chosen.1)] {
             let to_srgb = lightcraft_color::SRGB.from_xyz().mul(&REC2020.to_xyz());
             let pixels: Vec<u8> = image
@@ -1989,9 +1982,23 @@ fn corpus_cr3_profile_geometry_diagnostics() {
                 })
                 .collect();
             let image = lightcraft_codecs::EncodeImage::new(image.width as u32, image.height as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
-            std::fs::write(diagnostic_png_path(&output, name, label), lightcraft_codecs::encode_png(&image, &Default::default()).unwrap()).unwrap();
+            std::fs::write(output.join(format!("{id}-{label}.png")), lightcraft_codecs::encode_png(&image, &Default::default()).unwrap()).unwrap();
         }
-        std::fs::write(output.join("geometry.tsv"), &report).unwrap();
+        writeln!(
+            report,
+            "{}\t{}\t{:?}\t{}\t{accepted}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{before}\t{after}\t{framed_scores:?}\t{original_scores:?}\tmeasured\t\t{id}",
+            diagnostic_tsv_field(&name.to_string_lossy()),
+            diagnostic_tsv_field(raw.metadata.model.as_deref().unwrap_or("")),
+            raw.orientation,
+            profile_warp,
+            alignment(&plain.0, &plain.1),
+            alignment(&chosen.0, &chosen.1),
+            structure_agrees(&plain.0, &plain.1),
+            structure_agrees(&chosen.0, &chosen.1),
+            pairs(&plain),
+            pairs(&chosen)
+        )
+        .unwrap();
     }
 }
 
