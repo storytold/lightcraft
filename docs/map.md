@@ -152,7 +152,10 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
 - **The list** is in the navigator panel at the left of the map (Window ▸ Map ▸ Map Navigator). Each location
   shows how many photos in view are inside it. A click goes to it (the map centres and zooms to show it) and
   makes it the active one. Its checkbox selects its photos in view, or takes them out of the selection. Its
-  right-click menu has Go To, Select Photos, Rename…, Private, and Delete…, which asks first.
+  right-click menu has Go To, Select Photos, Rename…, Edit Radius…, Private, and Delete…, which asks first.
+- **Edit Radius…** opens a field under the row: type the radius in metres, kilometres, feet or miles (the unit
+  is remembered in `ui.json`) and press Return or Apply. It is kept in metres (`map.location.update {radius}`);
+  past 1 m–1000 km it is refused and the field stays open.
 - **Drop photos on a location.** Photos dragged from the filmstrip and let go on a location's row get its centre,
   overwriting a position they had: one undo step, "Set GPS Coordinates" (`photo.setGps` with the location's
   `lat` and `lon`). A folder's row takes nothing. Place names aren't filled in; Fill Location from GPS does that.

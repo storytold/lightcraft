@@ -335,3 +335,66 @@ fn photos_dropped_on_a_location_row_get_its_centre() {
     drag(&mut h, from, onto);
     assert_eq!(gps(&h, c), before, "dropped on a folder: unchanged");
 }
+
+/// Given a saved location, When its menu's Edit Radius… takes "2" in miles, Then its radius is
+/// 2 miles in metres; the unit is remembered, and a radius out of range is refused with the editor
+/// left open.
+#[test]
+fn edit_radius_takes_a_number_in_the_unit_picked() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33, "radius": 1000})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let radius = |h: &mut Headless| location(h, home)["radius"].as_f64().unwrap();
+    let typed = |h: &mut Headless, text: &str| {
+        let field = at(h, "field:locationRadius");
+        click(h, field, egui::PointerButton::Primary);
+        h.request("ui.key", json!({"key": "A", "cmd": true}), std::time::Duration::from_secs(20));
+        h.request("ui.text", json!({"text": text}), std::time::Duration::from_secs(20));
+        frames(h, 2);
+    };
+    let open = |h: &mut Headless| {
+        let row = at(h, &format!("map:location:{home}"));
+        click(h, row, egui::PointerButton::Secondary);
+        let item = at(h, "map:location:menu:radius");
+        click(h, item, egui::PointerButton::Primary);
+    };
+    open(&mut h);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("1"), "shown in km first");
+    typed(&mut h, "2");
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert!((radius(&mut h) - 3218.688).abs() < 0.01, "2 mi: {}", radius(&mut h));
+    assert!(h.app.ui.map.editing_radius.is_none(), "applied: the editor closes");
+    // the unit stays: shown in miles next time; past 1000 km is refused and the editor stays open
+    open(&mut h);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("2"));
+    typed(&mut h, "700");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert!((radius(&mut h) - 3218.688).abs() < 0.01, "refused: unchanged");
+    assert!(h.app.ui.map.editing_radius.is_some(), "the editor stays open to correct it");
+}
+
+/// Given a 1 m location shown in miles (rounded to "0.001"), When Apply is pressed unedited, Then the
+/// radius stays 1 m.
+#[test]
+fn edit_radius_applied_unedited_keeps_the_radius() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let tiny = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.radius_unit = "mi".into();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{tiny}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, tiny)["radius"].as_f64(), Some(1.0));
+    assert!(h.app.ui.map.editing_radius.is_none());
+}

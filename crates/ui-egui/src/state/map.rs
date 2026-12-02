@@ -26,6 +26,8 @@ pub struct MapUi {
     /// The track logs loaded last (paths, newest first, at most [`RECENT_TRACKS`]): the Tracklog
     /// menu's Recent Tracklogs. Saved with the window state (`ui.json`), not with a library.
     pub recent_tracks: Vec<String>,
+    /// The unit Edit Radius… shows a saved location's radius in: m, km, ft or mi (saved).
+    pub radius_unit: String,
     /// The view was set (fitted, moved, zoomed) this session: the first showing fits the photos
     /// only while this is false. Not saved.
     #[serde(skip)]
@@ -85,6 +87,9 @@ pub struct MapUi {
     /// The location folder whose Delete… asks for confirmation. Not saved.
     #[serde(skip)]
     pub confirm_delete_folder: Option<u64>,
+    /// The location whose Edit Radius… is open, and the number typed so far. Not saved.
+    #[serde(skip)]
+    pub editing_radius: Option<(u64, String)>,
     /// Photos in a private location whose Info panel map was asked for (Show Map), with that
     /// location's id: the photo in another private location asks again. Not saved.
     #[serde(skip)]
@@ -108,6 +113,7 @@ impl Default for MapUi {
             navigator_open: true,
             show_pins: true,
             recent_tracks: Vec::new(),
+            radius_unit: "km".into(),
             fitted: false,
             last_canvas: None,
             pin_drag: None,
@@ -128,6 +134,7 @@ impl Default for MapUi {
             active_folder: None,
             renaming_folder: None,
             confirm_delete_folder: None,
+            editing_radius: None,
             private_shown: Vec::new(),
         }
     }
