@@ -214,12 +214,18 @@ pub struct PrepState {
     pub library: Option<PrepSettings>,
     /// The background build this preparation started.
     build: Option<Arc<PreviewBuild>>,
-    /// The view (its signature) whose build was started, or that the user stopped.
-    started_for: Option<u64>,
+    /// The view (its signature) whose build was started, with the [`Self::edge`] it builds at: a
+    /// new size in the same view is built again (vangel76 on #4096). And the view the user stopped
+    /// it in, which holds whatever the size.
+    started_for: Option<(u64, usize)>,
     declined_for: Option<u64>,
     /// A build that couldn't start: the view (its signature), and when it may try again (not on
     /// every tick while the cause lasts; CodeRabbit on #3080).
     pub retry_at: Option<(u64, web_time::Instant)>,
+    /// The long edge (px) the frontend builds standard previews at (its Build Standard-Sized
+    /// Previews size; 0: [`crate::cmd::previews::standard_edge`]). The background build uses it
+    /// too, so a later build asked for skips what it made instead of rendering it again (#3947).
+    pub edge: usize,
     /// Tests: the next starts to fail, as a build thread that can't be spawned does.
     #[cfg(test)]
     pub(crate) fail_starts: usize,
@@ -364,10 +370,17 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
-                } else if self.prep.started_for.is_some_and(|sig| sig != signature(&self.visible_cloned(), self, want.scope)) {
-                    // another view (a folder, a filter, another library): this build's photos are
-                    // not the ones shown; stopped, and the view now shown is prepared in its place
-                    // (not counted as stopped by the user)
+                } else if b.cancel.load(Ordering::Relaxed) {
+                    // stopping already (from its row, say): the view it was for is kept until it has, so
+                    // a stop still holds for that view when the size changes meanwhile (CodeRabbit on #4096)
+                } else if self
+                    .prep
+                    .started_for
+                    .is_some_and(|(sig, edge)| edge != self.prep.edge || sig != signature(&self.visible_cloned(), self, want.scope))
+                {
+                    // another view (a folder, a filter, another library) or another size: this
+                    // build's previews are not the ones wanted; stopped, and the view now shown is
+                    // prepared in its place (not counted as stopped by the user)
                     b.cancel.store(true, Ordering::Relaxed);
                     self.prep.started_for = None;
                 } else if let Some(id) = at {
@@ -380,7 +393,7 @@ impl Session {
             if b.cancel.load(Ordering::Relaxed) {
                 if mine && wanted {
                     // stopped from its row: not again for this view
-                    self.prep.declined_for = self.prep.started_for;
+                    self.prep.declined_for = self.prep.started_for.map(|(sig, _)| sig);
                 } else {
                     // replaced by a build that was asked for, or switched off: may start again later
                     self.prep.started_for = None;
@@ -405,7 +418,7 @@ impl Session {
         let busy = self.preview_build.as_ref().is_some_and(|b| b.running());
         if busy
             || self.prep.steps < STEPS_BEFORE_BUILD
-            || self.prep.started_for == Some(sig)
+            || self.prep.started_for == Some((sig, self.prep.edge))
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
@@ -416,11 +429,14 @@ impl Session {
             Scope::Marked => ids.into_iter().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
             _ => ids.into_iter().map(|id| id.0).collect(),
         };
-        self.prep.started_for = Some(sig);
+        self.prep.started_for = Some((sig, self.prep.edge));
         if ids.is_empty() {
             return;
         }
-        let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward});
+        let mut p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward});
+        if let Some(o) = p.as_object_mut().filter(|_| self.prep.edge > 0) {
+            o.insert("edge".into(), json!(self.prep.edge));
+        }
         // (tests: a start made to fail, as a build thread that can't be spawned fails)
         #[cfg(test)]
         let fail = self.prep.fail_starts.checked_sub(1).map(|left| self.prep.fail_starts = left).is_some();
