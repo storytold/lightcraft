@@ -1508,3 +1508,30 @@ fn a_read_across_a_whole_clear_never_gets_the_picture_of_before() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A clear (or a retire, as another library opens) does not wait for work on the writer thread to finish: removing a
+/// folder's pictures on a network drive takes a while, and the clear comes from the interface thread.
+#[test]
+fn a_clear_does_not_wait_for_writer_work() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let dir = temp_dir("clear-during-work");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+    let (started, has_started) = channel();
+    let (go, may_go) = channel::<()>();
+    cache.after_writes(Box::new(move |_| {
+        let _ = started.send(());
+        let _ = may_go.recv_timeout(Duration::from_secs(30));
+    }));
+    has_started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (cleared, is_cleared) = channel();
+    let c = cache.clone();
+    std::thread::spawn(move || {
+        c.clear();
+        let _ = cleared.send(());
+    });
+    let done = is_cleared.recv_timeout(Duration::from_secs(10));
+    go.send(()).unwrap();
+    assert!(done.is_ok(), "the clear was done while the work went on");
+    let _ = std::fs::remove_dir_all(&dir);
+}

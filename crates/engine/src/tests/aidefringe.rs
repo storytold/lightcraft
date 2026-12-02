@@ -315,3 +315,41 @@ fn the_switch_starts_at_100_even_after_switching_off_an_untouched_photo_and_stay
     assert_eq!((db.optics.ai_defringe, db.optics.ai_defringe_on), (0.0, None), "AI Defringe does not");
     let _ = std::fs::remove_dir_all(&x.dir);
 }
+
+/// A thumbnail cache swept when a library opens, before any correction is read from disk again, keeps the
+/// thumbnails and previews made with them (issue #4690): they are what the photo looks like, and nothing is rendered
+/// again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sweep_as_the_library_opens_keeps_the_pictures_of_defringed_photos() {
+    use super::thumbs_sweep::{age_all, build, sweep_now};
+    let mut x = setup("adf-sweep-at-open");
+    let id = photo(&x.s);
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        x.s.execute("aiDefringe.pump", &json!({})).unwrap();
+        match x.s.aidefringe_state(id) {
+            PhotoState::Ready { .. } => break,
+            PhotoState::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the correction never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    build(&mut x.s, &[id]);
+    let thumbs = x.s.library.as_ref().unwrap().thumbs_dir();
+    x.s.close_library().unwrap();
+    drop(x.s);
+    age_all(&thumbs);
+
+    let mut s2 = Session::new().with_fs();
+    s2.set_aidefringe_models_dir(Some(x.dir.join("defringe-models")));
+    s2.open_library(x.dir.join("library"), false).unwrap();
+    sweep_now(&mut s2);
+    // a render reads the correction from disk: the photo's previews are there to show
+    let r = build(&mut s2, &[id]);
+    assert_eq!(r["skipped"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}

@@ -184,7 +184,7 @@ fn only_a_removal_as_thorough_as_the_weekly_sweep_counts_as_it() {
     let week = Duration::from_secs(7 * 24 * 3600);
     let cache = s.media.rendered.clone();
     let disk = cache.disk().unwrap();
-    let sweep = |keep| {
+    let mut sweep = |keep| {
         let _ = std::fs::remove_file(thumbs.join(".lightcraft-swept"));
         crate::thumbs_sweep::sweep(disk, s.sweep_photos(), keep, &|| false, &|_, _| {}).unwrap();
         disk.sweep_due(week)

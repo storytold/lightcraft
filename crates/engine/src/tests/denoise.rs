@@ -927,3 +927,32 @@ fn without_a_models_folder_the_cache_still_obeys_the_default_limit() {
     }
     let _ = std::fs::remove_dir_all(&x.dir);
 }
+
+/// A thumbnail cache swept when a library opens, before its denoised pictures are indexed again, keeps the thumbnails
+/// and previews made from them (issue #4690): they are what the photo looks like, and nothing is rendered again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sweep_as_the_library_opens_keeps_the_pictures_of_denoised_photos() {
+    use super::thumbs_sweep::{age_all, build, sweep_now};
+    let mut x = setup("sweep-at-open", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    build(&mut x.s, &[id]);
+    let thumbs = x.s.library.as_ref().unwrap().thumbs_dir();
+    x.s.close_library().unwrap();
+    drop(x.s);
+    age_all(&thumbs);
+
+    let mut s2 = Session::new().with_fs();
+    s2.set_denoise_models_dir(Some(x.dir.join("denoise-models")));
+    s2.denoise.loader = dim_loader(&x.runs);
+    s2.open_library(x.dir.join("library"), false).unwrap();
+    sweep_now(&mut s2);
+    // the next frames index the denoised picture: the photo's previews are there to show
+    s2.denoise_pump(crate::denoise::Pace::Full);
+    assert_eq!(s2.denoise_photo_state(id), PhotoState::Ready);
+    let r = build(&mut s2, &[id]);
+    assert_eq!(r["skipped"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
