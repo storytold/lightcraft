@@ -191,6 +191,12 @@ const MIN_OWN_TO_CROSS: f64 = 1.5;
 
 /// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs.
 pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
+    matrix_fits(pairs).map(|(regularized, _)| regularized)
+}
+
+/// Keep the ordinary ridge fit for pooled profiles and partial looks. For a full per-photo look
+/// the same normal equations also yield the least-squares fit, before the pull toward identity.
+fn matrix_fits(pairs: &[Pair]) -> Option<(Mat3, Mat3)> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -215,6 +221,7 @@ pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
     if trace <= 0.0 || !condition.is_finite() || condition > 1e6 {
         return None;
     }
+    let least_squares = Mat3(cross).mul(&inverse);
     let regularization = trace * 1e-4;
     for i in 0..3 {
         gram[i][i] += regularization;
@@ -225,7 +232,30 @@ pub(super) fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
     if sane && !plausible_matrix(&matrix) && lightcraft_pipeline::profiling() {
         eprintln!("[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's", matrix.0);
     }
-    (sane && plausible_matrix(&matrix)).then_some(matrix)
+    (sane && plausible_matrix(&matrix)).then_some((matrix, least_squares))
+}
+
+/// The ridge penalty scales with the whole Gram matrix. In a mostly neutral photo the neutral
+/// direction dominates its trace, so it can suppress even a well-measured difference between
+/// channels (a small green subject turns olive). Let the remaining third of the pairs decide
+/// whether that difference is signal. Both matrices must satisfy the same plausibility bounds.
+fn improves_chromaticity(pairs: &[Pair], regularized: &Mat3, least_squares: &Mat3) -> bool {
+    if !least_squares.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0) || !plausible_matrix(least_squares) {
+        return false;
+    }
+    let mut before = 0.0;
+    let mut after = 0.0;
+    for (x, y) in pairs.iter().step_by(3) {
+        let x = x.map(|v| v / luma(*x));
+        let y = y.map(|v| v / luma(*y));
+        let a = regularized.apply(x);
+        let b = least_squares.apply(x);
+        for c in 0..3 {
+            before += (a[c] - y[c]).powi(2);
+            after += (b[c] - y[c]).powi(2);
+        }
+    }
+    after < before * MIN_IMPROVEMENT
 }
 
 /// Neighbourhood luminance ratio above which a pixel counts as an edge for the second attempt
@@ -323,46 +353,6 @@ fn fit_pairs_on(
     // A known colour model needs enough signal for tone fitting, not a scene rich enough to
     // learn a new colour matrix. Still reject monochrome references.
     let (pairs, bright) = collect_pairs(sensor, reference, if colour.is_some() { 0.005 } else { 0.05 }, edge_limit, dark)?;
-    let candidates = match colour {
-        Some(given) => vec![given],
-        None => {
-            let matrix = fit_matrix(&pairs)?;
-            vec![(matrix, fit_hue_sat(&pairs, &matrix)), (matrix, None)]
-        }
-    };
-    // Matrix + table when the table helps the held-out pixels, else the matrix alone. Chosen by
-    // error in gamma-encoded display values (closer to what is seen: in linear values a slightly
-    // missed bright rock outweighs a clearly wrong dark shirt); the acceptance gates below stay linear.
-    let mut best: Option<(f64, f64, usize, CameraLook)> = None;
-    for (matrix, hue_sat) in candidates {
-        let correction = hue_sat.as_ref().and_then(HueSat::new);
-        let colour = |x: [f64; 3]| {
-            let p = matrix.apply(x);
-            correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
-        };
-        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, colour) else { continue };
-        let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
-        if let Some(tone) = fit_chroma(&bright, &look) {
-            look.tone = tone;
-        }
-        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
-        if !highlights_hold(&look.tone, highlights, colour) {
-            continue;
-        }
-        let (mut linear, mut perceptual, mut samples) = (0.0, 0.0, 0);
-        for (x, target) in pairs.iter().step_by(3) {
-            let corrected = displayed(colour(*x), &tone);
-            for c in 0..3 {
-                linear += (corrected[c] - target[c]).powi(2);
-                perceptual += (corrected[c].max(0.0).powf(1.0 / 2.2) - target[c].max(0.0).powf(1.0 / 2.2)).powi(2);
-                samples += 1;
-            }
-        }
-        if linear.is_finite() && perceptual.is_finite() && best.as_ref().is_none_or(|b| perceptual < b.0) {
-            best = Some((perceptual, linear, samples, look));
-        }
-    }
-    let (_, after, samples, look) = best?;
     let original_tone = ToneMap::new(0.0, 0.0, 0.0);
     let before: f64 = pairs
         .iter()
@@ -372,19 +362,89 @@ fn fit_pairs_on(
             (0..3).map(|c| (original[c] - target[c]).powi(2)).sum::<f64>()
         })
         .sum();
-    if lightcraft_pipeline::profiling() {
-        eprintln!(
-            "[profile] camera look holdout RMS {:.5} -> {:.5} ({samples} channels{}{})",
-            (before / samples as f64).sqrt(),
-            (after / samples as f64).sqrt(),
-            if edge_limit.is_some() { ", away from edges" } else { "" },
-            if tone_fit == ToneFit::ConditionalMedian { ", conditional-median tone" } else { "" }
-        );
+    let fit = |matrix: Mat3, tables: Vec<Option<HsvTable>>| {
+        // Matrix + table when the table helps the held-out pixels, else the matrix alone. Chosen by
+        // error in gamma-encoded display values (closer to what is seen: in linear values a slightly
+        // missed bright rock outweighs a clearly wrong dark shirt); the acceptance gates below stay linear.
+        let mut best: Option<(f64, f64, usize, CameraLook)> = None;
+        for hue_sat in tables {
+            let correction = hue_sat.as_ref().and_then(HueSat::new);
+            let colour = |x: [f64; 3]| {
+                let p = matrix.apply(x);
+                correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
+            };
+            let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, colour) else { continue };
+            let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
+            if let Some(tone) = fit_chroma(&bright, &look) {
+                look.tone = tone;
+            }
+            let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+            if !highlights_hold(&look.tone, highlights, colour) {
+                continue;
+            }
+            let (mut linear, mut perceptual, mut samples) = (0.0, 0.0, 0);
+            for (x, target) in pairs.iter().step_by(3) {
+                let corrected = displayed(colour(*x), &tone);
+                for c in 0..3 {
+                    linear += (corrected[c] - target[c]).powi(2);
+                    perceptual += (corrected[c].max(0.0).powf(1.0 / 2.2) - target[c].max(0.0).powf(1.0 / 2.2)).powi(2);
+                    samples += 1;
+                }
+            }
+            if linear.is_finite() && perceptual.is_finite() && best.as_ref().is_none_or(|b| perceptual < b.0) {
+                best = Some((perceptual, linear, samples, look));
+            }
+        }
+        let (_, after, samples, look) = best?;
+        if lightcraft_pipeline::profiling() {
+            eprintln!(
+                "[profile] camera look holdout RMS {:.5} -> {:.5} ({samples} channels{}{})",
+                (before / samples as f64).sqrt(),
+                (after / samples as f64).sqrt(),
+                if edge_limit.is_some() { ", away from edges" } else { "" },
+                if tone_fit == ToneFit::ConditionalMedian { ", conditional-median tone" } else { "" }
+            );
+        }
+        if samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2) {
+            return None;
+        }
+        Some(look)
+    };
+    if let Some((matrix, table)) = colour {
+        return fit(matrix, vec![table]);
     }
-    if samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2) {
-        return None;
+    let (matrix, least_squares) = matrix_fits(&pairs)?;
+    let per_photo = |m| fit(m, vec![fit_hue_sat(&pairs, &m), None]);
+    // Keep the accepted attempt and its ordinary tone, highlights and held-out gates.
+    let ridge = per_photo(matrix)?;
+    if improves_chromaticity(&pairs, &matrix, &least_squares)
+        && let Some(candidate) = per_photo(least_squares)
+        && held_colour_error(&pairs, &candidate, highlights.dro) < held_colour_error(&pairs, &ridge, highlights.dro)
+    {
+        return Some(candidate);
     }
-    Some(look)
+    Some(ridge)
+}
+
+/// Compare the visible colour of two accepted full looks. A luminance difference in a bright
+/// neutral area should not outweigh missing colour on a subject. Use the same tone the render
+/// receives (including the DRO replacement), and compare the two colour axes of Oklab.
+fn held_colour_error(pairs: &[Pair], look: &CameraLook, dro: bool) -> f64 {
+    use lightcraft_color::perceptual::oklab_from_2020;
+    let used = if dro { super::look_fit::dro_off(&look.tone) } else { look.tone };
+    let tone = ToneMap::camera(&used, 0.0, 0.0, 0.0);
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    pairs
+        .iter()
+        .step_by(3)
+        .map(|(x, y)| {
+            let scene = look.matrix.apply(*x);
+            let scene = table.as_ref().map_or(scene, |t| t.apply(scene.map(|v| v as f32)).map(f64::from));
+            let p = oklab_from_2020(displayed(scene, &tone).map(|v| v as f32));
+            let target = oklab_from_2020(y.map(|v| v as f32));
+            f64::from((p[1] - target[1]).powi(2) + (p[2] - target[2]).powi(2))
+        })
+        .sum()
 }
 
 /// Weight of the photo's own colour matrix in a [`fit_partial`] look; the rest is the identity (the
