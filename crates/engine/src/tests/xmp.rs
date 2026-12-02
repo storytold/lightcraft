@@ -2850,3 +2850,51 @@ fn a_large_images_orientation_is_read_from_its_header() {
     assert_eq!(crate::files::orientations_of_file(&file, signed.len() as u64 - 1), crate::files::Orientations::default());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #4993: another app turns a file by its Exif orientation (here from 6 back to 1). Reload from Disk turns the
+/// photo's face boxes with it, the ones kept only in the catalog included, so each stays on its face; a second reload
+/// of the unchanged file turns nothing.
+#[test]
+fn reload_turns_face_boxes_when_the_files_orientation_changed() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("reload-turn");
+    let file = src.join("t.jpg");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // on the upright photo (the stored one turned a quarter clockwise): a named face and a detector's box
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![
+        Region { rect: Rect { x0: 0.6, y0: 0.1, x1: 0.8, y1: 0.3 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None },
+        Region {
+            rect: Rect { x0: 0.1, y0: 0.5, x1: 0.3, y1: 0.9 },
+            kind: RegionKind::Face,
+            name: None,
+            description: Some("Detected by YuNet 2023mar".into()),
+        },
+    ];
+    s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    // the same pixels, now stated upright as stored
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let exif =
+        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.width, p.height), (32, 24), "the photo is shown as stored now");
+    assert_eq!(p.meta.file_orientation, Some(lightcraft_meta::Orientation::Normal), "the new orientation is kept");
+    let close = |r: &Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    // where the stored pixels have the faces: the upright boxes turned a quarter back
+    assert!(close(&p.meta.regions[0].rect, [0.1, 0.2, 0.3, 0.4]), "the named face: {:?}", p.meta.regions[0].rect);
+    assert!(close(&p.meta.regions[1].rect, [0.5, 0.7, 0.9, 0.9]), "the catalog-only box: {:?}", p.meta.regions[1].rect);
+
+    let before = p.meta.regions.clone();
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions, before, "an unchanged file turns nothing");
+    let _ = std::fs::remove_dir_all(&src);
+}
