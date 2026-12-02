@@ -355,15 +355,16 @@ fn is_under_matches_the_folding_comparison() {
 /// carries, also where a letter's case changes its length.
 #[test]
 fn purging_keeps_the_levels_of_used_keywords_whatever_the_case() {
-    let (mut c, _) = lib(&[&["Travel|ITALY"], &["straße|nord"]]);
-    for path in ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "travel|spain", "Straße|süd"] {
+    let deep = format!("Deep|{}", (0..200).map(|i| format!("l{i}")).collect::<Vec<_>>().join("|"));
+    let (mut c, _) = lib(&[&["Travel|ITALY"], &["straße|nord"], &[deep.as_str()]]);
+    for path in ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "travel|spain", "Straße|süd", "deep", "DEEP|L0|L1", "deep|other"] {
         c.apply(Op::SetKeyword { path: path.into(), info: Some(KeywordInfo::default()) }).unwrap();
     }
     let op = c.purge_unused_keywords_ops();
     c.apply(op).unwrap();
     let mut left: Vec<String> = listed(&c).into_iter().map(|(p, _)| p).collect();
     left.sort();
-    let mut want: Vec<String> = ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord"].map(String::from).to_vec();
+    let mut want: Vec<String> = ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "deep", "DEEP|L0|L1"].map(String::from).to_vec();
     want.sort();
     assert_eq!(left, want);
 }

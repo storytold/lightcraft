@@ -1017,14 +1017,20 @@ impl Catalog {
     /// Take off the keyword list the keywords no library photo has, nor any keyword below them — one
     /// batch.
     pub fn purge_unused_keywords_ops(&self) -> Op {
-        // the used keywords and their upper levels, folded, gathered once so the purge is linear
-        let mut used: HashSet<String> = HashSet::new();
+        // the listed paths, folded; each used keyword marks those at or above it by looking up its own
+        // levels as slices (nothing stored per level), and only as deep as the deepest listed path
+        let listed: HashSet<String> = self.keyword_list.values().map(|l| l.path.to_lowercase()).collect();
+        let deepest = listed.iter().map(|p| p.matches(SEP).count() + 1).max().unwrap_or(0);
+        let mut used: HashSet<&str> = HashSet::new();
         for k in self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()) {
             let folded = k.to_lowercase();
-            used.extend(upper_levels(&folded).map(str::to_string));
-            used.insert(folded);
+            for level in upper_levels(&folded).take(deepest).chain(std::iter::once(folded.as_str())) {
+                if let Some(l) = listed.get(level) {
+                    used.insert(l.as_str());
+                }
+            }
         }
-        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.contains(&l.path.to_lowercase()))) }
+        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.contains(l.path.to_lowercase().as_str()))) }
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
