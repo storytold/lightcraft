@@ -504,6 +504,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.setView"
         | "map.zoomIn"
         | "map.zoomOut"
+        | "map.find"
         | "map.style1"
         | "map.style2"
         | "map.style3"

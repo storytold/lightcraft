@@ -26,6 +26,7 @@
 //!   #810, the clustering from PR #797 (Jason Baldwin).
 
 pub mod locations;
+pub mod search;
 pub mod tiles;
 pub mod tracks;
 
@@ -217,6 +218,8 @@ pub struct MapDrawn {
     pub hovered: Option<Vec<u64>>,
     /// The photo hovered in the filmstrip whose pin is highlighted, and where that pin is.
     pub strip_hover: Option<(u64, Pos2)>,
+    /// Where the search pin was drawn (in view).
+    pub search_pin: Option<Pos2>,
     /// Photos with and without a position in the current list.
     pub with_gps: usize,
     pub without_gps: usize,
@@ -269,6 +272,15 @@ pub fn state(app: &LightcraftApp) -> Value {
         "movingPin": d.moving.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "hovered": d.hovered,
         "stripHover": d.strip_hover.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
+        "search": {
+            "query": app.ui.map.search,
+            "hits": app.ui.map.search_hits.iter().map(|h| json!({"label": h.label, "lat": h.lat, "lon": h.lon})).collect::<Vec<_>>(),
+            "error": app.ui.map.search_error,
+            "pin": app.ui.map.search_pin.as_ref().map(|h| json!({
+                "label": h.label, "lat": h.lat, "lon": h.lon,
+                "x": d.search_pin.map(|p| p.x), "y": d.search_pin.map(|p| p.y),
+            })),
+        },
         "drop": d.drop.map(|(n, at, to)| json!({"count": n, "x": at.x, "y": at.y, "lat": to.lat, "lon": to.lon})),
         "locationFilter": location_state(app),
         "locations": locations::state(app),
@@ -303,6 +315,33 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             apply_view_area(app);
             state(app)
         }),
+        // {query}: the first place (or the coordinates) found, centred and pinned; blank clears the pin
+        "map.find" => {
+            let Some(query) = p.get("query").and_then(Value::as_str).map(str::to_string) else {
+                return Some(Err("map.find: `query` is the text to look for (\"\" removes the search pin)".into()));
+            };
+            match search::hits(app, &query) {
+                Err(e) => Err(e),
+                Ok(hits) if query.trim().is_empty() => {
+                    app.ui.map.search_pin = None;
+                    app.ui.map.search_hits = hits;
+                    app.ui.map.search.clear();
+                    app.ui.map.search_error = None;
+                    Ok(state(app))
+                }
+                Ok(hits) => match hits.into_iter().next() {
+                    None => Err(format!("map.find: nothing found for \"{query}\"")),
+                    Some(hit) => {
+                        app.ui.map.search = query;
+                        search::go_to(&mut app.ui.map, hit, max_zoom);
+                        // drawn from the next frame: no screen point yet
+                        app.map_drawn.search_pin = None;
+                        apply_view_area(app);
+                        Ok(state(app))
+                    }
+                },
+            }
+        }
         "map.zoomIn" | "map.zoomOut" => {
             let step = if id == "map.zoomIn" { 1.0 } else { -1.0 };
             let m = &mut app.ui.map;
@@ -534,7 +573,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (w, h) = (f64::from(canvas_rect.width()), f64::from(canvas_rect.height()));
     let local = |p: Pos2| Point::new(f64::from(p.x - canvas_rect.min.x), f64::from(p.y - canvas_rect.min.y));
     let screen = |p: Point| pos2(canvas_rect.min.x + p.x as f32, canvas_rect.min.y + p.y as f32);
-    let zone = drop_zone(canvas_rect, map_ui.show_filter_bar);
+    // nothing lands under the search field (carried photos, a moved pin, a location's handle)
+    let search_area = search::area(canvas_rect, &map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 });
+    let over_search = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
+    let zone = if over_search { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
     let vp = navigate(app, ui, &canvas_response, Viewport::new(center, zoom, w, h), (canvas_rect, zone, max_zoom), &mut map_ui);
     center = vp.center;
     zoom = vp.zoom;
@@ -547,7 +589,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.canvas = Some(canvas_rect);
 
     // Photos carried from the filmstrip: a pin with their count follows the pointer over the map;
-    // a release there sets their position (overwriting one they had).
+    // a release there sets their position (overwriting one they had)
     let drop = drop_photos(app, ui, zone, |p| vp.to_lat_lon(local(p)));
     refresh_points(app);
 
@@ -609,6 +651,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, Color32::WHITE));
         ui.ctx().request_repaint();
     }
+    if let Some(h) = &map_ui.search_pin {
+        let at = screen(vp.to_screen(LatLon { lat: h.lat, lon: h.lon }));
+        if canvas_rect.contains(at) {
+            search::draw_pin(&painter, &t, at);
+            app.map_drawn.search_pin = Some(at);
+        }
+    }
 
     if let Some((n, at, _)) = drop {
         drop_indicator(&painter, &t, at, n);
@@ -620,6 +669,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // 5. Top Location Filter Bar & Breadcrumb
     if map_ui.show_filter_bar {
         render_top_filter_bar(app, ui, canvas_rect, &mut map_ui, center);
+    }
+    // the search field, under the filter bar; the place picked is shown from the next frame
+    let bar = if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 };
+    if let Some(hit) = search::field(app, ui, canvas_rect, &mut map_ui, bar) {
+        search::go_to(&mut map_ui, hit, max_zoom);
+        app.map_drawn.search_pin = None;
+        center = LatLon { lat: map_ui.center_lat, lon: map_ui.center_lon };
+        zoom = map_ui.zoom;
+        ui.ctx().request_repaint();
     }
 
     // 6. Bottom Map Toolbar (Style dropdown, Fit, Zoom slider, Lock button, Scale & Attribution)
