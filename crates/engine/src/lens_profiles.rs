@@ -261,21 +261,7 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
                 let name = lightcraft_lensdb::spec_name(spec);
                 db.find_lens_named(m.lens_make.as_deref(), &name, camera).or_else(|| db.find_built_in_lens(&name, camera?))?
             }
-            None => {
-                let camera = camera?;
-                // Lensfun reserves lowercase initial mount names for fixed-lens cameras:
-                // https://lensfun.github.io/manual/latest/el_mount.html
-                // This is an exact identity, never interchangeable-mount compatibility.
-                if !camera.mount.chars().next().is_some_and(char::is_lowercase) {
-                    return None;
-                }
-                let mut profiles = db.lenses.iter().filter(|lens| lens.mounts.iter().any(|mount| mount == &camera.mount));
-                let profile = profiles.next()?;
-                if profiles.next().is_some() {
-                    return None;
-                }
-                profile
-            }
+            None => db.find_built_in_lens("", camera?)?,
         },
     };
     let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm);
@@ -452,7 +438,11 @@ mod tests {
         changed.cameras.clear();
         assert!(at(&changed, &unnamed).is_none(), "no camera means no fixed mount");
         let specified = lightcraft_meta::Metadata { lens_spec: Some([18.0, 55.0, 3.5, 5.6]), ..unnamed };
-        assert!(at(&db, &specified).is_none(), "a profile named by focal length is not a built-in lens");
+        assert_eq!(at(&db, &specified), Some(expected), "the mount identifies the lens, also when its profile is named by focal length");
+        for spec in [[100.0, 400.0, 4.5, 5.6], [18.0, 55.0, 2.8, 4.0]] {
+            let misfit = lightcraft_meta::Metadata { lens_spec: Some(spec), ..specified.clone() };
+            assert!(at(&db, &misfit).is_none(), "unmatched specification does not fall back to a fixed mount: {spec:?}");
+        }
         let wrongly_named = lightcraft_meta::Metadata { lens_model: Some("Unknown 1000mm".into()), ..meta() };
         assert!(at(&db, &wrongly_named).is_none(), "unmatched lens name does not fall back");
     }

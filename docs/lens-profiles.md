@@ -75,9 +75,10 @@ changed, and lensfun files the lens's profile under the camera's own mount (`can
 camera's built-in lens. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html);
 a body's mount starts with a capital (`Canon EF`), and any lens of the mount could have been on it, so its file gets
 none. Without a lens specification, exactly one profile with the camera's case-sensitive mount is accepted. With one,
-the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter). Missing,
-uppercase, mismatching or ambiguous mounts get no profile. This identifies an available correction, not evidence
-that the camera JPEG uses it: calibration still requires the independent geometry gates described in
+the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter); a profile
+named by focal length (`18-46mm f/3.5-6.4`) must name the same specification. Missing, uppercase, mismatching or
+ambiguous mounts get no profile. This identifies an available correction, not evidence that the camera JPEG uses it:
+calibration still requires the independent geometry gates described in
 [Camera preview colour](camera-preview-colour.md).
 
 | Correction | Models | Interpolated over |
