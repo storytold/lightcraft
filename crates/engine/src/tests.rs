@@ -66,6 +66,8 @@ mod slow_drive;
 mod spots;
 mod sync;
 mod task_queue;
+#[cfg(not(target_arch = "wasm32"))]
+mod thumbs_sweep;
 mod view_follow;
 pub(super) mod xmp;
 

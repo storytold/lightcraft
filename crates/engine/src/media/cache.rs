@@ -91,8 +91,11 @@ impl MediaCache {
     pub fn attach_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64, gate: Option<WriteGate>) {
         self.rendered.retire();
         let cache = PreviewCache::with_disk(rendered_budget(self.budget), dir, disk_bytes);
-        if let (Some(disk), Some(gate)) = (cache.disk(), gate) {
-            disk.set_gate(gate);
+        if let Some(disk) = cache.disk() {
+            if let Some(gate) = gate {
+                disk.set_gate(gate);
+            }
+            disk.set_sweep_note(crate::thumbs_sweep::sweep_note());
         }
         self.rendered = Arc::new(cache);
     }

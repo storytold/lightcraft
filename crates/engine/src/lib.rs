@@ -89,6 +89,7 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub(crate) mod thumbs_sweep;
 mod view;
 pub mod walk;
 
@@ -785,6 +786,8 @@ impl Session {
                 _ => {}
             }
         }
+        // photos that leave the library: their pictures in the thumbnail cache go too (issue #4690)
+        let leaving = self.leaving(&op);
         // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -795,6 +798,9 @@ impl Session {
         }
         for id in invalidated {
             self.media.forget(id);
+        }
+        if let Some(leaving) = leaving {
+            self.drop_cached_files(leaving);
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
