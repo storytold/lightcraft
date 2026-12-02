@@ -1,0 +1,53 @@
+# The 50 raw.pixls.us files behind CANON_TONE_KNOTS and CANON_TONE_CHROMA (crates/engine/src/camera_preview/colour.rs). All CC0-1.0.
+# Method: docs/camera-preview-colour.md, "Canon CR3 without an embedded JPEG". Held out: 7883 and 7884 (EOS R5 Mark II).
+id	camera	sha256	url
+4515	Canon EOS R	89bd55532b0cceb5efa360e97827ba35c2076bce0de4675f3a4413a883dac880	https://raw.pixls.us/getfile.php/4515/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4543	Canon EOS R	1b3efe0664a28a0decb53e225cbfecdbc0dd27d85abdc4683fc2a4add5129b4d	https://raw.pixls.us/getfile.php/4543/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4611	Canon EOS R	cfd118af4477ef37538eb953421572a7a5c80694e59764049223107cc0c9ae83	https://raw.pixls.us/getfile.php/4611/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4643	Canon EOS R	4b0809c4fca8c00d84df0a1b0ebbe4959784e50bf865616f151e67d76a9e4b01	https://raw.pixls.us/getfile.php/4643/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4659	Canon EOS R6	74abb0a113d075ad9887a058082f40dd2a938c4813a08474d82356f11a027778	https://raw.pixls.us/getfile.php/4659/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3
+4660	Canon EOS R6	4775df76433b1e5844bc7a42b95d93efc8438c0a4cd9681e120e23fe3e3007e8	https://raw.pixls.us/getfile.php/4660/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3
+4661	Canon EOS R6	6156ee9cfd1a61e08719a8309095d05162891fd2adb8dd1505b31d4716dcee05	https://raw.pixls.us/getfile.php/4661/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3
+4662	Canon EOS R6	81fab349ae9080fd0172583b7fd5ea36806e95ffa434909d2ccc6527dde34ee6	https://raw.pixls.us/getfile.php/4662/nice/Canon%20-%20EOS%20R6%20-%203:2.CR3
+4663	Canon EOS R	c1f07fa57aa76290df640a15f2a1a74deb21519b0c99051941c47b36c685246d	https://raw.pixls.us/getfile.php/4663/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4664	Canon EOS R	90bbf397b592f9ce9799477df4affbdf0025578c07eac26f928696b0d40d5121	https://raw.pixls.us/getfile.php/4664/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4667	Canon EOS R	08ae87dd40cf051d2073d0eb2309548297ce8780e0d956bd766fe36dc561d7d1	https://raw.pixls.us/getfile.php/4667/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4668	Canon EOS R	78ef0efef541c2618b9f95915e825726fc31b06f7d61149167f5af620f6b4c30	https://raw.pixls.us/getfile.php/4668/nice/Canon%20-%20EOS%20R%20-%203:2.CR3
+4671	Canon EOS RP	4a859ab137f792aedaf3416b0aad1497ebaab02052a49453902e226699154aa7	https://raw.pixls.us/getfile.php/4671/nice/Canon%20-%20EOS%20RP%20-%203:2.CR3
+4672	Canon EOS RP	bd3270610593d37ff8a399908bb9406a4e32f9151d55bf19ac1cf8f10d787b46	https://raw.pixls.us/getfile.php/4672/nice/Canon%20-%20EOS%20RP%20-%203:2.CR3
+4673	Canon EOS RP	7d4ba45dc9264d598336133593c677b09774bcdf13b602ee770e72415a652a16	https://raw.pixls.us/getfile.php/4673/nice/Canon%20-%20EOS%20RP%20-%203:2.CR3
+4674	Canon EOS RP	dcbd0f6f9929de2e2331b0fd10a9d01e7cfd04c5a5e4038456de1647d714cdf2	https://raw.pixls.us/getfile.php/4674/nice/Canon%20-%20EOS%20RP%20-%203:2.CR3
+4691	Canon EOS R5	10a1116bd00e92314b09382b403f76706b1eeab3ce33234a6c75fe25ed289756	https://raw.pixls.us/getfile.php/4691/nice/Canon%20-%20EOS%20R5%20-%20RAW,%201.6%20crop,%20dual-pixel%20(3:2).CR3
+4692	Canon EOS R5	dc3ef975ef029fe527ba6cafa0f899720cfdcbcfb4f590edcff81f26d499c2f0	https://raw.pixls.us/getfile.php/4692/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4693	Canon EOS R5	d52fca2f9233211d7912632f0f27b7284807ed3262627bfce7e4f12cf343820e	https://raw.pixls.us/getfile.php/4693/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4694	Canon EOS R5	21430c36387efe65bd09ac0fcd724bfd959d93dd391ec811a1b741c8663becb5	https://raw.pixls.us/getfile.php/4694/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4695	Canon EOS R5	88497fe7f71018ce35810e6b033fb696c7792b57e8c73e842d8326095287526a	https://raw.pixls.us/getfile.php/4695/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4696	Canon EOS R5	a5f4935e0331cc16003c0b1ab6c657272739e82175557aaae576e78a8262511b	https://raw.pixls.us/getfile.php/4696/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4697	Canon EOS R5	00b80633af35c0f85b0299a1d2ea87c6788a9007a1df8a3c5c05ea487b2549e1	https://raw.pixls.us/getfile.php/4697/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+4698	Canon EOS R5	2deae46b816e56ba91ae7a3892ca121290e12d5b22afb11f5b05a3d8f09f759f	https://raw.pixls.us/getfile.php/4698/nice/Canon%20-%20EOS%20R5%20-%203:2.CR3
+5051	Canon EOS R3	295d46a4d5383895e63126f67000d4352a5bb425ee4d8b16eb6b6c284bdf7994	https://raw.pixls.us/getfile.php/5051/nice/Canon%20-%20EOS%20R3%20-%203:2.CR3
+5633	Canon EOS R7	887439cb1a45becd6a5c85fe75ae10e6c520a9f13a8b9ed077c6cf5d7c37700c	https://raw.pixls.us/getfile.php/5633/nice/Canon%20-%20EOS%20R7%20-%203:2.CR3
+5634	Canon EOS R7	10a18e3f01ca9cd93408496d3853388ef140830548bfeed4237e40f967eb9d5c	https://raw.pixls.us/getfile.php/5634/nice/Canon%20-%20EOS%20R7%20-%203:2.CR3
+5635	Canon EOS R7	c01cee1b598120668370892c16a73da915f2aaec8169c5c60a96efd98d9aa220	https://raw.pixls.us/getfile.php/5635/nice/Canon%20-%20EOS%20R7%20-%203:2.CR3
+5636	Canon EOS R7	b87079049afda620c88717e4b895bc80646428b41795f43f10ac0cc06ad0d496	https://raw.pixls.us/getfile.php/5636/nice/Canon%20-%20EOS%20R7%20-%203:2.CR3
+5871	Canon EOS R10	5d2e076d38e7835d4c4f13dc2030a913cc573a31d7199b60777d23a25ccc3ef9	https://raw.pixls.us/getfile.php/5871/nice/Canon%20-%20EOS%20R10%20-%203:2.CR3
+5873	Canon EOS R10	dd33ee51dfcb142e8954e1ce375d60786459b4194968831e65d62d86d2c0a8cb	https://raw.pixls.us/getfile.php/5873/nice/Canon%20-%20EOS%20R10%20-%203:2.CR3
+5907	Canon EOS R10	15d017f0770b3da17180077617ffe07b786a1ec2cb36297f81a82a27a54756db	https://raw.pixls.us/getfile.php/5907/nice/Canon%20-%20EOS%20R10%20-%203:2.CR3
+6402	Canon EOS R6 Mark II	1a93f96556aabbc4a7260750ab0a191ec7926bb978fe8428bf3465121da730d6	https://raw.pixls.us/getfile.php/6402/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6403	Canon EOS R6 Mark II	b9ff8d98be99bb22effe47c61906dadcb214b0909699cb4fa1ff089b2f889a07	https://raw.pixls.us/getfile.php/6403/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6404	Canon EOS R6 Mark II	6a82fe3b643ba42c96655108734999599c1c2f34e463951af7cc4b48325f7332	https://raw.pixls.us/getfile.php/6404/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6405	Canon EOS R6 Mark II	9ecb9254ff3873091a7f69e5af8509547a4d2cda3c715c1ddb4397067fd4ebc4	https://raw.pixls.us/getfile.php/6405/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6406	Canon EOS R6 Mark II	18a3ce780ed5433dc9b078f94bb8bd87927b0877331cce9597078f0dd4313c9f	https://raw.pixls.us/getfile.php/6406/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6407	Canon EOS R6 Mark II	deed19ea7b5178c70f64710c97bcdc9d21f6610c19b42a2310223e51034d4fc8	https://raw.pixls.us/getfile.php/6407/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6408	Canon EOS R6 Mark II	51ae1e673d2801d8a54f33dd8669c43034c506e2d355e75b26c0648e2f14a431	https://raw.pixls.us/getfile.php/6408/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6409	Canon EOS R6 Mark II	409eb724212abde94e18fbd3170abf3264951fab13384c36cbf6fb4f22ea4201	https://raw.pixls.us/getfile.php/6409/nice/Canon%20-%20EOS%20R6%20Mark%20II%20-%203:2.cr3
+6646	Canon EOS R50	b79af9ffa184dd740e8af7a9f451f7150053d7e456b3435ca2e43bbbf5f65026	https://raw.pixls.us/getfile.php/6646/nice/Canon%20-%20EOS%20R50%20-%20CRAW%20(3:2).CR3
+6647	Canon EOS R50	979d27717906ce0d7b66132a68eb01cf63d22388de1808239ee65991184540c5	https://raw.pixls.us/getfile.php/6647/nice/Canon%20-%20EOS%20R50%20-%20RAW%20(3:2).CR3
+6648	Canon EOS R50	cbc0666f27d37007203df53f3668c30d3980aab93c3e33e7bff41c72b77414e9	https://raw.pixls.us/getfile.php/6648/nice/Canon%20-%20EOS%20R50%20-%20RAW%20(3:2).CR3
+7896	Canon EOS R100	6d83217d58a5e6d2dabcf470430e91a16676b60531c025b81fa7453fc74b0521	https://raw.pixls.us/getfile.php/7896/nice/Canon%20-%20EOS%20R100%20-%20RAW%20(3:2).CR3
+7897	Canon EOS R100	0b66842b2fe00329ebc05fe8ab9357ddbbe1a0a2d2e69a2893102de7fdf5c942	https://raw.pixls.us/getfile.php/7897/nice/Canon%20-%20EOS%20R100%20-%20CRAW%20(3:2).CR3
+8185	Canon EOS R10	2dc0bbdf04c93ca62c914604f644c735286037912d6fba609d0cb78d00acd097	https://raw.pixls.us/getfile.php/8185/nice/Canon%20-%20EOS%20R10%20-%20RAW%20(3:2).CR3
+8961	Canon EOS R6 Mark III	e491e4bb960961b5fa299361bf698310a80cbe7b15d30d8dad3bb21bc5457dab	https://raw.pixls.us/getfile.php/8961/nice/Canon%20-%20EOS%20R6%20Mark%20III%20-%20RAW%20(3:2).CR3
+8962	Canon EOS R6 Mark III	1395adbae77aaf0ea344fbe2eb2eb7ff825ccae815177cc499fb65e55eaaa495	https://raw.pixls.us/getfile.php/8962/nice/Canon%20-%20EOS%20R6%20Mark%20III%20-%20CRAW%20(3:2).CR3
+8963	Canon EOS R6 Mark III	1f533686b2230817dac98266a6cc8ffd960413c109965768b7efc05cc1ca96eb	https://raw.pixls.us/getfile.php/8963/nice/Canon%20-%20EOS%20R6%20Mark%20III%20-%20RAW%20(3:2).CR3
+8964	Canon EOS R6 Mark III	7e1a5d84297a52853b0bbe5a5c03a5d4f5b93e00b7020271523240f9cabfe50e	https://raw.pixls.us/getfile.php/8964/nice/Canon%20-%20EOS%20R6%20Mark%20III%20-%20CRAW%20(3:2).CR3
