@@ -138,8 +138,8 @@ muda = { version = "0.21", default-features = false } # native menu bar (macOS: 
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAccessibility", "NSColorSpace", "NSResponder", "NSScreen", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSUserDefaults"] }
-# Linux: the desktop's dark/light setting from the XDG settings portal (Settings â–¸ Interface â–¸
-# Appearance Mode â–¸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
+# Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
+# Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
 zbus = "=5.19.0"
 web-time = "1"
 
@@ -170,6 +170,16 @@ debug = false
 opt-level = 0
 debug = "line-tables-only"
 
+# Keep CPU denoise and engine crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
+[profile.dev.package.lightcraft-denoise]
+opt-level = 1
+
+[profile.dev.package.lightcraft-denoise-core]
+opt-level = 1
+
+[profile.dev.package.lightcraft-engine]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
@@ -180,9 +190,9 @@ codegen-units = 1
 debug = false
 
 # `cargo xtask web`: the browser build. Size matters more than build time: fat LTO, one codegen
-# unit, no symbols, abort on panic (wasm32 can't unwind anyway), size-optimized code â€” except the
+# unit, no symbols, abort on panic (wasm32 can't unwind anyway), size-optimized code — except the
 # crates that do per-pixel work, which stay at opt-level 3 (opt-level "s"/"z" there costs ~50 %/
-# ~130 % render time; measured in docs/web.md â†’ Bundle size).
+# ~130 % render time; measured in docs/web.md → Bundle size).
 [profile.web]
 inherits = "release"
 debug = false
