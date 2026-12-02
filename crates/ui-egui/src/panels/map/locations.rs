@@ -426,7 +426,9 @@ impl Tree<'_> {
             if resp.clicked() {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
             }
-            if self.carrying && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p)) {
+            // only where the row can be seen: one scrolled out of the list keeps its rect, under the
+            // mini-map or the Albums section
+            if self.carrying && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p)) {
                 ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Outside);
                 crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at “{name}”", name = l.name));
                 if ui.input(|i| i.pointer.primary_released()) {
@@ -495,12 +497,18 @@ impl Tree<'_> {
                     .width(64.0)
                     .select_on_focus(true)
                     .show(ui);
+                m.radius_typed |= r.response.changed();
                 if r.ending == Some(crate::text_field::Ending::Return) {
                     done = Some(true);
                 } else if r.cancelled() {
                     done = Some(false);
                 }
                 if let Some(u) = crate::widgets::menu_dropdown(ui, "map:radiusUnit", "Unit", "", &UNITS, unit) {
+                    // unedited, the field shows the radius in the new unit; a number typed is kept as typed,
+                    // read in the unit picked ("2", then mi: 2 miles)
+                    if !m.radius_typed {
+                        text = radius_text(l.radius, u);
+                    }
                     m.radius_unit = u.to_string();
                 }
                 let apply = ui.small_button(crate::i18n::tr("Apply"));
@@ -815,6 +823,7 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut
         }
         "radius" => {
             m.editing_radius = app.session.map.locations.get(id).map(|l| (id, radius_text(l.radius, unit_of(&m.radius_unit))));
+            m.radius_typed = false;
             ctx.memory_mut(|mem| mem.request_focus(crate::text_field::id("field:locationRadius")));
             Ok(Value::Null)
         }

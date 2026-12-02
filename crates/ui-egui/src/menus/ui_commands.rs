@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.showPins", "Map Pins", None, ""),
     ("map.showLocations", "Saved Locations List", None, ""),
     ("map.showAlbums", "Map Albums", None, ""),
+    ("map.hoverCard", "Map Hover Card", None, ""),
     ("map.toolbar", "Map Toolbar Items", None, ""),
     ("map.settings", "Map Tiles…", None, ""),
     ("map.location.show", "Go to Saved Location", None, ""),

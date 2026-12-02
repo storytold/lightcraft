@@ -200,6 +200,8 @@ pub struct HoverCard {
     pub index: usize,
     pub at: Pos2,
     pub keep: Rect,
+    /// Opened by `map.hoverCard`: stays open without the pointer, until closed or another pin is hovered.
+    pub held: bool,
 }
 
 /// A single photo's pin being dragged to a new place.
@@ -453,6 +455,33 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"on": on}))
         }
         // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
+        // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
+        // without the pointer), step through the open card's photos, or close it
+        "map.hoverCard" => {
+            if p.get("close").and_then(Value::as_bool) == Some(true) {
+                app.ui.map.hover_card = None;
+                return Some(Ok(state(app)));
+            }
+            if let Some(photo) = p.get("photo") {
+                let Some(photo) = photo.as_u64() else { return Some(Err("map.hoverCard: `photo` is a photo id".into())) };
+                let Some(pin) = app.map_drawn.pins.iter().find(|pin| pin.ids.contains(&photo)) else {
+                    return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map")));
+                };
+                let index = pin.ids.iter().position(|id| *id == photo).unwrap_or(0);
+                app.ui.map.hover_card = Some(HoverCard { ids: pin.ids.clone(), index, at: pin.at, keep: Rect::NOTHING, held: true });
+            }
+            if let Some(step) = p.get("step") {
+                let Some(step) = step.as_i64() else { return Some(Err("map.hoverCard: `step` is a whole number".into())) };
+                let Some(card) = app.ui.map.hover_card.as_mut().filter(|c| !c.ids.is_empty()) else {
+                    return Some(Err("map.hoverCard: no hover card is open (give `photo`)".into()));
+                };
+                // the step reduced first, so any whole number wraps without overflowing
+                let n = card.ids.len();
+                let ahead = usize::try_from(step.rem_euclid(i64::try_from(n).unwrap_or(1))).unwrap_or(0);
+                card.index = (card.index % n + ahead) % n;
+            }
+            Ok(state(app))
+        }
         "map.showAlbums" => {
             let on = match p.get("on") {
                 None | Some(Value::Null) => !app.ui.map.albums_open,
@@ -688,13 +717,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let kept = map_ui
         .hover_card
         .as_ref()
-        .filter(|c| pointer.is_some_and(|p| c.keep.contains(p)))
+        .filter(|c| c.held || pointer.is_some_and(|p| c.keep.contains(p)))
         .and_then(|c| app.map_drawn.pins.iter().find(|p| p.ids == c.ids).map(|p| (c.ids.clone(), p.at)));
     map_ui.hover_card = match pin_card.or(kept).filter(|_| !carrying && map_ui.pin_drag.is_none()) {
         Some((ids, at)) => {
-            let index = map_ui.hover_card.as_ref().filter(|c| c.ids == ids).map_or(0, |c| c.index);
+            let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
+            let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
             let (index, keep) = hover_thumbnail(app, ui, &t, at, &ids, index);
-            Some(HoverCard { ids, index, at, keep })
+            Some(HoverCard { ids, index, at, keep, held })
         }
         None => None,
     };

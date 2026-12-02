@@ -491,6 +491,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.showPins"
         | "map.showLocations"
         | "map.showAlbums"
+        | "map.hoverCard"
         | "map.toolbar"
         | "map.settings"
         | "map.location.show"
