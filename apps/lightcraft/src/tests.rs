@@ -876,3 +876,43 @@ fn on_exit_removes_the_lock_owner_note() {
     assert!(lightcraft_engine::Session::new().open_library(&dir, false).is_ok(), "the library is still locked");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
+/// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
+/// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
+/// process-wide. (`shutdown`, not `on_exit`: this runs on macOS too, where `on_exit` ends the process.)
+#[test]
+fn quitting_waits_for_a_warm_up_past_the_exit_wait() {
+    if std::env::var_os("LIGHTCRAFT_TEST_QUIT_WARM_UP").is_some() {
+        let hold = lightcraft_engine::gpu::hold_warm_up_for_test().expect("the warm-up gate is open");
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let quitting = std::thread::spawn(move || {
+            // (built here: the app is not `Send`)
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            tx.send("quitting").unwrap();
+            // no time at all for renders: only the warm-up wait can hold this up
+            app.shutdown(std::time::Duration::ZERO);
+            tx.send("quit").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quitting");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "quitting returned while a warm-up was in flight"
+        );
+        drop(hold);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quit");
+        quitting.join().unwrap();
+        println!("quit after the warm-up");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::quitting_waits_for_a_warm_up_past_the_exit_wait", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_QUIT_WARM_UP", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("quit after the warm-up"), "the child didn't run the test: {stdout}");
+}

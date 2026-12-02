@@ -230,7 +230,7 @@ impl eframe::App for App {
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         if !self.0.shutdown(EXIT_WAIT) {
-            log::warn!("quit: background work was still running after {EXIT_WAIT:?}");
+            log::warn!("quit: background work was still running past the exit wait ({EXIT_WAIT:?}; longer for a GPU device start-up)");
         }
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
