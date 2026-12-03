@@ -80,6 +80,22 @@ fn load_report_pick_a_track_set_the_offset_and_clear() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A track name in Latin-1 (a byte that isn't UTF-8) doesn't refuse the file: it loads, the
+/// name read with �, as photo.autoTagTracklog always read a GPX.
+#[test]
+fn a_gpx_with_a_byte_that_isnt_utf8_still_loads() {
+    let dir = temp_dir("latin1");
+    let mut s = Session::with_demo();
+    let path = dir.join("latin1.gpx");
+    let mut bytes = TWO_TRACKS.as_bytes().to_vec();
+    let at = TWO_TRACKS.find("<name>").expect("a track name") + "<name>".len();
+    bytes.insert(at, 0xE9); // é in Latin-1
+    std::fs::write(&path, &bytes).unwrap();
+    let r = s.execute("map.trackLog", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(r["loaded"], true, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bad_files_are_refused_and_the_loaded_log_stays() {
     let dir = temp_dir("bad");
@@ -97,7 +113,8 @@ fn bad_files_are_refused_and_the_loaded_log_stays() {
         (json!({"path": huge.to_string_lossy()}), "larger than 50 MB"),
         (json!({"path": dir.join("missing.gpx").to_string_lossy()}), "can't read"),
         (json!({"path": dir.to_string_lossy()}), "not a file"),
-        (json!({"path": binary.to_string_lossy()}), "not a text"),
+        // (read as text, its bytes that aren't UTF-8 as �: it holds no GPX)
+        (json!({"path": binary.to_string_lossy()}), "not a GPX file"),
         (json!({"gpx": "<kml><Document/></kml>"}), "not a GPX file"),
         (json!({"gpx": "<gpx version=\"1.1\"/>"}), "no tracks"),
         (json!({"gpx": "<gpx><trk><trkseg/></trk></gpx>"}), "no track points"),

@@ -994,11 +994,13 @@ fn net_job(sh: &Shared, k: TileKey, started: u64) {
             match decoded {
                 Ok(img) => {
                     drop(st);
-                    if store
-                        && let Some(c) = &sh.cache
-                        && let Err(e) = c.write(k, &meta, &resp.body)
-                    {
-                        log::warn!("map: {e}");
+                    if let Some(c) = &sh.cache {
+                        if !store {
+                            // not to be kept (no-store): an older copy on disk mustn't be served instead
+                            c.remove(k);
+                        } else if let Err(e) = c.write(k, &meta, &resp.body) {
+                            log::warn!("map: {e}");
+                        }
                     }
                     let mut st = sh.lock();
                     // an answer that is already stale (no-cache, max-age=0) isn't asked for again this session

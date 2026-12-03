@@ -162,7 +162,9 @@ pub(crate) fn read_gpx(cmd: &str, p: &Value) -> Result<Option<(String, Option<St
                 std::io::ErrorKind::InvalidInput => bad(cmd, format!("{path} is not a file")),
                 _ => bad(cmd, format!("can't read {path}: {e}")),
             })?;
-            let text = String::from_utf8(bytes).map_err(|_| bad(cmd, format!("{path} is not a text (GPX) file")))?;
+            // a stray byte that isn't UTF-8 (a Latin-1 track name) doesn't refuse the file: it reads as �,
+            // as photo.autoTagTracklog always read it
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok(Some((text, Some(path.clone()))))
         }
         (None | Some(Value::Null), None | Some(Value::Null)) => Ok(None),

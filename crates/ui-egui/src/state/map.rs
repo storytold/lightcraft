@@ -73,6 +73,23 @@ pub struct MapUi {
     pub private_shown: Vec<(u64, u64, u64, u64)>,
 }
 
+impl MapUi {
+    /// Another library was opened: forget what names its photos or saved locations (ids are per
+    /// library, so library B's location 3 must not inherit library A's Delete… confirmation), and
+    /// fit the map to the new photos. The view itself (centre, zoom, style, panels) stays.
+    pub fn library_changed(&mut self) {
+        self.active_pin_photo = None;
+        self.fitted = false;
+        self.pin_drag = None;
+        self.menu_for.clear();
+        self.active_location = None;
+        self.location_drag = None;
+        self.renaming = None;
+        self.confirm_delete = None;
+        self.private_shown.clear();
+    }
+}
+
 impl Default for MapUi {
     fn default() -> Self {
         Self {
