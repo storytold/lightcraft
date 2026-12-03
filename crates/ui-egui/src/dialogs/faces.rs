@@ -352,17 +352,8 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
         ui.add_space(4.0);
-        let model = d["name"].as_str().unwrap_or(crate::i18n::tr("the detector"));
-        let model = model.replace("(face detector)", &format!("({})", crate::i18n::tr("face detector")));
-        hint(
-            ui,
-            t,
-            &crate::i18n::tr_format!(
-                "Faces are found by {model} ({size}, included).",
-                model = model,
-                size = mb(d["sizeBytes"].as_u64())
-            ),
-        );
+        let model = model_display_name(d, crate::i18n::tr("the detector"));
+        hint(ui, t, &crate::i18n::tr_format!("Faces are found by {model} ({size}, included).", model = model, size = mb(d["sizeBytes"].as_u64())));
     }
 }
 
@@ -406,6 +397,17 @@ fn model_speed_and_status(m: &Value) -> (Option<String>, bool) {
     }
 }
 
+/// Only built-in model names contain application-owned text; catalog and installed names belong to the user.
+fn model_display_name(m: &Value, fallback: &str) -> String {
+    let name = m["name"].as_str().unwrap_or(fallback);
+    if m["known"] == true && m["fromCatalog"] == false {
+        name.replace("(face detector)", &format!("({})", crate::i18n::tr("face detector")))
+            .replace("(face recogniser)", &format!("({})", crate::i18n::tr("face recogniser")))
+    } else {
+        name.to_string()
+    }
+}
+
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
     let id = m["id"].as_str().unwrap_or("").to_string();
     let detector = m["role"] == "detector";
@@ -417,10 +419,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let model_name = m["name"].as_str().unwrap_or("");
-                    let display_name = model_name
-                        .replace("(face detector)", &format!("({})", crate::i18n::tr("face detector")))
-                        .replace("(face recogniser)", &format!("({})", crate::i18n::tr("face recogniser")));
+                    let display_name = model_display_name(m, "");
                     ui.label(RichText::new(display_name).color(t.text));
                     let size = mb(m["sizeBytes"].as_u64());
                     if !size.is_empty() {
@@ -941,6 +940,28 @@ mod faces_port110_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_names_localize_only_application_owned_text() {
+        let previous = crate::i18n::language();
+        crate::i18n::set_language(crate::i18n::Locale::Et);
+        for name in ["Studio (face detector)", "Studio (face recogniser)"] {
+            let builtin = json!({"name": name, "known": true, "fromCatalog": false});
+            assert_ne!(model_display_name(&builtin, ""), name);
+            for model in [
+                json!({"name": name, "known": true, "fromCatalog": true}),
+                json!({"name": name, "known": false, "fromCatalog": false}),
+                json!({"name": name}),
+            ] {
+                assert_eq!(model_display_name(&model, ""), name);
+            }
+        }
+        assert_eq!(model_display_name(&json!({}), "the detector"), "the detector");
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let builtin = json!({"name": "YuNet (face detector)", "known": true, "fromCatalog": false});
+        assert_eq!(model_display_name(&builtin, ""), "YuNet (face detector)");
+        crate::i18n::set_language(previous);
+    }
 
     #[test]
     fn face_model_speed_is_localized_before_and_after_its_self_test() {
