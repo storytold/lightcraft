@@ -11,6 +11,8 @@
 //!   so every photo points at its file and the step can run once the share answers.
 //! * Across devices (a share is another volume): the file is copied, checked and only then
 //!   removed; the copy goes to a hidden name and takes the photo's name only once complete.
+//! * A folder moved across devices (`folder.move`): the same, file by file, and Undo too; a link
+//!   inside it refuses the move and leaves nothing behind.
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -296,4 +298,82 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     std::fs::write(&to, b"other").unwrap();
     assert!(crate::rename::RealFs.copy_no_replace(&from, &to).is_err());
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
+}
+
+/// What `dir` holds, as (path relative to `dir`, contents) for its files, sorted; hidden names too.
+fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.push((p.strip_prefix(root).unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A folder moved to another device (a NAS on another drive) can't be renamed there: its files
+/// are copied, checked and only then removed, and Undo brings it back the same way.
+#[test]
+fn a_folder_moves_across_devices_and_back() {
+    let dir = Scratch::new("folder-devices");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/trip");
+    std::fs::create_dir_all(trip.join("day 2")).unwrap();
+    let body: String = (0..300_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), &body);
+    let b = add_file(&mut s, &dir.path("local/trip/day 2/b.jpg"), "B");
+    std::fs::write(trip.join("a.xmp"), b"sidecar").unwrap();
+    let before = tree(&trip);
+    let r = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    let moved = share.join("trip");
+    let (after, there, gone, linked) = (tree(&moved), tree(&share), !trip.exists(), file_of(&s, b) == moved.join("day 2/b.jpg").to_string_lossy());
+    let undone = r.is_ok() && s.execute("edit.undo", &json!({})).is_ok();
+    let (back, share_left) = (tree(&trip), tree(&share));
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_ok(), "moved across devices: {r:?}");
+    assert_eq!(after, before, "every file arrived whole");
+    assert_eq!(there.len(), before.len(), "nothing else (no hidden partial copy) on the share: {there:?}");
+    assert!(gone, "the original folder is gone");
+    assert!(linked, "the photos point at the moved files");
+    assert!(undone, "and back");
+    assert_eq!(back, before);
+    assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
+    assert!(share_left.is_empty(), "no copy left on the other device: {share_left:?}");
+}
+
+/// A link inside a folder moved to another device isn't copied as its target: the move is refused,
+/// the folder stays as it was and nothing is left on the other device.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_a_link_in_it_is_not_moved_across_devices() {
+    let dir = Scratch::new("folder-devices-link");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-folder-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/trip");
+    std::fs::create_dir_all(trip.join("sub")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    std::fs::write(dir.0.join("local/private.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(dir.0.join("local/private.txt"), trip.join("sub/z.xmp")).unwrap();
+    let before = tree(&trip);
+    let r = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    let share_left = tree(&share);
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_err(), "refused: {r:?}");
+    assert_eq!(tree(&trip), before, "the folder is as it was");
+    assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
+    assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
 }

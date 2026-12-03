@@ -40,7 +40,7 @@ mod tokens;
 
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
-pub(crate) use fs::{MoveFs, RealFs};
+pub(crate) use fs::{MoveFs, RealFs, move_folder_across_volumes};
 #[cfg(test)]
 pub(crate) use moves::move_file_with;
 pub use moves::{MoveError, move_file};

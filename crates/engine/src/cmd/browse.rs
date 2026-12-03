@@ -276,7 +276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder",
             [],
             None,
-            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
             always,
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
@@ -332,7 +332,8 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Rename `from` to `to` on disk (a folder; everything in it goes along). Never overwrites:
 /// refused when `to` exists (a case-only rename on a case-insensitive file system goes through
-/// a temporary name). Missing parents of `to` are created.
+/// a temporary name). Missing parents of `to` are created. On another volume the folder is
+/// copied, checked and only then removed ([`crate::rename::move_folder_across_volumes`]).
 pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
     let (src, dst) = (Path::new(from), Path::new(to));
     if !src.is_dir() {
@@ -359,7 +360,10 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
             format!("{from} → {to}: {e}")
         });
     }
-    std::fs::rename(src, dst).map_err(|e| format!("{from} → {to}: {e}"))
+    // another drive (a NAS, a card) can't take a rename: the folder is copied, checked and only then removed
+    std::fs::rename(src, dst)
+        .or_else(|e| if e.kind() == std::io::ErrorKind::CrossesDevices { crate::rename::move_folder_across_volumes(src, dst) } else { Err(e) })
+        .map_err(|e| format!("{from} → {to}: {e}"))
 }
 
 /// Do an undo step's folder change on disk: rename `from` → `to`; with `to` empty, remove the

@@ -353,6 +353,60 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Move the folder `a` to `b` (which must not exist) on another volume, where a rename can't: the
+/// folder is built under a hidden name beside `b`, each file copied with
+/// [`MoveFs::copy_no_replace`] and compared with its original byte for byte, and it takes `b`'s
+/// name only once complete; only then is `a` removed. Anything that fails before that removes the
+/// partial copy and keeps `a` as it was. A link or other special file inside `a` is refused: a
+/// link's target isn't the folder's to move, and copying it would turn it into a plain file.
+pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path) -> std::io::Result<()> {
+    let name = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let partial = b.with_file_name(format!(".{name}.lc-partial-{}", std::process::id()));
+    std::fs::create_dir(&partial)?;
+    let placed = copy_tree(&RealFs, a, &partial).and_then(|()| {
+        if b.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
+        }
+        std::fs::rename(&partial, b)
+    });
+    if let Err(e) = placed {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(e);
+    }
+    // every file is at `b` now, checked: a file that can't be removed here stays behind as a
+    // leftover copy, and the photos follow the folder to `b`
+    if let Err(e) = std::fs::remove_dir_all(a) {
+        log::warn!("moved {} to {}, but some of the original could not be removed: {e}", a.display(), b.display());
+    }
+    Ok(())
+}
+
+/// Copy what the folder `a` holds into the existing, empty folder `b`, each file checked byte for
+/// byte; a link or other special file is refused.
+fn copy_tree(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(a)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), b.join(entry.file_name()));
+        // the entry itself, not what a link points at
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&to)?;
+            copy_tree(fs, &from, &to)?;
+        } else if kind.is_file() {
+            fs.copy_no_replace(&from, &to)?;
+            if !same_contents(&from, &to)? {
+                return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display())));
+            }
+        } else {
+            return Err(std::io::Error::other(format!(
+                "{} is a link or special file, which can't be moved to another drive: move or remove it first",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
 /// a large raw or video is never read into memory whole.
 pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
