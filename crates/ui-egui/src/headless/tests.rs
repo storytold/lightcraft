@@ -1576,6 +1576,52 @@ fn a_shift_click_on_an_unnamed_face_starts_from_the_face_last_clicked_when_the_l
     }
 }
 
+/// A new detection can put another face at a selected face's place among its photo's regions: that one is not selected
+/// (it would be named), and a Shift-click range doesn't start from it.
+#[test]
+fn a_face_that_replaces_a_selected_unnamed_face_is_not_selected() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+    let set_face = |h: &mut Headless, id: lightcraft_catalog::PhotoId, x0: f64| {
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = vec![lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.55 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: None,
+            description: None,
+        }];
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    };
+    for id in &ids {
+        set_face(&mut h, *id, 0.3);
+    }
+    h.request("engine.execute", json!({"command": "view.people"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let tile = |i: usize| format!("unnamed-face:{}:0", ids[i].0);
+    for i in [0, 1] {
+        h.request("ui.clickWidget", json!({"id": tile(i)}), t);
+        for _ in 0..90 {
+            h.step();
+        }
+    }
+    let selected = |i: &[usize]| i.iter().map(|i| (ids[*i].0, 0)).collect::<std::collections::HashSet<_>>();
+    assert_eq!(h.app.ui.unnamed_selected, selected(&[0, 1]));
+    set_face(&mut h, ids[1], 0.6);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.unnamed_selected, selected(&[0]), "the new face isn't selected; the other one still is");
+    let at = h.app.widgets.iter().find(|(w, _)| *w == tile(2)).map(|(_, r)| r.center()).unwrap();
+    h.request("ui.click", json!({"x": at.x, "y": at.y, "shift": true}), t);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.unnamed_selected, selected(&[0, 2]), "the range doesn't start from the new face");
+}
+
 /// By keyboard, Space on a focused unnamed face selects it (the focus stays, to go on to the next) and Return opens its
 /// photo, as a double click does.
 #[test]
