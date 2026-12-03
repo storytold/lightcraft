@@ -1067,19 +1067,25 @@ fn catalog_crops_without_has_crop_are_imported() {
 }
 
 #[test]
-fn catalog_partial_crops_are_refused_without_guessing_edges() {
-    for (settings, keys) in [
-        ("s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.8 }", &["CropLeft", "CropTop", "CropRight"][..]),
-        ("s = { CropAngle = -1.5 }", &["CropAngle"][..]),
-    ] {
-        let (partial, unknown) =
-            mapped_settings(settings, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
-        assert!(partial.get("crop").is_none(), "{partial}");
-        // every crop key given is reported unused, not just one of them
-        for key in keys {
-            assert!(unknown.iter().any(|k| k == key), "{settings}: {key} not reported in {unknown:?}");
-        }
-    }
+fn catalog_partial_crops_keep_their_existing_import() {
+    // Catalogs imported partial crops before sidecars shared this rule; they still do.
+    let (partial, unknown) = mapped_settings(
+        "s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.8 }",
+        crate::crs::Target::RawAbsolute,
+        1.5,
+        Orientation::Normal,
+        1.5,
+        Orientation::Normal,
+    )
+    .unwrap();
+    let rect = &partial["crop"]["geometry"]["rect"];
+    assert_eq!([&rect["x0"], &rect["y0"], &rect["x1"], &rect["y1"]], [0.1, 0.2, 0.8, 1.0]);
+    assert!(!unknown.iter().any(|k| k.starts_with("Crop")), "{unknown:?}");
+    // an angle alone still means a crop (Lightroom's angle turns the other way to LightCraft's)
+    let (partial, unknown) =
+        mapped_settings("s = { CropAngle = -1.5 }", crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+    assert_eq!(partial["crop"]["geometry"]["angle"], 1.5);
+    assert!(!unknown.iter().any(|k| k.starts_with("Crop")), "{unknown:?}");
 }
 
 #[test]

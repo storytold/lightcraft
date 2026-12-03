@@ -76,8 +76,14 @@ fn identity_crop_without_has_crop_is_read() {
 }
 
 #[test]
-fn partial_crop_edges_are_refused() {
-    for missing in ["CropLeft", "CropTop", "CropRight", "CropBottom"] {
+fn missing_crop_edges_are_the_frame_edges() {
+    // Sidecars follow the catalog rule: an edge left out is the frame's own edge.
+    for (missing, expected) in [
+        ("CropLeft", (0.0, 0.1, 0.8, 0.9)),
+        ("CropTop", (0.05, 0.0, 0.8, 0.9)),
+        ("CropRight", (0.05, 0.1, 1.0, 0.9)),
+        ("CropBottom", (0.05, 0.1, 0.8, 1.0)),
+    ] {
         for has_crop in [false, true] {
             let mut p = props(SIDECAR);
             p.remove(&format!("crs:{missing}"));
@@ -85,13 +91,10 @@ fn partial_crop_edges_are_refused() {
                 p.remove("crs:HasCrop");
             }
             let (partial, skipped) = to_partial_report(&p, None, Target::RawAbsolute, 1.5);
-            assert!(partial.get("crop").is_none(), "{missing}, {has_crop}: {partial}");
-            // every crop key still in the sidecar is reported unused, not just one of them
-            for key in ["CropLeft", "CropTop", "CropRight", "CropBottom", "CropAngle"].into_iter().filter(|k| *k != missing) {
-                assert!(skipped.iter().any(|k| k == key), "{missing}, {has_crop}: {key} not reported in {skipped:?}");
-            }
-            let existing = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
-            assert_eq!(apply_partial(&existing, &partial, 1.0).crop.geometry, existing.crop.geometry);
+            let c = apply_partial(&DevelopSettings::default(), &partial, 1.0).crop.geometry;
+            assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1), expected, "{missing}, {has_crop}");
+            assert_eq!(c.angle, 1.5, "{missing}, {has_crop}");
+            assert!(!skipped.iter().any(|k| k.starts_with("Crop")), "{missing}, {has_crop}: {skipped:?}");
         }
     }
 }
