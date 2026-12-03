@@ -213,7 +213,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
                             m.renaming = None;
                         }
                         if !r.editing {
-                            r.response.request_focus();
+                            crate::text_field::focus(ui.ctx(), "field:locationName");
                         }
                     }
                 } else {
