@@ -381,8 +381,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             next.sort();
             let names: Vec<String> = next.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
-            filter(app, json!({"label": Value::Null, "labels": names}));
+            filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": f.unlabeled_shown()}));
         }
+    }
+    // the photos without a label, one more choice of the same multi-select (#5028)
+    let none_on = f.unlabeled_shown();
+    if toggle(
+        ui,
+        "label-none",
+        none_on,
+        "No label (click labels too to show any of them)",
+        FilterGlyph::Icon { icon: Icon::Circle, tint: Color32::TRANSPARENT },
+    ) {
+        let names: Vec<String> = chosen.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
+        filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": !none_on}));
     }
     ui.add_space(14.0);
 

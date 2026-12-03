@@ -7,6 +7,11 @@
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,
   so you can find the alternate edits of a shoot quickly (issue #5029).
 
+### Filter for photos without a colour label
+- The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
+  a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
+  culling (issue #5028).
+
 ### Apple ProRAW tone chain fitted to Lightroom (process 17)
 - On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
   Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
