@@ -20,6 +20,7 @@
 pub mod model;
 mod xml;
 
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp};
@@ -119,6 +120,8 @@ pub struct Shot {
 pub struct LensDb {
     pub cameras: Vec<Camera>,
     pub lenses: Vec<Profile>,
+    /// Another one when the data read is another (a hash of the files' text).
+    pub revision: u64,
 }
 
 impl LensDb {
@@ -154,12 +157,15 @@ impl LensDb {
         let cameras = root.children("camera").filter_map(camera).collect();
         let mut budget = MAX_PROFILE_COPY_BYTES;
         let lenses = root.children("lens").flat_map(|n| lens(n, &mut budget)).collect();
-        Ok(LensDb { cameras, lenses })
+        let mut hasher = std::hash::DefaultHasher::new();
+        xml.hash(&mut hasher);
+        Ok(LensDb { cameras, lenses, revision: hasher.finish() })
     }
 
     pub fn extend(&mut self, other: LensDb) {
         self.cameras.extend(other.cameras);
         self.lenses.extend(other.lenses);
+        self.revision = self.revision.rotate_left(1) ^ other.revision;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -336,9 +342,23 @@ fn read_capped(path: &Path) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The [`tokens`] of each word, a range and its "mm" being one word ("18 - 46 mm f/3.5" → [18, 46, mm], [f, 3.5]).
+/// The [`tokens`] of each word, a range and its "mm" being one word ("C1 - 18 - 46 mm f/3.5" → [c, 1], [], [18, 46, mm],
+/// [f, 3.5]).
 fn words(s: &str) -> Vec<Vec<String>> {
-    s.to_lowercase().replace(" mm", "mm").replace(" -", "-").replace("- ", "-").split_whitespace().map(tokens).collect()
+    let mut words: Vec<String> = Vec::new();
+    let is_number = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    for part in s.to_lowercase().split_whitespace() {
+        let after_dash = part.trim_start_matches('-');
+        match words.last_mut().filter(|w| is_number(w.trim_start_matches(['f', '/']))) {
+            Some(number)
+                if part.starts_with("mm") || after_dash.is_empty() || is_number(after_dash) && (part.starts_with('-') || number.ends_with('-')) =>
+            {
+                number.push_str(part)
+            }
+            _ => words.push(part.to_string()),
+        }
+    }
+    words.iter().map(|w| tokens(w)).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").

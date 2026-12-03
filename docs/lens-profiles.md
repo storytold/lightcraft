@@ -35,9 +35,9 @@ When the database arrives (or changes), every library raw without a profile whos
 background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
 old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
-file named no lens at import. A raw that names no lens is otherwise read again only once after LightCraft changes how
-it finds lenses, not at every start (a file that couldn't be read then is tried again). Ticking **Enable Lens
-Corrections** on a photo without a profile looks it up again too. `library.refreshLensProfiles` (`all: true` for the
+file named no lens at import. A raw that names no lens is otherwise read again only once after the database's files or
+the way LightCraft finds lenses change, not at every start (a file that couldn't be read then is tried again). Ticking
+**Enable Lens Corrections** on a photo without a profile looks it up again too. `library.refreshLensProfiles` (`all: true` for the
 wider pass), `lens.downloadDatabase` (which also selects the downloaded folder) and `lens.databaseStatus` do the same
 for agents.
 

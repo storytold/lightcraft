@@ -493,12 +493,16 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
         ("Testcam 4-8.8-36.8mm f/1.8-2.8", false),
         ("Testcam 36.8mm f/1.8-2.8", false),
         ("Testcam C1 8.8 - 36.8 mm f/1.8 - 2.8", true),
+        ("Testcam C1 8.8  -  36.8  mm f/1.8-2.8", true),
+        ("Testcam C1 - 8.8-36.8mm f/1.8-2.8", true),
+        ("Testcam 8.8-36.8mm f/1.8-2.8 - compatibles", true),
         ("Testcam 4 - 8.8-36.8mm f/1.8-2.8", false),
         ("Testcam 4 mm - 8.8-36.8 mm f/1.8-2.8", false),
     ] {
         let mut named = db.clone();
         named.lenses[0].models = vec![name.into()];
         assert_eq!(named.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_some(), found, "{name}");
+        assert!(named.find_built_in_lens("", &compact).is_some(), "no specification, one profile: {name}");
     }
     // a second profile on the compact's mount (the lens with a converter): the focal range picks, and nothing does without it
     let mut converter = db.lenses[0].clone();

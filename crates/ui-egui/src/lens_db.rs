@@ -155,15 +155,10 @@ fn refresh(app: &mut LightcraftApp) {
             ctx.request_repaint();
             return;
         }
-        let unread = lens_refresh::unread(&app.session, &results);
-        let applied = lens_refresh::apply(&mut app.session, results);
-        if automatic
-            && applied.is_ok()
-            && let Err(e) = lens_refresh::looked_up(&mut app.session, unread)
-        {
+        if let Err(e) = lens_refresh::remember_tried(&mut app.session, &db, &results) {
             log::warn!("lens profile lookup: {e}");
         }
-        match applied {
+        match lens_refresh::apply(&mut app.session, results) {
             Ok(found) if found.len() == 1 => app.toast(ctx, crate::i18n::tr("1 photo got its lens profile")),
             Ok(found) if found.len() > 1 => app.toast(ctx, crate::i18n::tr_format!("{n} photos got their lens profile", n = found.len())),
             Ok(_) => {}

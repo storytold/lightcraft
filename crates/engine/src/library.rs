@@ -377,10 +377,9 @@ struct PrefsFile {
     /// that isn't a photo id is skipped, never taking the other preferences with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     gps_owned: Vec<serde_json::Value>,
-    /// [`Session::lens_rules`]; 0 = never looked up.
-    lens_rules: u32,
-    /// [`Session::lens_unread`].
-    lens_unread: Vec<lightcraft_catalog::PhotoId>,
+    /// [`Session::lens_tried`].
+    lens_tried: std::collections::BTreeMap<lightcraft_catalog::PhotoId, Option<String>>,
+    lens_tried_by: (u32, u64),
 }
 
 fn presets_json(s: &Session) -> String {
@@ -896,8 +895,8 @@ impl Session {
         if let Some(notice) = self.map.load_source(prefs.map_source) {
             settings.warnings.push(notice);
         }
-        self.lens_rules = prefs.lens_rules;
-        self.lens_unread = prefs.lens_unread;
+        self.lens_tried_by = prefs.lens_tried_by;
+        self.lens_tried = prefs.lens_tried;
         self.refresh_view();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
@@ -1429,8 +1428,8 @@ impl Session {
                 ids.sort_unstable();
                 ids.into_iter().map(serde_json::Value::from).collect()
             },
-            lens_rules: self.lens_rules,
-            lens_unread: self.lens_unread.clone(),
+            lens_tried_by: self.lens_tried_by,
+            lens_tried: self.lens_tried.clone(),
         })
         .unwrap_or_default();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };

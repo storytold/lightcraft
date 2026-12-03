@@ -16,7 +16,12 @@ use lightcraft_lensdb::{LensDb, Shot};
 
 /// The rules by which [`lookup`] finds a lens. Bump it when they change: each library's raws that name no lens are then
 /// read once more ([`crate::cmd::lens_refresh::automatic`]).
-pub const RULES: u32 = 1;
+const RULES: u32 = 1;
+
+/// What a lookup in `db` depends on: the rules and the data.
+pub fn rules(db: &LensDb) -> (u32, u64) {
+    (RULES, db.revision)
+}
 
 /// The environment variable naming the lens database directory.
 pub const ENV: &str = "LIGHTCRAFT_LENSFUN_DIR";
