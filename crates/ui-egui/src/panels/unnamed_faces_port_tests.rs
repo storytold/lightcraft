@@ -42,6 +42,7 @@ impl Panel {
                 .map(|index| UnnamedFace {
                     photo: photo.0,
                     index,
+                    rect: lightcraft_geom::Rect { x0: 0.1 + index as f64 * 0.2, y0: 0.2, x1: 0.25 + index as f64 * 0.2, y1: 0.5 },
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
                 })
@@ -172,7 +173,13 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.click("unnamed:openSettings");
     assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
     p.app.ui.dialog = None;
-    let face = UnnamedFace { photo: 17, index: 3, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }, suggestion: None };
+    let face = UnnamedFace {
+        photo: 17,
+        index: 3,
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+        view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+        suggestion: None,
+    };
     p.list.faces.push(face);
     p.list.ordered = false;
     p.frame(vec![], Pass::Real);

@@ -1650,6 +1650,25 @@ fn an_unnamed_face_is_selected_and_opened_by_keyboard() {
     h.step();
     assert_eq!(h.app.ui.unnamed_selected.len(), 1, "Space selects it");
     assert!(h.view.ctx.memory(|m| m.has_focus(face)), "the focus stays on it");
+    // a screen reader hears it is selected, and the keyboard focus ring is painted over the picture
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.clone().expect("a tree");
+    let node = tree.nodes.iter().find(|(_, n)| n.label() == Some("Unnamed face")).expect("the face is in the tree");
+    assert_eq!(node.1.toggled(), Some(egui::accesskit::Toggled::True));
+    let edge = crate::theme::Tokens::get(&h.view.ctx).face_selected_edge;
+    let outlines: Vec<_> = h
+        .view
+        .painted_shapes()
+        .into_iter()
+        .filter_map(|s| if let egui::epaint::Shape::Rect(r) = s { Some(r) } else { None })
+        .filter(|r| r.stroke.width > 0.0)
+        .collect();
+    let face_at = outlines.iter().position(|r| r.stroke.color == edge).expect("the selected face's outline");
+    let around = outlines[face_at].rect;
+    let ring_at = outlines.iter().position(|r| r.stroke.color != edge && r.rect.center().distance(around.center()) < 1.0).expect("the focus ring");
+    assert!(face_at < ring_at, "the ring is over the face");
     h.request("ui.key", json!({"key": "enter"}), t);
     h.step();
     h.step();

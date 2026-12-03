@@ -264,6 +264,8 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let t = Tokens::get(ui.ctx());
     let key = (f.photo, f.index);
     let selected = app.ui.unnamed_selected.contains(&key);
+    // the targets paint their focus rings as they are shown: the picture goes under them (see `HitArea::face_under_ring`)
+    let under = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let host = super::detail::host::target(
         ui,
         ("unnamed-face", f.photo, f.index),
@@ -288,6 +290,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         crate::widgets::register_response(format!("unnamed-accept:{}:{}", f.photo, f.index), strip, a);
     }
     let hovered = host.hovered() || accept.as_ref().is_some_and(|a| a.hovered());
+    let after = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.canvas);
     if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(f.photo), f.view, (r.width() * ppp).ceil() as usize)
@@ -296,19 +299,20 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if selected {
-        p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
-        super::person::selection_check(p, r, true);
+        p.rect_filled(r, 3.0, t.face_selected_tint);
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.face_selected_edge), StrokeKind::Inside);
+        super::person::selection_check(p, &t, r, true);
     } else if hovered || host.has_focus() {
         p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
         // what a click does: the selection's check, dark, and blue while the pointer is on it, as on a person's page
-        super::person::selection_check(p, r, super::person::pointing_at_check(ui, &host, r));
+        super::person::selection_check(p, &t, r, super::person::pointing_at_check(ui, &host, r));
     }
     if let Some(name) = &f.suggestion {
         p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
         let label = super::people::fit(p, name, t.font(11.5), r.width() - 18.0);
         p.text(pos2(r.left() + 5.0, strip.center().y), Align2::LEFT_CENTER, format!("{label}?"), t.font(11.5), Color32::from_gray(225));
     }
+    under.extend(ui.ctx(), after.take_after(ui.ctx()));
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()
     {

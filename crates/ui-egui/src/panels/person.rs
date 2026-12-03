@@ -199,17 +199,17 @@ pub(crate) fn check_rect(r: Rect) -> Rect {
 }
 
 /// The backing of a check (✓ or ✓✓) on a face: blue when it is selected or in use (`on`), dark otherwise.
-pub(crate) fn check_backing(on: bool) -> Color32 {
-    if on { Color32::from_rgb(70, 130, 255) } else { Color32::from_rgba_unmultiplied(30, 30, 30, 220) }
+pub(crate) fn check_backing(t: &Tokens, on: bool) -> Color32 {
+    if on { t.face_check_on } else { t.face_check_off }
 }
 
 /// The selection's check at the top left of a face tile `r`, styled as ✓✓: blue on a selected face, or under the
 /// pointer (`on`); dark on a face under the pointer, to show what a click does.
-pub(crate) fn selection_check(p: &egui::Painter, r: Rect, on: bool) {
+pub(crate) fn selection_check(p: &egui::Painter, t: &Tokens, r: Rect, on: bool) {
     let c = check_rect(r).center();
-    p.circle_filled(c, 10.0, check_backing(on));
-    p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, Color32::WHITE));
-    p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, Color32::WHITE));
+    p.circle_filled(c, 10.0, check_backing(t, on));
+    p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, t.face_check_mark));
+    p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, t.face_check_mark));
 }
 
 /// Whether the pointer is on the selection's check of a face tile `r` that is hovered (`resp`).
@@ -539,6 +539,8 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     } else {
         crate::i18n::tr_format!("{name} — double-click to open this photo", name = name)
     };
+    // the targets paint their focus rings as they are shown: the picture goes under them (see `HitArea::face_under_ring`)
+    let under = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let resp = host::target(ui, (salt, f.photo, f.index), r, host::Target::new(name).tooltip(tip).selected(selected).own_return());
     let real = host::live(ui);
     if real {
@@ -575,6 +577,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     let hovered = resp.hovered() || above_resp.as_ref().is_some_and(|b| b.hovered());
     let focused = resp.has_focus() || above_resp.as_ref().is_some_and(|b| b.has_focus());
+    let after = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.canvas);
     if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(f.photo), f.rect, (r.width() * ppp).ceil() as usize)
@@ -583,30 +586,31 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if selected {
-        p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
-        selection_check(p, r, true);
+        p.rect_filled(r, 3.0, t.face_selected_tint);
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.face_selected_edge), StrokeKind::Inside);
+        selection_check(p, &t, r, true);
     } else if hovered || focused {
         p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
         // what a click does: the selection's check, dark, and blue while the pointer is on it, as ✓✓ (not while ✓✓ is
         // in use: that one selects more)
         if !aiming {
-            selection_check(p, r, pointing_at_check(ui, &resp, r));
+            selection_check(p, &t, r, pointing_at_check(ui, &resp, r));
         }
     }
     if more && (hovered || focused || preview) {
         // ✓✓: this face and every one before it (they come in order of similarity, so before it in the grid, above or
         // to the left). The one in use and those of the faces it covers are blue, so the batch shows before the click
-        let backing = check_backing(aiming || preview);
+        let backing = check_backing(&t, aiming || preview);
         p.circle_filled(above_rect.center(), above_rect.width() / 2.0, backing);
         let ac = above_rect.center();
-        let stroke = Stroke::new(1.8, Color32::WHITE);
+        let stroke = Stroke::new(1.8, t.face_check_mark);
         for dx in [-2.5, 2.0] {
             let tick = [pos2(ac.x + dx - 4.0, ac.y), pos2(ac.x + dx - 1.2, ac.y + 3.0), pos2(ac.x + dx + 4.0, ac.y - 3.0)];
             p.line_segment([tick[0], tick[1]], stroke);
             p.line_segment([tick[1], tick[2]], stroke);
         }
     }
+    under.extend(ui.ctx(), after.take_after(ui.ctx()));
     // Return on the focused tile opens it, as a double click does; Space (a click) selects
     let returned = resp.returned();
     if more {
