@@ -2,8 +2,10 @@
 //! or in Settings. Not Now downloads nothing and the next start doesn't ask; an installed database and headless
 //! hosts (CLI, MCP) never ask (`crate::lens_db`, `lightcraft_engine::lensfun_download::fetch_on_start`).
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use lightcraft_engine::activity::Activity;
 use lightcraft_engine::lensfun_download::{self, Offer, Start};
@@ -47,11 +49,30 @@ impl<'a> LensHostDirGuard<'a> {
 impl Drop for LensHostDirGuard<'_> {
     fn drop(&mut self) {
         // These apps only start the download worker. Its activity row stays until all download work is done.
-        while !self.activity.list().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let finished = loop {
+            if self.activity.list().is_empty() {
+                break true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        };
         lens_profiles::use_dir(self.before.take());
-        let _ = std::fs::remove_dir_all(self.root);
+        if finished {
+            let _ = std::fs::remove_dir_all(self.root);
+        } else {
+            // The worker may still be writing here. Dropping the app requests cancellation.
+            let root = self.root.display();
+            let message = format!("lens database download did not finish within 60 seconds; temporary directory retained: {root}");
+            if std::thread::panicking() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
