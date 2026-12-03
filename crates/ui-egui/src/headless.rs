@@ -88,7 +88,7 @@ pub struct HeadlessView {
     /// The pretend host's clipboard: what the UI last copied, and what a paste request pastes.
     pub clipboard: String,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
-    owed: Vec<egui::Event>,
+    pub(crate) owed: Vec<egui::Event>,
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
