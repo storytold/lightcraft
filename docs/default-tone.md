@@ -95,8 +95,8 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
 - Smart previews are built without the imported camera profile, so a photo whose original is offline renders
-  without the profile, and so without this curve, until the original is back (as before). Smart previews written
-  before encoding 5 lack the fact this curve reads; they are rebuilt once their original is online.
+  without the profile, and so without this curve, until the original is back (as before). Building smart previews
+  with the selected profile would lift this; it is a change of its own.
 
 ## Revision history
 
@@ -106,4 +106,3 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
-| 2026-12-03 | patch | Smart previews are rebuilt once (encoding 5) so they record whether the profile lacks a tone curve (review on #4099) |
