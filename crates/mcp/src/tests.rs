@@ -334,6 +334,15 @@ fn command_tools_accept_stringified_arguments() {
     let v = r.structured.expect("query result");
     assert_eq!(v["total"], 2, "the filter object reached the command: {v}");
     assert_eq!(v["photos"].as_array().map(Vec::len), Some(1), "the limit number reached the command: {v}");
+    // a slideshow text overlay is an object and its removal an index, though their keys name text
+    let texts = |b: &mut Headless| b.session.slide_overlays.texts.len();
+    let before = texts(&mut b);
+    let r = call_tool(&mut b, "cmd_slideshow_overlays", &json!({"addText": "{}"}));
+    assert!(!r.is_error, "the stringified empty overlay (vangel76 on #4677): {r:?}");
+    assert_eq!(texts(&mut b), before + 1);
+    let r = call_tool(&mut b, "cmd_slideshow_overlays", &json!({"removeText": before.to_string()}));
+    assert!(!r.is_error, "the stringified index: {r:?}");
+    assert_eq!(texts(&mut b), before);
 }
 
 /// Each generated tool lists the keys its params doc names, typed where the doc is certain.

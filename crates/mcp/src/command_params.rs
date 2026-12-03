@@ -18,7 +18,6 @@ use serde_json::{Map, Value, json};
 /// title `true`), and typed `string` in the schema and kept as written (an album named `[2026]`)
 /// unless the doc names a list there.
 const TEXT_KEYS: &[&str] = &[
-    "addText",
     "albumName",
     "altText",
     "camera",
@@ -39,7 +38,6 @@ const TEXT_KEYS: &[&str] = &[
     "path",
     "prefix",
     "previewPath",
-    "removeText",
     "rename",
     "template",
     "time",
