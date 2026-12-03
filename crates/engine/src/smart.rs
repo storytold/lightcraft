@@ -82,11 +82,10 @@ const ENC_FIELD: &str = "enc";
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
-/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
-/// records whether the raw's profile lacks a tone curve, for process V18's default curve. A stale
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
 /// proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 5;
+pub(crate) const ENCODE_VERSION: u64 = 4;
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -118,8 +117,9 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
-    /// `SourceInfo::default_tone` (absent before version 5: such a proxy is rebuilt when its original is online, and
-    /// one whose original is offline renders on the camera tone it stored, as before process V18's default curve).
+    /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
+    /// them today and an offline photo renders on its stored camera tone (`docs/default-tone.md`); recorded so a
+    /// preview built with the profile can carry it without a format change.
     #[serde(default)]
     default_tone: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a

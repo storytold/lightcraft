@@ -22,7 +22,7 @@ display-encoded output. Measured against Camera Raw, this goes wrong in three wa
 
 ## What V18 does
 
-After the tone map, V4's calibrated Contrast and Blacks and V17's colour mixer ([mixer-stage.md](mixer-stage.md)),
+After the tone map, V4's calibrated Contrast and Blacks and V18's colour mixer ([mixer-stage.md](mixer-stage.md)),
 before the colour stage:
 
 1. Convert linear Rec.2020 to linear ProPhoto RGB (D50, Bradford) and encode with the sRGB curve, as the V4
