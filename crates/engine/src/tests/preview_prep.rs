@@ -318,6 +318,7 @@ fn editing_builds_the_view_by_the_library_rows_scope() {
     let last = s.prep_json()["last"].clone();
     assert_eq!(last["outcome"], "stopped", "{last}");
     assert_eq!(last["reason"], "cancelled", "{last}");
+    assert_eq!(last["cancelled"], true, "{last}");
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -354,10 +355,14 @@ fn cancelling_after_a_background_pass_finishes_keeps_its_completed_outcome() {
     assert!(wait_finished(&b));
     let cancelled = s.execute("library.cancelPreviews", &json!({})).unwrap();
     assert_eq!(cancelled["cancelled"], false, "a finished pass cannot be cancelled: {cancelled}");
+    // A late flag from the activity row must not change the retained result.
+    b.cancel.store(true, Ordering::Relaxed);
     s.prep_tick(mode, Some(ids[0]), false);
-    let last = s.prep_json()["last"].clone();
+    let report = s.execute("prefs.backgroundPrep", &json!({})).unwrap();
+    let last = &report["last"];
     assert_eq!(last["outcome"], "built", "{last}");
     assert_eq!(last["reason"], "completed", "{last}");
+    assert_eq!(last["cancelled"], false, "{last}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

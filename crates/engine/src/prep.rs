@@ -343,7 +343,8 @@ fn last_build_json(build: &PreviewBuild, reason: &str) -> Value {
     let done = build.done.load(Ordering::Relaxed);
     let skipped = build.skipped.load(Ordering::Relaxed) + build.shared.load(Ordering::Relaxed);
     let failed = build.failed.load(Ordering::Relaxed);
-    let outcome = if build.ended_cancelled() {
+    let cancelled = build.ended_cancelled();
+    let outcome = if cancelled {
         "stopped"
     } else if failed > 0 || build.error().is_some() {
         "failed"
@@ -353,6 +354,7 @@ fn last_build_json(build: &PreviewBuild, reason: &str) -> Value {
         "built"
     };
     let mut value = build.json();
+    value["cancelled"] = json!(cancelled);
     value["outcome"] = json!(outcome);
     value["reason"] = json!(reason);
     value
