@@ -74,6 +74,8 @@ pub enum Error {
     Model(String),
     #[error("SAM 3 model files not found in {0} (expected model.safetensors, vocab.json, merges.txt)")]
     Missing(PathBuf),
+    #[error("SAM 3 cancelled")]
+    Cancelled,
     #[cfg(not(target_arch = "wasm32"))]
     #[error(transparent)]
     Candle(#[from] candle_core::Error),
@@ -251,6 +253,7 @@ pub struct Sam3 {
     tracker: Option<tracker::Tracker>,
     detector: Option<detector::Detector>,
     tokenizer: Option<tokenizer::Tokenizer>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -333,7 +336,20 @@ impl Sam3 {
             tracker: None,
             detector: None,
             tokenizer: None,
+            cancel: None,
         }
+    }
+
+    /// Install an optional cancellation flag checked between ViT and DETR layers.
+    pub fn set_cancel(&mut self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel = cancel;
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 
     /// The candle backbone, loading it on first use.
@@ -426,6 +442,7 @@ impl Sam3 {
 
     /// Run the backbone on preprocessed pixels `[1, 3, 1008, 1008]` (−1..1).
     pub fn encode_pixels(&self, pixels: &Tensor) -> Result<Encoded> {
+        self.check_cancel()?;
         let side = vit::GRID;
         {
             let mut accel = self.accel.lock().unwrap_or_else(PoisonError::into_inner);
@@ -456,7 +473,7 @@ impl Sam3 {
                 }
             }
         }
-        let backbone = self.candle_backbone()?.forward(&pixels.to_device(&self.device)?)?;
+        let backbone = self.candle_backbone()?.forward_cancellable(&pixels.to_device(&self.device)?, self.cancel.as_deref())?;
         Ok(Encoded { backbone, tracker: None, detector: None })
     }
 
@@ -601,11 +618,15 @@ impl Sam3 {
     /// `threshold` (0..1, 0.5 is the reference default) are merged into one mask; `None` when
     /// nothing matches.
     pub fn segment_text(&mut self, enc: &mut Encoded, text: &str, threshold: f32) -> Result<Option<Prediction>> {
+        self.check_cancel()?;
+        let cancel = self.cancel.clone();
         self.detector_features(enc)?;
         let (det, tok, accel) = self.detector_parts()?;
         let f = enc.detector.as_ref().ok_or_else(|| Error::Model("detector features".into()))?;
         let (ids, valid) = tok.encode(text);
-        let out = det.predict(f, &ids, &valid, &accel)?;
+        let Some(out) = det.predict_cancellable(f, &ids, &valid, &accel, Some(threshold), cancel.as_deref())? else {
+            return Ok(None);
+        };
         Ok(detector::merge(&out, threshold))
     }
 

@@ -42,11 +42,13 @@ use super::{Input, Prompt, Tag};
 use crate::media::RenderJob;
 
 /// Unload the model after this long without a request.
-pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(60 * 60);
 
 /// What to compute.
 #[derive(Clone)]
 pub enum Kind {
+    /// Load the model at startup (and optionally pre-encode the active photo) silently in the background.
+    Warmup,
     /// Load the model and encode the photo (so the first click is fast).
     Prepare,
     Clicks(Vec<lightcraft_segment::Click>),
@@ -75,6 +77,10 @@ pub enum Kind {
 
 /// One request.
 pub struct Job {
+    /// Monotonic request ID for in-flight tracking.
+    pub id: u64,
+    /// Cooperative cancellation flag checked between neural network layers.
+    pub cancel: Arc<AtomicBool>,
     /// The model folder.
     pub dir: PathBuf,
     /// The user chose the CPU for SAM 3 (Settings ▸ Performance ▸ AI masks).
@@ -88,13 +94,15 @@ pub struct Job {
     pub kind: Kind,
     pub tag: Tag,
     pub reply: mpsc::Sender<Outcome>,
+    pub remote: Option<String>,
 }
 
 /// A finished request: the segmentation (`None`: nothing selected / nothing to report).
 pub struct Outcome {
+    pub id: u64,
     pub tag: Tag,
     pub result: Result<Option<SegMask>, String>,
-    /// A newer request for the same selection came in; this one was skipped.
+    /// A newer request for the same selection came in, or the job was cancelled.
     pub superseded: bool,
     /// Something the user should know besides the result ([`GPU_FAILED`]).
     pub notice: Option<String>,
@@ -107,6 +115,8 @@ pub const GPU_FAILED: &str =
 /// Why a job failed.
 #[derive(Debug)]
 enum Failure {
+    /// The job was cancelled by the user (e.g. mask deleted, undone, or photo switched).
+    Cancelled,
     /// The model failed (a candle error, or a panic): on the GPU, the CPU may run it.
     Model(String),
     /// Anything else (no model files, the photo, a remote worker): another device won't help.
@@ -116,6 +126,7 @@ enum Failure {
 impl Failure {
     fn message(self) -> String {
         match self {
+            Failure::Cancelled => "cancelled".into(),
             Failure::Model(m) | Failure::Other(m) => m,
         }
     }
@@ -135,7 +146,11 @@ impl From<&str> for Failure {
 
 impl From<lightcraft_segment::Error> for Failure {
     fn from(e: lightcraft_segment::Error) -> Self {
-        if matches!(e, lightcraft_segment::Error::Candle(_)) { Failure::Model(e.to_string()) } else { Failure::Other(e.to_string()) }
+        match e {
+            lightcraft_segment::Error::Cancelled => Failure::Cancelled,
+            lightcraft_segment::Error::Candle(_) => Failure::Model(e.to_string()),
+            other => Failure::Other(other.to_string()),
+        }
     }
 }
 
@@ -146,6 +161,8 @@ pub struct Shared {
     pub pending: AtomicUsize,
     /// Detail passes queued or running.
     pub detail: AtomicUsize,
+    /// Silent startup/photo warmup jobs queued or running.
+    pub warmup: AtomicUsize,
     /// The model is in memory.
     pub loaded: AtomicBool,
     /// Loading the model or encoding a photo right now (the slow parts).
@@ -324,7 +341,11 @@ pub struct Worker {
 
 impl Worker {
     fn counter(&self, job: &Job) -> &AtomicUsize {
-        if matches!(job.kind, Kind::Detail { .. }) { &self.shared.detail } else { &self.shared.pending }
+        match job.kind {
+            Kind::Warmup => &self.shared.warmup,
+            Kind::Detail { .. } => &self.shared.detail,
+            _ => &self.shared.pending,
+        }
     }
 
     /// Whether the thread has ended (it never should); its counters are then meaningless.
@@ -393,12 +414,13 @@ struct State {
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
     cache: Option<(u64, Encoded)>,
-    remote: Option<remote::Client>,
+    remote: Option<(String, remote::Client)>,
 }
 
 /// Whether `later` makes `job` pointless (it asks for the same selection again).
 fn supersedes(later: &Job, job: &Job) -> bool {
     match (&later.tag, &job.tag) {
+        (_, Tag::Warmup) => true,
         (Tag::Prepare, Tag::Prepare) => later.key == job.key,
         (Tag::Clicks { photo: a, mask: am, comp: ac, .. }, Tag::Clicks { photo: b, mask: bm, comp: bc, .. }) => (a, am, ac) == (b, bm, bc),
         (Tag::Detail { photo: a, mask: am, comp: ac, .. }, Tag::Detail { photo: b, mask: bm, comp: bc, .. }) => (a, am, ac) == (b, bm, bc),
@@ -433,19 +455,33 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         }
         let Some(mut job) = queue.pop_front() else { continue };
         let is_detail = matches!(job.kind, Kind::Detail { .. });
+        let is_warmup = matches!(job.kind, Kind::Warmup);
         // counts the job as pending until just before its reply goes out: a caller woken by the
         // reply must not still see the worker busy with it
-        let done = Done(if is_detail { &shared.detail } else { &shared.pending });
-        if queue.iter().any(|later| supersedes(later, &job)) {
+        let done = Done(if is_warmup {
+            &shared.warmup
+        } else if is_detail {
+            &shared.detail
+        } else {
+            &shared.pending
+        });
+        if job.cancel.load(Ordering::Relaxed) || queue.iter().any(|later| supersedes(later, &job)) {
             drop(done);
-            let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None });
+            let _ = job.reply.send(Outcome { id: job.id, tag: job.tag, result: Ok(None), superseded: true, notice: None });
             continue;
         }
         // on candle's GPU: what a retry on the CPU needs (running the job takes them)
-        let on_gpu = metal && gpu_failed.is_none() && !job.cpu && lightcraft_gpu::env_off_reason().is_none() && remote::configured().is_none();
+        let is_remote = job.remote.is_some() || remote::configured().is_some();
+        let on_gpu = metal && gpu_failed.is_none() && !job.cpu && lightcraft_gpu::env_off_reason().is_none() && !is_remote;
         let retry = on_gpu.then(|| (job.kind.clone(), job.render.clone()));
         let mut result = attempt(&mut state, shared, &mut job, gpu_failed.as_deref());
         let mut notice = None;
+        if matches!(result, Err(Failure::Cancelled)) {
+            shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+            drop(done);
+            let _ = job.reply.send(Outcome { id: job.id, tag: job.tag, result: Ok(None), superseded: true, notice: None });
+            continue;
+        }
         let failed_why = match &result {
             Err(Failure::Model(why)) => Some(why.clone()),
             _ => None,
@@ -464,6 +500,12 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
                     notice = Some(GPU_FAILED.to_string());
                     result = Ok(r);
                 }
+                Err(Failure::Cancelled) => {
+                    shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+                    drop(done);
+                    let _ = job.reply.send(Outcome { id: job.id, tag: job.tag, result: Ok(None), superseded: true, notice: None });
+                    continue;
+                }
                 Err(e) => {
                     // the CPU fails too, so the GPU isn't the cause: the next job uses it again
                     log::warn!("SAM 3 failed on the CPU too: {}", e.message());
@@ -477,7 +519,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         }
         shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
         drop(done);
-        let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice });
+        let _ = job.reply.send(Outcome { id: job.id, tag: job.tag, result, superseded: false, notice });
     }
 }
 
@@ -553,12 +595,22 @@ fn render(job: &mut Job) -> Result<Input, String> {
 
 /// The model and the encoded photo `job.key` (rendering and encoding it when needed).
 fn encoded<'a>(state: &'a mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<(&'a mut Sam3, &'a mut Encoded), Failure> {
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
     model(state, shared, &job.dir, job.cpu, failed)?;
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
     if state.cache.as_ref().is_none_or(|(k, _)| *k != job.key) {
         state.cache = None;
         let input = render(job)?;
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(Failure::Cancelled);
+        }
         let _busy = Flag::raise(&shared.encoding);
         let m = state.model.as_mut().map(|(_, m)| m).ok_or("the model did not load")?;
+        m.set_cancel(Some(job.cancel.clone()));
         let t = web_time::Instant::now();
         let enc = m.encode(&input.rgb, input.w, input.h);
         let encode = t.elapsed();
@@ -583,19 +635,27 @@ fn encoded<'a>(state: &'a mut State, shared: &Shared, job: &mut Job, failed: Opt
     }
     let State { model, cache, .. } = state;
     match (model.as_mut(), cache.as_mut()) {
-        (Some((_, m)), Some((_, e))) => Ok((m, e)),
+        (Some((_, m)), Some((_, e))) => {
+            m.set_cancel(Some(job.cancel.clone()));
+            Ok((m, e))
+        }
         _ => Err("the model is not ready".into()),
     }
 }
 
 fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str) -> Result<Option<SegMask>, String> {
     let _busy = Flag::raise(&shared.encoding);
-    if state.remote.is_none() {
-        state.remote = Some(remote::Client::connect(endpoint)?);
+    if state.remote.as_ref().is_none_or(|(ep, _)| ep != endpoint) {
+        state.remote = Some((endpoint.to_string(), remote::Client::connect(endpoint)?));
     }
-    let client = state.remote.as_mut().ok_or("remote SAM unavailable")?;
+    let (_, client) = state.remote.as_mut().ok_or("remote SAM unavailable")?;
     let mut region = None;
     let operation = match std::mem::replace(&mut job.kind, Kind::Prepare) {
+        Kind::Warmup => {
+            // Warmup ensures connection to the remote endpoint, but does not transmit
+            // active photo pixels in the background without explicit user masking action.
+            return Ok(None);
+        }
         Kind::Prepare => Operation::Prepare,
         Kind::Text(text) => Operation::Text(text),
         Kind::Subject { focus } => Operation::Subject(focus.map(|(x, y)| [x, y])),
@@ -637,7 +697,11 @@ fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str)
 }
 
 fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&str>) -> Result<Option<SegMask>, Failure> {
-    if let Some(endpoint) = remote::configured() {
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
+    let remote_target = job.remote.clone().or_else(remote::configured);
+    if let Some(endpoint) = remote_target {
         let result = remote_job(state, shared, job, &endpoint);
         if result.is_err() {
             state.remote = None;
@@ -646,6 +710,13 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
     }
     let side = lightcraft_segment::MASK_SIDE;
     match std::mem::replace(&mut job.kind, Kind::Prepare) {
+        Kind::Warmup => {
+            model(state, shared, &job.dir, job.cpu, failed)?;
+            if job.render.is_some() && !job.cancel.load(Ordering::Relaxed) {
+                let _ = encoded(state, shared, job, failed);
+            }
+            Ok(None)
+        }
         Kind::Prepare => {
             encoded(state, shared, job, failed)?;
             Ok(None)
@@ -682,7 +753,11 @@ fn run_job(state: &mut State, shared: &Shared, job: &mut Job, failed: Option<&st
         },
         Kind::Detail { prompt, region } => {
             let input = render(job)?;
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(Failure::Cancelled);
+            }
             let m = model(state, shared, &job.dir, job.cpu, failed)?;
+            m.set_cancel(Some(job.cancel.clone()));
             let t = web_time::Instant::now();
             let enc = m.encode(&input.rgb, input.w, input.h);
             note_detail(shared, m);
@@ -719,7 +794,19 @@ mod tests {
     fn job(tag: Tag, reply: &mpsc::Sender<Outcome>) -> Job {
         // an empty folder: loading fails with an error (no model files)
         let dir = std::env::temp_dir().join(format!("lc-sam3-worker-none-{}", std::process::id()));
-        Job { dir, cpu: false, key: 1, render: None, missing: None, kind: Kind::Prepare, tag, reply: reply.clone() }
+        Job {
+            id: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            dir,
+            cpu: false,
+            key: 1,
+            render: None,
+            missing: None,
+            kind: Kind::Prepare,
+            tag,
+            reply: reply.clone(),
+            remote: None,
+        }
     }
 
     #[test]

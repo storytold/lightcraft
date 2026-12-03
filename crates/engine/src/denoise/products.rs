@@ -17,6 +17,7 @@ pub(crate) struct Active {
     pub onnx: PathBuf,
     pub fingerprint: String,
     pub model: ModelSlot,
+    pub warming: Arc<AtomicBool>,
     pub(super) file_stamp: Option<(u64, SystemTime)>,
 }
 

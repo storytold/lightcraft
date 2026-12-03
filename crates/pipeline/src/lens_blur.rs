@@ -200,7 +200,7 @@ fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&
         }
         (None, None) if let Some(est) = subject => est.sample(frame, w, h),
         (None, None) => {
-            let mut a = masks::shape_alpha(&MaskShape::Subject, frame, w, h, img, &log_l, 0.0, mattes);
+            let mut a = masks::shape_alpha(&MaskShape::subject(), frame, w, h, img, &log_l, 0.0, mattes);
             // the saliency heuristic gives a flat centre about 0.5: in focus too (person mattes
             // are 0 or 1 and stay so)
             a.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
@@ -283,7 +283,7 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     }
     let img = frame.sample(src, w, h);
     let log_l = img.map(crate::local::log_lum);
-    let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
+    let mut plane = masks::shape_alpha(&MaskShape::subject(), &frame, w, h, &img, &log_l, 0.0, None);
     // the saliency heuristic gives a flat centre about 0.5: in focus too
     plane.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
     Some(SubjectEstimate { plane, frame })
@@ -303,7 +303,7 @@ pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>)
     }
     let img = frame.sample(src, w, h);
     let log_l = img.map(crate::local::log_lum);
-    let a = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, mattes);
+    let a = masks::shape_alpha(&MaskShape::subject(), &frame, w, h, &img, &log_l, 0.0, mattes);
     let (i, _) = a.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|x, y| x.1.total_cmp(y.1))?;
     let n = frame.out_to_norm(w, h).apply(lightcraft_geom::Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
     (n.x.is_finite() && n.y.is_finite()).then(|| lightcraft_geom::Point::new(n.x.clamp(0.0, 1.0), n.y.clamp(0.0, 1.0)))

@@ -47,6 +47,7 @@ impl Session {
             fingerprint: format!("{}@{}", m.id, m.version),
             manifest: m,
             model: Default::default(),
+            warming: Default::default(),
             file_stamp: None,
         };
         models.insert(builtin.id.clone(), builtin);
@@ -65,7 +66,8 @@ impl Session {
             let fingerprint = json!([pin, i.manifest.domain, i.manifest.tile, i.manifest.overlap, i.manifest.gain]).to_string();
             i.manifest.sha256 = pin.sha256;
             let model = previous.filter(|a| a.manifest == i.manifest).map(|a| a.model.clone()).unwrap_or_default();
-            let a = Active { id: pin.id, manifest: i.manifest, onnx: i.onnx, fingerprint, model, file_stamp };
+            let warming = previous.filter(|a| a.manifest == i.manifest).map(|a| a.warming.clone()).unwrap_or_default();
+            let a = Active { id: pin.id, manifest: i.manifest, onnx: i.onnx, fingerprint, model, warming, file_stamp };
             models.insert(a.id.clone(), a);
         }
         let default_id = self.denoise.settings.model.as_deref().unwrap_or(lightcraft_denoise::builtin::ID);
@@ -258,6 +260,53 @@ impl Session {
             Some(f) if Some(&f.key) == key.as_ref() => PhotoState::Failed { why: f.why.clone(), unsupported: f.unsupported },
             _ => PhotoState::Idle,
         }
+    }
+
+    /// Pre-load the active AI Denoise model on a background thread when idle so it is ready in
+    /// memory before the user's first denoise action. Does nothing if the active denoiser is the
+    /// built-in BM3D denoiser, no model is configured, it is already loaded, or it is already
+    /// warming up.
+    pub fn denoise_warmup(&mut self) {
+        self.denoise_refresh_active(false);
+        let Some(active) = &self.denoise.active else { return };
+        if active.id == lightcraft_denoise::builtin::ID {
+            return;
+        }
+        if active.model.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return;
+        }
+        if active.warming.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        struct WarmupGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for WarmupGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let guard = WarmupGuard(active.warming.clone());
+        let onnx = active.onnx.clone();
+        let manifest = active.manifest.clone();
+        let slot = active.model.clone();
+        let warm_model = self.denoise.warm_model.clone();
+        let loader = self.denoise.loader.clone();
+        let _ = std::thread::Builder::new().name("denoise-warmup".into()).stack_size(STACK).spawn(move || {
+            let _guard = guard;
+            if slot.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                return;
+            }
+            if let Some(expected) = &manifest.sha256 {
+                let Ok(hash) = lightcraft_denoise::hash::sha256_file(&onnx) else {
+                    return;
+                };
+                if hash != *expected {
+                    return;
+                }
+            }
+            if let Ok(Ok(m)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&onnx, &manifest))) {
+                warm_model.keep(&slot, m);
+            }
+        });
     }
 
     /// Ask for photos' pictures to be made (the ones that are not made, queued or known to be impossible). With `retry`

@@ -663,6 +663,9 @@ impl LightcraftApp {
         // a download finishing while its dialog is closed: say so once
         if self.ui.sam_downloading && !download.running {
             self.ui.sam_downloading = false;
+            if download.finished {
+                self.session.segment_warmup();
+            }
             let open = matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. }));
             match sam_download_ended(&download) {
                 _ if open => {}
@@ -670,6 +673,42 @@ impl LightcraftApp {
                 Some((text, false)) => self.toast(ctx, text),
                 None => {}
             }
+        }
+        // When the user has the Masking panel open in Detail view (after the first UI frame and
+        // once initial renders settle), pre-load SAM 3 and pre-encode the active photo in the
+        // background so the first AI click or selection is fast, without competing with startup
+        // or warming up for users who never open Masking.
+        if self.session.interaction.is_some() {
+            self.ui.warmup_due = None;
+        } else if self.ui_passes > 0
+            && self.renderer.in_flight() == 0
+            && self.session.segmenter.has_model()
+            && !self.session.segmenter.busy()
+            && matches!(self.ui.view, state::ViewMode::Detail)
+            && matches!(self.ui.right, state::RightPanel::Masking)
+            && self.session.active().is_some()
+        {
+            if self.session.is_segment_warmed() {
+                self.ui.warmup_due = None;
+            } else {
+                let key = self.session.active_segment_key().unwrap_or(0);
+                match self.ui.warmup_due {
+                    Some((due, due_key)) if due_key == key => {
+                        if now >= due {
+                            self.ui.warmup_due = None;
+                            self.session.segment_warmup();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                        }
+                    }
+                    _ => {
+                        self.ui.warmup_due = Some((now + 0.3, key));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                    }
+                }
+            }
+        } else {
+            self.ui.warmup_due = None;
         }
         if let Some((due, mask)) = self.ui.detail_due {
             if now >= due && !self.session.segmenter.busy() && !self.session.segmenter.detail_busy() {

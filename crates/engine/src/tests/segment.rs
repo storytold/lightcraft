@@ -374,6 +374,34 @@ fn a_missing_model_is_model_missing_by_kind() {
     }
 }
 
+#[test]
+fn concept_masks_fallback_to_heuristic_without_model() {
+    let mut s = Session::with_demo();
+    s.segmenter.dir = Some(tmp("missing-concept"));
+    let id = s.active().unwrap();
+    for kind in ["subject", "sky", "background"] {
+        let r = s.execute("mask.add", &json!({"kind": kind})).unwrap();
+        assert!(r["activeMask"].is_number());
+    }
+    let d = s.develop_of(id).unwrap();
+    assert_eq!(d.masks.len(), 3);
+    assert!(matches!(&d.masks[0].components[0].shape, lightcraft_develop::MaskShape::Subject { seg: None, .. }));
+    assert!(matches!(&d.masks[1].components[0].shape, lightcraft_develop::MaskShape::Sky { seg: None, .. }));
+    assert!(matches!(&d.masks[2].components[0].shape, lightcraft_develop::MaskShape::Background { seg: None, .. }));
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn remote_concept_masks_queue_with_remote_endpoint() {
+    let mut s = Session::with_demo();
+    s.segmenter.remote = Some("127.0.0.1:19999".into());
+    s.segmenter.background = true;
+    assert!(s.segmenter.remote_endpoint().is_some());
+    assert!(s.segmenter.has_model());
+    let r = s.execute("mask.add", &json!({"kind": "subject"})).unwrap();
+    assert_eq!(r["pending"], true, "remote AI subject mask should queue in background mode");
+}
+
 /// Where SAM 3 runs is the user's choice (`segment.settings`), shown by `segment.model.status`, kept in the settings
 /// file and read back by the next session; a bad value is refused and changes nothing.
 #[test]

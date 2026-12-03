@@ -169,13 +169,13 @@ fn remap(m: &mut Mask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poi
                 hint.iter_mut().chain(exclude.iter_mut()).for_each(|p| *p = fwd(*p));
                 remap_segs(seg, detail, fwd, back);
             }
-            MaskShape::Prompt { seg, detail, .. } => remap_segs(seg, detail, fwd, back),
+            MaskShape::Prompt { seg, detail, .. }
+            | MaskShape::Subject { seg, detail, .. }
+            | MaskShape::Sky { seg, detail, .. }
+            | MaskShape::Background { seg, detail, .. } => remap_segs(seg, detail, fwd, back),
             // computed from the photo at each render (its mattes follow the warp), or colours,
             // tones and depths, which have no place (a colour range's samples are colours)
-            MaskShape::Subject
-            | MaskShape::Sky
-            | MaskShape::Background
-            | MaskShape::People { .. }
+            MaskShape::People { .. }
             | MaskShape::Landscape { .. }
             | MaskShape::ColorRange { .. }
             | MaskShape::LuminanceRange { .. }
