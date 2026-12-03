@@ -21,6 +21,7 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 mod appearance;
+mod controls;
 mod display;
 mod general;
 mod import;
@@ -127,9 +128,25 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     let filter_id = egui::Id::unique("settings-filter");
     let pass = ui.ctx().cumulative_pass_nr();
     let kept: Option<Filter> = ui.data(|d| d.get_temp(filter_id));
-    let mut filter = kept.filter(|k| k.pass.checked_add(1) == Some(pass)).unwrap_or_default();
+    let mut filter = kept.filter(|k| k.pass == pass || k.pass.checked_add(1) == Some(pass)).unwrap_or_default();
     filter.pass = pass;
     let had_text = !filter.text.is_empty();
+    let to_first = controls::live(ui) && ui.is_enabled() && crate::text_field::focused(ui.ctx(), "field:settingsFilter") && {
+        use craft::ui::runtime::keys::{self, Intent, MoveMods, NavMove};
+        let id = Some(crate::text_field::id("field:settingsFilter"));
+        let mut intents = keys::intents_of(ui.ctx(), id, false);
+        let down = intents.take_exact(&Intent::Move(NavMove::Down, MoveMods::PLAIN));
+        if down {
+            keys::settle(ui.ctx(), id, &intents);
+        }
+        down || ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+    };
+    let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape))
+        || (controls::live(ui)
+            && ui.is_enabled()
+            && had_text
+            && !crate::dialogs::popup_open(ui.ctx())
+            && craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |intents| intents.take(craft::ui::runtime::keys::Intent::Cancel)));
     let typed = crate::text_field::TextField::singleline("field:settingsFilter", &mut filter.text)
         .hint(crate::i18n::tr("Filter settings"))
         .width(ui.available_width())
@@ -139,12 +156,12 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     // (in the box, or on a section that was found); the focus goes back to the box. Not while the
     // dialog is disabled behind a prompt or the library window: that owns the keys (`dialogs::show`).
     let owns_keys = ui.is_enabled();
-    let escape = owns_keys && had_text && !crate::widgets::escape_taken(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = owns_keys && had_text && !crate::widgets::escape_taken(ui.ctx()) && escape_pressed;
     if owns_keys && (typed.cancelled() || escape) {
         filter.text.clear();
         if had_text {
             crate::widgets::take_escape(ui.ctx());
-            typed.response.request_focus();
+            crate::text_field::focus(ui.ctx(), "field:settingsFilter");
         }
     }
     // (an emptied filter forgets what it read: the pages are read afresh the next time it is
@@ -153,7 +170,6 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
         filter.sections = None;
     }
     // ↓ in the box goes to the first section found
-    let to_first = typed.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
     let open_first = typed.ending == Some(crate::text_field::Ending::Return);
     // (with something typed the page is what was found, of any tab: no tab is the open one)
     let filtering = !filter.text.trim().is_empty();
@@ -339,6 +355,10 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
         }
     }
     let scratch = egui::Context::default();
+    if let Err(error) = app.try_install_framework(&scratch) {
+        log::warn!("Settings filter: {error}");
+        return Vec::new();
+    }
     scratch.data_mut(|d| d.insert_temp(egui::Id::unique(READING_FOR_FILTER), true));
     crate::theme::install_fonts(&scratch);
     // (tall enough that no page is cut off: what is outside the screen is not drawn)
@@ -393,44 +413,32 @@ fn results(ui: &mut egui::Ui, found: &[Section], words: &str, open_first: bool, 
         hint(ui, &t, "Try one word, or part of one: the names of tabs and sections, labels and explanations are all looked through.");
         return None;
     }
-    let mut chosen = open_first.then(|| found.first().map(|first| (first.tab, first.name.clone()))).flatten();
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _, Sizing};
+    use craft::ui::runtime::focus::{self, FocusTarget};
+
+    let real = controls::live(ui);
+    let mut chosen = (real && ui.is_enabled() && open_first).then(|| found.first().map(|first| (first.tab, first.name.clone()))).flatten();
     for (place, section) in found.iter().enumerate() {
-        let fill = ui.painter().add(egui::Shape::Noop);
-        let row = ui
-            .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(3.0);
-                ui.add(egui::Label::new(RichText::new(section.title()).font(t.semibold(13.0)).color(t.text)).selectable(false));
-                // (what of it has a word that was typed; its heading is in the line above already)
-                let heading = crate::i18n::tr(&section.name);
-                let with: Vec<&str> = section
-                    .texts
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|text| *text != heading && words.split_whitespace().any(|word| text.to_lowercase().contains(word)))
-                    .take(2)
-                    .collect();
-                for text in with {
-                    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(t.text_dim)).selectable(false).truncate());
-                }
-                ui.add_space(3.0);
-            })
-            .response;
-        if focus_first && place == 0 {
-            row.request_focus();
+        let heading = crate::i18n::tr(&section.name);
+        let detail = section
+            .texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| *text != heading && words.split_whitespace().any(|word| text.to_lowercase().contains(word)))
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = egui::Id::unique(("settings-result", section.tab, &section.name));
+        if real && ui.is_enabled() && focus_first && place == 0 {
+            focus::request(ui.ctx(), FocusTarget::Id(id));
         }
-        let around = row.rect.expand2(egui::vec2(6.0, 0.0));
-        if row.hovered() || row.has_focus() {
-            ui.painter().set(fill, egui::Shape::rect_filled(around, egui::CornerRadius::same(4), t.hover));
-        }
-        if row.has_focus() {
-            ui.painter().rect_stroke(around, egui::CornerRadius::same(4), egui::Stroke::new(2.0, t.text), egui::StrokeKind::Inside);
-        }
-        row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, section.title()));
-        register(ui, format!("settingsFound:{}:{}", section.tab, section.name), row.rect);
-        if row.clicked() {
-            chosen = Some((section.tab, section.name.clone()));
+        let row = Button::new(section.title()).id(id).detail(detail).align(craft::ui::primitives::HAlign::Start).sizing(Sizing::FillWidth).show(ui);
+        if real {
+            crate::widgets::register_response(format!("settingsFound:{}:{}", section.tab, section.name), row.response.rect, &row.response);
+            if ui.is_enabled() && row.clicked() {
+                chosen = Some((section.tab, section.name.clone()));
+            }
         }
     }
     chosen
@@ -447,6 +455,7 @@ mod tests {
     fn text_after_escape(enabled: bool) -> String {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let ctx = egui::Context::default();
+        crate::app::install_runtime(&ctx).expect("fresh filter test runtime");
         crate::theme::install_fonts(&ctx);
         let mut tab = "general".to_string();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
