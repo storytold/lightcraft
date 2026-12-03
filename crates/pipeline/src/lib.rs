@@ -25,13 +25,16 @@
 
 pub mod auto;
 pub mod blemish;
+mod bridge;
 pub mod colorops;
 pub mod crystal;
 pub mod cull;
 pub mod curve;
+pub mod curve_input;
 pub mod dust;
 pub mod finish;
 pub mod geometry;
+pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
 #[rustfmt::skip]
@@ -42,8 +45,6 @@ pub mod lut;
 pub mod mask_space;
 pub mod masks;
 pub mod nrc_joint;
-#[cfg(test)]
-mod nrc_joint_reference;
 pub mod optics;
 pub mod output;
 pub mod profiles;
@@ -59,7 +60,7 @@ pub use curve::{PARAM_AMOUNTS, PARAM_LUT, ParametricCurve};
 pub use output::{DeepImage, DeepSamples, DisplaySpace, OutputDepth, OutputSpace, OutputTrc, Proof, ProofLut, proof_profile, register_proof_profile};
 pub use visualize::{MaskView, Overlay};
 
-use lightcraft_develop::{DevelopSettings, Treatment};
+use lightcraft_develop::DevelopSettings;
 use std::any::Any;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -129,6 +130,26 @@ impl Default for SourceInfo {
     }
 }
 
+/// How a render shrinks its source to the output size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Downscale {
+    /// Mitchell–Netravali: soft, no visible ringing. Previews and thumbnails.
+    #[default]
+    Smooth,
+    /// Lanczos-3: keeps the detail a smaller output can hold, as a dedicated downscale does
+    /// (exports, #2970). Its slight overshoot at hard edges stays below the output sharpening's.
+    Sharp,
+}
+
+impl Downscale {
+    pub fn filter(self) -> lightcraft_raster::resample::Filter {
+        match self {
+            Downscale::Smooth => lightcraft_raster::resample::Filter::Mitchell,
+            Downscale::Sharp => lightcraft_raster::resample::Filter::Lanczos3,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Quality {
     /// Interactive drags: skips the most expensive refinements.
@@ -162,6 +183,8 @@ pub struct RenderRequest {
     /// Previews for a monitor with a display profile: render 8-bit into its primaries instead of
     /// `space` (see [`DisplaySpace`]; ignored by deep renders).
     pub display: Option<DisplaySpace>,
+    /// Filter of the downscale to the output size.
+    pub downscale: Downscale,
 }
 
 /// A window of the (virtual) full output, in its pixels: what a zoomed view needs, rendered
@@ -201,6 +224,27 @@ pub fn check_output_size(max_w: usize, max_h: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Fails when a visible brush mask holds more dabs than its budget ([`masks::MAX_STROKE_DABS`]) at this render's
+/// output size: the render would otherwise skip its later strokes and show a wrong mask.
+pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Result<(), String> {
+    let brush =
+        |m: &lightcraft_develop::Mask| m.visible && m.components.iter().any(|c| matches!(c.shape, lightcraft_develop::MaskShape::Brush { .. }));
+    if !s.masks.iter().any(brush) {
+        return Ok(());
+    }
+    let p = plan(src, info, s, req);
+    for m in s.masks.iter().filter(|m| brush(m)) {
+        for c in &m.components {
+            if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
+                && masks::brush_over_budget(strokes, &p.frame.for_mask(m.on_photo), p.w, p.h)
+            {
+                return Err(format!("mask \"{}\": the brush strokes hold more than {} dabs at this size", m.name, masks::MAX_STROKE_DABS));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl RenderRequest {
     pub fn fit(max_w: usize, max_h: usize) -> Self {
         Self {
@@ -215,6 +259,7 @@ impl RenderRequest {
             proof: None,
             window: None,
             display: None,
+            downscale: Downscale::Smooth,
         }
     }
 
@@ -444,6 +489,8 @@ pub struct Plan<'a> {
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).
     pub mattes: Option<Arc<masks::Mattes>>,
+    /// The whole photo's subject estimate a lens blur focuses on ([`lens_blur::subject_estimate`]).
+    pub lens_subject: Option<Arc<lens_blur::SubjectEstimate>>,
     /// The whole frame and its output size (a windowed render's [`Self::frame`] is part of it).
     pub full: (geometry::Frame, usize, usize),
 }
@@ -468,7 +515,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         }
     }
     let s = &*settings;
-    let frame = frame_for(src, info, s, req.apply_crop);
+    let mut frame = frame_for(src, info, s, req.apply_crop);
+    frame.downscale = req.downscale.filter();
     let (full_w, full_h) = req.size(&frame);
     // sizes and scale are those of the whole output; a window only narrows what is drawn
     let px_per_long = frame.px_per_long(full_w);
@@ -487,8 +535,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
             }
-            // (spots grow the rendered window of 8-bit renders; a grown window is cut back to the request)
-            let mut work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
+            // (spots grow the rendered window of 8-bit renders, the lens blur that of every
+            // render; a grown window is cut back to the request)
+            let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
+            let mut work = lens_blur::window_for_reads(s, full_w, full_h, px_per_long, work);
             if local::joint_colour_nr(s)
                 && let Some(params) = local::nrc_params(s, detail_scale)
             {
@@ -515,13 +565,19 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        // the process picks checked vs legacy Bradford WB (Update to Current Process, undo)
+        local::checked_wb(s),
         format!("{:?}", s.spots),
+        // the process picks how spots heal (Update to Current Process, undo)
+        (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
         format!("{eyes:?}"),
         // defringe runs in this stage
         format!("{:?}", s.optics),
         // and the local tone mapping
         local_tone::enabled(info, s),
         src_long,
+        // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
+        lens_blur::key(s),
     ));
     let lin_key = hash_of((
         pre_nr_key,
@@ -530,6 +586,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         local::joint_colour_nr(s),
     ));
+    let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
     Plan {
         settings,
@@ -548,6 +605,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         fixed_air,
         keep,
         mattes: info.mattes.clone(),
+        lens_subject,
         full,
     }
 }
@@ -585,6 +643,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 fixed_air: None,
                 keep: None,
                 mattes: None,
+                lens_subject: None,
                 full: p.full.clone(),
                 ..*p
             };
@@ -616,8 +675,26 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     local_tone::apply(img, info, p);
     local::white_balance(img, info, s);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    spots::apply(img, &s.spots, &p.frame, p.px_per_long);
+    spots::apply(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s));
     redeye::apply(img, &p.eyes);
+}
+
+/// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for
+/// `req` up to the Defringe stage (resampled, white balance, exposure, lateral chromatic aberration corrected), with
+/// the Defringe sliders left out; and the frame it was sampled through, whose [`geometry::Frame::source_map`] says which
+/// source pixel each plane of each of its pixels came from.
+pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> (Rgb32f, geometry::Frame) {
+    let effective = s.effective();
+    let mut rendition = settings_for(&effective, req).into_owned();
+    rendition.optics.defringe_purple_amount = 0.0;
+    rendition.optics.defringe_green_amount = 0.0;
+    rendition.optics.remove_ca = true;
+    let plan = plan(src, info, &rendition, req);
+    let mut img = plan.frame.sample(src, plan.w, plan.h);
+    // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
+    local_tone::apply(&mut img, info, &plan);
+    local::white_balance(&mut img, info, &plan.settings);
+    (img, plan.frame)
 }
 
 /// The settings a render of `s` for `req` uses: the HDR edit for an [`OutputDepth::F32Hdr`]
@@ -659,18 +736,26 @@ pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: 
     };
     let deep = render(src, info, s, &hreq).deep?;
     let DeepSamples::F32(v) = &deep.samples else { return None };
-    Some(Histogram::of_hdr(v.as_chunks::<3>().0, lightcraft_develop::Hdr::MAX_EV_LIMIT as f32))
+    let shared = craft_develop::raster::Histogram::of_hdr(v.as_chunks::<3>().0, lightcraft_develop::Hdr::MAX_EV_LIMIT as f32);
+    Some(Histogram {
+        r: shared.r,
+        g: shared.g,
+        b: shared.b,
+        luma: shared.luma,
+        total: shared.total,
+        hdr: shared.hdr.map(|bins| lightcraft_raster::HdrBins { from: bins.from, stops: bins.stops }),
+    })
 }
 
 /// Render `src` with settings `s`.
 pub fn render(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Rendered {
-    render_impl(Src::Borrowed(src), info, s, req, None)
+    render_impl(Src::Borrowed(src), info, s, req, None, None)
 }
 
 /// [`render`], reusing (and refreshing) the intermediate results in `cache`. The output is
 /// identical to [`render`]'s.
 pub fn render_cached(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, cache: &StageCache) -> Rendered {
-    render_impl(Src::Shared(src), info, s, req, Some(cache))
+    render_impl(Src::Shared(src), info, s, req, Some(cache), None)
 }
 
 enum Src<'a> {
@@ -678,7 +763,14 @@ enum Src<'a> {
     Shared(&'a Arc<Rgb32f>),
 }
 
-fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>) -> Rendered {
+fn render_impl(
+    src: Src<'_>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    cache: Option<&StageCache>,
+    input: Option<curve_input::CurveInput>,
+) -> Rendered {
     // sections switched off with their eye render as if at their defaults (issue #316)
     let effective = s.effective();
     let edit: &DevelopSettings = &effective;
@@ -722,6 +814,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                 colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
             }
             local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
             Arc::new(img)
         }
     };
@@ -742,6 +835,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
         c.put(CacheEntry { src: a.clone(), geo, sampled, lin: Some((lin_key, lin)), colour_noise, planes });
+    }
+    if let Some(input) = input {
+        return curve_input::finish(&prep, s, frame, info, req, input);
     }
     if req.depth != OutputDepth::U8 {
         let deep = finish::finish_deep(&prep, s, frame, info, req);
@@ -852,10 +948,6 @@ pub fn before_settings(s: &DevelopSettings) -> DevelopSettings {
     let mut b = DevelopSettings { crop: s.crop, orientation: s.orientation, process: s.process, ..DevelopSettings::default() };
     b.wb = lightcraft_develop::WhiteBalance { mode: lightcraft_develop::WbMode::AsShot, ..b.wb };
     b
-}
-
-pub(crate) fn is_bw(s: &DevelopSettings) -> bool {
-    s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
 }
 
 /// `LIGHTCRAFT_PROFILE` is set: print per-stage timings to stderr.

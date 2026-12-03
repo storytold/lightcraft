@@ -4,13 +4,29 @@ use super::builtin::{builtin_card, builtin_marker};
 use super::model::Model;
 use super::model::STACK;
 use super::products::{Active, JobSpec, MakeError, Progress, domain_of, eligible, make_product, product_key, product_path, products_in};
-use super::settings::{DIR, SETTINGS_TTL, installed_models, read_settings};
+use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, configured_rgb_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
-    Arc, DenoiseSpec, DevelopSettings, HashMap, HashSet, MakeProduct, Mutex, Ordering, PairLoader, Path, PathBuf, Photo, PhotoId, PoisonError,
-    Selection, Session, Source, Value, json, product,
+    Arc, DenoiseModelPin, DenoiseSpec, DenoiserManifest, DevelopSettings, HashMap, HashSet, MakeProduct, Mutex, Ordering, PairLoader, Path, PathBuf,
+    Photo, PhotoId, PoisonError, Selection, Session, Source, Value, json, product,
 };
 use lightcraft_denoise::manifest::Domain;
+
+/// Why a photo has no denoiser to use.
+enum Unresolved {
+    /// No model is chosen for its kind of photo (`raw photos` or `finished pictures`): finished pictures have no
+    /// built-in denoiser.
+    NoModel(&'static str),
+    /// The model its edit names is not installed (the message says which).
+    Missing(String),
+}
+
+fn kind_of(domain: Domain) -> &'static str {
+    match domain {
+        Domain::BayerToRgb => "raw photos",
+        Domain::RgbToRgb => "finished pictures",
+    }
+}
 
 impl Session {
     /// Where the active model's tiles run (see [`Model::device`]); `{kind: "none"}` while no model is loaded.
@@ -35,75 +51,172 @@ impl Session {
         self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR))
     }
 
-    /// Read which model is in use (at most every couple of seconds): the manifest and file of the model the settings
-    /// name, if it is installed.
+    /// Refresh the installed models and the default without disturbing photos that still resolve to the same identity.
     pub(crate) fn denoise_refresh_active(&mut self, force: bool) {
-        let fresh = self.denoise.active_seen.is_some_and(|t| t.elapsed() < SETTINGS_TTL);
-        if fresh && !force {
+        if !force && self.denoise.active_seen.is_some_and(|t| t.elapsed() < SETTINGS_TTL) {
             return;
         }
         self.denoise.active_seen = Some(web_time::Instant::now());
-        self.denoise.settings = self.denoise.models_dir.as_deref().map(read_settings).unwrap_or_default();
-        let installed = self.denoise.models_dir.as_deref().map(installed_models).unwrap_or_default();
-        // each slot takes the installed model its setting names, and only one made for its kind of photo
-        let pick = |id: Option<&String>, domain: Domain| {
-            let id = id?;
-            installed.iter().find(|i| &i.manifest.id == id && i.manifest.domain == domain).cloned()
+        let dir = self.denoise.models_dir.as_deref();
+        self.denoise.settings = dir.map(read_settings).unwrap_or_default();
+        let mut models = std::collections::BTreeMap::new();
+        let m = lightcraft_denoise::builtin::manifest();
+        let builtin = Active {
+            id: m.id.clone(),
+            onnx: dir.map(|d| d.join(&m.id)).unwrap_or_default(),
+            fingerprint: format!("{}@{}", m.id, m.version),
+            manifest: m,
+            model: Default::default(),
+            file_stamp: None,
         };
-        let activate = |i: super::settings::Installed| Active {
-            id: i.manifest.id.clone(),
-            fingerprint: i.fingerprint(),
-            manifest: i.manifest,
-            onnx: i.onnx,
-            model: Arc::new(Mutex::new(None)),
-        };
-        // raw photos: no model chosen (or the one chosen is gone) means the built-in denoiser
-        let raw = Some(match pick(self.denoise.settings.model.as_ref(), Domain::BayerToRgb) {
-            Some(i) => activate(i),
-            None => {
-                let manifest = lightcraft_denoise::builtin::manifest();
-                let onnx = self.denoise.models_dir.as_deref().map(|d| d.join(lightcraft_denoise::builtin::ID)).unwrap_or_default();
-                let fingerprint = format!("{}@{}", manifest.id, manifest.version);
-                Active { id: manifest.id.clone(), manifest, onnx, fingerprint, model: Arc::new(Mutex::new(None)) }
+        models.insert(builtin.id.clone(), builtin);
+        for mut i in dir.map(installed_models).unwrap_or_default() {
+            let file_stamp = std::fs::metadata(&i.onnx).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+            let previous =
+                self.denoise.registry.get(&i.manifest.id).filter(|a| a.onnx == i.onnx && a.file_stamp == file_stamp && file_stamp.is_some());
+            let pin = match i.pin(previous.and_then(|a| a.manifest.sha256.as_deref())) {
+                Ok(pin) => pin,
+                Err(why) => {
+                    log::warn!("could not identify denoiser {}: {why}", i.manifest.id);
+                    continue;
+                }
+            };
+            // Identical weights can be applied with different tiling or output scaling.
+            let fingerprint = json!([pin, i.manifest.domain, i.manifest.tile, i.manifest.overlap, i.manifest.gain]).to_string();
+            i.manifest.sha256 = pin.sha256;
+            let model = previous.filter(|a| a.manifest == i.manifest).map(|a| a.model.clone()).unwrap_or_default();
+            let a = Active { id: pin.id, manifest: i.manifest, onnx: i.onnx, fingerprint, model, file_stamp };
+            models.insert(a.id.clone(), a);
+        }
+        // each kind of photo has its own default, and only a model made for that kind: raw photos fall back to the
+        // built-in denoiser, finished pictures have none
+        let pick = |id: Option<&str>, domain: Domain| id.and_then(|id| models.get(id)).filter(|a| a.manifest.domain == domain).cloned();
+        let default =
+            pick(self.denoise.settings.model.as_deref(), Domain::BayerToRgb).or_else(|| models.get(lightcraft_denoise::builtin::ID).cloned());
+        let default_rgb = pick(self.denoise.settings.rgb_model.as_deref(), Domain::RgbToRgb);
+        let fingerprint = |a: &Option<Active>| a.as_ref().map(|a| a.fingerprint.clone());
+        let changed = fingerprint(&self.denoise.active) != fingerprint(&default)
+            || fingerprint(&self.denoise.active_rgb) != fingerprint(&default_rgb)
+            || models.len() != self.denoise.registry.len()
+            || models
+                .iter()
+                .any(|(id, a)| self.denoise.registry.get(id).is_none_or(|old| old.fingerprint != a.fingerprint || old.file_stamp != a.file_stamp));
+        self.denoise.active = default;
+        self.denoise.active_rgb = default_rgb;
+        self.denoise.registry = models;
+        if changed {
+            self.denoise.failed.clear();
+            if let Some(r) = &self.denoise.running
+                && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
+            {
+                r.progress.cancel_now();
             }
-        });
-        // finished pictures have no built-in denoiser: only an installed model made for them
-        let rgb = pick(self.denoise.settings.rgb_model.as_ref(), Domain::RgbToRgb).map(activate);
-        let same = |a: &Option<Active>, b: &Option<Active>| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.fingerprint == b.fingerprint,
-            _ => false,
-        };
-        if same(&self.denoise.active, &raw) && same(&self.denoise.active_rgb, &rgb) {
-            return;
+            self.denoise_reindex();
+            self.denoise.generation += 1;
         }
-        // another model: what was made with the old one is not this one's, and what failed may work now; the photos of
-        // the other kind keep their job and their place in the queue
-        let mut changed: Vec<Domain> = Vec::new();
-        if !same(&self.denoise.active, &raw) {
-            self.denoise.active = raw;
-            changed.push(Domain::BayerToRgb);
-        }
-        if !same(&self.denoise.active_rgb, &rgb) {
-            self.denoise.active_rgb = rgb;
-            changed.push(Domain::RgbToRgb);
-        }
-        let affected =
-            |catalog: &lightcraft_catalog::Catalog, id: PhotoId| catalog.photo(id).and_then(|p| domain_of(p)).is_none_or(|d| changed.contains(&d));
-        if self.denoise.running.as_ref().is_some_and(|r| affected(&self.catalog, r.photo))
-            && let Some(r) = self.denoise.running.take()
-        {
-            r.progress.cancel_now();
-        }
-        let catalog = &self.catalog;
-        self.denoise.queue.retain(|id| !affected(catalog, *id));
-        self.denoise.failed.retain(|id, _| !affected(catalog, *id));
-        self.denoise.dirty = true;
     }
 
-    /// The model in use for photo `p`'s kind (raw or finished picture).
-    pub(crate) fn denoise_active_for(&self, p: &Photo) -> Option<&Active> {
+    /// The default a new denoise edit of photo `p` remembers: the default model for its kind of photo. `None` for a
+    /// finished picture while no model for finished pictures is chosen (the edit then names none).
+    pub(crate) fn denoise_assignment_pin_for(&self, p: &Photo) -> Option<DenoiseModelPin> {
         match domain_of(p)? {
+            Domain::BayerToRgb => Some(self.denoise_assignment_pin()),
+            Domain::RgbToRgb => {
+                if self.denoise.active_seen.is_some() {
+                    return self.denoise.active_rgb.as_ref().map(Active::pin);
+                }
+                let dir = self.denoise.models_dir.as_deref()?;
+                configured_rgb_pin(dir, &read_settings(dir))
+            }
+        }
+    }
+
+    /// The default a new denoise edit of a raw photo remembers.
+    pub(crate) fn denoise_assignment_pin(&self) -> DenoiseModelPin {
+        if self.denoise.active_seen.is_some()
+            && let Some(active) = &self.denoise.active
+        {
+            return active.pin();
+        }
+        let Some(dir) = self.denoise.models_dir.as_deref() else { return builtin_pin() };
+        configured_pin(dir, &read_settings(dir)).unwrap_or_else(|_| builtin_pin())
+    }
+
+    pub(crate) fn denoise_forget_loaded_models(&self) {
+        self.denoise.warm_model.forget();
+    }
+
+    pub(crate) fn denoise_keep_model(&self, id: &str, model: Arc<dyn super::Model>) {
+        if let Some(a) = self.denoise.registry.get(id) {
+            self.denoise.warm_model.keep(&a.model, model);
+        }
+    }
+
+    pub(crate) fn denoise_manifests(&self) -> Vec<DenoiserManifest> {
+        self.denoise.registry.values().map(|a| a.manifest.clone()).collect()
+    }
+
+    /// The pin of installed model `id`, which must be made for photo `p`'s kind.
+    pub(crate) fn denoise_pin_for(&self, p: &Photo, id: &str) -> Result<DenoiseModelPin, String> {
+        let a = self.denoise.registry.get(id).ok_or_else(|| format!("denoise model `{id}` is not installed"))?;
+        match domain_of(p) {
+            Some(domain) if domain == a.manifest.domain => Ok(a.pin()),
+            Some(domain) => Err(format!("denoise model `{id}` is made for {}, not {}", kind_of(a.manifest.domain), kind_of(domain))),
+            None => Err("AI Denoise does not apply to this photo".into()),
+        }
+    }
+
+    pub(crate) fn denoise_validate_pin(&self, pin: &DenoiseModelPin) -> bool {
+        self.denoise_pinned(pin).is_some()
+    }
+
+    fn denoise_pinned(&self, pin: &DenoiseModelPin) -> Option<&Active> {
+        self.denoise.registry.get(&pin.id).filter(|a| a.manifest.version == pin.version && a.manifest.sha256 == pin.sha256)
+    }
+
+    pub(crate) fn denoise_validate_settings(&self, p: &Photo, settings: &DevelopSettings) -> Result<(), String> {
+        self.denoise_resolve(p, settings).map(|_| ())
+    }
+
+    pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId) {
+        self.denoise_cancel(Some(id), false);
+        self.media.denoise.remove(id);
+        self.media.forget(id);
+        self.denoise.failed.remove(&id);
+        self.denoise_check_photo(id);
+        self.denoise.generation += 1;
+    }
+
+    /// The model photo `p` uses with `settings`: the one its edit names, else the default for its kind of photo.
+    fn denoise_resolve(&self, p: &Photo, settings: &DevelopSettings) -> Result<&Active, String> {
+        self.denoise_lookup(p, settings).map_err(|e| match e {
+            Unresolved::NoModel(kind) => format!("no denoise model is chosen for {kind}: install one in Settings > AI Denoise"),
+            Unresolved::Missing(why) => why,
+        })
+    }
+
+    fn denoise_lookup(&self, p: &Photo, settings: &DevelopSettings) -> Result<&Active, Unresolved> {
+        let domain = domain_of(p).ok_or(Unresolved::Missing("AI Denoise does not apply to this photo".into()))?;
+        let default = || self.denoise_default(domain).ok_or(Unresolved::NoModel(kind_of(domain)));
+        let Some(pin) = &settings.enhance.denoise_model else { return default() };
+        match self.denoise_pinned(pin) {
+            Some(a) if a.manifest.domain == domain => Ok(a),
+            // a model of the other kind (synced or pasted from a raw photo, or given by a library's upgrade) cannot
+            // denoise this photo: it takes the default for its own kind
+            Some(_) => default(),
+            None => {
+                let hash = pin.sha256.as_ref().map(|h| format!(" (SHA-256 {h})")).unwrap_or_default();
+                Err(Unresolved::Missing(format!(
+                    "Denoise model `{}` version {}{hash} is unavailable. Reinstall that model or choose another for this photo.",
+                    pin.id, pin.version
+                )))
+            }
+        }
+    }
+
+    /// The default model for photos of `domain`.
+    fn denoise_default(&self, domain: Domain) -> Option<&Active> {
+        match domain {
             Domain::BayerToRgb => self.denoise.active.as_ref(),
             Domain::RgbToRgb => self.denoise.active_rgb.as_ref(),
         }
@@ -115,7 +228,7 @@ impl Session {
     }
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
-        let (dir, active) = (self.denoise_products_dir()?, self.denoise_active_for(p)?);
+        let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(p, &p.develop).ok()?);
         let key = product_key(&active.fingerprint, p);
         Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
     }
@@ -128,18 +241,20 @@ impl Session {
         self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
         let running = self.denoise.running.as_ref().map(|r| r.photo);
         let mut now: HashMap<PhotoId, DenoiseSpec> = HashMap::new();
-        if let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active()) {
+        self.denoise.products.clear();
+        if let Some(dir) = self.denoise_products_dir() {
             let names: HashSet<String> =
                 products_in(&dir).into_iter().filter_map(|(p, _, _)| p.file_stem().and_then(|s| s.to_str()).map(str::to_string)).collect();
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && running != Some(p.id)) {
-                    let Some(active) = self.denoise_active_for(p) else { continue };
+                    let Ok(active) = self.denoise_resolve(p, &p.develop) else { continue };
                     let key = product_key(&active.fingerprint, p);
                     if names.contains(&key) {
                         now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
                     }
                 }
             }
+            self.denoise.products = names;
         }
         let mut changed = false;
         for id in self.media.denoise.ids() {
@@ -167,11 +282,11 @@ impl Session {
     /// file is on disk while the job still counts as running. Finding it here would make the photo Ready while the session
     /// is busy with it (#719); [`Self::denoise_poll`] makes it Ready in the pump that takes the job's result instead.
     fn denoise_check_photo(&mut self, id: PhotoId) {
-        if self.denoise.running.as_ref().is_some_and(|r| r.photo == id) {
-            return;
-        }
         let Some(p) = self.catalog.photo(id).cloned() else { return };
         let Some((spec, _)) = self.denoise_spec(&p) else { return };
+        if self.denoise.running.as_ref().is_some_and(|r| r.photo == id && r.key == spec.key) {
+            return;
+        }
         match self.media.denoise.spec(id) {
             Some(have) if have.key != spec.key => {
                 self.media.denoise.remove(id);
@@ -180,6 +295,7 @@ impl Session {
             }
             None if spec.product.is_file() && product::is_current(&spec.product, &spec.key) => {
                 // made by an export, or by another session
+                self.denoise.products.insert(spec.key.clone());
                 self.media.denoise.set(id, spec);
                 self.media.forget(id);
                 self.denoise.generation += 1;
@@ -194,9 +310,11 @@ impl Session {
         if !eligible(p) {
             return PhotoState::NotApplicable;
         }
-        if self.denoise_active_for(p).is_none() {
+        match self.denoise_lookup(p, &p.develop) {
+            Ok(_) => {}
             // the model folder has not been looked at yet (just started): not "no model" until it has been
-            return if self.denoise.active_seen.is_none() { PhotoState::Idle } else { PhotoState::NoModel };
+            Err(Unresolved::NoModel(_)) => return if self.denoise.active_seen.is_none() { PhotoState::Idle } else { PhotoState::NoModel },
+            Err(Unresolved::Missing(why)) => return PhotoState::Failed { why, unsupported: false },
         }
         if self.denoise_products_dir().is_none() {
             return PhotoState::Failed {
@@ -204,16 +322,16 @@ impl Session {
                 unsupported: true,
             };
         }
-        if self.media.denoise.spec(id).is_some() {
+        let key = self.denoise_spec(p).map(|s| s.1);
+        if self.media.denoise.spec(id).is_some_and(|s| Some(&s.key) == key.as_ref()) {
             return PhotoState::Ready;
         }
-        if let Some(r) = self.denoise.running.as_ref().filter(|r| r.photo == id) {
+        if let Some(r) = self.denoise.running.as_ref().filter(|r| r.photo == id && Some(&r.key) == key.as_ref()) {
             return PhotoState::Running { done: r.progress.done.load(Ordering::Relaxed), total: r.progress.total.load(Ordering::Relaxed) };
         }
         if let Some(ahead) = self.denoise.queue.iter().position(|q| *q == id) {
             return PhotoState::Queued { ahead: ahead + usize::from(self.denoise.running.is_some()) };
         }
-        let key = self.denoise_spec(p).map(|s| s.1);
         match self.denoise.failed.get(&id) {
             Some(f) if Some(&f.key) == key.as_ref() => PhotoState::Failed { why: f.why.clone(), unsupported: f.unsupported },
             _ => PhotoState::Idle,
@@ -230,13 +348,15 @@ impl Session {
         let mut added = 0;
         for id in ids {
             let Some(p) = self.catalog.photo(*id).cloned() else { continue };
-            if !eligible(&p) || self.media.denoise.spec(*id).is_some() || self.denoise.queue.contains(id) {
-                continue;
-            }
-            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id) || self.denoise.queue.len() >= MAX_QUEUE {
+            if !eligible(&p) || self.denoise.queue.contains(id) || self.denoise.queue.len() >= MAX_QUEUE {
                 continue;
             }
             let Some((_, key)) = self.denoise_spec(&p) else { continue };
+            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key)
+                || self.media.denoise.spec(*id).is_some_and(|spec| spec.key == key)
+            {
+                continue;
+            }
             if retry {
                 self.denoise.failed.remove(id);
             } else if self.denoise.failed.get(id).is_some_and(|f| f.key == key) {
@@ -281,19 +401,21 @@ impl Session {
             .collect()
     }
 
-    fn denoise_job_spec(&self, p: &Photo, parallel: usize) -> Option<JobSpec> {
+    fn denoise_job_spec(&self, p: &Photo, settings: &DevelopSettings, parallel: usize) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
-        let (spec, _) = self.denoise_spec(p)?;
-        let active = self.denoise_active_for(p)?;
+        let active = self.denoise_resolve(p, settings).ok()?;
+        let key = product_key(&active.fingerprint, p);
+        let product = product_path(&self.denoise_products_dir()?, &key);
         Some(JobSpec {
             path: path.clone(),
             read: self.media.file_bytes.clone(),
-            product: spec.product,
-            key: spec.key,
+            product,
+            key,
             manifest: active.manifest.clone(),
             onnx: active.onnx.clone(),
             model: active.model.clone(),
             loader: self.denoise.loader.clone(),
+            warm_model: self.denoise.warm_model.clone(),
             parallel,
             run_on: self.denoise.settings.run_on(),
         })
@@ -303,10 +425,10 @@ impl Session {
     fn denoise_start_next(&mut self, parallel: usize) {
         while let Some(id) = self.denoise.queue.pop_front() {
             let Some(p) = self.catalog.photo(id).cloned() else { continue };
-            if !eligible(&p) || self.media.denoise.spec(id).is_some() {
+            if !eligible(&p) {
                 continue;
             }
-            let Some(spec) = self.denoise_job_spec(&p, parallel) else { continue };
+            let Some(spec) = self.denoise_job_spec(&p, &p.develop, parallel) else { continue };
             // another session or an export may have made it since it was queued
             if product::is_current(&spec.product, &spec.key) {
                 self.denoise_check_photo(id);
@@ -316,6 +438,8 @@ impl Session {
             let outcome: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
             let (key, product) = (spec.key.clone(), spec.product.clone());
             let (worker_progress, worker_outcome) = (progress.clone(), outcome.clone());
+            #[cfg(test)]
+            let outcome_ready = self.denoise.next_outcome_ready.take();
             let started = std::thread::Builder::new().name("denoise".into()).stack_size(STACK).spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_product(&spec, Some(&worker_progress))));
                 let o = match result {
@@ -326,6 +450,10 @@ impl Session {
                     Err(_) => Outcome::Failed("the denoiser stopped unexpectedly".into(), false),
                 };
                 *worker_outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
+                #[cfg(test)]
+                if let Some(ready) = outcome_ready {
+                    let _ = ready.send(());
+                }
             });
             match started {
                 Ok(_) => {
@@ -345,6 +473,10 @@ impl Session {
         let Some(r) = &self.denoise.running else { return };
         let Some(outcome) = r.outcome.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         let Some(r) = self.denoise.running.take() else { return };
+        if self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key) {
+            self.denoise.generation += 1;
+            return;
+        }
         match outcome {
             Outcome::Done => {
                 self.denoise.made += 1;
@@ -399,12 +531,16 @@ impl Session {
             }
             if std::fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(size);
+                if let Some(key) = path.file_stem().and_then(|s| s.to_str()) {
+                    self.denoise.products.remove(key);
+                }
                 gone.insert(path);
             }
         }
         if gone.is_empty() {
             return;
         }
+        self.denoise.eviction_epoch += 1;
         for id in self.media.denoise.ids() {
             if self.media.denoise.spec(id).is_some_and(|s| gone.contains(&s.product)) {
                 self.media.denoise.remove(id);
@@ -427,7 +563,10 @@ impl Session {
             }
         }
         self.denoise.failed.clear();
-        self.denoise.touch();
+        if files > 0 {
+            self.denoise.eviction_epoch += 1;
+        }
+        self.denoise_reindex();
         (files, bytes)
     }
 
@@ -522,6 +661,16 @@ impl Session {
         }
     }
 
+    pub(crate) fn denoise_note_product(&mut self, key: &str) {
+        // A render can arrive after its product was evicted or the library's cache was cleared.
+        if !self.denoise.products.contains(key)
+            && let Some(dir) = self.denoise_products_dir()
+            && product::is_current(&product_path(&dir, key), key)
+        {
+            self.denoise.products.insert(key.to_owned());
+        }
+    }
+
     pub(crate) fn denoise_made(&self) -> u64 {
         self.denoise.made
     }
@@ -540,23 +689,39 @@ impl Session {
             return Ok(None);
         }
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
+        self.denoise_refresh_active(false);
+        self.denoise_check_photo(id);
+        self.denoise_for_settings(&p, settings, true)
+    }
+
+    /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.
+    pub(crate) fn denoise_for_settings(
+        &self,
+        p: &Photo,
+        settings: &DevelopSettings,
+        make_missing: bool,
+    ) -> Result<Option<(DenoiseSpec, PairLoader)>, String> {
         let Some(loader) = self.media.denoise.loader.clone() else { return Ok(None) };
-        if !eligible(&p) {
+        if settings.denoise_amount() <= 0.0 || !eligible(p) {
             return Ok(None);
         }
-        self.denoise_refresh_active(false);
         let name = &p.file_name;
-        if self.denoise_active_for(&p).is_none() {
-            let kind = if domain_of(&p) == Some(Domain::RgbToRgb) { "finished pictures" } else { "raw photos" };
-            return Err(format!(
-                "{name}: Denoise is on for this photo but no denoise model is chosen for {kind}; choose one in Settings, or set Denoise to 0"
-            ));
+        let active = match self.denoise_lookup(p, settings) {
+            Ok(a) => a,
+            Err(Unresolved::NoModel(kind)) => {
+                return Err(format!(
+                    "{name}: Denoise is on for this photo but no denoise model is chosen for {kind}; choose one in Settings, or set Denoise to 0"
+                ));
+            }
+            Err(Unresolved::Missing(why)) => return Err(format!("{name}: {why}")),
+        };
+        let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
+        if !make_missing {
+            let key = product_key(&active.fingerprint, p);
+            return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
         }
-        if self.denoise_products_dir().is_none() {
-            return Err(format!("{name}: Denoise needs a library on disk to keep its pictures in"));
-        }
-        self.denoise_check_photo(id);
-        let Some(job) = self.denoise_job_spec(&p, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None)) else {
+        let Some(job) = self.denoise_job_spec(p, settings, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None))
+        else {
             return Ok(None);
         };
         let label = name.clone();
