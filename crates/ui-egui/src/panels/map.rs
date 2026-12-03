@@ -103,7 +103,12 @@ fn refresh_points(app: &mut LightcraftApp) {
             None => without += 1,
         }
     }
-    app.map_points = Points { generation: Some(generation), points, without, ..Points::default() };
+    // the same photos at the same places (a rating or a label changed the list): what each saved
+    // location and folder holds is still right, so it isn't counted again
+    let same = points == app.map_points.points;
+    let inside = if same { app.map_points.inside.take() } else { None };
+    let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the
@@ -556,7 +561,8 @@ pub(super) fn apply_view_area(app: &mut LightcraftApp) {
 }
 
 /// `map.setView {lat?, lon?, zoom?}`: what is given must be a finite number (lat −90…90, shown
-/// within the map's ±85.05°; lon wrapped; zoom 1…the source's max), else nothing changes.
+/// within the map's ±85.05°; lon wrapped; zoom 0…24, shown within the map style's own range, so
+/// `zoom: 22` on OpenStreetMap shows zoom 19), else nothing changes.
 fn set_view(app: &mut LightcraftApp, p: &Value, max_zoom: f64) -> Result<(), String> {
     let num = |k: &str| -> Result<Option<f64>, String> {
         match p.get(k) {
@@ -568,8 +574,8 @@ fn set_view(app: &mut LightcraftApp, p: &Value, max_zoom: f64) -> Result<(), Str
     if lat.is_some_and(|l| !(-90.0..=90.0).contains(&l)) {
         return Err("map.setView: `lat` must be −90…90".into());
     }
-    if zoom.is_some_and(|z| !(0.0..=24.0).contains(&z)) {
-        return Err(format!("map.setView: `zoom` must be {MIN_ZOOM}…{max_zoom}"));
+    if zoom.is_some_and(|z| !(0.0..=f64::from(lightcraft_engine::map::mercator::MAX_ZOOM)).contains(&z)) {
+        return Err(format!("map.setView: `zoom` must be 0…{}", lightcraft_engine::map::mercator::MAX_ZOOM));
     }
     let m = &mut app.ui.map;
     if let Some(l) = lat {
@@ -998,10 +1004,10 @@ pub fn mini_map(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pos:
     // the tile provider's credit, always visible (tile licences require it)
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
-        let g = painter.layout(credit, FontId::proportional(9.5), Color32::from_gray(40), (w - 8.0).max(20.0));
+        let g = painter.layout(credit, FontId::proportional(9.5), CREDIT_TEXT, (w - 8.0).max(20.0));
         let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 6.0, rect.bottom() - g.size().y - 4.0), g.size() + vec2(6.0, 4.0));
-        painter.rect_filled(r, 2.0, Color32::from_white_alpha(200));
-        painter.galley(r.min + vec2(3.0, 2.0), g, Color32::from_gray(40));
+        painter.rect_filled(r, 2.0, CREDIT_PLATE);
+        painter.galley(r.min + vec2(3.0, 2.0), g, CREDIT_TEXT);
         crate::widgets::register(ui, "info:miniMapAttribution", r);
     }
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
@@ -1059,14 +1065,15 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 /// The notes over the map: what Untagged shows (and what to do with it), and "N photos without GPS"
 /// at the bottom left.
 fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &crate::state::MapUi) {
+    let t = Tokens::get(ui.ctx());
     // Untagged: what the filmstrip holds, and what to do with it
     if map_ui.filter == LocationFilter::Untagged && app.map_points.without > 0 {
         let text = crate::i18n::tr("Untagged: the filmstrip shows the photos without a location. Drag them onto the map to place them.");
-        let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), Color32::WHITE, (canvas_rect.width() - 80.0).max(120.0));
+        let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
         let top = canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H + 12.0 } else { 12.0 };
         let r = Rect::from_center_size(pos2(canvas_rect.center().x, top + g.size().y / 2.0 + 6.0), g.size() + vec2(20.0, 12.0));
-        ui.painter().rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(20, 24, 28, 225));
-        ui.painter().galley(r.min + vec2(10.0, 6.0), g, Color32::WHITE);
+        ui.painter().rect_filled(r, 6.0, t.chrome);
+        ui.painter().galley(r.min + vec2(10.0, 6.0), g, t.text);
         crate::widgets::register(ui, "map:untaggedNote", r);
     }
 
@@ -1075,10 +1082,10 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
         let n = app.map_points.without;
         let text = if n == 1 { crate::i18n::tr("1 photo without GPS").to_string() } else { crate::i18n::tr_format!("{n} photos without GPS", n = n) };
         let at = pos2(canvas_rect.left() + 12.0, canvas_rect.bottom() - TOOLBAR_H - 10.0);
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), Color32::WHITE);
+        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), t.text);
         let r = Rect::from_min_size(pos2(at.x, at.y - galley.size().y - 8.0), galley.size() + vec2(14.0, 8.0));
-        ui.painter().rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(20, 24, 28, 210));
-        ui.painter().galley(r.min + vec2(7.0, 4.0), galley, Color32::WHITE);
+        ui.painter().rect_filled(r, 4.0, t.chrome);
+        ui.painter().galley(r.min + vec2(7.0, 4.0), galley, t.text);
         crate::widgets::register(ui, "map:withoutGps", r);
     }
 }
@@ -1226,7 +1233,7 @@ fn draw_pins(
         if let [id] = c.ids[..] {
             if moving == Some(id) {
                 // the pin being moved: a faint mark where it was
-                painter.circle_stroke(pos2(at.x, at.y - 12.0), 7.0, Stroke::new(1.5, Color32::from_white_alpha(120)));
+                painter.circle_stroke(pos2(at.x, at.y - 12.0), 7.0, Stroke::new(1.5, MARK_EDGE_HOVER.gamma_multiply(0.5)));
                 continue;
             }
             render_single_pin(painter, at, n_selected > 0, is_hovered);
@@ -1360,8 +1367,8 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: P
     crate::panels::grid::request_thumb(app, PhotoId(shown), 256, 6);
     app.map_drawn.hover_photo = Some(shown);
     let p = ui.painter();
-    p.rect_filled(card, 6.0, Color32::from_rgba_unmultiplied(24, 28, 34, 240));
-    p.rect_stroke(card, 6.0, Stroke::new(1.0, Color32::from_white_alpha(80)), StrokeKind::Inside);
+    p.rect_filled(card, 6.0, t.chrome);
+    p.rect_stroke(card, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
     let area = card.shrink(6.0);
     match app.renderer.thumb(PhotoId(shown)) {
         Some(tex) => {
@@ -1379,7 +1386,7 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: P
         let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
         let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
         p.rect_filled(b, 8.0, SELECTED_BUBBLE);
-        p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), Color32::WHITE);
+        p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
         // over the card: the next frame shows the photo stepped to
         for (icon, key, step, x) in
             [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
@@ -1411,12 +1418,8 @@ fn select_pin(app: &mut LightcraftApp, ui: &egui::Ui, ids: &[PhotoId], m: egui::
 }
 
 fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
-    let pin_color = if selected {
-        Color32::from_rgb(255, 204, 0) // Yellow for selected
-    } else {
-        Color32::from_rgb(255, 115, 0) // Orange for unselected
-    };
-    let border_color = if hovered { Color32::WHITE } else { Color32::from_black_alpha(180) };
+    let pin_color = if selected { PIN_SELECTED } else { PIN };
+    let border_color = if hovered { MARK_EDGE_HOVER } else { MARK_EDGE };
 
     // Pin head circle
     let head_center = pos2(pos.x, pos.y - 12.0);
@@ -1424,7 +1427,7 @@ fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
     p.circle_stroke(head_center, 7.0, Stroke::new(1.5, border_color));
 
     // Center dot
-    p.circle_filled(head_center, 2.5, Color32::WHITE);
+    p.circle_filled(head_center, 2.5, MARK_TEXT);
 
     // Pin point
     p.line_segment([pos2(pos.x, pos.y - 5.0), pos], Stroke::new(2.0, pin_color));
@@ -1434,9 +1437,10 @@ fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
 /// bubble at its top right with how many are selected.
 fn render_cluster_badge(p: &Painter, pos: Pos2, count: usize, selected_count: usize, hovered: bool) {
     let selected = selected_count > 0;
-    let badge_color = if selected { Color32::from_rgb(255, 204, 0) } else { Color32::from_rgb(240, 100, 20) };
-    let text_color = if selected { Color32::BLACK } else { Color32::WHITE };
-    let border_stroke = Stroke::new(if hovered { 2.0 } else { 1.2 }, if hovered { Color32::WHITE } else { Color32::from_black_alpha(160) });
+    let badge_color = if selected { PIN_SELECTED } else { GROUP_BADGE };
+    // (dark on the light yellow, white on the orange)
+    let text_color = if selected { Color32::BLACK } else { MARK_TEXT };
+    let border_stroke = Stroke::new(if hovered { 2.0 } else { 1.2 }, if hovered { MARK_EDGE_HOVER } else { MARK_EDGE });
 
     let label = count.to_string();
     let badge_w = (label.len() as f32 * 8.0 + 16.0).max(28.0);
@@ -1450,12 +1454,27 @@ fn render_cluster_badge(p: &Painter, pos: Pos2, count: usize, selected_count: us
         let w = (text.len() as f32 * 6.5 + 8.0).max(16.0);
         let bubble = Rect::from_center_size(pos2(badge_rect.right() - 2.0, badge_rect.top() - 2.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, SELECTED_BUBBLE);
-        p.rect_stroke(bubble, 8.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), Color32::WHITE);
+        p.rect_stroke(bubble, 8.0, Stroke::new(1.0, MARK_EDGE_HOVER), StrokeKind::Inside);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), MARK_TEXT);
     }
 }
 
 /// The selected-count bubble on a cluster (dark, so it reads on the yellow badge and the map).
+// Marks drawn on the map's tiles: the tiles are pictures no theme changes, so these are picked to
+// stand out on them (light streets, green parks, blue water), not from the theme's tokens.
+/// A photo pin, and one selected.
+const PIN: Color32 = Color32::from_rgb(255, 115, 0);
+const PIN_SELECTED: Color32 = Color32::from_rgb(255, 204, 0);
+/// A group's badge (selected: [`PIN_SELECTED`]).
+const GROUP_BADGE: Color32 = Color32::from_rgb(240, 100, 20);
+/// The outline of a mark, and of a hovered one.
+const MARK_EDGE: Color32 = Color32::from_black_alpha(170);
+const MARK_EDGE_HOVER: Color32 = Color32::WHITE;
+/// Text and dots on a mark.
+const MARK_TEXT: Color32 = Color32::WHITE;
+/// The tile credit: dark text on a light plate, as on the tiles it sits on.
+const CREDIT_TEXT: Color32 = Color32::from_gray(38);
+const CREDIT_PLATE: Color32 = Color32::from_rgba_premultiplied(205, 205, 205, 205);
 const SELECTED_BUBBLE: Color32 = Color32::from_rgb(30, 110, 230);
 
 /// Photos carried from the filmstrip over the map (`zone`: not over its filter bar or toolbar):
@@ -1492,7 +1511,7 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
         let w = (text.len() as f32 * 6.5 + 10.0).max(18.0);
         let bubble = Rect::from_center_size(pos2(at.x + 12.0, at.y - 22.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.accent);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), Color32::WHITE);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), MARK_TEXT);
     }
 }
 
@@ -1501,7 +1520,7 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let bar_rect = Rect::from_min_size(pos2(canvas.left() + 16.0, canvas.top() + 14.0), vec2(canvas.width() - 32.0, 36.0));
     crate::widgets::register(ui, "map:filterBar", bar_rect);
 
-    let bar_bg = Color32::from_rgba_unmultiplied(20, 24, 28, 220);
+    let bar_bg = t.chrome;
     ui.painter().rect_filled(bar_rect, 6.0, bar_bg);
     ui.painter().rect_stroke(bar_rect, 6.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
 
@@ -1517,7 +1536,7 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Location Filter:")).strong().color(Color32::WHITE));
+        ui.label(egui::RichText::new(crate::i18n::tr("Location Filter:")).strong().color(t.text));
         ui.add_space(8.0);
 
         let filters = [
@@ -1538,7 +1557,7 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(10.0);
-            ui.label(egui::RichText::new(format!("{:.4}°, {:.4}°", center.lat, center.lon)).small().color(Color32::LIGHT_GRAY));
+            ui.label(egui::RichText::new(format!("{:.4}°, {:.4}°", center.lat, center.lon)).small().color(t.text_dim));
         });
     });
     if let Some(f) = chosen {
@@ -1563,7 +1582,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let bar_h = 36.0;
     let bar_rect = Rect::from_min_max(pos2(canvas.left(), canvas.bottom() - bar_h), canvas.max);
 
-    ui.painter().rect_filled(bar_rect, 0.0, Color32::from_rgba_unmultiplied(16, 20, 24, 235));
+    ui.painter().rect_filled(bar_rect, 0.0, t.chrome);
     ui.painter().line_segment([pos2(bar_rect.left(), bar_rect.top()), pos2(bar_rect.right(), bar_rect.top())], Stroke::new(1.0, t.button_border));
 
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
@@ -1585,7 +1604,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         let max_zoom = f64::from(current.max_zoom());
         if shown("style") {
             ui.add_space(12.0);
-            ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(Color32::LIGHT_GRAY));
+            ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(t.text_dim));
             // only the sources usable now: the Esri layers are not offered (docs/map.md)
             let offered = app.session.map.offered();
             let items: Vec<(usize, &str, &str)> = offered.iter().enumerate().map(|(i, p)| (i, p.label(), p.id())).collect();
@@ -1648,44 +1667,42 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
         let p = ui.painter();
-        let g = p.layout(credit, FontId::proportional(10.0), Color32::from_gray(35), (canvas.width() - 24.0).max(40.0));
+        let g = p.layout(credit, FontId::proportional(10.0), CREDIT_TEXT, (canvas.width() - 24.0).max(40.0));
         let r = Rect::from_min_size(pos2(canvas.right() - g.size().x - 8.0, bar_rect.top() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
-        p.rect_filled(r, 2.0, Color32::from_white_alpha(210));
-        p.galley(r.min + vec2(4.0, 2.0), g, Color32::from_gray(35));
+        p.rect_filled(r, 2.0, CREDIT_PLATE);
+        p.galley(r.min + vec2(4.0, 2.0), g, CREDIT_TEXT);
         crate::widgets::register(ui, "map:attribution", r);
     }
     fit_clicked
 }
 
 fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::state::MapUi) {
+    let t = Tokens::get(ui.ctx());
     // above the tile credit (which sits just above the toolbar and must stay visible)
     let legend_rect = Rect::from_min_size(pos2(canvas.right() - 210.0, canvas.bottom() - TOOLBAR_H - 30.0 - 124.0), vec2(196.0, 124.0));
     let p = ui.painter();
 
-    p.rect_filled(legend_rect, 6.0, Color32::from_rgba_unmultiplied(20, 24, 28, 230));
-    p.rect_stroke(legend_rect, 6.0, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Inside);
+    p.rect_filled(legend_rect, 6.0, t.chrome);
+    p.rect_stroke(legend_rect, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
 
-    let items = [
-        (Color32::from_rgb(255, 115, 0), "Unselected photo"),
-        (Color32::from_rgb(255, 204, 0), "Selected photo"),
-        (Color32::from_rgb(240, 100, 20), "Group / cluster"),
-    ];
+    let items = [(PIN, "Unselected photo"), (PIN_SELECTED, "Selected photo"), (GROUP_BADGE, "Group / cluster")];
 
     for (i, (color, text)) in items.iter().enumerate() {
         let y = legend_rect.top() + 20.0 + i as f32 * 28.0;
         p.circle_filled(pos2(legend_rect.left() + 20.0, y), 5.0, *color);
-        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), FontId::proportional(11.0), Color32::WHITE);
+        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), FontId::proportional(11.0), t.text);
     }
 }
 
 fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos2, photo_id: PhotoId, map_ui: &mut crate::state::MapUi) {
+    let t = Tokens::get(ui.ctx());
     let card_w = 230.0;
     let card_h = 100.0;
     let card_rect = Rect::from_min_size(pos2(pin_pos.x - card_w / 2.0, pin_pos.y - card_h - 18.0), vec2(card_w, card_h));
 
     let p = ui.painter();
-    p.rect_filled(card_rect, 6.0, Color32::from_rgba_unmultiplied(24, 28, 34, 245));
-    p.rect_stroke(card_rect, 6.0, Stroke::new(1.2, Color32::from_white_alpha(70)), StrokeKind::Inside);
+    p.rect_filled(card_rect, 6.0, t.chrome);
+    p.rect_stroke(card_rect, 6.0, Stroke::new(1.2, t.divider), StrokeKind::Inside);
 
     let Some(ph) = app.session.catalog.photo(photo_id) else { return };
     let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
@@ -1694,7 +1711,7 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(&ph.file_name).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new(&ph.file_name).strong().color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 if ui.button("X").clicked() {
@@ -1707,7 +1724,7 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
         if let Some(ref cap) = ph.captured {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(cap).small().color(Color32::LIGHT_GRAY));
+                ui.label(egui::RichText::new(cap).small().color(t.text_dim));
             });
         }
 
@@ -1742,7 +1759,7 @@ fn render_left_navigator(
     let t = Tokens::get(ui.ctx());
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
 
-    ui.painter().rect_filled(left_rect, 0.0, Color32::from_rgb(26, 30, 36));
+    ui.painter().rect_filled(left_rect, 0.0, t.chrome);
     ui.painter()
         .line_segment([pos2(left_rect.right(), left_rect.top()), pos2(left_rect.right(), left_rect.bottom())], Stroke::new(1.0, t.button_border));
 
@@ -1752,7 +1769,7 @@ fn render_left_navigator(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(crate::i18n::tr("Navigator")).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new(crate::i18n::tr("Navigator")).strong().color(t.text));
         });
 
         ui.add_space(4.0);
@@ -1782,7 +1799,7 @@ fn render_left_navigator(
         }
 
         let nav_painter = ui.painter().with_clip_rect(mini_rect);
-        nav_painter.rect_filled(mini_rect, 4.0, Color32::from_rgb(18, 22, 26));
+        nav_painter.rect_filled(mini_rect, 4.0, t.inset);
 
         // Render overview map tiles (only what it shows: no ring)
         tiles::draw(&mut app.session, &nav_painter, mini_rect, *center, nav_zoom, 0);
@@ -1795,9 +1812,9 @@ fn render_left_navigator(
         let box_h_clamped = box_h.clamp(6.0, mini_rect.height() * 1.5);
         let view_rect = Rect::from_center_size(mini_rect.center(), vec2(box_w_clamped, box_h_clamped));
 
-        nav_painter.rect_filled(view_rect, 1.0, Color32::from_white_alpha(35));
-        nav_painter.rect_stroke(view_rect, 1.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Middle);
-        nav_painter.circle_filled(mini_rect.center(), 2.0, Color32::from_rgb(255, 204, 0));
+        nav_painter.rect_filled(view_rect, 1.0, MARK_EDGE_HOVER.gamma_multiply(0.14));
+        nav_painter.rect_stroke(view_rect, 1.0, Stroke::new(1.5, MARK_EDGE_HOVER), StrokeKind::Middle);
+        nav_painter.circle_filled(mini_rect.center(), 2.0, PIN_SELECTED);
 
         // Frame
         ui.painter().rect_stroke(mini_rect, 4.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
@@ -1845,7 +1862,7 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
             true,
             &crate::panels::left::disclosure_name(open, name),
         );
-        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Color32::WHITE)).sense(Sense::click()));
+        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::click()));
         if toggle.clicked() || label.clicked() {
             map_ui.albums_open = !open;
         }
@@ -1873,6 +1890,24 @@ mod tests {
         assert!((across.lon + 170.0).abs() < 1e-6, "{across:?}");
         let north = moved_by(at(80.0, 0.0), vec2(0.0, -10_000.0), 2.0);
         assert!(north.lat > 85.0 && north.lat <= 85.06, "{north:?}");
+    }
+
+    /// Rating a photo rebuilds the list of points, but the photos are where they were: the photos
+    /// each saved location holds aren't found again (a recount over every point and location).
+    /// A photo moved: they are.
+    #[test]
+    fn a_rating_keeps_the_saved_locations_counts_and_a_move_drops_them() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let ids: Vec<u64> = app.session.visible().iter().map(|p| p.0).collect();
+        app.session.execute("photo.setGps", &json!({"ids": &ids[..2], "lat": 48.86, "lon": 2.33})).unwrap();
+        refresh_points(&mut app);
+        app.map_points.inside = Some((7, std::collections::HashMap::new()));
+        app.session.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 4})).unwrap();
+        refresh_points(&mut app);
+        assert!(app.map_points.inside.is_some(), "a rating: the counts stay");
+        app.session.execute("photo.setGps", &json!({"ids": [ids[0]], "lat": 40.0, "lon": 2.33})).unwrap();
+        refresh_points(&mut app);
+        assert!(app.map_points.inside.is_none(), "a move: counted again");
     }
 
     #[test]
