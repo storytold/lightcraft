@@ -78,10 +78,12 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     list
 }
 
-/// A click on face number `i` of `list`: select it (or deselect it), or with Shift every face from the last one clicked.
+/// A click on face number `i` of `list`: select it (or deselect it), or with Shift every face from the last one clicked,
+/// where it is now; if that one is gone, a Shift-click selects as a click does.
 fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
     let Some(f) = list.faces.get(i) else { return };
-    match app.ui.unnamed_anchor.filter(|_| shift) {
+    let anchor = app.ui.unnamed_anchor.filter(|_| shift).and_then(|k| list.faces.iter().position(|g| (g.photo, g.index) == k));
+    match anchor {
         Some(a) => {
             for f in list.faces.get(a.min(i)..=a.max(i)).unwrap_or_default() {
                 app.ui.unnamed_selected.insert((f.photo, f.index));
@@ -92,7 +94,7 @@ fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
             if !app.ui.unnamed_selected.remove(&key) {
                 app.ui.unnamed_selected.insert(key);
             }
-            app.ui.unnamed_anchor = Some(i);
+            app.ui.unnamed_anchor = Some(key);
         }
     }
     // typing goes to the name box at once

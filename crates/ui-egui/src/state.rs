@@ -24,7 +24,7 @@ pub struct UnnamedBeforeClick {
     /// The face clicked (photo, region).
     pub face: (u64, usize),
     pub selected: std::collections::HashSet<(u64, usize)>,
-    pub anchor: Option<usize>,
+    pub anchor: Option<(u64, usize)>,
     /// The name being typed, which is cleared when the click leaves nothing selected.
     pub name: String,
 }
@@ -202,7 +202,7 @@ pub struct UiState {
     #[serde(skip)]
     pub unnamed_name: String,
     #[serde(skip)]
-    pub unnamed_anchor: Option<usize>,
+    pub unnamed_anchor: Option<(u64, usize)>,
     #[serde(skip)]
     pub unnamed_focus: bool,
     /// The unnamed face last clicked and what that click changed, as `more_before_click`.

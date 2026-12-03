@@ -1491,6 +1491,50 @@ fn a_double_click_on_an_unnamed_face_keeps_the_name_typed_and_drops_faces_gone_m
     }
 }
 
+/// A Shift-click on an unnamed face selects from the face last clicked, also when the list changed in between; if that
+/// face is gone, it selects only the face clicked.
+#[test]
+fn a_shift_click_on_an_unnamed_face_starts_from_the_face_last_clicked_when_the_list_changed() {
+    use lightcraft_catalog::Op;
+    let t = Duration::from_secs(10);
+    // the face removed between the clicks: one before the face last clicked, or that face
+    for (gone, expected) in [(0, vec![1, 2]), (2, vec![1])] {
+        let mut h = demo([1400.0, 900.0]);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(4).collect();
+        for id in &ids {
+            let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+            meta.regions = vec![lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.55 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+            }];
+            h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+        }
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.settle(SETTLE);
+        h.step();
+        let tile = |i: usize| format!("unnamed-face:{}:0", ids[i].0);
+        h.request("ui.clickWidget", json!({"id": tile(2)}), t);
+        for _ in 0..90 {
+            h.step();
+        }
+        let mut meta = h.app.session.catalog.photo(ids[gone]).unwrap().meta.clone();
+        meta.regions.clear();
+        h.app.session.commit("remove", Op::SetMeta { id: ids[gone], meta: Box::new(meta) }).unwrap();
+        for _ in 0..3 {
+            h.step();
+        }
+        let at = h.app.widgets.iter().find(|(w, _)| *w == tile(1)).map(|(_, r)| r.center()).unwrap();
+        h.request("ui.click", json!({"x": at.x, "y": at.y, "shift": true}), t);
+        for _ in 0..3 {
+            h.step();
+        }
+        let expected: std::collections::HashSet<_> = expected.iter().map(|i: &usize| (ids[*i].0, 0)).collect();
+        assert_eq!(h.app.ui.unnamed_selected, expected, "face {gone} removed");
+    }
+}
+
 /// By keyboard, Space on a focused unnamed face selects it (the focus stays, to go on to the next) and Return opens its
 /// photo, as a double click does.
 #[test]
