@@ -288,7 +288,36 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// Install the browser's separately downloaded Chinese face alongside the embedded faces.
 pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
-    ctx.set_fonts(font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese));
+    let definitions = font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese);
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
+    ctx.set_fonts(definitions);
+}
+
+fn installed_fonts_id() -> egui::Id {
+    egui::Id::unique("lightcraft-installed-fonts")
+}
+
+/// The framework lays its text out by what it knows of the fonts installed through it: whether a `semibold` family
+/// exists (strong text, titles and section headers draw in it, else in the regular face) and the leading face's
+/// line height (control and row heights). LightCraft installs its own definitions, which the framework never sees,
+/// so its headings drew regular and its rows short. Installing the framework's default stack first records those
+/// facts: its proportional face is the same Inter, and its `semibold` family has the same name as
+/// [`FONT_SEMIBOLD`]. LightCraft's definitions then replace the stack's faces. (A framework gap: an app with its own
+/// font definitions has no call that records them; see the port's framework-gaps.md.)
+///
+/// Once per context, before a pass (`LightcraftApp::try_install_framework`): inside a pass the framework's install asks
+/// for the pass to be run again. LightCraft's own definitions, when they are installed already, go back at once.
+pub fn tell_framework_fonts(ctx: &egui::Context) {
+    use craft::ui::fonts::{I18nScripts, UiFonts};
+    let told = egui::Id::unique("lightcraft-framework-fonts-told");
+    if ctx.data(|d| d.get_temp::<bool>(told)).is_some() {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(told, true));
+    let _ = UiFonts::new(&I18nScripts).install(ctx);
+    if let Some(definitions) = ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(installed_fonts_id())) {
+        ctx.set_fonts(FontDefinitions::clone(&definitions));
+    }
 }
 
 /// Inter remains the default UI face. Egui's default faces and craft-fonts cover other scripts;
@@ -407,6 +436,59 @@ fn theme_id() -> egui::Id {
     egui::Id::unique("lightcraft-theme")
 }
 
+/// The framework theme for `kind`: the suite default with LightCraft's own colours pinned on the framework's
+/// surfaces, text, lines, hover and pressed fills and accent (selection, focus and text-selection looks stay the
+/// framework's: suite-wide look changes come as a group, UI522), so framework panels, docks, dialogs and controls sit in the same
+/// colours as LightCraft's own chrome (the suite default's lighter grey panels and dialogs looked like a different
+/// app). One definition per theme for the life of the process, so the framework's token cache keeps its identity.
+pub fn framework_theme(kind: ThemeKind) -> Option<Arc<craft::theme::ThemeDef>> {
+    static THEMES: std::sync::OnceLock<Vec<Option<Arc<craft::theme::ThemeDef>>>> = std::sync::OnceLock::new();
+    let all = THEMES.get_or_init(|| ThemeKind::ALL.iter().map(|&kind| build_framework_theme(kind).map(Arc::new)).collect());
+    ThemeKind::ALL.iter().position(|&k| k == kind).and_then(|at| all.get(at)).cloned().flatten()
+}
+
+/// The dim behind a modal dialog: the window's colours at about 45%, as LightCraft's dialogs always dimmed it.
+pub const SCRIM_ALPHA: u8 = 140;
+
+fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
+    use craft::theme::{ColorToken as C, ModeSeeds, Rgba, ThemeId, Variants};
+    let base = craft::theme::builtins().iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT)?;
+    let t = Tokens::for_kind(kind);
+    let mut theme = base.clone();
+    theme.id = ThemeId::parse(&format!("lightcraft.{}", kind.id())).ok()?;
+    theme.name = format!("LightCraft {}", kind.label());
+    theme.apps.clear();
+    theme.mode_seeds = ModeSeeds::default();
+    theme.seeds.neutral = Rgba::from(t.chrome);
+    theme.seeds.accent = Rgba::from(t.accent);
+    theme.variants = if kind.is_dark() { Variants::DarkOnly } else { Variants::LightOnly };
+    let pins = if kind.is_dark() { &mut theme.pins.dark } else { &mut theme.pins.light };
+    // (the suite default's own pins stay for every token not set here: its selection and focus looks among them)
+    for (token, color) in [
+        // the dock's tab strip: a shade darker than the panels, so the shown tab reads as part of its panel
+        (C::SurfaceBackground, t.inset),
+        (C::SurfaceChrome, t.chrome),
+        (C::SurfacePanel, t.chrome),
+        (C::SurfaceCanvas, t.canvas),
+        (C::SurfaceSunken, t.field),
+        (C::SurfaceControl, t.button),
+        (C::TextNormal, t.text),
+        (C::TextMuted, t.text_label),
+        (C::TextFaint, t.text_dim),
+        (C::TextDisabled, t.text_disabled),
+        (C::LineDivider, t.divider),
+        (C::LineBorder, t.field_border),
+        (C::LineControlEdge, t.button_border),
+        (C::StateHover, t.hover),
+        (C::StatePressed, t.pressed),
+        (C::AccentSolid, t.accent),
+    ] {
+        pins.colors.insert(token, Rgba::from(color));
+    }
+    pins.colors.insert(C::SurfaceScrim, Rgba::BLACK.with_alpha(SCRIM_ALPHA));
+    Some(theme)
+}
+
 /// The theme `ctx` is styled with (none before the first [`apply_kind`]).
 pub fn current(ctx: &egui::Context) -> Option<ThemeKind> {
     ctx.data(|d| d.get_temp::<ThemeKind>(theme_id()))
@@ -470,17 +552,30 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(popup) };
     v.window_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(window) };
     let w = &mut v.widgets;
-    craft_ui::theme::WidgetPalette { noninteractive: t.chrome, inactive: t.button, hovered: t.hover, active: t.pressed, open: t.hover }.apply_to(
-        w,
-        CornerRadius::same(4),
-        Stroke::new(1.0, t.text_label),
-    );
+    // Each widget state's fills, radius and foreground; the borders follow below.
+    for (widget, fill) in [
+        (&mut w.noninteractive, t.chrome),
+        (&mut w.inactive, t.button),
+        (&mut w.hovered, t.hover),
+        (&mut w.active, t.pressed),
+        (&mut w.open, t.hover),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.corner_radius = CornerRadius::same(4);
+        widget.fg_stroke = Stroke::new(1.0, t.text_label);
+    }
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
     w.inactive.bg_stroke = Stroke::new(1.0, t.button_border);
     ctx.set_visuals_of(egui::Theme::Dark, v.clone());
     ctx.set_visuals_of(egui::Theme::Light, v);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    let animation_time = crate::motion::animation_time(crate::motion::reduced(ctx));
     ctx.all_styles_mut(|s| {
+        // Plain labels sense nothing (as framework text doesn't): a selectable label is an egui widget with an id of
+        // its own, which the framework's measuring run lays out a second time in the same pass. Labels that should be
+        // copyable say so with `Label::selectable(true)`.
+        s.interaction.selectable_labels = false;
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
@@ -488,7 +583,10 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
         s.text_styles.insert(egui::TextStyle::Heading, FontId::new(16.0, FontFamily::Name(FONT_SEMIBOLD.into())));
-        s.animation_time = 0.08;
+        s.animation_time = animation_time;
+        // Captions and headings are not text to select (#1885); text meant for copying opts in
+        // with `Label::selectable(true)`.
+        s.interaction.selectable_labels = false;
     });
 }
 
@@ -570,6 +668,23 @@ mod tests {
         assert_eq!(first_frame(true), first_frame(false) + 1);
     }
 
+    /// The framework draws its panels, docks and dialogs in LightCraft's own colours in every theme (the suite
+    /// default's lighter grey looked like another app), and one definition per theme keeps the token cache's identity.
+    #[test]
+    fn the_framework_theme_carries_lightcraft_colours_in_every_theme() {
+        use craft::theme::{ColorToken, Rgba};
+        for kind in ThemeKind::ALL {
+            let theme = framework_theme(kind).expect("a framework theme");
+            let t = Tokens::for_kind(kind);
+            let pins = if kind.is_dark() { &theme.pins.dark } else { &theme.pins.light };
+            for (token, color) in [(ColorToken::SurfacePanel, t.chrome), (ColorToken::TextNormal, t.text), (ColorToken::AccentSolid, t.accent)] {
+                assert_eq!(pins.get(token), Some(Rgba::from(color)), "{kind:?}: {}", token.path());
+            }
+            assert_eq!(pins.get(ColorToken::SurfaceScrim).map(Rgba::a), Some(SCRIM_ALPHA), "{kind:?}: one dim behind every dialog");
+            assert!(Arc::ptr_eq(&theme, &framework_theme(kind).expect("a framework theme")), "{kind:?}");
+        }
+    }
+
     /// Every theme scrolls 100 points a wheel notch, and a zoom notch stays egui's stock ~1.22x
     /// (`exp(40 / 200)`) instead of growing with the longer scroll.
     #[test]
@@ -583,24 +698,79 @@ mod tests {
         }
     }
 
+    /// Drag the pointer across `label` from end to end, press Copy, and return what egui copied.
+    fn drag_and_copy(label: impl Fn() -> egui::Label) -> Option<String> {
+        let ctx = egui::Context::default();
+        apply_kind(&ctx, ThemeKind::default());
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| rect = ui.add(label()).rect);
+            out.textures_delta.clear();
+            (out.platform_output.commands, rect)
+        };
+        let (_, rect) = frame(vec![]);
+        let (from, to) = (rect.left_center() + egui::vec2(1.0, 0.0), rect.right_center() - egui::vec2(1.0, 0.0));
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut commands = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![egui::Event::Copy],
+        ] {
+            commands.extend(frame(events).0);
+        }
+        commands.into_iter().find_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text) } else { None })
+    }
+
+    /// #1885: a panel caption is not text to select, as in Lightroom; text a dialog offers for
+    /// copying (a path) opts in and still copies.
+    #[test]
+    fn static_labels_cannot_be_drag_selected_but_opted_in_text_can() {
+        assert_eq!(drag_and_copy(|| egui::Label::new("Exposure")), None, "a plain label was selected and copied");
+        assert_eq!(drag_and_copy(|| egui::Label::new("/Users/me/Pictures").selectable(true)).as_deref(), Some("/Users/me/Pictures"));
+    }
+
     /// #736: the release input must carry Thai, not silently skip the check with an older pin.
     /// Exercise the Thai characters of the reported folder name through every egui family.
     #[test]
     fn thai_folder_name_has_glyphs_in_every_ui_family() {
+        folder_name_has_glyphs_in_every_ui_family("Thai", "Studio34 ถ่ายภาพงานแต่งงาน");
+    }
+
+    /// #1915: Hebrew folder names drew as boxes. The release input carries Noto Sans Hebrew, and
+    /// every egui family reaches it (letters, final forms, maqaf, geresh and gershayim, niqqud).
+    /// No ₪ here: Inter and Hack draw it before the Hebrew face, and Hack also holds monospace's
+    /// replacement glyph, where `has_glyph` answers false (the engine test checks ₪ in the face).
+    #[test]
+    fn hebrew_folder_name_has_glyphs_in_every_ui_family() {
+        folder_name_has_glyphs_in_every_ui_family("Hebr", "תמונות טנזניה 2024 ךםןףץ ־ ׳ ״ שָׁלוֹם");
+    }
+
+    /// The craft-fonts face for `script` is in every UI family and draws the non-ASCII
+    /// characters of `name` in each of them.
+    fn folder_name_has_glyphs_in_every_ui_family(script: &str, name: &str) {
         if lightcraft_engine::CRAFT_FONTS.is_empty() {
             lightcraft_testkit::skip!(Fonts, "built without CRAFT_FONTS_DIR: no craft-fonts to check");
             return;
         }
-        let thai = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers("Thai")).expect("font input includes Thai");
+        let face = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers(script)).unwrap_or_else(|| panic!("font input includes {script}"));
         set_language(Locale::En);
         let definitions = font_definitions(lightcraft_engine::CRAFT_FONTS);
-        let name = craft_font_name(thai);
-        assert!(definitions.font_data.contains_key(&name));
+        let face_name = craft_font_name(face);
+        assert!(definitions.font_data.contains_key(&face_name));
         // (The strong family has the face's heavier twin instead when it is a variable font.)
-        let strong = format!("{name} strong");
+        let strong = format!("{face_name} strong");
         for family in [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace] {
             let names = definitions.families.get(&family).expect("UI font family");
-            assert!(names.contains(&name) || (family == semibold_family() && names.contains(&strong)), "{family:?} falls back on {name}");
+            assert!(names.contains(&face_name) || (family == semibold_family() && names.contains(&strong)), "{family:?} falls back on {face_name}");
         }
         let ctx = egui::Context::default();
         ctx.set_fonts(definitions);
@@ -609,10 +779,10 @@ mod tests {
         ctx.fonts_mut(|fonts| {
             for family in [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace] {
                 let id = FontId::new(13.0, family);
-                // Check the Thai portion; egui 0.36's has_glyph reports false for characters
+                // Check the non-ASCII portion; egui 0.36's has_glyph reports false for characters
                 // in the replacement glyph's own face (including normal monospace Latin).
-                for ch in "Studio34 ถ่ายภาพงานแต่งงาน".chars().filter(|ch| !ch.is_ascii()) {
-                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch}");
+                for ch in name.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
                 }
             }
         });
