@@ -174,16 +174,20 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         add(format!("Flag: {names}"), json!({"flag": Null, "flags": []}));
     }
     if let Some(shown) = f.labels_shown() {
-        let or = |ls: &[lightcraft_catalog::ColorLabel]| ls.iter().map(|l| cat.label_name(*l)).collect::<Vec<_>>().join(" or ");
-        // empty: `label` and `labels` exclude each other, so name both constraints
-        let names = if shown.is_empty() {
+        // the colours, then "No label" when the photos without one pass too
+        let or = |ls: &[lightcraft_catalog::ColorLabel], none: bool| {
+            ls.iter().map(|l| cat.label_name(*l)).chain(none.then(|| "No label".to_string())).collect::<Vec<_>>().join(" or ")
+        };
+        // empty and no unlabeled photos: `label` and `labels` exclude each other, so name both constraints
+        let names = if shown.is_empty() && !f.unlabeled_shown() {
             // parenthesised when plural, so "Red and Yellow or Green" cannot read as "(Red and Yellow) or Green"
-            let plural = if f.labels.len() > 1 { format!("({})", or(&f.labels)) } else { or(&f.labels) };
+            let plural =
+                if f.labels.len() + usize::from(f.unlabeled) > 1 { format!("({})", or(&f.labels, f.unlabeled)) } else { or(&f.labels, f.unlabeled) };
             format!("{} and {plural}", f.label.map(|l| cat.label_name(l)).unwrap_or_default())
         } else {
-            or(&shown)
+            or(&shown, f.unlabeled_shown())
         };
-        add(format!("Label: {names}"), json!({"label": Null, "labels": []}));
+        add(format!("Label: {names}"), json!({"label": Null, "labels": [], "unlabeled": false}));
     }
     if let Some(k) = f.kind {
         let n = match k {

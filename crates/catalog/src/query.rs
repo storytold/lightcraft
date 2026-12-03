@@ -36,6 +36,10 @@ pub struct Filter {
     /// Any of these labels (the filter bar's multi-select); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<ColorLabel>,
+    /// The photos without a colour label, as one more choice of the `labels` multi-select (the
+    /// filter bar's No label button): a photo passes with one of `labels` or with no label.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlabeled: bool,
     /// Any of these flags (the filter bar's multi-select: Picked and Unflagged hide only the
     /// rejects); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
@@ -274,15 +278,22 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
-    /// The labels that `label` and `labels` let through together (they AND), in `labels`' order;
-    /// `None` when neither is set, empty when they exclude each other. The chip and the filter
+    /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
+    /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
+    /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
     /// bar's buttons show this, so they match what is filtered.
     pub fn labels_shown(&self) -> Option<Vec<ColorLabel>> {
-        match (self.label, self.labels.is_empty()) {
+        match (self.label, self.labels.is_empty() && !self.unlabeled) {
             (None, true) => None,
             (Some(l), true) => Some(vec![l]),
             (l, false) => Some(self.labels.iter().copied().filter(|x| l.is_none_or(|l| l == *x)).collect()),
         }
+    }
+
+    /// Whether the photos without a label are let through by the label rules: [`Filter::unlabeled`]
+    /// is on and `label` (one colour) doesn't exclude them. The No label button is lit by this.
+    pub fn unlabeled_shown(&self) -> bool {
+        self.unlabeled && self.label.is_none()
     }
 
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).
@@ -331,8 +342,9 @@ impl Filter {
         if let Some(l) = self.label {
             v.push(format!("label {}", format!("{l:?}").to_lowercase()));
         }
-        if !self.labels.is_empty() {
-            v.push(format!("label {}", self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).collect::<Vec<_>>().join(" or ")));
+        if !self.labels.is_empty() || self.unlabeled {
+            let names = self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).chain(self.unlabeled.then(|| "none".to_string()));
+            v.push(format!("label {}", names.collect::<Vec<_>>().join(" or ")));
         }
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
@@ -464,7 +476,7 @@ impl Filter {
         {
             return false;
         }
-        if !self.labels.is_empty() && !p.label.is_some_and(|l| self.labels.contains(&l)) {
+        if (!self.labels.is_empty() || self.unlabeled) && !p.label.map_or(self.unlabeled, |l| self.labels.contains(&l)) {
             return false;
         }
         if !self.flags.is_empty() && !self.flags.contains(&p.flag) {

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Filter for photos without a colour label
+- The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
+  a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
+  culling (issue #5028).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is

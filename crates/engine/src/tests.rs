@@ -1629,6 +1629,46 @@ fn rating_exactly_or_at_most_zero_shows_the_unrated_photos() {
     }
 }
 
+/// The filter bar's No label choice shows the photos without a colour label, alone or as one more choice next to the
+/// colours, and its chip names it and clears it (#5028).
+#[test]
+fn no_label_shows_the_photos_without_a_colour_label() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    s.execute("photo.label", &json!({"label": null, "ids": ids})).unwrap();
+    s.execute("photo.label", &json!({"label": "red", "ids": [ids[0]]})).unwrap();
+    s.execute("photo.label", &json!({"label": "blue", "ids": [ids[1]]})).unwrap();
+    let unlabeled = ids.len() - 2;
+    let label = |s: &crate::Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).unwrap().label;
+
+    s.execute("library.filter", &json!({"unlabeled": true})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled);
+    assert!(shown.iter().all(|id| label(&s, *id).is_none()), "only the photos without a label");
+    assert_eq!(s.catalog.count(&s.filter), unlabeled);
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Label: No label"]);
+
+    // with a colour, either passes
+    s.execute("library.filter", &json!({"labels": ["red"]})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled + 1);
+    assert!(shown.contains(&lightcraft_catalog::PhotoId(ids[0])) && !shown.contains(&lightcraft_catalog::PhotoId(ids[1])));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips[0].label, "Label: Red or No label");
+
+    // the chip clears both
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.visible_cloned().len(), ids.len());
+
+    // one colour (`label`) and No label exclude each other: nothing passes, and the chip says why
+    s.execute("library.filter", &json!({"label": "red", "unlabeled": true})).unwrap();
+    assert!(s.visible_cloned().is_empty());
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog)[0].label, "Label: Red and No label");
+}
+
 #[test]
 fn find_similar_values_stay_within_zero_and_one() {
     let mut s = demo();
