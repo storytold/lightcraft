@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::RightPanel;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 use lightcraft_catalog::Rule;
 
@@ -15,7 +16,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), panel)
+}
+
+fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -1423,11 +1427,11 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
 fn geometry_slider_drag_marks_the_grid() {
     let mut h = detail("panel.crop");
     let spec = lightcraft_develop::controls::find("geometry.vertical").unwrap();
-    let start = crate::widgets::SliderOut { value: None, drag_started: true, drag_stopped: false, reset: false };
+    let start = crate::widgets::SliderOut { drag_started: true, ..Default::default() };
     crate::panels::edit::apply_slider_out(&mut h.app, spec, start, |_, _| Ok(serde_json::Value::Null));
     assert_eq!(h.app.ui.dragging_control.as_deref(), Some("geometry.vertical"));
     h.step();
-    let stop = crate::widgets::SliderOut { value: None, drag_started: false, drag_stopped: true, reset: false };
+    let stop = crate::widgets::SliderOut { drag_stopped: true, ..Default::default() };
     crate::panels::edit::apply_slider_out(&mut h.app, spec, stop, |_, _| Ok(serde_json::Value::Null));
     assert!(h.app.ui.dragging_control.is_none());
     h.settle(SETTLE);
@@ -1797,7 +1801,8 @@ fn grid_info_cycles_caption() {
 
 #[test]
 fn reference_view_pins_a_photo_beside_the_active_one() {
-    let mut h = detail("panel.edit");
+    let library = SyntheticLibrary::with_dimensions("masking-reference-panes", 2, [768, 512]);
+    let mut h = detail_with_app(library.app(), "panel.edit");
     let first = h.app.session.active().unwrap();
     exec(&mut h, "photo.setReference", json!({}));
     let r = h.request("ui.key", json!({"key": "r", "shift": true}), T);
@@ -2071,8 +2076,9 @@ fn a_selected_develop_slider_accepts_wheel_nudges() {
     h.request("ui.key", json!({"key": "ArrowUp"}), T);
     assert!(develop(&h).light.exposure > before_leaving, "keyboard adjustment survives leaving the slider");
 
-    // Scroll back to the top, then explicitly select it again to re-enable wheel nudges.
-    h.request("ui.move", json!({"x": panel.right() - 8.0, "y": panel.center().y}), T);
+    // Scroll back to the top, then explicitly select it again to re-enable wheel nudges. (`panel:right_panel` spans the
+    // whole dock column, whose group pads its scrolling body by 8 pt: the wheel goes 16 pt in, over the body's bar.)
+    h.request("ui.move", json!({"x": panel.right() - 16.0, "y": panel.center().y}), T);
     h.request("ui.scroll", json!({"dy": 600.0}), T);
     for _ in 0..40 {
         h.step();
@@ -2239,7 +2245,7 @@ fn tinted(photo: &[[f32; 3]], held: &[[f32; 3]]) -> Vec<([f32; 3], [f32; 3])> {
 
 /// Issue #2549: with the mask overlay hidden (a mask slider hid it, or O) or a colour overlay at
 /// opacity 0, the stroke being painted doesn't tint the photo either, so dodging and burning is
-/// judged on the photo; the effect shows once the stroke is committed. The all-masks overlay still
+/// judged on the live effect. The all-masks overlay still
 /// shows it, as it will the committed stroke.
 #[test]
 fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
@@ -2251,10 +2257,10 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     // dodging: brighten the new, still empty mask first (which hides the overlay), then paint
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     assert!(!h.app.ui.mask_overlay, "a mask slider hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.3);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the hidden overlay tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
-    assert!(h.app.brush_live.is_none(), "nothing is drawn over the photo while painting");
+    // An untinted stroke can still change the pixels: it develops the photo live.
+    let (photo, _) = hold_fast_stroke(&mut h, 0.3);
+    assert!(h.app.brush_live.is_none(), "when O is off the live brush draws no tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.3}]));
     let d = develop(&h);
     let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
@@ -2272,9 +2278,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.app.ui.mask_overlay, "O shows the overlay");
     exec(&mut h, "view.maskOverlayColor", json!({"opacity": 0}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.45);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "an overlay at opacity 0 tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.45);
+    assert!(h.app.brush_live.is_none(), "an overlay at opacity zero draws no live tint");
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::Mask { opacity: 0, .. }));
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.45}]));
 
     // O hides it again, at its usual opacity
@@ -2282,9 +2288,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     let r = h.request("ui.key", json!({"key": "o"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(!h.app.ui.mask_overlay, "O hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.6);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the overlay hidden with O tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.6);
+    assert!(h.app.brush_live.is_none(), "hiding the overlay with O draws no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.6}]));
 
     // the all-masks overlay shows every mask's region, so the stroke being painted is tinted as it
@@ -2301,13 +2307,33 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.75}]));
     assert_eq!(develop(&h).masks.len(), 1, "every stroke went into the one mask");
 
-    // a hidden mask isn't in the all-masks overlay: nor is the stroke being painted into it
-    let id = develop(&h).masks[0].id;
-    exec(&mut h, "mask.visible", json!({"id": id, "visible": false}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.9);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the all-masks overlay tints a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
-    pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
+    assert_hidden_brush_stays_untinted_in_all_masks(&mut h);
+}
+
+// A hidden mask and the stroke being painted into it stay absent from the all-masks overlay.
+fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
+    let id = develop(h).masks[0].id;
+    exec(h, "mask.visible", json!({"id": id, "visible": false}));
+    let _ = hold_fast_stroke(h, 0.9);
+    // Compare the same settled, held stroke. A before-stroke image can use a different render.
+    h.settle(SETTLE);
+    let settings = develop(h);
+    assert_eq!(h.app.session.active_mask, Some(id));
+    assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
+    assert!(h.app.brush_live.is_none(), "the hidden mask paints no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &settings), lightcraft_pipeline::Overlay::None);
+    let with_all = stroke_centreline(h, 0.9);
+    let image_rect = h.app.image_rect;
+    exec(h, "view.maskOverlayAll", json!({}));
+    assert!(!h.app.ui.mask_overlay_all);
+    h.settle(SETTLE);
+    assert_eq!(h.app.image_rect, image_rect);
+    assert_eq!(develop(h), settings, "the comparison didn't change the stroke");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "both samples are still painting");
+    let without_all = stroke_centreline(h, 0.9);
+    let t = tinted(&without_all, &with_all);
+    assert!(t.is_empty(), "All Masks changes a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
+    pointer(h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
 }
 
 #[test]
