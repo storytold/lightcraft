@@ -212,7 +212,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     aux.extend_from_slice(&srgb_lut()[..]);
     let curve_off = aux.len();
     let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
-    // process V9's stage (red, green, blue, then the base table) or the earlier processes' curves
+    // process V17's stage (red, green, blue, then the base table) or the earlier processes' curves
     let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base])));
     for l in tables {
         if l.v.len() != CURVE_N as usize {
@@ -228,7 +228,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V9's mixer stage: calibration's table, then the mixer's, each after the 9 chroma and 3 lightness keys
+    // process V17's mixer stage: calibration's table, then the mixer's, each after the 9 chroma and 3 lightness keys
     let mstage_cal_off = aux.len();
     if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_deref().map(|t| (cs, t))) {
         aux.extend(cs.chroma.iter().flatten());
@@ -241,7 +241,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         aux.extend_from_slice(&cs.light);
         aux.extend_from_slice(&t[..]);
     }
-    // process V9's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V17's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {

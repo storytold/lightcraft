@@ -93,7 +93,7 @@ fn light_channel(k: u32, x: f32) -> f32 {
     return light_eval(k, encode_srgb(x));
 }
 
-// `FrameRange::highlights` (process V9): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
+// `FrameRange::highlights` (process V17): Highlights scaled by the frame's tonal range HS_RANGE_LO..HS_RANGE_HI.
 fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     if (hh == 0.0) {
         return 0.0;
@@ -105,7 +105,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
 }
 
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
-// channel keeping its place between them (process V9 with the fitted default curve).
+// channel keeping its place between them (process V17 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
     let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0));
     let a = max(p.x, max(p.y, p.z));
@@ -220,7 +220,7 @@ fn mixer_stage(d: vec3<f32>, cal: bool, mix: bool) -> vec3<f32> {
     return oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
 }
 
-// A table of process V9's curve stage (`Lut1::eval`) at offset `o` in `aux`.
+// A table of process V17's curve stage (`Lut1::eval`) at offset `o` in `aux`.
 fn stage_lut(o: u32, x: f32) -> f32 {
     let f = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1u);
     let i = min(u32(f), CURVE_N - 2u);
@@ -887,7 +887,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = light_ops(d);
     }
 
-    // --- process V9: the colour mixer, then Whites and the tone curves
+    // --- process V17: the colour mixer, then Whites and the tone curves
     if (pu(F_MSTAGE) != 0u) {
         // calibration's primaries first, then the mixer (`MixerStage::apply`)
         d = mixer_stage(d, pu(F_MSTAGE_CAL) != 0u, pu(F_MSTAGE_MIX) != 0u);

@@ -1,29 +1,29 @@
-# The default base curve for profiles without one (process V9)
+# The default base curve for profiles without one (process V17)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V9 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
-gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V8 are unchanged
+Process V17 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
+gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V16 are unchanged
 (`docs/process-versions.md`). The code is `crates/pipeline/src/default_tone.rs`, the curve's fitted knots
 `crates/pipeline/src/default_tone_model.rs`, and the GPU kernel's `rgb_tone` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
 A DNG camera profile (`.dcp`) may carry a tone curve (`ProfileToneCurve`). Adobe Standard profiles do not: they leave
-the base tone to the raw converter. Lightroom then applies its default base curve. Up to V8 LightCraft keeps the
+the base tone to the raw converter. Lightroom then applies its default base curve. Up to V16 LightCraft keeps the
 photo's own tone instead: the file's DNG tone curve, or else the curve fitted to the camera JPEG
 (`files::load`, `kept_tone`). Measured against Camera Raw:
 
 - **The base curve is a different one.** Lightroom's default curve lifts the midtones more and rolls off into white
   later than a typical camera JPEG's. On 5 held-out Panasonic Lumix DC-S9 raws with the Adobe Standard profile, the
   unedited V8 render is off by 5.03 in lightness (RMS, OkLab × 100), and brighter by 2.41 on average.
-- **It is applied to luminance, not to the channels.** V8 scales all three channels by the curve's change in
+- **It is applied to luminance, not to the channels.** V16 scales all three channels by the curve's change in
   luminance. Lightroom applies the curve to the largest and the smallest channel in linear ProPhoto RGB, and the
   middle channel keeps its relative position between them. On the 327 colour patches of the neutral chart this rule
   predicts Camera Raw's output within 0.26 (OkLab × 100). Scaling by luminance misses by 5.31, and the curve on each
   channel by 0.86.
 
-## What V9 does
+## What V17 does
 
 For a raw whose profile has no tone curve (`SourceInfo::default_tone`, set by `files::load` when a camera profile
 without `ProfileToneCurve` is chosen):
@@ -75,9 +75,9 @@ The offset was fitted on 5 training photos of the DC-S9 and checked on 5 others 
 
 Held-out Panasonic Lumix DC-S9 photos (RW2, Adobe Standard profile, 24 edits each plus Neutral, 1,500 px, aligned
 against Camera Raw's renders), lightness RMS and mean a/b error (OkLab × 100), lower is better. "Before" is LightCraft
-before the V9 series (V7); "V9" is the whole series with every stage's fitted model, this curve included.
+before the series (V7); "V17" is the whole series with every stage's fitted model, this curve included.
 
-| Edits | Tone: before → V9 | Colour: before → V9 |
+| Edits | Tone: before → V17 | Colour: before → V17 |
 |---|---|---|
 | Unedited | 5.03 → 0.70 | 1.00 → 0.27 |
 | Highlights | 6.68 → 2.16 | 0.89 → 0.27 |
@@ -101,5 +101,6 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-11 | minor | Process V9: Lightroom's default base curve for a raw whose camera profile has none |
+| 2026-11-11 | minor | Process V17: Lightroom's default base curve for a raw whose camera profile has none |
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
+| 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
