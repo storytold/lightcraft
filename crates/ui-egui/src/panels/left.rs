@@ -19,6 +19,9 @@ mod local;
 mod rows;
 mod sections;
 
+#[cfg(test)]
+mod style_tests;
+
 use albums::albums_rows;
 pub(crate) use albums::drag_auto_scroll;
 pub(crate) use albums::forget_hover;
@@ -105,8 +108,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // …and Albums itself is shown and opened, so the new album can be seen
                 app.ui.sidebar.reveal(SidebarSection::Albums);
             }
-            // the keyword just made from Keywords' header: the section and the keywords above it open
-            if let Some(path) = app.ui.reveal_keyword.take() {
+            // The keyword just made from the header opens its section and ancestors. A sizing pass
+            // can run first while the dialog closes, but cannot scroll; do not consume its reveal.
+            if !rows::measuring(ui)
+                && ui.is_enabled()
+                && let Some(path) = app.ui.reveal_keyword.take()
+            {
                 app.ui.sidebar.reveal(SidebarSection::Keywords);
                 let mut above = String::new();
                 let mut names = path.split('|').peekable();
@@ -166,6 +173,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             pinned_header(app, ui, &placed, view_top);
             section_drag(app, ui, &placed);
             settle_layout(ui.ctx(), viewport.width());
+            if let Some(row) = ui.data_mut(|d| d.remove_temp::<Option<Rect>>(egui::Id::unique(rows::REVEAL_RECT)).flatten()) {
+                // The caller owns a different clip than its themed list. Use the actual vertical
+                // viewport and center the target away from the sticky header and edge margins.
+                let bottom = view_top + viewport.height();
+                if row.top() < view_top + sections::SECTION_HEADER || row.bottom() > bottom {
+                    let delta = (view_top + bottom) / 2.0 - row.center().y;
+                    ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                    ui.ctx().request_repaint();
+                }
+            }
             // a drag the lists started this frame is adopted at once
             sections::adopt_drags(app, ui);
         });
