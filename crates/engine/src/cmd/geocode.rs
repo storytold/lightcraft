@@ -185,6 +185,29 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
 }
 
+/// Longest `map.search` query (place names are short; coordinates fit easily).
+const MAX_QUERY: usize = 200;
+
+/// `map.search`: typed coordinates go straight back; anything else is looked up in the place names.
+fn search(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.search";
+    let query = str_param(p, "query").ok_or_else(|| bad(C, "`query` is the place name or coordinates to look for"))?;
+    if query.chars().nth(MAX_QUERY).is_some() || query.chars().any(char::is_control) {
+        return Err(bad(C, format!("`query` is at most {MAX_QUERY} characters, without control characters")));
+    }
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => 10,
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=50).contains(n)).ok_or_else(|| bad(C, "`limit` is 1…50"))?,
+    };
+    if let Some((lat, lon)) = super::library::gps::parse_gps(query) {
+        return Ok(json!({"coordinates": {"lat": lat, "lon": lon}, "places": []}));
+    }
+    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    let names =
+        s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")))?;
+    Ok(json!({"places": names.search(query, limit), "attribution": GEONAMES_ATTRIBUTION}))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod download {
     use std::path::Path;
@@ -318,6 +341,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             reverse
         ),
+        cmd!(
+            query "map.search",
+            "Search the Map",
+            [],
+            None,
+            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, state, country, iso, lat, lon, population}], attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous first, from the offline GeoNames place names (download them first; towns of 15 000 people or more); nothing is sent anywhere. Centre the map on one with map.setView",
+            always,
+            search
+        ),
         cmd!(query "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
     ];
     #[cfg(not(target_arch = "wasm32"))]
@@ -429,6 +461,24 @@ mod tests {
         assert!(e.to_string().contains("download"), "{e}");
         let st = s.execute("metadata.placeNamesStatus", &json!({"dataset": missing})).unwrap();
         assert_eq!(st["downloaded"], false);
+    }
+
+    #[test]
+    fn map_search_finds_places_and_reads_coordinates() {
+        let mut s = Session::with_demo();
+        let dir = dataset("search");
+        let r = s.execute("map.search", &json!({"query": "lon", "dataset": dir})).unwrap();
+        assert_eq!(r["places"][0]["name"], "London");
+        assert_eq!(r["places"][0]["country"], "United Kingdom");
+        // coordinates need no place names
+        let missing = std::env::temp_dir().join(format!("lightcraft-geocode-search-none-{}", std::process::id()));
+        let c = s.execute("map.search", &json!({"query": "48°51'N 2°17'E", "dataset": missing})).unwrap();
+        assert!((c["coordinates"]["lat"].as_f64().unwrap() - 48.85).abs() < 0.01 && c["coordinates"]["lon"].as_f64().unwrap() > 2.0);
+        assert!(s.execute("map.search", &json!({"query": "paris", "dataset": missing})).unwrap_err().to_string().contains("download"));
+        for bad in [json!({}), json!({"query": "a\u{0}b"}), json!({"query": "x".repeat(201)}), json!({"query": "par", "limit": 0})] {
+            assert!(s.execute("map.search", &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

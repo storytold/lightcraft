@@ -85,12 +85,44 @@ pub struct Place {
     pub distance: f64,
 }
 
+/// A place a name search found.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Found {
+    pub name: String,
+    pub state: String,
+    pub country: String,
+    /// ISO 3166-1 alpha-2, upper case.
+    pub iso: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub population: u64,
+}
+
 #[derive(Clone, Debug)]
 struct City {
     name: String,
     at: LatLon,
     country: String,
     admin1: String,
+    population: u64,
+    /// The name and its ASCII spelling, lower case, one per line: what a search matches.
+    keys: String,
+}
+
+/// How well `keys` matches the lower-case query: 0 a name starts with it, 1 a later word does.
+fn rank(keys: &str, q: &str) -> Option<u8> {
+    keys.lines()
+        .filter_map(|k| {
+            if k.starts_with(q) {
+                Some(0)
+            } else {
+                // every word start, not `match_indices`, which skips overlapping matches ("a-a" in "ba-a-a")
+                k.char_indices()
+                    .any(|(i, c)| matches!(c, ' ' | '-' | '\'') && k.get(i + c.len_utf8()..).is_some_and(|rest| rest.starts_with(q)))
+                    .then_some(1)
+            }
+        })
+        .min()
 }
 
 /// An offline GeoNames index: places bucketed by 1° cells.
@@ -139,9 +171,9 @@ impl GeoNames {
             if g.cities.len() >= MAX_PLACES {
                 break;
             }
-            // only the first 11 columns are used: a line of tabs must not build a field for each
-            let f: Vec<&str> = line.split('\t').take(11).collect();
-            // columns: 1 name, 4 latitude, 5 longitude, 8 country code, 10 admin1 code
+            // only the first 15 columns are used: a line of tabs must not build a field for each
+            let f: Vec<&str> = line.split('\t').take(15).collect();
+            // columns: 1 name, 2 ASCII name, 4 latitude, 5 longitude, 8 country code, 10 admin1 code, 14 population
             let (Some(name), Some(lat), Some(lon), Some(cc)) = (f.get(1), f.get(4), f.get(5), f.get(8)) else { continue };
             let (Ok(lat), Ok(lon)) = (lat.trim().parse::<f64>(), lon.trim().parse::<f64>()) else { continue };
             let at = LatLon::new(lat, lon);
@@ -151,7 +183,19 @@ impl GeoNames {
             }
             let Ok(i) = u32::try_from(g.cities.len()) else { break };
             g.cells.entry(cell(at)).or_default().push(i);
-            g.cities.push(City { name, at, country: short(cc).to_ascii_uppercase(), admin1: f.get(10).map(|s| short(s)).unwrap_or_default() });
+            let mut keys = name.to_lowercase();
+            let ascii = f.get(2).map(|s| short(s).to_lowercase()).unwrap_or_default();
+            if !ascii.is_empty() && ascii != keys {
+                keys = format!("{keys}\n{ascii}");
+            }
+            g.cities.push(City {
+                name,
+                at,
+                country: short(cc).to_ascii_uppercase(),
+                admin1: f.get(10).map(|s| short(s)).unwrap_or_default(),
+                population: f.get(14).and_then(|p| p.trim().parse().ok()).unwrap_or(0),
+                keys,
+            });
         }
         for line in admin1.unwrap_or("").lines() {
             let mut f = line.split('\t');
@@ -222,11 +266,42 @@ impl GeoNames {
         (d <= MAX_KM * 1000.0).then(|| Place {
             sublocation: String::new(),
             city: c.name.clone(),
-            state: self.admin1.get(&format!("{}.{}", c.country, c.admin1)).cloned().unwrap_or_default(),
-            country: self.countries.get(&c.country).cloned().unwrap_or_else(|| c.country.clone()),
+            state: self.state_of(c),
+            country: self.country_of(c),
             iso: c.country.clone(),
             distance: d.round(),
         })
+    }
+
+    /// Places whose name (or its ASCII spelling) starts with `query`, ignoring case, then those
+    /// with a later word starting with it; the most populous first within each, at most `limit`.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<Found> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut hits: Vec<(u8, &City)> = self.cities.iter().filter_map(|c| rank(&c.keys, &q).map(|r| (r, c))).collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.population.cmp(&a.1.population)).then_with(|| a.1.name.cmp(&b.1.name)));
+        hits.into_iter()
+            .take(limit)
+            .map(|(_, c)| Found {
+                name: c.name.clone(),
+                state: self.state_of(c),
+                country: self.country_of(c),
+                iso: c.country.clone(),
+                lat: c.at.lat,
+                lon: c.at.lon,
+                population: c.population,
+            })
+            .collect()
+    }
+
+    fn state_of(&self, c: &City) -> String {
+        self.admin1.get(&format!("{}.{}", c.country, c.admin1)).cloned().unwrap_or_default()
+    }
+
+    fn country_of(&self, c: &City) -> String {
+        self.countries.get(&c.country).cloned().unwrap_or_else(|| c.country.clone())
     }
 }
 
@@ -253,6 +328,32 @@ mod tests {
         assert_eq!((l.city.as_str(), l.state.as_str(), l.country.as_str()), ("London", "England", "GB"));
         // open sea
         assert!(g.reverse(LatLon::new(0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn search_by_name_prefix_most_populous_first() {
+        let more = format!(
+            "{CITIES}\
+             1\tParis\tParis\t\t33.66\t-95.55\tP\tPPL\tUS\t\tTX\t\t\t\t24782\n\
+             2\tMontréal\tMontreal\t\t45.5\t-73.57\tP\tPPL\tCA\t\t10\t\t\t\t1600000\n\
+             3\tCormeilles-en-Parisis\tCormeilles-en-Parisis\t\t48.97\t2.2\tP\tPPL\tFR\t\t11\t\t\t\t23000\n"
+        );
+        let g = GeoNames::parse(&more, Some("FR.11\tÎle-de-France\n"), Some("FR\tFRA\t250\tFR\tFrance\n"));
+        let names = |q: &str| g.search(q, 10).into_iter().map(|f| (f.name, f.iso)).collect::<Vec<_>>();
+        // a name's start before a later word's; the bigger Paris before the smaller
+        let paris = names("PAR");
+        assert_eq!(paris.iter().map(|(n, i)| format!("{n} {i}")).collect::<Vec<_>>(), ["Paris FR", "Paris US", "Cormeilles-en-Parisis FR"]);
+        let top = g.search("paris", 1);
+        assert_eq!((top.len(), top[0].state.as_str(), top[0].country.as_str()), (1, "Île-de-France", "France"));
+        // the ASCII spelling finds the accented name
+        assert_eq!(names("montreal").first().map(|(n, _)| n.as_str()), Some("Montréal"));
+        assert_eq!(names("Montréal").len(), 1);
+        // the middle of a word, blank, and limit 0 find nothing
+        assert!(names("aris").is_empty() && names("  ").is_empty() && g.search("paris", 0).is_empty());
+        // a word start right after an overlapping match is still found
+        let ba = GeoNames::parse("1\tBa-a-a\tBa-a-a\t\t1\t1\tP\tP\tXX\n", None, None);
+        assert_eq!(ba.search("a-a", 5).len(), 1);
+        assert!(names(&"x".repeat(100_000)).is_empty());
     }
 
     #[test]
