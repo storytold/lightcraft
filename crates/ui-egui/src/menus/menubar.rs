@@ -777,6 +777,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
             let cur = app.session.sort;
+            // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+            let in_album = crate::panels::grid::custom_order_album(app).is_some();
+            let shown_key = if cur.key == Custom && !in_album { CaptureDate } else { cur.key };
             let mut v: Vec<MenuNode> = [
                 ("Capture Date", CaptureDate, "captureDate"),
                 ("Import Date", ImportDate, "importDate"),
@@ -787,10 +790,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Random", Random, "random"),
             ]
             .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
+            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
             .collect();
-            let in_album = crate::panels::grid::custom_order_album(app).is_some();
-            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(in_album && cur.key == Custom)));
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
             // the drag's keyboard alternative: the selection one place earlier or later in the album's order
             // as the commands' own check (`in_custom_album`): an album shown and photos selected
             let sel = &app.session.selection;

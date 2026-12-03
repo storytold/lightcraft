@@ -956,7 +956,10 @@ fn cell_interaction(
     // only the primary button drags, so a right-button drag leaves the selection alone
     if resp.drag_started_by(egui::PointerButton::Primary) {
         begin_photo_drag(app, id);
-    } else if let Some(dragged) = app.ui.dragging_photos.clone() {
+    } else if ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p))
+        && let Some(dragged) = app.ui.dragging_photos.clone()
+    {
+        // only the cell under the pointer copies the dragged ids
         reorder_drop(app, ui, id, resp.rect, &dragged);
     }
     // a right-click on a photo outside the selection selects it first; the menu then acts on the selection
@@ -998,7 +1001,8 @@ pub fn custom_order_album(app: &LightcraftApp) -> Option<lightcraft_catalog::Alb
 /// sort to it, as Lightroom Classic does).
 fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
     let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
-    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    // the primary button carries the drag (`drag_feedback` ends it on that button's release)
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
     let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
     let t = Tokens::get(ui.ctx());
     let left = pos.x < r.center().x;

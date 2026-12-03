@@ -174,7 +174,7 @@ pub enum Op {
         photos: Vec<PhotoId>,
     },
     /// The album's Custom Order ([`Album::photo_order`]; empty clears it). Ids that aren't members
-    /// and repeats are dropped. Format version 12.
+    /// and repeats are dropped. Format version 16.
     SetAlbumPhotoOrder {
         id: AlbumId,
         order: Vec<PhotoId>,
