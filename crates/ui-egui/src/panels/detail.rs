@@ -147,11 +147,18 @@ pub enum Gesture {
 
 /// Read a photo with no size in pixels (an online-only file of a cloud folder, listed from its
 /// metadata) when it is opened, as Reload from Disk reads it: the sync client downloads it and the
-/// photo gets its size, details and thumbnail (#4857). Once per photo and session.
+/// photo gets its size, details and thumbnail (#4857). Once per opening, not every frame: a read
+/// that failed (the computer was offline) is tried again the next time the photo is opened.
 fn read_if_unsized(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo) {
+    let id = photo.id.0;
+    // another photo is shown: the next opening of the one read before reads it again if it still has no size
+    if app.ui.sized_on_open.is_some_and(|asked| asked != id) {
+        app.ui.sized_on_open = None;
+    }
     let no_size = photo.width == 0 || photo.height == 0;
-    if no_size && matches!(photo.source, lightcraft_catalog::Source::File { .. }) && app.ui.sized_on_open.insert(photo.id.0) {
-        let _ = app.run("photo.reload", serde_json::json!({"ids": [photo.id.0]}));
+    if no_size && matches!(photo.source, lightcraft_catalog::Source::File { .. }) && app.ui.sized_on_open.is_none() {
+        app.ui.sized_on_open = Some(id);
+        let _ = app.run("photo.reload", serde_json::json!({"ids": [id]}));
     }
 }
 

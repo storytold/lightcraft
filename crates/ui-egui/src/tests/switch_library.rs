@@ -107,9 +107,9 @@ fn switching_libraries_forgets_the_masks_hidden_with_o() {
 fn switching_libraries_forgets_the_photos_re_read_on_open() {
     let dir = temp("switch-sized-on-open");
     let mut app = app_in(&dir);
-    app.ui.sized_on_open.insert(1);
+    app.ui.sized_on_open = Some(1);
     app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
-    assert!(app.ui.sized_on_open.is_empty());
+    assert_eq!(app.ui.sized_on_open, None);
     let _ = std::fs::remove_dir_all(dir);
 }
 
