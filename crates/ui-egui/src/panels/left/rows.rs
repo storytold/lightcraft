@@ -173,18 +173,19 @@ const NAME_GAP: f32 = 8.0;
 /// window's theme, section/title rows, and the SDK's high-contrast palette and focus ring.
 fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
     use crate::theme::{ThemeKind, current, framework_theme};
-    use craft::theme::{ColorToken, Contrast, Rgba, Size, ThemeDef};
+    use craft::theme::{ColorToken, Contrast, Size, ThemeDef};
 
     static THEMES: LazyLock<[Option<Arc<ThemeDef>>; ThemeKind::ALL.len()]> = LazyLock::new(|| {
         ThemeKind::ALL.map(|kind| {
             let mut theme = (*framework_theme(kind)?).clone();
             let t = Tokens::for_kind(kind);
             let pins = if kind.is_dark() { &mut theme.pins.dark } else { &mut theme.pins.light };
+            let (selected, selected_hover, ink) = library_selection(kind, &t);
             for (token, color) in
-                [(ColorToken::StateSelected, t.canvas), (ColorToken::StateSelectedHover, t.inset), (ColorToken::TextOnSelected, t.text)]
+                [(ColorToken::StateSelected, selected), (ColorToken::StateSelectedHover, selected_hover), (ColorToken::TextOnSelected, ink)]
             {
                 pins.refs.remove(&token);
-                pins.colors.insert(token, Rgba::from(color));
+                pins.colors.insert(token, color);
             }
             Some(Arc::new(theme))
         })
@@ -200,16 +201,23 @@ fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
     }
 }
 
+/// Reuse the app’s light grid selection fill, with a slightly darker selected-hover state.
+/// Dark themes retain the original quiet fills and both families keep the SDK’s square shape.
+fn library_selection(kind: crate::theme::ThemeKind, t: &Tokens) -> (craft::theme::Rgba, craft::theme::Rgba, craft::theme::Rgba) {
+    let (selected, hover) = if kind.is_dark() { (t.canvas, t.inset) } else { (t.cell_selected, t.cell_selected.lerp_to_gamma(t.text, 0.06)) };
+    (selected.into(), hover.into(), t.text.into())
+}
+
 #[cfg(test)]
 #[test]
 fn quiet_library_selection_text_keeps_contrast() {
-    use craft::theme::{Rgba, contrast_ratio};
+    use craft::theme::contrast_ratio;
 
     for kind in crate::theme::ThemeKind::ALL {
         let t = Tokens::for_kind(kind);
-        let ratio = |ink, background| contrast_ratio(Rgba::from(ink), Rgba::from(background));
-        for fill in [t.canvas, t.inset] {
-            assert!(ratio(t.text, fill) >= 4.5, "{kind:?}: selected text against row");
+        let (selected, hover, ink) = library_selection(kind, &t);
+        for fill in [selected, hover] {
+            assert!(contrast_ratio(ink, fill) >= 4.5, "{kind:?}: selected text against row");
         }
     }
 }
