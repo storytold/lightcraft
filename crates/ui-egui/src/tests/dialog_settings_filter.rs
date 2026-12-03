@@ -70,7 +70,7 @@ fn headings(h: &Headless) -> Vec<String> {
 
 /// Whether the keyboard focus is on something other than the filter box.
 fn on_a_result(h: &Headless) -> bool {
-    h.view.ctx.memory(|m| m.focused()).is_some_and(|id| id != crate::text_field::id("field:settingsFilter"))
+    h.view.ctx.memory(|m| m.focused()).is_some() && !crate::text_field::focused(&h.view.ctx, "field:settingsFilter")
 }
 
 fn says(h: &Headless, part: &str) -> bool {
