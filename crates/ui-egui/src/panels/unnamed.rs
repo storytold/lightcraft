@@ -20,6 +20,8 @@ use crate::widgets::register;
 pub struct UnnamedFace {
     pub photo: u64,
     pub index: usize,
+    /// The region's own box, which says whether `index` is still the same face after a new detection.
+    pub rect: lightcraft_geom::Rect,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
 }
@@ -44,6 +46,7 @@ fn face_of(v: &Value) -> Option<UnnamedFace> {
     Some(UnnamedFace {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
+        rect: rect_of(&v["rect"])?,
         view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
     })
@@ -71,9 +74,18 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     }
     let v = app.session.execute("faces.unnamed", &json!({})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
-    // what was selected and has since been named (or removed) is no longer selected
-    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k));
+    // what was selected and has since been named or removed, or replaced (a new detection reuses its number), is no
+    // longer selected, nor where a Shift-click range starts
+    let rects = |l: &Unnamed| l.faces.iter().map(|f| ((f.photo, f.index), f.rect)).collect::<std::collections::HashMap<_, _>>();
+    let old = app.caches.unnamed.as_ref().map(|c| rects(&c.3)).unwrap_or_default();
+    let new = rects(&list);
+    let same = |k: &(u64, usize)| new.get(k).is_some_and(|r| old.get(k).is_none_or(|o| o == r));
+    app.ui.unnamed_selected.retain(same);
+    app.ui.unnamed_anchor = app.ui.unnamed_anchor.filter(same);
+    if let Some(before) = &mut app.ui.unnamed_before_click {
+        before.selected.retain(same);
+        before.anchor = before.anchor.filter(same);
+    }
     app.caches.unnamed = Some((rev, indexed, now, list.clone()));
     list
 }
