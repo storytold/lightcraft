@@ -33,7 +33,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 |---|---:|---:|---:|---:|---:|---:|
 | A. Import (IMP) | 13 | 3 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
 | B. Library management (LIB) | 22 | 2 | 1 | 2 | 9/9 (100%) | 9/9 (100%) |
-| C. Views & navigation (VIEW) | 17 | 1 | 1 | 0 | 9/9 (100%) | 4/4 (100%) |
+| C. Views & navigation (VIEW) | 18 | 1 | 1 | 0 | 9/9 (100%) | 4/4 (100%) |
 | D. Search & filter (FILT) | 11 | 1 | 1 | 0 | 4/4 (100%) | 4/4 (100%) |
 | E. Metadata (META) | 5 | 1 | 0 | 0 | 2/2 (100%) | 2/2 (100%) |
 | F. Edit panel — global adjustments (EDIT) | 42 | 7 | 2 | 1 | 25/28 (89%) | 13/15 (87%) |
@@ -58,9 +58,9 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 88 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 427 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 428 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 552 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.8% of 185.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.2%** of 553 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 61.0% of 186.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
