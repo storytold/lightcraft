@@ -1354,6 +1354,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     shutter: m.shutter.clone(),
                     iso: m.iso,
                     focus: m.focus.clone(),
+                    capture_sequence: m.capture_sequence,
                     ..Default::default()
                 };
                 crate::import::FileFacts { meta, ..Default::default() }
