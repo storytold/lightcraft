@@ -106,6 +106,9 @@ pub struct SavedLocations {
     list: Vec<SavedLocation>,
     /// Changes so far this session (what the UI caches its counts under).
     revision: u64,
+    /// The highest id ever given out (saved): a deleted location's id is never reused, so a caller
+    /// holding it gets "no such location", not another one.
+    last_id: u64,
 }
 
 /// The file's layout. Entries are read one by one ([`SavedLocations::load`]), so a bad one costs
@@ -115,6 +118,9 @@ pub struct SavedLocations {
 pub(crate) struct LocationsFile {
     pub version: u32,
     pub locations: Vec<Value>,
+    /// The highest id given out so far (0 in files of older builds).
+    #[serde(rename = "lastId")]
+    pub last_id: u64,
 }
 
 impl SavedLocations {
@@ -146,7 +152,7 @@ impl SavedLocations {
     }
 
     fn next_id(&self) -> u64 {
-        self.list.iter().map(|l| l.id).max().unwrap_or(0).saturating_add(1)
+        self.list.iter().map(|l| l.id).max().unwrap_or(0).max(self.last_id).saturating_add(1)
     }
 
     /// Add a location (checked); returns it with its new id.
@@ -161,6 +167,7 @@ impl SavedLocations {
             return Err("no location id left".into());
         }
         let l = SavedLocation { id, name, lat, lon, radius, private };
+        self.last_id = id;
         self.list.push(l.clone());
         self.revision = self.revision.wrapping_add(1);
         Ok(l)
@@ -195,6 +202,7 @@ impl SavedLocations {
     /// The locations of a file's entries, and how many entries were left out (not a valid
     /// location, a duplicate id, past [`MAX_LOCATIONS`]).
     pub(crate) fn load(file: LocationsFile, revision: u64) -> (SavedLocations, usize) {
+        let last_id = file.last_id;
         let mut list: Vec<SavedLocation> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut dropped = 0usize;
@@ -209,7 +217,8 @@ impl SavedLocations {
                 None => dropped += 1,
             }
         }
-        (SavedLocations { list, revision: revision.wrapping_add(1) }, dropped)
+        let last_id = list.iter().map(|l| l.id).max().unwrap_or(0).max(last_id);
+        (SavedLocations { list, revision: revision.wrapping_add(1), last_id }, dropped)
     }
 
     /// The file's bytes for these locations.
@@ -218,14 +227,16 @@ impl SavedLocations {
         struct Out<'a> {
             version: u32,
             locations: &'a [SavedLocation],
+            #[serde(rename = "lastId")]
+            last_id: u64,
         }
-        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list }).unwrap_or_default()
+        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list, last_id: self.last_id }).unwrap_or_default()
     }
 
     /// Replace them all (a library opened, or one with none).
     pub(crate) fn replace(&mut self, other: SavedLocations) {
         let revision = self.revision.max(other.revision).wrapping_add(1);
-        *self = SavedLocations { list: other.list, revision };
+        *self = SavedLocations { list: other.list, revision, last_id: other.last_id };
     }
 }
 
@@ -348,7 +359,7 @@ mod tests {
         let locations: Vec<Value> = (1..=MAX_LOCATIONS as u64 + 5)
             .map(|i| json!({"id": i, "name": format!("L{i}"), "lat": (i % 170) as f64 - 85.0, "lon": (i % 360) as f64 - 180.0, "radius": 1000.0}))
             .collect();
-        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations }, 0);
+        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations, last_id: 0 }, 0);
         assert_eq!((s.len(), dropped), (MAX_LOCATIONS, 5));
         assert!(s.add("One more", 0.0, 0.0, 10.0, false).is_err());
     }
@@ -390,6 +401,21 @@ mod tests {
         let fiji = GpsCircle::new(0.0, 179.5, 1_000_000.0).unwrap();
         let lons: Vec<f64> = idx.band(&fiji).iter().filter(|p| fiji.contains(p.0, p.1)).map(|p| p.1).collect();
         assert!(lons.iter().any(|l| *l > 170.0) && lons.iter().any(|l| *l < -170.0), "{lons:?}");
+    }
+
+    /// A deleted location's id is never given out again, also after the file is written and read back.
+    #[test]
+    fn ids_of_deleted_locations_are_not_reused() {
+        let mut s = SavedLocations::default();
+        let home = s.add("Home", 48.86, 2.33, 500.0, false).unwrap();
+        s.remove(home.id);
+        let park = s.add("Park", 48.85, 2.29, 500.0, false).unwrap();
+        assert_ne!(park.id, home.id, "not reused");
+        s.remove(park.id);
+        let file: LocationsFile = serde_json::from_slice(&s.to_file()).unwrap();
+        let (mut back, _) = SavedLocations::load(file, 0);
+        let next = back.add("Office", 48.87, 2.35, 500.0, false).unwrap();
+        assert!(next.id > park.id, "not reused after a reopen either: {} vs {}", next.id, park.id);
     }
 
     #[test]

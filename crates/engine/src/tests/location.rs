@@ -25,6 +25,19 @@ fn area(south: f64, west: f64, north: f64, east: f64) -> Value {
     json!({"south": south, "west": west, "north": north, "east": east})
 }
 
+/// Clearing the position of a selection marks only the photos that had one as LightCraft's: a
+/// photo skipped keeps whatever position its sidecar holds.
+#[test]
+fn removing_gps_owns_only_the_photos_it_changed() {
+    let mut s = Session::with_demo();
+    let v = s.visible_cloned();
+    let (placed, bare) = (v[0], v[1]);
+    s.execute("photo.setGps", &json!({"ids": [placed.0], "lat": 48.85, "lon": 2.29})).unwrap();
+    s.gps_edited.clear();
+    s.execute("photo.removeGps", &json!({"ids": [placed.0, bare.0]})).unwrap();
+    assert_eq!(s.gps_edited.iter().copied().collect::<Vec<_>>(), [placed]);
+}
+
 #[test]
 fn library_filter_takes_gps_rules() {
     let (mut s, ids) = tagged();

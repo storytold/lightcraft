@@ -68,6 +68,7 @@
 //! | 12 | history steps and versions share segmentation grids (#2154) | `Catalog.grids`, `SegMask.grid` |
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
+//! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -98,6 +99,8 @@
 //!   later snapshot (compaction, or closing), which first keeps the files as they were at open
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
+//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
+//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -112,7 +115,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -301,9 +304,31 @@ fn io(e: std::io::Error) -> CatalogError {
 
 /// One log line (without the newline) for op number `seq`.
 pub fn encode_record(seq: u64, op: &Op) -> String {
-    let body = serde_json::to_string(op).unwrap_or_default();
+    record(seq, serde_json::to_string(op).unwrap_or_default())
+}
+
+fn record(seq: u64, body: String) -> String {
     let crc = crc32fast::hash(body.as_bytes());
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
+}
+
+/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum ProtectedOp<T> {
+    PinnedDenoise { change: T },
+}
+
+fn has_denoiser_pin(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| s.enhance.denoise_model.is_some()),
+        Op::SetDevelop { settings, .. } => settings.enhance.denoise_model.is_some(),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
+        Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
+        Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
+        Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
 }
 
 /// Parse one log line (without the newline). `None` if it's malformed, the CRC doesn't match, or
@@ -337,7 +362,7 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body) {
+    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -500,7 +525,19 @@ impl Journal {
     /// modified), or if the library is in an older format and its damaged log can't be replaced,
     /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
     /// module docs → *Format versions*).
-    pub fn open(mut store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
+    /// When unassigned denoise edits in an old library need their previous global model,
+    /// use [`Self::open_with_legacy_denoise`] to supply it.
+    pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_with_legacy_denoise(store, || Err(CatalogError::Invalid("opening this older library requires its previous denoise model".into())))
+    }
+
+    /// Open a library with access to the previous globally selected denoiser. The resolver
+    /// runs only if an older catalog holds denoise settings that need that model's identity.
+    /// The pins are written in the same snapshot as the format upgrade and add no history.
+    pub fn open_with_legacy_denoise(
+        mut store: Box<dyn Store>,
+        resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
+    ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport::default();
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
@@ -624,6 +661,9 @@ impl Journal {
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
         let older = (!report.created && snapshot_version != Some(VERSION)).then(|| snapshot_version.unwrap_or(0));
+        if older.is_some() {
+            catalog.pin_legacy_denoise(resolve)?;
+        }
         if let Some(at) = damaged_at {
             let name = format!("{LOG}.damaged-{}", j.seq);
             j.store.write_atomic(&name, &log).map_err(io)?;
@@ -655,6 +695,8 @@ impl Journal {
             let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
             if let Err(e) = j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
                 log::warn!("catalog: can't write the new library's snapshot: {e}");
+                // Until its first snapshot is durable, even a new library is log-only.
+                j.behind = Some(0);
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
@@ -864,7 +906,12 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            buf.push_str(&encode_record(seq, op));
+            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
+            } else {
+                encode_record(seq, op)
+            };
+            buf.push_str(&line);
             buf.push('\n');
         }
         if self.tail_dirty {

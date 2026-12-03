@@ -134,9 +134,7 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
             })
             .collect();
         s.commit("Auto-Tag from Tracklog", Op::Batch { ops })?;
-        let before = s.gps_edited.len();
-        s.gps_edited.extend(ids);
-        s.gps_owned_grew(before);
+        s.own_gps(ids);
     }
     let iso = |t: f64| format!("{}Z", lightcraft_catalog::dates::civil(t.floor() as i64));
     Ok(json!({

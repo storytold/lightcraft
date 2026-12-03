@@ -239,6 +239,11 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | ⌘1 … ⌘6 | The Map Style list's styles, in its order (`map.style1` … `map.style6`) |
 | ⌘⇧K / Ctrl+Shift+K | Map legend shown / hidden |
 
+**By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
+that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
+shows, as on hover; the other Map keys keep working. Screen readers hear each pin as a button ("Photo pin" or
+"Group of 3 photos, 1 selected") that their Click action selects.
+
 **Hide Pins** (`H`, the bottom toolbar, `map.showPins {on?}`) hides the photo pins: hidden, they can't be clicked,
 hovered or dragged. Saved locations and the track log stay. The choice is saved with the window state (`ui.json`).
 
@@ -279,12 +284,16 @@ the `map.tileSource` command:
 
 The credit of the source in use is always painted at the bottom right of the map, never behind a toggle.
 A stored source is checked again when the library opens: one that is damaged or not `https://` falls back
-to OpenStreetMap and the rest of `prefs.json` is kept.
+to OpenStreetMap and the rest of `prefs.json` is kept. A custom source that points at OpenStreetMap's own
+tile servers (`tile.openstreetmap.org`, whatever its id) is the OpenStreetMap source, with its credit and
+zoom 19: another credit, or a higher zoom, is refused.
 
 **Cache.** Tiles are cached on disk in the per-user cache folder: `~/Library/Caches/LightCraft/maptiles` on
 macOS, `%LOCALAPPDATA%\LightCraft\Cache\maptiles` on Windows, `$XDG_CACHE_HOME/lightcraft/maptiles` (else
 `~/.cache/lightcraft/maptiles`) elsewhere, `<exe dir>/LightCraftData/Cache/maptiles` in portable mode, or
-`$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. The cache follows the server's
+`$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. Clearing and trimming the cache only
+delete files named as LightCraft names its tiles (`<source>/<z>/<x>/<y>.tile`, with numeric `z`, `x` and
+`y`, and their temporary files); point `$LIGHTCRAFT_MAP_CACHE` at a folder of its own. The cache follows the server's
 `Cache-Control` / `Expires` headers (7 days when there are none), refreshes an expired tile with a
 conditional request (`If-None-Match` / `If-Modified-Since`; a `304` only renews it) while still showing it,
 writes atomically (a temporary file renamed into place), deletes and fetches again an entry that is

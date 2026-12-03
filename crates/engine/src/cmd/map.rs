@@ -71,13 +71,14 @@ fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Opt
         })
         .collect();
     let count = ops.len();
+    // only the photos the batch changes become LightCraft's (a clear that skips a photo with no
+    // catalog position must not later strip its sidecar's GPS)
+    let changed: Vec<_> = ops.iter().filter_map(|op| if let Op::SetMeta { id, .. } = op { Some(*id) } else { None }).collect();
     if count > 0 {
         s.commit(label, Op::Batch { ops })?;
         // once it landed (a refused commit marks nothing): the sidecars, written after the
         // command, follow LightCraft's position
-        let before = s.gps_edited.len();
-        s.gps_edited.extend(targets.iter().copied());
-        s.gps_owned_grew(before);
+        s.own_gps(changed);
     }
     Ok(count)
 }
@@ -316,6 +317,8 @@ fn around_photos(c: &str, s: &Session, ids: &[lightcraft_catalog::PhotoId]) -> R
 
 fn location_add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.location.add";
+    // (a locations.json unreadable at open is never written: refused before anything changes)
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let name = match p.get("name") {
         Some(Value::String(n)) => n.clone(),
         _ => return Err(bad(C, "`name` is the location's name (text)")),
@@ -349,6 +352,8 @@ fn location_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn location_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.location.update";
+    // (a locations.json unreadable at open is never written: refused before anything changes)
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let id = location_id(C, s, p)?;
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
@@ -374,6 +379,8 @@ fn location_update(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn location_remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.location.remove";
+    // (a locations.json unreadable at open is never written: refused before anything changes)
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let id = location_id(C, s, p)?;
     let gone = s.map.locations.remove(id).ok_or_else(|| bad(C, format!("no saved location {id}")))?;
     let mut v = json!({"removed": gone.id, "name": gone.name, "deleted": true});

@@ -260,3 +260,16 @@ fn selected_photos_are_marked_on_the_map_and_a_pin_click_selects_them_in_the_fil
     frames(&mut h, 3);
     assert_eq!(selected(&h), vec![alone]);
 }
+
+/// A window too narrow for the navigator panel beside a usable map: the map takes the width and the
+/// panel isn't drawn (the setting stays, so a wider window shows it again).
+#[test]
+fn a_narrow_map_view_leaves_the_navigator_out() {
+    for (size, shown) in [([640.0, 800.0], false), ([1300.0, 1000.0], true)] {
+        let mut h = map_sized(48.86, 2.33, 10.0, size);
+        assert!(h.app.ui.map.navigator_open, "the setting is on");
+        let c = canvas(&state(&mut h));
+        assert!(c.width() > 100.0, "{size:?}: the map keeps a usable width: {c:?}");
+        assert_eq!(widget(&h, "map:location:new").is_some(), shown, "{size:?}: navigator drawn");
+    }
+}

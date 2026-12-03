@@ -24,6 +24,8 @@ pub enum HttpError {
     Connect(String),
     /// No data arrived for the stall timeout.
     Stalled,
+    /// The request went past its overall deadline ([`Limits::deadline`]), data arriving or not.
+    TooSlow,
     /// The cancel flag was raised.
     Cancelled,
     /// TLS failed (certificate, handshake).
@@ -40,6 +42,7 @@ impl std::fmt::Display for HttpError {
             HttpError::BadUrl(e) => write!(f, "unusable URL: {e}"),
             HttpError::Connect(e) => write!(f, "could not connect: {e}"),
             HttpError::Stalled => write!(f, "the server stopped sending data"),
+            HttpError::TooSlow => write!(f, "the server took too long to answer"),
             HttpError::Cancelled => write!(f, "cancelled"),
             HttpError::Tls(e) => write!(f, "secure connection failed: {e}"),
             HttpError::Protocol(e) => write!(f, "unexpected response: {e}"),
@@ -91,6 +94,16 @@ pub struct Limits<'a> {
     pub connect: Duration,
     pub stall: Duration,
     pub cancel: &'a AtomicBool,
+    /// When the whole request must be done by (`None`: no limit). The stall timeout restarts with
+    /// every byte, so without this a server sending a byte now and then (in headers, chunk sizes,
+    /// trailers or the body) could hold one request for as long as it likes.
+    pub deadline: Option<Instant>,
+}
+
+impl Limits<'_> {
+    fn past_deadline(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
 }
 
 /// How often a blocked read wakes up to check the cancel flag.
@@ -175,10 +188,12 @@ fn connect_any(host: &str, addrs: &[SocketAddr], deadline: Instant, limits: &Lim
 impl Stream {
     fn connect(url: &Url, limits: &Limits) -> Result<Stream, HttpError> {
         // the lookup and the connection attempts share one connect timeout
-        let deadline = Instant::now() + limits.connect;
+        // the connect timeout, or the request's overall deadline when that comes first
+        let deadline = limits.deadline.map_or(Instant::now() + limits.connect, |d| d.min(Instant::now() + limits.connect));
+        let too_slow = |e: HttpError| if limits.past_deadline() { HttpError::TooSlow } else { e };
         let (host, port) = (url.host.clone(), url.port);
-        let addrs = lookup(&url.host, move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect), deadline, limits)?;
-        let sock = connect_any(&url.host, &addrs, deadline, limits)?;
+        let addrs = lookup(&url.host, move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect), deadline, limits).map_err(too_slow)?;
+        let sock = connect_any(&url.host, &addrs, deadline, limits).map_err(too_slow)?;
         sock.set_read_timeout(Some(TICK)).map_err(|e| HttpError::Io(e.to_string()))?;
         sock.set_write_timeout(Some(TICK)).map_err(|e| HttpError::Io(e.to_string()))?;
         let _ = sock.set_nodelay(true);
@@ -199,6 +214,9 @@ impl Stream {
             if limits.cancel.load(Ordering::Relaxed) {
                 return Err(HttpError::Cancelled);
             }
+            if limits.past_deadline() {
+                return Err(HttpError::TooSlow);
+            }
             match f() {
                 Ok(v) => return Ok(v),
                 Err(e) if is_timeout(&e) => {
@@ -214,8 +232,21 @@ impl Stream {
 
     fn handshake(&mut self, limits: &Limits) -> Result<(), HttpError> {
         let Stream::Tls(conn, sock) = self else { return Ok(()) };
+        // one socket read or write at a time (not complete_io, which loops inside), so the
+        // deadline and cancel flag are checked between every step
         while conn.is_handshaking() {
-            Self::retry(limits, || conn.complete_io(sock))?;
+            while conn.wants_write() {
+                Self::retry(limits, || conn.write_tls(sock))?;
+            }
+            if conn.is_handshaking() && conn.wants_read() {
+                if Self::retry(limits, || conn.read_tls(sock))? == 0 {
+                    return Err(HttpError::Tls("connection closed during the handshake".into()));
+                }
+                conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
+            }
+        }
+        while conn.wants_write() {
+            Self::retry(limits, || conn.write_tls(sock))?;
         }
         Ok(())
     }
@@ -253,6 +284,9 @@ impl Stream {
                 loop {
                     if limits.cancel.load(Ordering::Relaxed) {
                         return Err(HttpError::Cancelled);
+                    }
+                    if limits.past_deadline() {
+                        return Err(HttpError::TooSlow);
                     }
                     match conn.reader().read(buf) {
                         Ok(n) => return Ok(n),
@@ -504,7 +538,37 @@ mod tests_connect {
     use super::*;
 
     fn limits(cancel: &AtomicBool) -> Limits<'_> {
-        Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel }
+        Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel, deadline: None }
+    }
+
+    /// A server that trickles bytes (one per 100 ms, never stalling a full second) is stopped at the
+    /// request's deadline instead of holding it for as long as it likes.
+    #[test]
+    fn a_trickling_server_is_stopped_at_the_deadline() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK
+",
+            );
+            for _ in 0..100 {
+                if s.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { deadline: Some(Instant::now() + Duration::from_millis(500)), ..limits(&cancel) };
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+        let t = Instant::now();
+        let r = get(&url, &[], &limits);
+        assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
+        assert!(t.elapsed() < Duration::from_secs(3), "stopped near the deadline: {:?}", t.elapsed());
+        drop(server);
     }
 
     /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).

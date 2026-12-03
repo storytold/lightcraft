@@ -150,9 +150,17 @@ impl Transport for HttpTransport {
     fn get(&self, url: &str, headers: &[(&'static str, String)], max_body: usize, cancel: &AtomicBool) -> Result<HttpResponse, TransportError> {
         use lightcraft_fetch::http;
         let url = http::Url::parse(url).map_err(|e| e.to_string())?;
-        let limits = http::Limits { connect: self.connect_timeout, stall: self.stall_timeout, cancel };
+        // the whole request (headers, chunk framing, trailers, body) within connect + body time: a
+        // server trickling bytes can't hold one of the two network slots past it
+        let deadline = Some(Instant::now() + self.connect_timeout + self.body_timeout);
+        let limits = http::Limits { connect: self.connect_timeout, stall: self.stall_timeout, cancel, deadline };
         let hs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
         let mut r = http::get(&url, &hs, &limits).map_err(|e| e.to_string())?;
+        // an error's status and headers (a 429's Retry-After) are what matters: its body is never
+        // read, so an error page too large or too slow can't hide that the host is throttling
+        if !(200..300).contains(&r.status) {
+            return Ok(HttpResponse { status: r.status, headers: kept_headers(|h| r.header_all(h)), body: Vec::new() });
+        }
         if r.content_length().is_some_and(|n| n > max_body as u64) {
             return Err(TransportError::TooLarge(format!("tile larger than {max_body} bytes")));
         }
@@ -305,6 +313,8 @@ pub struct ServiceStats {
     pub backoff_ms: u64,
     /// Server tiles reused from a recent answer instead of a request.
     pub reused: u64,
+    /// Tiles looked up in the disk cache.
+    pub disk_reads: u64,
 }
 
 /// Where the source's metadata (its credit) stands.
@@ -351,6 +361,8 @@ struct State {
     memory_bytes: usize,
     use_counter: u64,
     events: Vec<TileEvent>,
+    /// The decoded bytes the `Ready` events in `events` hold (at most about [`MEMORY_BYTES`]).
+    events_bytes: usize,
     stats: ServiceStats,
     shutdown: bool,
     /// The activity row while there is work, and the jobs finished since it appeared.
@@ -367,9 +379,29 @@ struct State {
     /// Worker threads that started. None (the OS refused every thread): nothing is queued, since
     /// no one would run it and the view's tiles would stay "loading" forever.
     workers: usize,
+    /// When a wanted tile missing from memory (evicted) was last looked for again: at most once a
+    /// second, so a view wanting more than the memory holds doesn't reload every frame.
+    missing_checked: Option<Instant>,
 }
 
 impl State {
+    /// Report a tile that is available. The images waiting for [`TileService::poll`] are bounded
+    /// like those in memory: past [`MEMORY_BYTES`], the oldest waiting arrivals are dropped (a tile
+    /// still in memory is drawn from there; one evicted is looked for again while in view).
+    fn push_ready(&mut self, key: TileKey, image: Arc<TileImage>, stale: bool) {
+        self.events_bytes = self.events_bytes.saturating_add(image.rgba.len());
+        self.events.push(TileEvent::Ready { key, image, stale });
+        while self.events_bytes > MEMORY_BYTES {
+            // the oldest arrival other than the one just reported
+            let Some(i) = self.events.iter().position(|e| matches!(e, TileEvent::Ready { .. })).filter(|i| *i + 1 < self.events.len()) else {
+                break;
+            };
+            if let TileEvent::Ready { image, .. } = self.events.remove(i) {
+                self.events_bytes = self.events_bytes.saturating_sub(image.rgba.len());
+            }
+        }
+    }
+
     fn wanted(&self, k: &TileKey) -> bool {
         self.rank.contains_key(k)
     }
@@ -397,7 +429,9 @@ impl State {
         self.errors_in_row = self.errors_in_row.saturating_add(1);
         let exp = BACKOFF_START.saturating_mul(1u32 << self.errors_in_row.saturating_sub(1).min(16));
         let wait = exp.min(BACKOFF_MAX).max(retry_after.unwrap_or_default().min(RETRY_AFTER_MAX));
-        self.backoff_until = Some(Instant::now() + wait);
+        // never shorter than a wait already set (a Retry-After still running when another request fails)
+        let until = Instant::now() + wait;
+        self.backoff_until = Some(self.backoff_until.map_or(until, |t| t.max(until)));
     }
 
     /// A request let through at failure count `started` succeeded: the host is fine again, unless
@@ -573,7 +607,22 @@ impl TileService {
         let stale_in_memory = |st: &State, k: &TileKey| st.memory.get(k).is_some_and(|t| t.expires <= now_unix) && !st.revalidated.contains(k);
         // a tile whose retry delay ran out is work again, though the view didn't change
         let retry_due = |st: &State, k: &TileKey| st.failed.get(k).is_some_and(|until| *until <= now);
-        let unchanged = list == st.wanted && !list.iter().any(|k| stale_in_memory(&st, k) || retry_due(&st, k));
+        // a stale tile is work only when it can be fetched: offline (no transport) it would make every
+        // frame re-filter and re-sort the queues while nothing can change
+        let fetchable = self.shared.transport.is_some() && st.workers > 0;
+        let loadable = (fetchable || self.shared.cache.is_some()) && st.workers > 0;
+        // a wanted tile evicted from memory, not loading, queued or refused: looked for again, at most once a second
+        let missing = |st: &State, k: &TileKey| {
+            !st.memory.contains_key(k) && !st.busy.contains(k) && !st.disk_q.contains(k) && !st.net_q.contains(k) && !st.failed.contains_key(k)
+        };
+        let scan = loadable && st.missing_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+        if scan {
+            // noted whether or not a tile turns out missing, so the scan itself runs once a second
+            st.missing_checked = Some(now);
+        }
+        // and only when no download waits: disk reloads go first, so they must not hold one back
+        let recheck = scan && st.net_q.is_empty() && list.iter().any(|k| missing(&st, k));
+        let unchanged = list == st.wanted && !recheck && !list.iter().any(|k| (fetchable && stale_in_memory(&st, k)) || retry_due(&st, k));
         if unchanged {
             return;
         }
@@ -636,7 +685,9 @@ impl TileService {
 
     /// Tiles that arrived (or failed) since the last call.
     pub fn poll(&self) -> Vec<TileEvent> {
-        std::mem::take(&mut self.shared.lock().events)
+        let mut st = self.shared.lock();
+        st.events_bytes = 0;
+        std::mem::take(&mut st.events)
     }
 
     pub fn stats(&self) -> ServiceStats {
@@ -813,12 +864,13 @@ fn disk_job(sh: &Shared, k: TileKey) {
         }
     });
     let mut st = sh.lock();
+    st.stats.disk_reads += 1;
     match decoded {
         Some((img, meta)) => {
             let fresh = meta.is_fresh(now);
             let image = Arc::new(img);
             st.remember(k, Arc::clone(&image), meta.expires);
-            st.events.push(TileEvent::Ready { key: k, image, stale: !fresh });
+            st.push_ready(k, image, !fresh);
             if !fresh && sh.transport.is_some() && st.wanted(&k) {
                 st.revalidated.insert(k);
                 st.net_q.push(k);
@@ -827,6 +879,10 @@ fn disk_job(sh: &Shared, k: TileKey) {
         None => {
             if sh.transport.is_some() && st.wanted(&k) {
                 st.net_q.push(k);
+            } else if sh.transport.is_none() {
+                // not on disk and nothing can fetch it: not looked for again before the retry delay
+                // (going online starts a new service, without this mark)
+                st.failed.insert(k, Instant::now() + FAILED_RETRY);
             }
         }
     }
@@ -846,10 +902,11 @@ fn retry_after(r: &HttpResponse) -> Option<Duration> {
 /// count when the request was let through.
 fn net_job(sh: &Shared, k: TileKey, started: u64) {
     let (Some(transport), Some(url)) = (sh.transport.as_ref(), sh.source.url(k)) else { return };
-    let cached = sh.cache.as_ref().and_then(|c| c.read(k)).map(|c| c.meta);
+    // the cached copy the request validates (its bytes: a 304 is about them, not about another copy)
+    let cached = sh.cache.as_ref().and_then(|c| c.read(k));
     let mut headers: Vec<(&'static str, String)> = vec![("User-Agent", sh.source.user_agent().to_string())];
-    if let Some(m) = &cached {
-        headers.extend(m.conditional_headers());
+    if let Some(c) = &cached {
+        headers.extend(c.meta.conditional_headers());
     }
     let token = sh.lock().token.clone();
     let cropped = sh.source.crop(k) != Crop::Whole;
@@ -952,41 +1009,65 @@ fn net_job(sh: &Shared, k: TileKey, started: u64) {
                     }
                     let image = Arc::new(img);
                     st.remember(k, Arc::clone(&image), meta.expires);
-                    st.events.push(TileEvent::Ready { key: k, image, stale: false });
+                    st.push_ready(k, image, false);
                 }
                 Err(e) => fail(&mut st, format!("{url}: {e}"), false),
             }
         }
         304 => {
+            // the validated copy, renewed on disk only while it is still the one there
             let refreshed = match (&cached, &sh.cache) {
                 (Some(old), Some(c)) => {
-                    let (meta, store) = old.revalidated(now, header);
+                    let (meta, store) = old.meta.revalidated(now, header);
                     if store {
-                        c.refresh(k, &meta).map(|ok| ok.then_some(meta)).unwrap_or_else(|e| {
-                            log::warn!("map: {e}");
-                            None
-                        })
+                        match c.refresh(k, &meta, &old.bytes) {
+                            Ok(true) => Ok(meta),
+                            // another writer replaced it meanwhile: this 304 is not about that one
+                            Ok(false) => Err(true),
+                            Err(e) => {
+                                log::warn!("map: {e}");
+                                Err(false)
+                            }
+                        }
                     } else {
-                        // no-store now: off the disk; the copy in memory stays until it expires
+                        // no-store now: off the disk; the validated copy is shown until it expires
                         c.remove(k);
-                        Some(meta)
+                        Ok(meta)
                     }
                 }
-                _ => None,
+                _ => Err(false),
             };
+            // what is shown is the copy the 304 validated (memory may hold an older one)
+            let validated = refreshed.as_ref().ok().zip(cached.as_ref()).map(|(_, c)| decode_for(sh, k, &c.bytes));
             let mut st = sh.lock();
             st.stats.not_modified += 1;
             st.host_ok(started);
-            match refreshed {
-                Some(meta) => {
-                    if let Some(t) = st.memory.get_mut(&k) {
-                        t.expires = meta.expires;
-                    }
+            match (refreshed, validated) {
+                (Ok(meta), Some(Ok(img))) => {
                     if meta.expires > now {
                         st.revalidated.remove(&k);
                     }
+                    let image = Arc::new(img);
+                    st.remember(k, Arc::clone(&image), meta.expires);
+                    st.push_ready(k, image, meta.expires <= now);
                 }
-                None => fail(&mut st, format!("{url}: 304 for a tile that isn't cached"), false),
+                // replaced meanwhile: allowed to be revalidated again, against the copy there now
+                (Err(true), _) => {
+                    st.revalidated.remove(&k);
+                }
+                (Ok(_), Some(Err(e))) => {
+                    // the cached copy is damaged: off the disk (unless replaced since), so the next
+                    // try fetches it whole instead of validating the same bytes again
+                    drop(st);
+                    if let (Some(c), Some(old)) = (&sh.cache, &cached)
+                        && c.read(k).is_some_and(|t| t.bytes == old.bytes)
+                    {
+                        c.remove(k);
+                    }
+                    let mut st = sh.lock();
+                    fail(&mut st, format!("{url}: {e}"), false);
+                }
+                _ => fail(&mut st, format!("{url}: 304 for a tile that isn't cached"), false),
             }
         }
         // overloaded or blocked: back off the whole host

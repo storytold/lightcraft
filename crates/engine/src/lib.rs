@@ -423,6 +423,9 @@ pub struct Session {
     /// from sidecars). Kept with the library's preferences (`prefs.json` `gpsOwned`), so it
     /// survives a reopen; another library brings its own (photo ids are per library).
     pub gps_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
+    /// `prefs.json` until it is ([`Session::own_gps`]).
+    pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -598,6 +601,7 @@ impl Session {
             lut_profiles: Vec::new(),
             target_album: None,
             gps_edited: Default::default(),
+            gps_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -801,6 +805,7 @@ impl Session {
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
         // batch here also cloned every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut pending = vec![&op];
@@ -809,6 +814,11 @@ impl Session {
                 Op::SetContent { id, .. } => {
                     invalidated.push(*id);
                     replaced.push(*id);
+                }
+                Op::SetDevelop { id, settings, .. }
+                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
+                {
+                    denoise_changed.push(*id);
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
@@ -820,6 +830,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        for id in denoise_changed {
+            self.denoise_photo_changed(id);
         }
         for id in invalidated {
             self.media.forget(id);
@@ -925,7 +938,7 @@ impl Session {
 
     /// Apply without recording undo (interactive previews).
     fn apply_silent(&mut self, op: Op) -> Result<()> {
-        self.catalog.apply(op)?;
+        self.apply_catalog(op)?;
         Ok(())
     }
 
@@ -1132,7 +1145,8 @@ impl Session {
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
-    pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+    pub fn set_develop(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str) -> Result<()> {
+        self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
@@ -1211,6 +1225,13 @@ impl Session {
             for k in ["spots", "red_eye", "version", "process"] {
                 o.remove(k);
             }
+            // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.
+            if let Some(enhance) = o.get_mut("enhance").and_then(Value::as_object_mut) {
+                enhance.remove("denoise_model");
+                if enhance.is_empty() {
+                    o.remove("enhance");
+                }
+            }
             // AI Defringe is per photo, like AI Denoise's switch: its switch and Amount stay with the photo they were set on
             if let Some(optics) = o.get_mut("optics").and_then(Value::as_object_mut) {
                 optics.remove("ai_defringe");
@@ -1252,10 +1273,18 @@ impl Session {
             && !label.starts_with("Restore ")
     }
 
+    /// Amount edits, presets and the first toggle all remember which denoiser made the picture.
+    fn pin_denoiser(&self, id: PhotoId, settings: &mut DevelopSettings) {
+        if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
+            settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
+        }
+    }
+
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
+        self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
