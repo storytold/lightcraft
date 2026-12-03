@@ -152,8 +152,10 @@ pub struct FolderChange {
 pub struct SavedLocations {
     list: Vec<SavedLocation>,
     folders: Vec<LocationFolder>,
-    /// Changes so far this session (what the UI caches its counts under).
+    /// Changes so far this session.
     revision: u64,
+    /// The `revision` of the last change to what the locations and folders hold.
+    membership: u64,
     /// The highest id ever given out (saved): a deleted location's id is never reused, so a caller
     /// holding it gets "no such location", not another one.
     last_id: u64,
@@ -188,6 +190,17 @@ impl SavedLocations {
     /// Bumped by every change (and by loading a library's).
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Changed with what the locations and folders hold (their places, sizes and folders), not by
+    /// a folder opened or closed: what counts of photos inside are cached under.
+    pub fn membership_revision(&self) -> u64 {
+        self.membership
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.membership = self.revision;
     }
 
     pub fn get(&self, id: u64) -> Option<&SavedLocation> {
@@ -227,7 +240,7 @@ impl SavedLocations {
         let l = SavedLocation { id, name, lat, lon, radius, private, folder };
         self.last_id = id;
         self.list.push(l.clone());
-        self.revision = self.revision.wrapping_add(1);
+        self.changed();
         Ok(l)
     }
 
@@ -247,7 +260,7 @@ impl SavedLocations {
         self.check_folder(next.folder)?;
         if let Some(slot) = self.list.iter_mut().find(|l| l.id == id) {
             *slot = next.clone();
-            self.revision = self.revision.wrapping_add(1);
+            self.changed();
         }
         Ok(next)
     }
@@ -255,7 +268,7 @@ impl SavedLocations {
     /// Remove location `id`; `None` when there is none.
     pub fn remove(&mut self, id: u64) -> Option<SavedLocation> {
         let i = self.list.iter().position(|l| l.id == id)?;
-        self.revision = self.revision.wrapping_add(1);
+        self.changed();
         Some(self.list.remove(i))
     }
 
@@ -349,7 +362,7 @@ impl SavedLocations {
         }
         let f = LocationFolder { id, name, parent, open: true };
         self.folders.push(f.clone());
-        self.revision = self.revision.wrapping_add(1);
+        self.changed();
         Ok(f)
     }
 
@@ -365,9 +378,14 @@ impl SavedLocations {
             next.parent = parent;
         }
         next.open = c.open.unwrap_or(next.open);
+        // opened or closed only: what it holds is the same
+        let holds_the_same = next.parent == cur.parent;
         if let Some(slot) = self.folders.iter_mut().find(|f| f.id == id) {
             *slot = next.clone();
             self.revision = self.revision.wrapping_add(1);
+            if !holds_the_same {
+                self.membership = self.revision;
+            }
         }
         Ok(next)
     }
@@ -382,7 +400,7 @@ impl SavedLocations {
         for f in self.folders.iter_mut().filter(|f| f.parent == Some(id)) {
             f.parent = gone.parent;
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.changed();
         Some(gone)
     }
 
@@ -419,7 +437,8 @@ impl SavedLocations {
         }
         // parents: missing ones, loops and too deep go back to the top level, one folder at a time
         // (each pass looks at the folders as repaired so far)
-        let mut s = SavedLocations { list: Vec::new(), folders, revision: revision.wrapping_add(1), last_id: 0 };
+        let mut s =
+            SavedLocations { list: Vec::new(), folders, revision: revision.wrapping_add(1), membership: revision.wrapping_add(1), last_id: 0 };
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
             if f.parent.is_some() && s.depth(f.id).is_none_or(|d| d > MAX_DEPTH) {
@@ -469,7 +488,7 @@ impl SavedLocations {
     /// Replace them all (a library opened, or one with none).
     pub(crate) fn replace(&mut self, other: SavedLocations) {
         let revision = self.revision.max(other.revision).wrapping_add(1);
-        *self = SavedLocations { list: other.list, folders: other.folders, revision, last_id: other.last_id };
+        *self = SavedLocations { list: other.list, folders: other.folders, revision, membership: revision, last_id: other.last_id };
     }
 }
 
@@ -684,8 +703,13 @@ mod tests {
         // moving a location and a folder, and back to the top level
         let c = LocationChange { folder: Some(Some(europe.id)), ..Default::default() };
         assert_eq!(s.update(alone.id, &c).unwrap().folder, Some(europe.id));
+        // opening or closing a folder changes nothing it holds (what counts of photos inside are cached under)
+        let (r, m) = (s.revision(), s.membership_revision());
+        s.update_folder(europe.id, &FolderChange { open: Some(false), ..Default::default() }).unwrap();
+        assert!(s.revision() != r && s.membership_revision() == m, "closed: the same membership");
         let c = FolderChange { parent: Some(None), open: Some(false), ..Default::default() };
         let moved = s.update_folder(paris.id, &c).unwrap();
+        assert_ne!(s.membership_revision(), m, "moved: the membership changed");
         assert_eq!((moved.parent, moved.open), (None, false));
         assert!(s.locations_in(europe.id).iter().all(|l| l.id != eiffel.id), "Paris left Europe with its locations");
     }
