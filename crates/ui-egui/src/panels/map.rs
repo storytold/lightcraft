@@ -218,6 +218,8 @@ pub struct MapDrawn {
     pub moving: Option<(u64, Pos2)>,
     /// The photos of the pin under the pointer (its thumbnail is shown).
     pub hovered: Option<Vec<u64>>,
+    /// The photo hovered in the filmstrip whose pin is highlighted, and where that pin is.
+    pub strip_hover: Option<(u64, Pos2)>,
     /// Photos with and without a position in the current list.
     pub with_gps: usize,
     pub without_gps: usize,
@@ -269,6 +271,7 @@ pub fn state(app: &LightcraftApp) -> Value {
         "showLocations": app.ui.map.navigator_open,
         "movingPin": d.moving.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "hovered": d.hovered,
+        "stripHover": d.strip_hover.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "drop": d.drop.map(|(n, at, to)| json!({"count": n, "x": at.x, "y": at.y, "lat": to.lat, "lon": to.lon})),
         "locationFilter": location_state(app),
         "locations": locations::state(app),
@@ -310,6 +313,17 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             m.fitted = true;
             apply_view_area(app);
             Ok(state(app))
+        }
+        // the n-th style of the Map Style list (⌘1… in the Map view); past the list's end: refused
+        style if style.starts_with("map.style") => {
+            let n: usize = style.trim_start_matches("map.style").parse().unwrap_or(0);
+            match n.checked_sub(1).and_then(|i| app.session.map.offered().into_iter().nth(i)) {
+                Some(source) => {
+                    let id = source.id().to_string();
+                    app.run("map.tileSource", json!({"id": id}))
+                }
+                None => Err(format!("{style}: the Map Style list has no style {n}")),
+            }
         }
         "map.trackLog" | "map.loadTrackLog" | "map.trackLog.fit" | "map.trackLog.setOffset" | "map.trackLog.autoTag" => {
             return tracks::command(app, id, p);
@@ -572,7 +586,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
         app.ui.view = ViewMode::Detail;
     }
-    pin_menu(app, &canvas_response, &clusters, local, &mut map_ui);
+    pin_menu(app, &canvas_response, &clusters, (local, |p: Pos2| vp.to_lat_lon(local(p))), &mut map_ui);
     if let Some(d) = map_ui.pin_drag {
         app.map_drawn.moving = Some((d.id, d.at));
         render_single_pin(&painter, &t, d.at, app.session.selection.contains(PhotoId(d.id)), true);
@@ -608,6 +622,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         hover_thumbnail(app, ui, &t, at, &ids);
     }
     app.map_drawn.hovered = hovered;
+    // the photo hovered in the filmstrip: its pin (or cluster) pulses
+    app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| app.map_drawn.pins.iter().find(|p| p.ids.contains(&id)).map(|p| (id, p.at)));
+    if let Some((_, at)) = app.map_drawn.strip_hover {
+        let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
+        painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, MARK_EDGE_HOVER));
+        ui.ctx().request_repaint();
+    }
 
     if let Some((n, at, _)) = drop {
         drop_indicator(&painter, &t, at, n);
@@ -674,7 +695,11 @@ fn navigate(
     let before = lightcraft_engine::map::cluster::cluster(pins, &vp, CLUSTER_CELL);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
-        if !map_ui.locked
+        map_ui.zoom_box = None;
+        // Alt-drag draws a box the map zooms to (never over a saved location's handle, or with photos carried)
+        if ui.input(|i| i.modifiers.alt) && !busy && !carrying {
+            map_ui.zoom_box = ui.input(|i| i.pointer.press_origin());
+        } else if !map_ui.locked
             && !busy
             && !carrying
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
@@ -695,8 +720,26 @@ fn navigate(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 
+    // the zoom box: drawn while dragged, zoomed to when let go
+    if let Some(a) = map_ui.zoom_box {
+        if let Some(p) = pointer {
+            let r = Rect::from_two_pos(a, p).intersect(canvas_rect);
+            let painter = ui.painter_at(canvas_rect);
+            painter.rect_filled(r, 0.0, MARK_EDGE_HOVER.gamma_multiply(0.11));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, MARK_EDGE_HOVER), egui::StrokeKind::Inside);
+            if canvas_response.drag_stopped() {
+                let top = if map_ui.show_filter_bar { f64::from(FILTER_BAR_H) } else { 0.0 };
+                vp = zoomed_to_box(vp, (local(r.min), local(r.max)), top, max_zoom);
+                map_ui.fitted = true;
+            }
+        }
+        if !canvas_response.dragged() {
+            map_ui.zoom_box = None;
+        }
+    }
+
     // Pan with mouse drag
-    if canvas_response.dragged() && !canvas_response.drag_started() && map_ui.pin_drag.is_none() && !busy {
+    if canvas_response.dragged() && !canvas_response.drag_started() && map_ui.pin_drag.is_none() && map_ui.zoom_box.is_none() && !busy {
         let d = canvas_response.drag_delta();
         vp = vp.panned(f64::from(d.x), f64::from(d.y));
     }
@@ -1106,31 +1149,84 @@ fn draw_pins(
     input
 }
 
-/// A right-click on a pin opens its photos' menu: Remove GPS Coordinates (`photo.removeGps`).
-/// A right-click on the empty map opens nothing.
-fn pin_menu(app: &mut LightcraftApp, resp: &egui::Response, clusters: &[Cluster], local: impl Fn(Pos2) -> Point, map_ui: &mut crate::state::MapUi) {
+/// The view that shows the box from `a` to `b` (canvas points) in the part of the map the filter
+/// bar (`top` points of it) and the toolbar leave free, as Fit to Photos does: zoomed in by how many
+/// times the box fits that part (never past `max_zoom`) and centred there. A box under 8 points a
+/// side changes nothing.
+fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) -> Viewport {
+    let (bw, bh) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+    if bw < 8.0 || bh < 8.0 {
+        return vp;
+    }
+    let free = (vp.height - top - f64::from(TOOLBAR_H)).max(1.0);
+    let mid = vp.to_lat_lon(Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0));
+    let zoom = (vp.zoom + (vp.width / bw).min(free / bh).log2()).clamp(min_zoom(max_zoom), max_zoom);
+    // the box's middle shows in the free part's middle
+    let at_mid = Viewport::new(mid, zoom, vp.width, vp.height);
+    let center = at_mid.to_lat_lon(Point::new(vp.width / 2.0, vp.height - (top + free / 2.0)));
+    Viewport::new(center, zoom, vp.width, vp.height)
+}
+
+/// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Collection… (an
+/// album of the pin's photos, from the Create Album dialog) and Remove GPS Coordinates. On the empty
+/// map: Add GPS Coordinates to Selected Photos and Paste Coordinates to Selected Photos, at the point
+/// clicked (one undo step each, `photo.setGps`).
+fn pin_menu(
+    app: &mut LightcraftApp,
+    resp: &egui::Response,
+    clusters: &[Cluster],
+    (local, to_lat_lon): (impl Fn(Pos2) -> Point, impl Fn(Pos2) -> LatLon),
+    map_ui: &mut crate::state::MapUi,
+) {
     if resp.secondary_clicked() {
-        map_ui.menu_for = resp.interact_pointer_pos().map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
+        let at = resp.interact_pointer_pos();
+        map_ui.menu_for = at.map(&local).and_then(|p| pin_at(clusters, p)).map(|c| c.ids.clone()).unwrap_or_default();
+        map_ui.menu_at = at.map(&to_lat_lon).map(|c| (c.lat, c.lon));
     }
-    if map_ui.menu_for.is_empty() {
-        return;
-    }
+    let Some((lat, lon)) = map_ui.menu_at else { return };
     let ids = map_ui.menu_for.clone();
-    let mut done = false;
+    let selected = !app.session.selection.ids.is_empty();
+    let copied = map_ui.copied_gps;
+    let mut chosen: Option<&'static str> = None;
     let open = resp.context_menu(|ui| {
-        let label = if ids.len() == 1 { "Remove GPS Coordinates" } else { "Remove GPS Coordinates of These Photos" };
-        let b = ui.button(crate::i18n::tr(label));
-        crate::widgets::register(ui, "map:pinMenu:removeGps", b.rect);
-        if b.clicked() {
-            if let Err(e) = app.run("photo.removeGps", json!({"ids": ids})) {
-                app.toast(ui.ctx(), e);
+        let mut entry = |ui: &mut egui::Ui, key: &'static str, label: &str, enabled: bool| {
+            let b = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
+            crate::widgets::register(ui, format!("map:pinMenu:{key}"), b.rect);
+            if b.clicked() {
+                chosen = Some(key);
+                ui.close();
             }
-            done = true;
-            ui.close();
+        };
+        if ids.is_empty() {
+            entry(ui, "addGps", "Add GPS Coordinates to Selected Photos", selected);
+            entry(ui, "pasteCoordinates", "Paste Coordinates to Selected Photos", selected && copied.is_some());
+        } else {
+            entry(ui, "copyCoordinates", "Copy Coordinates", ids.len() == 1);
+            entry(ui, "createCollection", "Create Collection…", true);
+            ui.separator();
+            let label = if ids.len() == 1 { "Remove GPS Coordinates" } else { "Remove GPS Coordinates of These Photos" };
+            entry(ui, "removeGps", label, true);
         }
     });
-    if done || open.is_none() {
+    let r = match chosen {
+        Some("addGps") => app.run("photo.setGps", json!({"lat": lat, "lon": lon})),
+        Some("pasteCoordinates") => app.run("map.pasteCoordinates", json!({})),
+        Some("copyCoordinates") => app.run("map.copyCoordinates", json!({"id": ids.first()})).inspect(|v| {
+            // (the frame writes `map_ui` back over `app.ui.map`: keep it there too)
+            map_ui.copied_gps = v["lat"].as_f64().zip(v["lon"].as_f64());
+        }),
+        Some("createCollection") => {
+            app.run("library.select", json!({"ids": ids})).and_then(|_| app.run("dialog.newAlbum", json!({"includeSelected": true})))
+        }
+        Some("removeGps") => app.run("photo.removeGps", json!({"ids": ids})),
+        _ => Ok(Value::Null),
+    };
+    if let Err(e) = r {
+        app.toast(&resp.ctx, e);
+    }
+    if chosen.is_some() || open.is_none() {
         map_ui.menu_for.clear();
+        map_ui.menu_at = None;
     }
 }
 
@@ -1340,7 +1436,11 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
 
         ui.add_space(12.0);
+        // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
+        // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
+        app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
         tracks::button(app, ui);
+        map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
         ui.add_space(6.0);
         let fit = ui.button(crate::i18n::tr("Fit to Photos"));
         crate::widgets::register(ui, "map:fit", fit.rect);

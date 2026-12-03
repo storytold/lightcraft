@@ -16,11 +16,12 @@ valid GPS position as pins. A position that is out of range or not a number coun
 - **Selection.** Selected photos' pins are yellow. A cluster holding selected photos is yellow and carries a
   small blue bubble with how many of its photos are selected. A click on a pin selects its photo; a click on
   a cluster selects all its photos, the first one active. The filmstrip shows them selected and scrolls to
-  the active one. ⌘-click (Ctrl-click) adds them to the selection instead.
+  the active one. ⌘-click (Ctrl-click) adds them to the selection instead. Hovering a photo in the filmstrip makes its pin (or the
+  cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its (first) photo's thumbnail, with the cluster's count.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
-  zoom in. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
+  zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Fit to Photos, − / the zoom slider / +, and Lock
   Markers. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
@@ -45,6 +46,12 @@ As in Lightroom Classic's Map module:
 - **Move a pin.** Drag a single photo's pin to its new place: one undo step. A cluster isn't moved:
   dragging it pans the map, as a drag on the empty map does, so zoom in until the photo has its own pin. A
   pin let go outside the map (over the filmstrip, say) stays where it was.
+- **The map's right-click menu.** On the empty map: **Add GPS Coordinates to Selected Photos** gives the selected
+  photos the point clicked, and **Paste Coordinates to Selected Photos** the position Copy Coordinates took (one undo
+  step each, "Set GPS Coordinates"). On a pin: **Copy Coordinates** (a single photo's pin) keeps its position for
+  Paste Coordinates and copies it as text (`48.858400, 2.294500`), **Create Collection…** selects the pin's photos
+  and opens Create Album with them, and Remove GPS Coordinates. Photo ▸ Copy Coordinates / Paste Coordinates do the
+  same for the active photo and the selection (`map.copyCoordinates {id?}`, `map.pasteCoordinates {ids?}`).
 - **Lock Markers** (the bottom toolbar, ⌘K / Ctrl+K in the Map view, `map.lockMarkers {on?}`) stops pins
   from being moved; dragging one then pans the map. It is saved with the window state (`ui.json`).
 - **Remove GPS Coordinates.** Photo ▸ Remove GPS Coordinates clears the position of the selected photos; a
@@ -65,9 +72,9 @@ As in Lightroom Classic's Map module:
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
 `selected`, screen `x` / `y`, `lat` / `lon`; at most 500 listed, `clusterCount` counts them all),
 `clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
-`hovered` (the hovered pin's photos) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
+`hovered` (the hovered pin's photos), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
-`map:hoverThumb`, `map:pinMenu:removeGps`, `map:attribution`.
+`map:hoverThumb`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createCollection|removeGps>`, `map:attribution`.
 
 ## Info panel map
 
@@ -187,6 +194,9 @@ Lightroom Classic's Map ▸ Tracklog does.
   window; the map fits the log when it lands. A file that isn't GPX, has no tracks or no timed points, is larger
   than 50 MB or has more than 2 million timed points (or 10,000 tracks) is refused with a message, and the log
   loaded before stays. The log is for the session only: it isn't saved with the library.
+- **Recent Tracklogs.** The Tracklog menu lists the last 5 logs that loaded, newest first (kept with the window
+  state in `ui.json`, not with a library; a refused file isn't listed). Picking one loads it again; a file that is
+  gone is greyed. Clear Recent Tracklogs empties the list.
 - **Drawing.** Each track's segments are projected once when it loads. Every point gets a Douglas–Peucker rank, so
   the line for a zoom keeps the points above that zoom's tolerance (about 0.6 points of error; the ends are always
   kept), built once per zoom in chunks that are clipped to the view. Lines are cut where they cross ±180° and
@@ -213,7 +223,8 @@ Lightroom Classic's Map ▸ Tracklog does.
 
 `map.state` → `trackLog` adds `loading` (the file being read), `drawn` (lines, points handed to the painter, the
 level's points, zoom, `levelMs`, `clipMs`), `ticks` (the marks on screen) and `onTrack`. Widgets: `map:tracklog`,
-`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`.
+`map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`, `map:tracklog:recent`,
+`map:tracklog:recent:<index>`, `map:tracklog:recentClear`.
 
 The track maths, the loader and the menu are ported from PR #916 (Jason Baldwin); the GPX parser's track indexes,
 names and caps are in the shared craft-metadata library this repository already uses.
@@ -230,6 +241,8 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | `O` | Saved locations list (the navigator panel) shown / hidden |
 | `=` / `-`, ⌘= / ⌘- | Zoom the map in / out |
 | ⌘0 | Fit to Photos |
+| ⌘1 … ⌘6 | The Map Style list's styles, in its order (`map.style1` … `map.style6`) |
+| ⌘⇧K / Ctrl+Shift+K | Map legend shown / hidden |
 
 **By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
 that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
@@ -411,6 +424,8 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
 | `photo.setGps` | `{ids?, lat, lon}`: sets the position of the photos (default: the selection), one undo step; lat −90…90, lon wrapped into −180…180; unknown ids are refused |
 | `photo.removeGps` | `{ids?}`: removes the position of the photos (default: the selection), one undo step; unknown ids are refused; `photo.clearGps` is its older name |
+| `map.copyCoordinates` | `{id?}`: keeps the photo's position (default: the active photo) for Paste Coordinates and copies it as text; refused for a photo without one (app only) |
+| `map.pasteCoordinates` | `{ids?}`: gives the photos (default: the selection) the copied position, one undo step (app only) |
 
 The tile core (Web Mercator maths, source checks, cache, fetch queue) and the pin clustering are ported
 from PR #797, and the pin moves, Lock Markers, Remove GPS Coordinates and the sidecar GPS rule from PR #810,
