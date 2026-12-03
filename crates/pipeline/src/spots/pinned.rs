@@ -58,8 +58,9 @@ pub enum LogSpace {
     Floor,
     /// A generalized log for signed samples (process V18 with colour noise reduction, which clamps
     /// after it): `ln((v + √(v² + c²)) / 2)`, `c` the image's noise at black. It is `ln v` well above
-    /// the noise, linear in `v` through black and below it (slope `2 / c` at 0), so the heal pins
-    /// the noise floor additively instead of reading it as black.
+    /// the noise, close to linear in `v` within about `c` of black (slope `1 / c` at 0), and only
+    /// logarithmic again far below it, so the heal pins the noise floor additively instead of
+    /// reading it as black and a lone deep outlier is compressed.
     Signed(f32),
 }
 
