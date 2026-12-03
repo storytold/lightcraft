@@ -147,6 +147,9 @@ pub struct Library {
     /// (such as which photos' GPS is LightCraft's) exists only in memory: retried by
     /// [`Session::persist`], and counted as unsaved ([`Session::unsaved`]).
     prefs_error: Option<String>,
+    /// A `locations.json` write that failed: retried like `prefs_error`, reported by
+    /// [`Session::unsaved`], and closing the library refuses while it stands.
+    locations_error: Option<String>,
     /// Records the catalog log's own thread holds because writing them failed (it retries them),
     /// and why; refreshed by every persist and every frame ([`Session::persist_if_dirty`]). While
     /// set they count as unsaved ([`Session::unsaved`]), so quitting asks first.
@@ -544,27 +547,14 @@ impl Session {
         self.legacy_in_locations = false;
         if exists {
             let read = settings.read::<LocationsFile>(files, FILE);
-            // a damaged (or unreadable) locations.json confirms nothing: an older prefs.json copy stays
-            if read.is_none() {
-                self.legacy_locations = legacy;
+            // damaged (it was set aside, so not blocked) while prefs.json still holds an older copy:
+            // that copy is all there is, taken over below as when there is no file. A file written
+            // later with only new locations must not be taken for one that holds them.
+            let damaged_with_legacy = read.is_none() && !legacy.is_empty() && !settings.blocked.contains(&FILE);
+            if !damaged_with_legacy {
+                self.load_locations_file(files, settings, read, legacy, revision);
+                return;
             }
-            let file = read.unwrap_or_default();
-            let (locations, dropped) = SavedLocations::load(file, revision);
-            if dropped > 0 {
-                settings.set_aside(
-                    files,
-                    FILE,
-                    &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
-                );
-                // the copy is safe: write the good ones back, so the next open doesn't set it aside again
-                if !settings.blocked.contains(&FILE)
-                    && let Err(e) = files.write_atomic(FILE, &locations.to_file())
-                {
-                    log::error!("library: {FILE}: {e}");
-                }
-            }
-            self.map.locations.replace(locations);
-            return;
         }
         if legacy.is_empty() {
             self.map.locations.replace(SavedLocations::default());
@@ -585,7 +575,7 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, folders: Vec::new() }, revision);
+        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, folders: Vec::new(), last_id: 0 }, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
@@ -601,19 +591,62 @@ impl Session {
         self.map.locations.replace(locations);
     }
 
+    /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
+    /// (it is never overwritten then). Location commands check it before changing anything, so no
+    /// edit lives only in memory.
+    pub(crate) fn locations_writable(&self) -> Result<()> {
+        if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
+            return Err(EngineError::Other(format!(
+                "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",
+                crate::locations::FILE
+            )));
+        }
+        Ok(())
+    }
+
+    /// `locations.json` as read (`None`: damaged or unreadable, so the older `prefs.json` copy stays).
+    fn load_locations_file(
+        &mut self,
+        files: &mut dyn Store,
+        settings: &mut SettingsLoad,
+        read: Option<crate::locations::LocationsFile>,
+        legacy: Vec<serde_json::Value>,
+        revision: u64,
+    ) {
+        use crate::locations::{FILE, SavedLocations};
+        // a damaged (or unreadable) locations.json confirms nothing: an older prefs.json copy stays
+        if read.is_none() {
+            self.legacy_locations = legacy;
+        }
+        let file = read.unwrap_or_default();
+        let (locations, dropped) = SavedLocations::load(file, revision);
+        if dropped > 0 {
+            settings.set_aside(
+                files,
+                FILE,
+                &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
+            );
+            // the copy is safe: write the good ones back, so the next open doesn't set it aside again
+            if !settings.blocked.contains(&FILE)
+                && let Err(e) = files.write_atomic(FILE, &locations.to_file())
+            {
+                log::error!("library: {FILE}: {e}");
+            }
+        }
+        self.map.locations.replace(locations);
+    }
+
     /// Save the saved locations (`locations.json`, atomically; no-op for in-memory sessions).
     /// Once it is written with the older `prefs.json` copy's entries in it, that copy is no longer
     /// kept; when they aren't in it (`locations.json` was damaged), the copy stays.
     pub fn save_locations(&mut self) -> Result<()> {
         let v = self.map.locations.to_file();
+        self.locations_writable()?;
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
-        if lib.blocked.contains(&crate::locations::FILE) {
-            return Err(EngineError::Other(format!(
-                "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to save locations",
-                crate::locations::FILE
-            )));
-        }
-        lib.files.write_atomic(crate::locations::FILE, &v).map_err(|e| EngineError::Other(format!("saved locations: {e}")))?;
+        // a failed write stays pending (retried by persist, counted as unsaved) until one lands
+        let written = lib.files.write_atomic(crate::locations::FILE, &v).map_err(|e| format!("saved locations: {e}"));
+        lib.locations_error = written.as_ref().err().cloned();
+        written.map_err(EngineError::Other)?;
         if self.legacy_in_locations && !self.legacy_locations.is_empty() {
             self.legacy_locations.clear();
             self.legacy_in_locations = false;
@@ -773,6 +806,7 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
+        self.save_settings_before_switch()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -803,6 +837,7 @@ impl Session {
         self.redo.clear();
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
+        self.gps_unconfirmed.clear();
         self.interaction = None;
         self.pending_log.clear();
         self.selection = Selection::default();
@@ -931,6 +966,7 @@ impl Session {
             unsaved_error: None,
             presets_error: None,
             prefs_error: None,
+            locations_error: None,
             log_held: None,
             retry_at: None,
             forgot_local: None,
@@ -1069,8 +1105,19 @@ impl Session {
             log::error!("library: compaction: {e}");
             lib.last_error = Some(format!("compaction: {e}"));
         }
+        // a locations.json write that failed: retried until it lands
+        if self.library.as_ref().is_some_and(|l| l.locations_error.is_some())
+            && let Err(e) = self.save_locations()
+        {
+            log::error!("library: {e}");
+            if let Some(lib) = self.library.as_mut() {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
+        }
+        // GPS ownership of changes now appended: confirmed once the log is on disk, then written
+        let confirmed = self.confirm_gps_ownership();
         // a prefs.json write that failed (GPS ownership, a preference): retried until it lands
-        if self.library.as_ref().is_some_and(|l| l.prefs_error.is_some())
+        if (confirmed || self.library.as_ref().is_some_and(|l| l.prefs_error.is_some()))
             && let Err(e) = self.save_prefs()
         {
             log::error!("library: {e}");
@@ -1108,7 +1155,9 @@ impl Session {
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
-        let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some());
+        let presets_unsaved =
+            self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
+                || !self.gps_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
@@ -1151,10 +1200,14 @@ impl Session {
         let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
         let presets = lib.presets_error.as_deref();
         let prefs = lib.prefs_error.as_deref();
+        let locations = lib.locations_error.as_deref();
         let held = lib.log_held.as_ref().map(|(n, why)| (*n, why.as_str()));
-        let n =
-            ops.map_or(0, |_| self.pending_log.len()) + held.map_or(0, |(n, _)| n) + usize::from(presets.is_some()) + usize::from(prefs.is_some());
-        ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).map(|why| (n, why))
+        let n = ops.map_or(0, |_| self.pending_log.len())
+            + held.map_or(0, |(n, _)| n)
+            + usize::from(presets.is_some())
+            + usize::from(prefs.is_some())
+            + usize::from(locations.is_some());
+        ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
     }
 
     /// Flush everything and write a snapshot (on quit). Ends an open interaction first.
@@ -1176,6 +1229,9 @@ impl Session {
         if self.library.as_ref().is_some_and(|l| l.prefs_error.is_some()) {
             let _ = self.save_prefs();
         }
+        if self.library.as_ref().is_some_and(|l| l.locations_error.is_some()) {
+            let _ = self.save_locations();
+        }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         let before = lib.journal.seq();
         let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
@@ -1195,10 +1251,22 @@ impl Session {
             (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq() == before => Err(EngineError::NotSaved(format!("{e}; snapshot: {s}"))),
             (_, Err(s)) => Err(s.into()),
         };
+        // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
+        // (or the close fails below with what's left unsaved)
+        if result.is_ok() && !self.gps_unconfirmed.is_empty() {
+            self.gps_unconfirmed.clear();
+            if let Err(e) = self.save_prefs() {
+                log::error!("library: {e}");
+            }
+        }
+        let Some(lib) = self.library.as_mut() else { return result };
         // what prefs.json holds and couldn't write (such as which photos' GPS is LightCraft's) is
         // lost once another library opens: an error, so a switch keeps this library open and a
         // quit asks first
-        let result = result.and_then(|()| lib.prefs_error.clone().map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
+        // (a prefs.json that couldn't be read at open is never written: retrying can't help, so it
+        // doesn't keep the library open; the quit check still reports it through `unsaved`)
+        let prefs_pending = lib.prefs_error.clone().filter(|_| !lib.blocked.contains(&"prefs.json"));
+        let result = result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
         if result.is_ok() {
             self.library_identity = std::sync::Arc::new(());
         }
@@ -1244,17 +1312,59 @@ impl Session {
         }
     }
 
-    /// After a command added photos to [`Session::gps_edited`] (`before` = its size then): save
-    /// the preferences that keep it across a reopen (also when an earlier save failed, though the
-    /// set didn't grow now). A failure is logged, not the command's: the position is set, the set
-    /// stays for this session, and [`Session::persist`] retries the write.
-    pub(crate) fn gps_owned_grew(&mut self, before: usize) {
+    /// After a command set or cleared the position of `ids` (once its commit landed): they become
+    /// LightCraft's for their sidecar GPS ([`Session::gps_edited`]). Saved with the preferences by
+    /// [`Session::persist`] once the change is on disk.
+    pub(crate) fn own_gps(&mut self, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) {
+        let open = self.library.is_some();
+        for id in ids {
+            // unconfirmed until the change is on disk ([`Session::persist`], or the closing snapshot):
+            // ownership saved for a change that was then lost (a crash between the two writes) would
+            // let a later sidecar save remove another app's GPS, so prefs.json never holds it before
+            if self.gps_edited.insert(id) && open {
+                self.gps_unconfirmed.insert(id);
+            }
+        }
+    }
+
+    /// Ownership of GPS changes now in the log: confirmed when nothing is queued and the log is on
+    /// disk. Returns whether some was (prefs.json is due).
+    fn confirm_gps_ownership(&mut self) -> bool {
+        if self.gps_unconfirmed.is_empty() || !self.pending_log.is_empty() {
+            return false;
+        }
+        if let Err(e) = self.flush_log() {
+            log::error!("library: GPS ownership waits for the catalog log: {e}");
+            if let Some(lib) = self.library.as_mut() {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
+            return false;
+        }
+        self.gps_unconfirmed.clear();
+        true
+    }
+
+    /// Before another library replaces this one: its pending prefs.json / locations.json writes
+    /// (which photos' GPS is LightCraft's, a saved location) are lost once it is replaced, so they
+    /// are tried once more and the open fails if one still can't be written. A prefs.json
+    /// unreadable at open is never written: it doesn't hold the switch back.
+    fn save_settings_before_switch(&mut self) -> Result<()> {
+        // (its log was flushed just before: ownership of what is in it is confirmed)
+        let confirmed = self.confirm_gps_ownership();
+        let writable = self.library.as_ref().is_some_and(|l| !l.blocked.contains(&"prefs.json"));
         let pending = self.library.as_ref().is_some_and(|l| l.prefs_error.is_some());
-        if (self.gps_edited.len() != before || pending)
+        if (confirmed || pending)
+            && writable
             && let Err(e) = self.save_prefs()
         {
-            log::warn!("library: the photos' GPS ownership wasn't saved: {e}");
+            return Err(EngineError::NotSaved(format!("the open library's preferences aren't on disk yet, so it stays open: {e}")));
         }
+        if self.library.as_ref().is_some_and(|l| l.locations_error.is_some())
+            && let Err(e) = self.save_locations()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
+        }
+        Ok(())
     }
 
     /// Save the library preferences after a change that `undo` takes back if the write fails. The
@@ -1305,7 +1415,13 @@ impl Session {
             saved_locations: self.legacy_locations.clone(),
             map_source: Some(self.map.source().clone()),
             gps_owned: {
-                let mut ids: Vec<u64> = self.gps_edited.iter().filter(|id| self.catalog.photo(**id).is_some()).map(|id| id.0).collect();
+                // only confirmed ownership: never one whose change isn't on disk yet
+                let mut ids: Vec<u64> = self
+                    .gps_edited
+                    .iter()
+                    .filter(|id| self.catalog.photo(**id).is_some() && !self.gps_unconfirmed.contains(id))
+                    .map(|id| id.0)
+                    .collect();
                 ids.sort_unstable();
                 ids.into_iter().map(serde_json::Value::from).collect()
             },
@@ -1313,9 +1429,11 @@ impl Session {
         .unwrap_or_default();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if lib.blocked.contains(&"prefs.json") {
-            return Err(EngineError::Other(
-                "prefs: prefs.json couldn't be read when the library opened, so it isn't overwritten; reopen the library to save preferences".into(),
-            ));
+            // never overwritten, but recorded: what was changed is reported as unsaved rather than lost
+            // silently (save_prefs_or_undo puts the earlier state back when it rolls a change back)
+            let why = "prefs: prefs.json couldn't be read when the library opened, so it isn't overwritten; reopen the library to save preferences";
+            lib.prefs_error = Some(why.into());
+            return Err(EngineError::Other(why.into()));
         }
         // a failed write stays pending (retried by persist) until one lands
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));

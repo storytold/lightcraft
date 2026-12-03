@@ -131,7 +131,8 @@ pub fn draw(app: &mut LightcraftApp, painter: &egui::Painter, t: &Tokens, canvas
     let Some(track) = app.session.map.track.as_ref() else {
         let s = &mut app.map_tracks;
         if s.levels_for.is_some() {
-            *s = TrackState { fit_pending: s.fit_pending, ..Default::default() };
+            // the drawing caches only: a log still loading keeps its receiver
+            *s = TrackState { fit_pending: s.fit_pending, pending: s.pending.take(), ..Default::default() };
         }
         return;
     };

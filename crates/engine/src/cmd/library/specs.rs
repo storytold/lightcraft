@@ -920,9 +920,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = ops.len();
                 s.commit("Edit Info", Op::Batch { ops })?;
                 // marked once the commit landed (a refused one marks nothing)
-                let owned_before = s.gps_edited.len();
-                s.gps_edited.extend(owned);
-                s.gps_owned_grew(owned_before);
+                s.own_gps(owned);
                 // keywords just added become the Recent Keywords set
                 let added: Vec<String> = strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
                 if n > 0 && !added.is_empty() {

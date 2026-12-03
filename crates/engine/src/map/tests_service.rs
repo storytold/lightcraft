@@ -188,6 +188,29 @@ fn a_429_backs_off_the_host_instead_of_retrying() {
     assert!(fake.urls().len() <= 4, "no retry storm: {}", fake.urls().len());
 }
 
+/// A `Retry-After` still running is not shortened by another request failing without one.
+#[test]
+fn a_later_failure_does_not_shorten_a_retry_after() {
+    let n = AtomicUsize::new(0);
+    let fake = Fake::new(move |_, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            // answer only once the second request is on the wire, else the backoff stops it being sent
+            let end = Instant::now() + Duration::from_secs(5);
+            while n.load(Ordering::SeqCst) < 2 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(HttpResponse { status: 503, headers: vec![("Retry-After".into(), "120".into())], body: vec![] })
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(HttpResponse { status: 503, headers: vec![], body: vec![] })
+        }
+    });
+    let svc = TileService::with_transport(source(), None, Some(fake.clone()));
+    svc.want(&[TileKey::new(1, 0, 0).unwrap(), TileKey::new(1, 1, 0).unwrap()]);
+    wait_until("both answers", 10, || svc.stats().errors == 2);
+    assert!(svc.stats().backoff_ms > 100_000, "{:?}", svc.stats());
+}
+
 #[test]
 fn retry_after_is_honoured() {
     let fake = Fake::new(|_, _| Ok(HttpResponse { status: 503, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }));
@@ -403,7 +426,7 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
     let body = tile.clone();
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for i in 0..4 {
+        for i in 0..5 {
             let (mut s, _) = listener.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut head = Vec::new();
@@ -425,6 +448,8 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
                 }
                 1 => s.write_all(b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\n\r\n").unwrap(),
                 2 => s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n").unwrap(),
+                // throttled, with an error page far past the tile cap
+                3 => s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 30000000\r\n\r\n").unwrap(),
                 _ => {
                     // chunked, past the cap without announcing it
                     s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
@@ -455,6 +480,9 @@ fn the_http_transport_sends_the_right_headers_and_caps_bodies() {
     assert!(
         matches!(t.get(&format!("{base}/1/0/1.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap_err(), TransportError::TooLarge(m) if m.contains("larger"))
     );
+    // the throttling reaches the service, though the error page is over the cap
+    let r = t.get(&format!("{base}/1/1/0.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap();
+    assert_eq!((r.status, r.header("retry-after"), r.body.len()), (429, Some("120"), 0));
     assert!(
         matches!(t.get(&format!("{base}/1/1/1.png"), &ua, MAX_TILE_BYTES, &cancel).unwrap_err(), TransportError::TooLarge(m) if m.contains("larger"))
     );
@@ -763,4 +791,57 @@ fn large_tiles_are_kept_within_the_memory_budget() {
     let in_memory = svc.stats().in_memory;
     assert!(in_memory <= MEMORY_BYTES / (1024 * 1024 * 4), "{in_memory} tiles of 4 MB");
     assert!(in_memory > 0);
+    // the arrivals waiting for the UI's first poll are bounded too, not every image decoded
+    let waiting: usize = svc.poll().iter().filter_map(|e| if let TileEvent::Ready { image, .. } = e { Some(image.rgba.len()) } else { None }).sum();
+    assert!(waiting <= MEMORY_BYTES + 1024 * 1024 * 4, "{waiting} bytes waiting");
+}
+
+/// A view wanting more than the memory holds: the tiles evicted are looked for again when the same
+/// view is asked for, but at most once a second, so the service doesn't reload them every frame.
+#[test]
+fn evicted_tiles_of_the_view_are_loaded_again_but_not_every_frame() {
+    let big = png(1024, 1024);
+    let fake =
+        Fake::new(move |_, _| Ok(HttpResponse { status: 200, headers: vec![("Cache-Control".into(), "max-age=60".into())], body: big.clone() }));
+    let svc = TileService::with_transport(source(), None, Some(fake.clone()));
+    let keys: Vec<TileKey> = (0..24).map(|x| TileKey::new(5, x, 4).unwrap()).collect();
+    svc.want(&keys);
+    wait_until("every tile", 30, || svc.is_idle() && fake.urls().len() >= keys.len());
+    assert!(svc.stats().in_memory < keys.len(), "some were evicted");
+    let first = fake.urls().len();
+    // the same view asked for frame after frame: what is missing is asked for anew
+    wait_until("an evicted tile again", 30, || {
+        svc.want(&keys);
+        fake.urls().len() > first
+    });
+    // but not every frame: 50 frames ask for one batch per second they took, at most
+    wait_until("idle", 30, || svc.is_idle());
+    let second = fake.urls().len();
+    let started = Instant::now();
+    for _ in 0..50 {
+        svc.want(&keys);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let batches = started.elapsed().as_secs() as usize + 1;
+    wait_until("idle", 30, || svc.is_idle());
+    let asked = fake.urls().len() - second;
+    assert!(asked <= keys.len() * batches, "{asked} requests in {batches} s of frames");
+}
+
+/// Offline (cache only), a tile that isn't on disk is looked up once, not again every second.
+#[test]
+fn an_offline_miss_is_not_looked_up_again_and_again() {
+    let dir = tmp("offline-miss");
+    let cache = TileCache::new(dir.clone(), &source().cache_id(), 1 << 20).unwrap();
+    let svc = TileService::with_transport(source(), Some(cache), None);
+    let keys = [TileKey::new(3, 1, 1).unwrap()];
+    svc.want(&keys);
+    wait_until("the lookup", 10, || svc.is_idle() && svc.stats().disk_reads == 1);
+    for _ in 0..15 {
+        svc.want(&keys);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_until("idle", 10, || svc.is_idle());
+    assert_eq!(svc.stats().disk_reads, 1, "no second lookup");
+    let _ = std::fs::remove_dir_all(dir);
 }

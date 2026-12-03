@@ -251,9 +251,14 @@ impl TileSource {
     pub fn custom(id: Option<&str>, url_template: &str, attribution: Option<&str>, max_zoom: Option<u8>) -> Result<TileSource, MapError> {
         let url_template = url_template.trim();
         validate_template(url_template)?;
-        if url_template == OSM_TILE_URL && id.is_none_or(|i| i.trim().is_empty() || i.trim() == "osm") {
+        // OpenStreetMap's tile servers, whatever the id or path: its source, with its credit, zoom and
+        // usage policy (a custom id must not drop the licence credit or ask past its zoom)
+        if is_osm_tile_host(url_template) {
             if max_zoom.is_some_and(|z| z != OSM_MAX_ZOOM) {
                 return Err(bad(format!("OpenStreetMap has tiles up to zoom {OSM_MAX_ZOOM}")));
+            }
+            if attribution.map(str::trim).is_some_and(|a| !a.is_empty() && !a.contains("OpenStreetMap")) {
+                return Err(bad("OpenStreetMap's tiles are credited to OpenStreetMap contributors; leave the attribution empty"));
             }
             return Ok(TileSource::Osm);
         }
@@ -291,6 +296,16 @@ impl TileSource {
             other => Ok(other.clone()),
         }
     }
+}
+
+/// Whether `template` asks OpenStreetMap's own tile servers (`tile.openstreetmap.org`, also its
+/// older `a.`/`b.`/`c.` names).
+fn is_osm_tile_host(template: &str) -> bool {
+    let host = template.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host });
+    // (a trailing dot names the same host)
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "tile.openstreetmap.org" || host.ends_with(".tile.openstreetmap.org")
 }
 
 /// The part of the server's tile that makes a 256 px tile.
@@ -430,8 +445,16 @@ mod tests {
         );
         let named = TileSource::custom(Some("my-tiles"), "https://a.example/{z}/{y}/{x}", Some("© A"), None).unwrap();
         assert_eq!((named.id(), named.max_zoom()), ("my-tiles", 18));
-        // OpenStreetMap's own template is OpenStreetMap
+        // OpenStreetMap's own servers are OpenStreetMap, whatever the id: its credit and zoom stay
         assert_eq!(TileSource::custom(None, OSM_TILE_URL, None, None).unwrap(), TileSource::Osm);
+        for (id, template, attribution) in [
+            (Some("my-osm"), OSM_TILE_URL, None),
+            (Some("my-osm"), "https://a.tile.openstreetmap.org/{z}/{x}/{y}.png", Some("© OpenStreetMap contributors")),
+            (None, "https://TILE.openstreetmap.org/{z}/{x}/{y}.png?x=1", None),
+            (Some("my-osm"), "https://tile.openstreetmap.org./{z}/{x}/{y}.png", None),
+        ] {
+            assert_eq!(TileSource::custom(id, template, attribution, None).unwrap(), TileSource::Osm, "{template}");
+        }
         for (template, attribution, zoom, id) in [
             ("http://tiles.example.org/{z}/{x}/{y}.png", Some("x"), None, None),
             ("ftp://tiles.example.org/{z}/{x}/{y}.png", Some("x"), None, None),
@@ -453,6 +476,8 @@ mod tests {
             ("https://tiles.example.org/{z}/{x}/{y}.png", Some("x"), None, Some("../etc")),
             ("https://tiles.example.org/{z}/{x}/{y}.png", Some("x"), None, Some("Upper")),
             (OSM_TILE_URL, None, Some(20), None),
+            (OSM_TILE_URL, Some("Other provider"), None, Some("my-osm")),
+            (OSM_TILE_URL, None, Some(20), Some("my-osm")),
         ] {
             assert!(TileSource::custom(id, template, attribution, zoom).is_err(), "{template} {attribution:?} {zoom:?} {id:?}");
         }

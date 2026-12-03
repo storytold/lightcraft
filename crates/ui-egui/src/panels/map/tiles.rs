@@ -159,7 +159,8 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
     }
     let view = viewport(rect, center, zoom);
     let max_zoom = source.max_zoom();
-    let source_id = source.id().to_string();
+    // the URL-aware id: a custom source re-pointed at another server must not show the old one's tiles
+    let source_id = source.cache_id();
 
     let shared = store(&ctx);
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
