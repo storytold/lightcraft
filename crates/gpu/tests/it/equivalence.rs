@@ -233,7 +233,9 @@ fn curve_input_matches_the_gpu_prefix_and_keeps_later_operations_out() {
         let v = 0.01 + x as f32 / 500.0;
         [v, v * (0.25 + y as f32 / 100.0), v * 0.4]
     }));
-    let mut s = DevelopSettings::default();
+    // up to V17 the curves act on the encoded output, so a curve's input is the output of its predecessors; V18 samples
+    // where its curve stage reads (`lightcraft_pipeline` `v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools`)
+    let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
     s.light.exposure = 0.5;
     s.curve.shadows = 45.0;
     s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.25, 0.65), Point::new(1.0, 0.95)];
