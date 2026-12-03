@@ -63,6 +63,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 });
                 return;
             }
+            if app.ui.right == RightPanel::Info && !super::empty_library::shown(&app.session) {
+                header(ui, "Info");
+                let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
+                padded(ui, |ui| super::locations::controls(app, ui, any_gps));
+                return;
+            }
             let r = ui.max_rect();
             // the panel's frame goes round the whole panel, as it does round a photo's tools: with nothing allocated it
             // drew its border round an empty rect, a stray dot under the tab
