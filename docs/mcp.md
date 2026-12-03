@@ -22,6 +22,8 @@ it open, `--library` on the same folder fails with "This library is already open
 `--demo` starts the headless session with the procedurally generated demo library;
 `--compact` lists only the helper tools (see below). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
+Until it first reaches the app, the command tools are missing from `tools/list`; the server
+announces them with `notifications/tools/list_changed` once it does.
 A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
 idle-close notice came back in its place (the app closed the idle connection without reading it; see
 [control-protocol.md](control-protocol.md)). If the connection drops after a request
