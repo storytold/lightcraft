@@ -10,8 +10,8 @@ pub use craft_develop::curve::{PARAM_AMOUNTS, PARAM_LUT};
 
 /// The parametric (region) curve of a [`ToneCurve`], backed by `craft_develop::curve::ParametricCurve`.
 ///
-/// Processes V1 to V16 render it, and V17 renders it when the splits are moved. The curve editor draws it
-/// through [`crate::curve_stage::ParametricGraph`], which picks the measured regions where V17 renders those.
+/// Processes V1 to V17 render it, and V18 renders it when the splits are moved. The curve editor draws it
+/// through [`crate::curve_stage::ParametricGraph`], which picks the measured regions where V18 renders those.
 #[derive(Clone, Debug)]
 pub struct ParametricCurve(craft_develop::curve::ParametricCurve);
 
