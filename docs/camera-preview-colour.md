@@ -42,6 +42,9 @@ For example, display sRGB orange (1.0, 0.5, 0.2) has saturation about 0.907 on t
 The original curve, including its shadow toe, remains available when the remaining midtones cannot
 support a fit. At least 32 less-saturated pixels held out of both fits must show a reduction of at
 least half a level in mean absolute brightness error on the 0–255 display scale (gamma 2.2).
+If the original curve learned a shadow toe and the filtered curve falls back to midtones alone,
+the filtered curve must also match or improve the mean absolute brightness error on less-saturated
+dark pixels held out of both fits. Without any such pixels, the original curve keeps its measured toe.
 Colour fitting keeps its original samples. The selection uses the less-saturated midtones even
 when a strongly coloured object is the subject. That object can render darker than in the camera JPEG.
 When two distinct curves are compared, `LIGHTCRAFT_PROFILE=1` reports the number of eligible
