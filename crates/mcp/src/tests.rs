@@ -62,7 +62,7 @@ fn tools_list_has_helpers_and_every_command() {
     }
     // Headless: no UI tools.
     assert!(!names.contains(&"screenshot"));
-    let mut hl = Headless::demo();
+    let hl = Headless::demo();
     for c in hl.session.commands() {
         assert!(!c.id.contains('_'), "command ids must not contain `_` ({})", c.id);
         let n = command_tool_name(c.id);
