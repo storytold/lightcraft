@@ -2,9 +2,9 @@
 
 The compressed ORF decoder introduced by [LightCraft #3775](https://github.com/storytold/lightcraft/pull/3775) was withdrawn in [#3916](https://github.com/storytold/lightcraft/pull/3916). The earlier clean-room and derivation claims remain withdrawn. This change does not restore that app-local decoder.
 
-LightCraft uses the shared `craft-raw` implementation from [craft-libs #2356](https://github.com/storytold/craft-libs/pull/2356). That record documents the reported [LightCraft #1162](https://github.com/storytold/lightcraft/pull/1162) source, methodology and 23 exact sensor references. The sensor comparisons verify decoded output. Maintainers must accept the implementation's provenance before LightCraft adopts a merged revision.
+This integration branch uses the shared `craft-raw` implementation at the existing review revision `c96ffc9`, with 23 exact sensor references. The methodology, reported [LightCraft #1162](https://github.com/storytold/lightcraft/pull/1162) source, and provenance decision are recorded in [Craft Libs #2356](https://github.com/storytold/craft-libs/pull/2356). A separate dependency update will adopt the merged revision.
 
-The shared library owns the decoder, format tests, sensor hashes and reference checker. LightCraft retains app-specific import, render, embedded-preview fallback and offline-proxy tests. The existing generic raw corpus sweep can exercise all 23 reference files when they are available. This is measured sample coverage, not a claim of every camera mode, colour calibration or Lightroom rendering parity. Headline and per-model verification counts remain unchanged pending acceptance and the separate coverage process.
+The shared library owns the decoder, format tests, sensor hashes and reference checker. LightCraft retains app-specific import, render, embedded-preview fallback and offline-proxy tests. The existing generic raw corpus sweep can exercise all 23 reference files when they are available. This is measured sample coverage, not a claim of every camera mode, colour calibration or Lightroom rendering parity. The separate coverage process governs headline and per-model verification counts.
 
 ## Existing libraries
 
