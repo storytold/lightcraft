@@ -89,3 +89,57 @@ fn escape_closes_paste_settings_without_pasting() {
     assert!(h.app.ui.dialog.is_none(), "Esc closes the dialog");
     assert_eq!(exposure(&h, ids[1]), 0.0, "Esc pastes nothing");
 }
+
+/// #4511: the bottom bar's clear button forgets the copied settings, so its main button
+/// goes back to Copy Edit Settings and the edited photo can be copied again.
+#[test]
+fn bottom_bar_clear_button_returns_to_copy() {
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.ui.view = crate::state::ViewMode::Detail;
+    let mut h = Headless::new(app, [1600.0, 900.0], 1.0);
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1.0}}));
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "icon:clearCopied"), "nothing to clear before a copy");
+    let r = h.request("ui.clickWidget", json!({"id": "button:copySettings"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.session.clipboard.is_some());
+    let r = h.request("ui.clickWidget", json!({"id": "icon:clearCopied"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.session.clipboard.is_none());
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "icon:clearCopied"), "the clear button leaves with the copied settings");
+}
+
+/// The clear button never costs the Paste button its place: at the narrowest width where Paste
+/// still shows while settings are copied, the × is the part left out (#4709 review).
+#[test]
+fn a_narrow_bottom_bar_drops_the_clear_button_before_paste() {
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.ui.view = crate::state::ViewMode::Detail;
+    let mut h = Headless::new(app, [1600.0, 900.0], 1.0);
+    exec(&mut h, "develop.copy", json!({}));
+    h.settle(SETTLE);
+    let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(shown(&h, "icon:clearCopied"), "a wide bar has room for the clear button");
+    // narrow in steps smaller than the clear button, down to where Paste goes too
+    let mut narrowest = None;
+    for width in (600..=1600).rev().step_by(4) {
+        h.size = egui::vec2(width as f32, 900.0);
+        h.step();
+        h.step();
+        if !shown(&h, "button:copySettings") {
+            break;
+        }
+        assert!(!shown(&h, "icon:clearCopied") || shown(&h, "icon:copyGear"), "the gear stays beside the clear button at {width}");
+        narrowest = Some(width);
+    }
+    let narrowest = narrowest.expect("Paste shows at some width");
+    h.size = egui::vec2(narrowest as f32, 900.0);
+    h.step();
+    h.step();
+    assert!(shown(&h, "button:copySettings"), "Paste still shows at {narrowest}");
+    assert!(!shown(&h, "icon:clearCopied"), "the clear button gave way first at {narrowest}");
+}
