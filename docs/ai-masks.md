@@ -379,6 +379,9 @@ LIGHTCRAFT_SAM3_DIR=<model dir> LIGHTCRAFT_SAM3_REF=ref.safetensors cargo test -
 or unknown source dimensions are refused. The developed source is bounded to the requested
 edge, including above 2560, rather than a full-resolution RGB decode. RAW mosaics can still
 require native-resolution work; the memory estimate includes it and compressed file bytes.
+When the original is offline, the export reads the photo's smart preview (2560 pixels on the long
+edge) instead: a larger `longEdge` upscales it, so photo-guided edges can differ slightly from an
+export made with the original.
 The desktop control channel runs decoding and evaluation on a worker under the export activity
 row, and answers with the same result when done. An empty mask is an error. The destination must not exist;
 originals and XMP sidecars are protected, including sidecars not yet created. Relative paths
