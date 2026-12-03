@@ -2,7 +2,7 @@
 //!
 //! The demo library generates 24 MP procedural scenes, which Nextest regenerates in every
 //! process. The library/lifecycle tests only need an active detail photo whose file really
-//! decodes, so this fixture writes 64×48 gradient PNGs and imports them as the only photos.
+//! decodes, so by default this fixture writes 64×48 gradient PNGs and imports them as the only photos.
 
 use std::path::PathBuf;
 
@@ -17,6 +17,7 @@ use crate::{LightcraftApp, Services};
 pub(crate) struct SyntheticLibrary {
     dir: PathBuf,
     photos: Vec<PathBuf>,
+    size: [usize; 2],
 }
 
 impl SyntheticLibrary {
@@ -27,11 +28,16 @@ impl SyntheticLibrary {
 
     /// A fresh folder for `tag`, with `n` distinct 64×48 gradient PNGs (`a.png`, `b.png`, …).
     pub(crate) fn with_photos(tag: &str, n: usize) -> SyntheticLibrary {
+        Self::with_dimensions(tag, n, [64, 48])
+    }
+
+    /// A file-backed gradient large enough for tests that exercise very narrow crops.
+    pub(crate) fn with_dimensions(tag: &str, n: usize, size: [usize; 2]) -> SyntheticLibrary {
         assert!((1..=26).contains(&n), "fixture photo names use a through z");
         let dir = std::env::temp_dir().join(format!("lc-ui-fixture-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (w, h) = (64usize, 48usize);
+        let [w, h] = size;
         let mut photos = Vec::new();
         for i in 0..n {
             let name = format!("{}.png", char::from(b'a' + i as u8));
@@ -47,7 +53,7 @@ impl SyntheticLibrary {
             std::fs::write(&path, png).unwrap();
             photos.push(path);
         }
-        SyntheticLibrary { dir, photos }
+        SyntheticLibrary { dir, photos, size }
     }
 
     /// A session whose library holds only the fixture photos, the first active and selected, with
@@ -64,8 +70,8 @@ impl SyntheticLibrary {
                 Source::File { path: path.to_string_lossy().into_owned() },
                 path.file_name().map_or("photo.png", |n| n.to_str().unwrap_or("photo.png")),
                 "PNG",
-                64,
-                48,
+                self.size[0] as u32,
+                self.size[1] as u32,
                 &captured,
             );
             photo.captured = Some(captured);
