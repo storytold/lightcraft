@@ -449,18 +449,25 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     }
     ui.add_space(6.0);
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
-    // which photos each location and folder holds: found again only when the points or the
-    // locations change
-    let revision = app.session.map.locations.revision();
+    // which photos each location and folder holds: found again only when the points or what the
+    // locations hold change (not when a folder is opened or closed)
+    let revision = app.session.map.locations.membership_revision();
     if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
         let saved = &app.session.map.locations;
-        let points = &app.map_points.points;
+        // the points by latitude: each circle tests only those in its band of latitudes
+        // shortcut: each location keeps the ids of its photos (its checkbox selects them), so many large
+        // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
+        let mut by_lat: Vec<&lightcraft_engine::map::MapPoint> = app.map_points.points.iter().collect();
+        by_lat.sort_by(|a, b| a.pos.lat.total_cmp(&b.pos.lat));
         let inside: HashMap<u64, Vec<u64>> = saved
             .list()
             .iter()
             .map(|l| {
                 let circle = l.circle();
-                (l.id, points.iter().filter(|p| circle.contains(p.pos.lat, p.pos.lon)).map(|p| p.id).collect())
+                let (south, north) = circle.lat_range();
+                let from = by_lat.partition_point(|p| p.pos.lat < south);
+                let band = by_lat.get(from..).unwrap_or_default().iter().take_while(|p| p.pos.lat <= north);
+                (l.id, band.filter(|p| circle.contains(p.pos.lat, p.pos.lon)).map(|p| p.id).collect())
             })
             .collect();
         let folders: HashMap<u64, Vec<u64>> = saved
