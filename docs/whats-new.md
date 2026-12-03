@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Background preparation reports its last pass
+- `prefs.backgroundPrep` now keeps `last` after a pass ends: its outcome is `built`, `skipped`,
+  `failed` or `stopped`, with a reason and the pass's counts. Completed, already-built and empty
+  scopes are distinguished, and a build that could not start reports its error instead of looking
+  the same as a pass that never ran (#4721).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
