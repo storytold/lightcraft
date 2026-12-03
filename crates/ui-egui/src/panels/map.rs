@@ -692,7 +692,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.without_gps = app.map_points.without;
 
     // 3. Render Clusters and Markers
-    let PinInput { clicked, double_clicked_photo, zoom_target, hovered, focused, .. } =
+    let PinInput { clicked, double_clicked_photo, zoom_target, hovered, focused, card_step, .. } =
         draw_pins(app, ui, &painter, &clusters, (canvas_rect, &canvas_response), &map_ui);
     if let Some((target, next_z)) = zoom_target {
         center = target;
@@ -717,7 +717,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let pin_coord = app.session.catalog.photo(active_id).and_then(|ph| lightcraft_engine::map::from_gps(ph.meta.gps));
         if let Some(coord) = pin_coord {
             let pin_pos = screen(vp.to_screen(coord));
-            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() {
+            // a focused group shows its card instead (Shift+arrows step it)
+            let group_card = focused.as_ref().is_some_and(|(ids, _)| ids.len() > 1 && ids.contains(&active_id.0));
+            if canvas_rect.contains(pin_pos) && hovered.is_none() && map_ui.pin_drag.is_none() && !group_card {
                 render_loupe_popover(app, ui, pin_pos, active_id, &mut map_ui);
                 loupe_shown = Some(active_id.0);
             }
@@ -733,6 +735,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // stays while the pointer is on it, so a cluster's photos can be stepped through
     // (the focused one's not when its loupe is drawn: the card already shows it)
     let pointer = ui.input(|i| i.pointer.hover_pos());
+    let focused_ids = focused.as_ref().map(|(ids, _)| ids.clone());
     let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
     let pin_card = match (&hovered, focused) {
         (Some(ids), _) => app.map_drawn.pins.iter().find(|p| &p.ids == ids).map(|p| (ids.clone(), p.at)),
@@ -749,7 +752,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Some((ids, at)) => {
             let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
             let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
+            // Shift+arrows step the focused group's own card (wrapping), not another pin's
+            let own = focused_ids.as_ref() == Some(&ids);
+            let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
+            let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
+            let drawn = index;
             let (index, keep) = hover_thumbnail(app, ui, &t, at, &ids, index);
+            // a screen reader hears which of the focused group's photos the card shows (the one drawn:
+            // a card button's click shows the next one from the next frame)
+            if own && ids.len() > 1 {
+                let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
+                ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
+            }
             Some(HoverCard { ids, index, at, keep, held })
         }
         None => None,
@@ -1148,6 +1162,8 @@ struct PinInput {
     focused: Option<(Vec<u64>, Pos2)>,
     /// An arrow key pressed on the focused pin: where it is and the direction.
     move_from: Option<(Pos2, egui::Vec2)>,
+    /// Shift+← / Shift+→ on the focused group: step its hover card back (-1) or on (1).
+    card_step: i64,
 }
 
 /// The egui id of the pin (or cluster) whose first photo is `first`: pins take the keyboard focus
@@ -1178,7 +1194,7 @@ fn draw_pins(
     map_ui: &crate::state::MapUi,
 ) -> PinInput {
     let pointer = canvas_response.hover_pos();
-    let mut input = PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None };
+    let mut input = PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None, card_step: 0 };
     let t = Tokens::get(ui.ctx());
     let accent = t.accent;
     // while photos are carried over the map, or a pin is moved, pins are not hovered or clicked
@@ -1229,6 +1245,14 @@ fn draw_pins(
                         egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false },
                     );
                 });
+                // Shift+← / → step a group's hover card (first: a plain arrow also takes Shift+arrow)
+                let step = ui.input_mut(|inp| {
+                    i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight))
+                        - i64::from(inp.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft))
+                });
+                if c.len() > 1 {
+                    input.card_step = step;
+                }
                 let arrow = ui.input_mut(|inp| {
                     [
                         (egui::Key::ArrowLeft, vec2(-1.0, 0.0)),

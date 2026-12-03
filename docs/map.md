@@ -20,8 +20,8 @@ valid GPS position as pins. A position that is out of range or not a number coun
   cluster holding it) pulse.
 - **Opening.** A double-click on a pin opens its photo in Detail; on a cluster it zooms in two levels.
   Hovering a pin shows its photo's thumbnail. A cluster's card says which of its photos it shows ("2 of 7") and
-  has previous / next buttons: the card stays open while the pointer moves onto it. `map.hoverCard` does the same
-  without a pointer.
+  has previous / next buttons: the card stays open while the pointer moves onto it. By keyboard, a focused pin shows
+  its card and Shift+← / Shift+→ step it (see the keys below); `map.hoverCard` does the same without a pointer.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
   and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
@@ -283,8 +283,9 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 
 **By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
 that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
-shows, as on hover; the other Map keys keep working. Screen readers hear each pin as a button ("Photo pin" or
-"Group of 3 photos, 1 selected") that their Click action selects.
+shows, as on hover; Shift+← / Shift+→ step a group's card through its photos. The other Map keys keep working.
+Screen readers hear each pin as a button ("Photo pin" or "Group of 3 photos, 1 selected", with "2 of 7" for the
+photo a group's card shows) that their Click action selects.
 
 **Hide Pins** (`H`, the bottom toolbar, `map.showPins {on?}`) hides the photo pins: hidden, they can't be clicked,
 hovered or dragged. Saved locations and the track log stay. The choice is saved with the window state (`ui.json`).
