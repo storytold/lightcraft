@@ -331,10 +331,5 @@
   "{n} already there": "jo albumissa: {n}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Sääntö {n}/{m}: {what}. Siirrä nuolinäppäimillä",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Ryhmä {n}/{m}: täsmää {mode}, sisällä: {count}. Siirrä nuolinäppäimillä",
-  ", rating {} of 5": ", luokitus: {} / 5",
-  "· {n} copies of library photos": "· {n} kopiota kirjaston valokuvista",
-  "· {n} repeated in this import": "· {n} toistuu tässä tuonnissa",
-  "Same content as {path} in the library": "Sama sisältö kuin tiedostossa {path} kirjastossa",
-  "Same file as {path} earlier in this import": "Sama tiedosto kuin {path} aiemmin tässä tuonnissa",
-  " · {n} imported although another photo has the same content": " · {n} tuotu, vaikka toisella valokuvalla on sama sisältö"
+  ", rating {} of 5": ", luokitus: {} / 5"
 }

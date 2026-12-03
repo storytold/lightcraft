@@ -337,10 +337,5 @@
   "Add “{keyword}” to {n} photo{}": "დაამატეთ „{keyword}“ ფოტოებს: {n}{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "წესი {n}/{m}: {what}. გადაადგილება ისრებით",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "ჯგუფი {n}/{m}: დამთხვევა {mode}, შიგნით {count}. გადაადგილება ისრებით",
-  ", rating {} of 5": ", შეფასება: {} 5-დან",
-  " · {n} imported although another photo has the same content": " · იმპორტირებულია {n}, მიუხედავად იმისა, რომ სხვა ფოტოს იგივე შიგთავსი აქვს",
-  "Same content as {path} in the library": "იგივე შიგთავსი, რაც ბიბლიოთეკაში არსებულ {path}-ს",
-  "Same file as {path} earlier in this import": "იგივე ფაილი, რაც ამ იმპორტში ადრე არსებულ {path}-ს",
-  "· {n} copies of library photos": "· ბიბლიოთეკის ფოტოების ასლები: {n}",
-  "· {n} repeated in this import": "· გამეორებები ამ იმპორტში: {n}"
+  ", rating {} of 5": ", შეფასება: {} 5-დან"
 }

@@ -331,10 +331,5 @@
   "{n} already there": "{n} đã có sẵn",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Quy tắc {n}/{m}: {what}. Di chuyển bằng phím mũi tên",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Nhóm {n}/{m}: khớp {mode}, bên trong: {count}. Di chuyển bằng phím mũi tên",
-  ", rating {} of 5": ", xếp hạng: {} trên 5",
-  "· {n} copies of library photos": "· {n} bản sao của ảnh trong thư viện",
-  "· {n} repeated in this import": "· {n} lặp lại trong lần nhập này",
-  "Same content as {path} in the library": "Cùng nội dung với {path} trong thư viện",
-  "Same file as {path} earlier in this import": "Cùng tệp với {path} trước đó trong lần nhập này",
-  " · {n} imported although another photo has the same content": " · {n} đã nhập dù ảnh khác có cùng nội dung"
+  ", rating {} of 5": ", xếp hạng: {} trên 5"
 }
