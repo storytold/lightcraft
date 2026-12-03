@@ -27,7 +27,8 @@ pub(super) const SCROLL_TO_ROW: &str = "left-scroll-to-row";
 /// removed, they open again.
 pub(super) const LIBFOLDER_REVEALED: &str = "libfolder-revealed";
 
-/// Height of one ordinary Library source row, and the initial estimate before the list has shown one.
+/// Keep the Library’s pre-port 29 pt row rhythm, intentionally one point below Comfortable’s
+/// default 30 pt slot. The 13 pt body line and 18 pt icon still fit; this also sizes empty hints.
 pub(super) const ROW_HEIGHT: f32 = 29.0;
 
 /// The deepest a tree of folders is followed: a catalog or a disk that loops must not run away.
@@ -150,21 +151,15 @@ const STEPS: [f32; 4] = [16.0, 14.0, 12.0, 10.0];
 /// past it the sidebar scrolls sideways instead.
 pub(crate) const MIN_INDENT_STEP: f32 = 12.0;
 
-/// What a row has before its name: the triangle's column and the icon.
-const LABEL_LEAD: f32 = 42.0;
-
 /// The most a row asks for its name: a longer one is cut with an ellipsis.
 const MAX_NAME_NEED: f32 = 140.0;
 
-/// The count's column, at the end of a row.
-const COUNT_WIDTH: f32 = 40.0;
+/// Retain the former column width for small counts; widen it when the live font needs more room.
+const MIN_COUNT_WIDTH: f32 = 40.0;
 
 /// What a row keeps for its name when the step is chosen: the deepest row's name is not cut to
 /// less than this while a narrower step would still keep it.
 const MIN_NAME_ROOM: f32 = 80.0;
-
-/// What a row needs besides its levels: the icon and triangle, a name's share, the count.
-const ROW_ROOM: f32 = LABEL_LEAD + MAX_NAME_NEED + COUNT_WIDTH;
 
 /// The room a count keeps at the right of the visible edge it is pinned to.
 const COUNT_EDGE_ROOM: f32 = 18.0;
@@ -173,10 +168,6 @@ const COUNT_EDGE_ROOM: f32 = 18.0;
 /// ellipsis), and the room between the name and the count's slot.
 const MIN_COUNT_NAME_ROOM: f32 = 36.0;
 const NAME_GAP: f32 = 8.0;
-
-/// The room a count's cell keeps around its text: the framework insets a cell's text at each side
-/// (`control.pad_x`), and a cell narrower than its text would cut a digit off.
-const COUNT_CELL_PAD: f32 = 14.0;
 
 /// Only the Library's source lists take this roomier type and quieter selection. Keep the
 /// window's theme, section/title rows, and the SDK's high-contrast palette and focus ring.
@@ -223,10 +214,35 @@ fn quiet_library_selection_text_keeps_contrast() {
     }
 }
 
-/// Where a row's name starts, from the row's start: the triangle's column and the icon, then one
-/// step for each level.
-fn labels_start(ctx: &egui::Context, item: &SideRow) -> f32 {
-    LABEL_LEAD + indent_x(ctx, item.steps())
+/// The leading slots the SDK places before the name: pad, disclosure and/or icon + gap.
+fn label_lead(style: &StyleCx<'_>, disclosure: bool, icon: bool) -> f32 {
+    let control = style.control();
+    control.pad_x + if disclosure { control.icon } else { 0.0 } + if icon { control.icon + control.gap } else { 0.0 }
+}
+
+/// The leading edge of a top-level icon label in a Library tree (also where its empty hint sits).
+pub(super) fn tree_label_lead(ctx: &egui::Context) -> f32 {
+    StyleCx::with_root_scoped(ctx, &library_row_scope(ctx), |style| label_lead(style, true, true))
+}
+
+/// Width of a count column after SDK cell padding, in both font weights so navigating to a row
+/// never changes its count column. Measure only distinct values among the rows built this pass.
+pub(super) fn count_width(style: &StyleCx<'_>, texts: impl IntoIterator<Item = String>) -> f32 {
+    let mut seen = std::collections::HashSet::new();
+    let ink = texts
+        .into_iter()
+        .filter(|text| seen.insert(text.clone()))
+        .map(|text| style.text_width(TypeRole::Body, &text).max(style.text_width(TypeRole::BodyStrong, &text)))
+        .fold(0.0, f32::max);
+    (ink.ceil() + 2.0 * style.control().pad_x).max(MIN_COUNT_WIDTH)
+}
+
+/// Retain the largest live section’s trailing slots for the sidebar’s next layout pass.
+pub(super) fn note_count_room(ui: &egui::Ui, width: f32) {
+    ui.data_mut(|d| {
+        let room = d.get_temp_mut_or_insert_with::<f32>(egui::Id::unique("left-count-room"), || 0.0);
+        *room = room.max(width);
+    });
 }
 
 /// How wide the sidebar's content needs to be, from the deepest row of the last frame: the panel's
@@ -249,11 +265,11 @@ fn note_steps(ui: &egui::Ui, steps: usize) {
 /// indent deep keeps [`MIN_NAME_ROOM`] for its name and room for its count in a panel `panel_w`
 /// wide. In steps rather than continuously, so a row does not slide about at every point the panel
 /// is dragged; when even the narrowest does not fit, the sidebar scrolls sideways as before.
-pub(crate) fn step_for(panel_w: f32, steps: usize) -> f32 {
+pub(crate) fn step_for(panel_w: f32, steps: usize, lead: f32, count_room: f32) -> f32 {
     if steps < 2 {
         return INDENT_STEP;
     }
-    let room = panel_w - LABEL_LEAD - MIN_NAME_ROOM - GAP_PLAIN - COUNT_WIDTH;
+    let room = panel_w - lead - MIN_NAME_ROOM - count_room;
     // (a rung below the floor is never drawn: the ladder above it is all there is, then the scroll)
     STEPS.into_iter().find(|step| *step >= MIN_INDENT_STEP && steps as f32 * *step <= room).unwrap_or(MIN_INDENT_STEP)
 }
@@ -273,12 +289,14 @@ fn indent_x(ctx: &egui::Context, steps: usize) -> f32 {
 /// asks for, become next frame's. Returns whether either changed.
 pub(super) fn settle_layout(ctx: &egui::Context, panel: f32) -> bool {
     let deepest = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("left-deepest-steps"))).unwrap_or(0);
-    let step = step_for(panel, deepest);
+    let lead = tree_label_lead(ctx);
+    let count_room = ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("left-count-room"))).unwrap_or(0.0);
+    let step = step_for(panel, deepest, lead, count_room);
     let step_changed = (step - indent_step(ctx)).abs() > 0.01;
     if step_changed {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("left-indent-step"), step));
     }
-    let wide = (deepest as f32 * step + ROW_ROOM).max(panel);
+    let wide = (deepest as f32 * step + lead + MAX_NAME_NEED + count_room).max(panel);
     let width_changed = (wide - content_width(ctx)).abs() > 0.5;
     if width_changed {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("left-content-width"), wide));
@@ -435,6 +453,7 @@ impl SideRow {
 struct Counts {
     shown: bool,
     column: bool,
+    tree: bool,
 }
 
 impl Counts {
@@ -472,7 +491,9 @@ impl Pinned {
     fn of(style: &StyleCx<'_>, rect: Rect, cells: &[(ColumnKey, Rect)], item: &SideRow, counts: Counts) -> Self {
         let ctx = style.frame_ctx();
         let measure = |text: &str| style.text_width(item.label_role(), text);
-        let lead = labels_start(ctx, item);
+        let disclosure = item.group || (counts.tree && item.depth == 0);
+        let indent = if counts.tree { indent_x(ctx, item.steps()) } else { 0.0 };
+        let lead = label_lead(style, disclosure, item.icon.is_some()) + indent;
         let count_text = counts.text(item);
         let name_at = cells.iter().position(|(column, _)| *column == NAME);
         let count_at = cells.iter().position(|(column, _)| *column == COUNT);
@@ -518,7 +539,8 @@ impl Pinned {
             // the count's cell is as wide as its text and the room its text keeps at each side
             if let (Some(at), Some(text)) = (count_at, count_text.as_deref()) {
                 let width = measure(text);
-                let (left, right) = (count_left - COUNT_CELL_PAD, count_left + width + COUNT_CELL_PAD);
+                let pad = style.control().pad_x;
+                let (left, right) = (count_left - pad, count_left + width + pad);
                 cells[at].1 = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
             }
         }
@@ -858,22 +880,25 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     }
     let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source, want.as_ref());
     // Headers and the title do not register source rows and keep their original List style.
-    let out = if source.rows.iter().any(|row| row.register) {
-        let scope = library_row_scope(ui.ctx());
-        let mut out = SideOut::default();
-        Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).fill_width().theme(scope).show(ui, |ui, _| {
-            let shown = draw(ui);
-            if !measuring(ui) {
-                out = shown;
-            }
-        });
-        out
-    } else {
-        draw(ui)
-    };
+    let out = if source.rows.iter().any(|row| row.register) { library_rows(ui, salt, draw).unwrap_or_default() } else { draw(ui) };
     if below > 0.0 {
         ui.add_space(below);
     }
+    out
+}
+
+/// Install the Library density and row palette without creating another input or AX owner.
+/// Keep virtual-list spacers outside this container. SDK layers opened from the rows, such as
+/// their tooltips and drag ghosts, deliberately keep the row’s scoped style.
+pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
+    let scope = library_row_scope(ui.ctx());
+    let mut out = None;
+    Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).fill_width().theme(scope).show(ui, |ui, _| {
+        let shown = draw(ui);
+        if !measuring(ui) {
+            out = Some(shown);
+        }
+    });
     out
 }
 
@@ -888,11 +913,16 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, wan
     let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];
     // (the pin moves both cells row by row: the column's own rect only decides what a row that
     // fits the panel shows, and right-aligned counts keep one end where the pin holds them)
-    let counts = Counts { shown: show_counts, column: show_counts || has_notes };
-    if counts.column {
-        columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(if has_marks { GAP_MARK } else { GAP_PLAIN })));
-        columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(40.0)).align(ColumnAlign::End));
-    }
+    let counts = Counts { shown: show_counts, column: show_counts || has_notes, tree };
+    let gap = if has_marks { GAP_MARK } else { GAP_PLAIN };
+    let width = if counts.column {
+        let width = count_width(&style, source.rows.iter().filter_map(|item| counts.text(item)));
+        columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(gap)));
+        columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
+        width + gap
+    } else {
+        0.0
+    };
     // The collection's lead is transient navigation, not the sidebar's choice: only its real
     // Activate event runs the row's command.
     let mut chosen = selected.map(|key| Selection::single(key.to_owned())).unwrap_or_default();
@@ -946,6 +976,9 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, wan
     }
     if let Some(first) = out.shown.iter().find(|row| source.rows[source.index[&row.key]].fill.is_none()) {
         note_row_height(ui, salt, first.rect.height());
+    }
+    if source.rows.iter().any(|row| row.register) {
+        note_count_room(ui, width);
     }
     let shown = list_shown(ui, &out, source, selected, want, counts, &style);
     let mut events = list_events(&out, source);

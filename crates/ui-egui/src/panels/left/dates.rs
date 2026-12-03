@@ -1,4 +1,4 @@
-use super::rows::{Said, set_tree_open_with, tree_inside, tree_open};
+use super::rows::{ROW_HEIGHT, Said, count_width, library_rows, note_count_room, set_tree_open_with, tree_inside, tree_open};
 use super::{LibrarySource, LightcraftApp, json};
 
 /// By Date and Keywords count every photo in the library, so choosing a row shows those photos
@@ -67,7 +67,11 @@ impl craft::behavior::DisplayOrder<String> for DateItems {
         Some(self.stamp)
     }
 }
-impl craft::behavior::ItemSource<String> for DateItems {}
+impl craft::behavior::ItemSource<String> for DateItems {
+    fn size_hint(&self, _: usize) -> craft::behavior::SizeHint {
+        craft::behavior::SizeHint::Height(ROW_HEIGHT)
+    }
+}
 impl DateItems {
     /// The source of `shown`: each row's key at its place, and a revision over the rows as they are
     /// now, so the framework's memory of their heights and labels follows a window that moved.
@@ -124,9 +128,11 @@ impl DateItems {
 
 fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use craft::behavior::{ColumnKey, ColumnWidth, PartKey, Selection};
-    use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, ShowCollection as _};
+    use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, ColumnAlign, ColumnSpec, Props as _, SelectMode, ShowCollection as _};
     use craft::ui::list::{List, ListRow};
     use craft::ui::primitives::IconSpec;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::StyleCx;
     const NAME: ColumnKey = ColumnKey::new("by-date-caption");
     const COUNT: ColumnKey = ColumnKey::new("by-date-count");
     // tells this list's row height from the sidebar's other lists
@@ -149,48 +155,62 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let source = all.windowed(built);
     let show_counts = app.ui.show_counts;
-    let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];
-    if show_counts {
-        columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(40.0)));
-    }
     // The collection's lead is transient navigation, not the photo filter. Only
     // its real Activate event executes the original source/filter commands.
-    let mut selected = app.session.filter.date.clone().map(Selection::single).unwrap_or_default();
+    let picked = app.session.filter.date.as_ref();
     if above > 0.0 {
         ui.add_space(above);
     }
-    let out = List::<String>::new(crate::i18n::tr("By Date").to_owned())
-        .id_salt("by-date-tree")
-        .header(false)
-        .tree(true)
-        .natural_height(true)
-        .select(SelectMode::Single)
-        .activate(ActivateOn::Click)
-        .selection(Bind::bound(&mut selected))
-        .columns(columns)
-        .enabled(ui.is_enabled())
-        .show_items(ui, &source, &mut |key, icx| {
-            let item = &source.shown[source.index[key]];
-            let mut row =
-                ListRow::new(item.label.clone()).depth(item.depth).cells(icx.cells()).icon(IconSpec::svg(craft::behavior::IconId::new("clock")));
-            if item.depth == 1 {
-                // the same month of two years is told apart: its triangle reads "Expand March 2025"
-                row = row.accessible_name(format!("{} {}", item.label, &item.key[..4]));
-            }
-            if item.group {
-                row = row.group(item.open);
-                // Public ItemCx/CollectionResponse opener API returns the real
-                // declared disclosure-part response; no invented hit geometry.
-                icx.part_opener(PartKey::new("disclosure"));
-            }
-            if show_counts {
-                row = row.cell(COUNT, item.count.to_string());
-            }
-            row
-        });
+    let out = library_rows(ui, SALT, |ui| {
+        let env = Env::of(ui);
+        let style = StyleCx::of_env(ui.ctx(), &env);
+        let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];
+        let width = if show_counts {
+            let width = count_width(&style, source.shown.iter().map(|item| item.count.to_string()));
+            columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
+            width
+        } else {
+            0.0
+        };
+        let mut selected = picked.cloned().map(Selection::single).unwrap_or_default();
+        let out = List::<String>::new(crate::i18n::tr("By Date").to_owned())
+            .id_salt("by-date-tree")
+            .header(false)
+            .tree(true)
+            .natural_height(true)
+            .select(SelectMode::Single)
+            .activate(ActivateOn::Click)
+            .selection(Bind::bound(&mut selected))
+            .columns(columns)
+            .enabled(ui.is_enabled())
+            .show_items(ui, &source, &mut |key, icx| {
+                let item = &source.shown[source.index[key]];
+                let mut row =
+                    ListRow::new(item.label.clone()).depth(item.depth).cells(icx.cells()).icon(IconSpec::svg(craft::behavior::IconId::new("clock")));
+                if item.depth == 1 {
+                    // the same month of two years is told apart: its triangle reads "Expand March 2025"
+                    row = row.accessible_name(format!("{} {}", item.label, &item.key[..4]));
+                }
+                if item.group {
+                    row = row.group(item.open);
+                    // Public ItemCx/CollectionResponse opener API returns the real
+                    // declared disclosure-part response; no invented hit geometry.
+                    icx.part_opener(PartKey::new("disclosure"));
+                }
+                if picked == Some(key) {
+                    row = row.strong(true);
+                }
+                if show_counts {
+                    row = row.cell(COUNT, item.count.to_string()).cell_muted(COUNT);
+                }
+                row
+            });
+        (out, width)
+    });
     if below > 0.0 {
         ui.add_space(below);
     }
+    let Some((out, width)) = out else { return };
     let live = ui.is_enabled()
         && ui.is_visible()
         && !ui.is_sizing_pass()
@@ -200,6 +220,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !live {
         return;
     }
+    note_count_room(ui, width);
     if let Some(first) = out.shown.first() {
         super::rows::note_row_height(ui, SALT, first.rect.height());
     }

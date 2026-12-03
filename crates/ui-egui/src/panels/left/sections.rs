@@ -1,9 +1,11 @@
-use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
+use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
-use super::rows::{AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, host_menu, measuring, rule, side_list};
+use super::rows::{
+    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, host_menu, measuring, rule, side_list, tree_label_lead,
+};
 use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json, pos2, register, vec2};
 
 /// Space above a section's header.
@@ -100,7 +102,7 @@ fn empty_hint(ui: &mut egui::Ui, section: SidebarSection) {
     register(ui, format!("sidebarEmpty:{}", section.id()), r);
     let text = crate::i18n::tr(section.empty_hint());
     let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
-    ui.painter().galley(pos2(r.left() + 42.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+    ui.painter().galley(pos2(r.left() + tree_label_lead(ui.ctx()), r.center().y - galley.size().y / 2.0), galley, t.text_dim);
 }
 
 /// Where a section was laid out this frame (screen y): from its header's top to the end of its rows.
@@ -427,7 +429,7 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut row = SideRow::new("sidebarTitle", "folder", crate::i18n::tr("My Photos"))
         .no_icon()
         .strong()
-        .role(craft::ui::style::TypeRole::Title)
+        .role(TypeRole::Title)
         .unregistered()
         .detail(library.clone());
     if library.is_some()

@@ -19,6 +19,9 @@ mod local;
 mod rows;
 mod sections;
 
+#[cfg(test)]
+mod style_tests;
+
 use albums::albums_rows;
 pub(crate) use albums::drag_auto_scroll;
 pub(crate) use albums::forget_hover;
