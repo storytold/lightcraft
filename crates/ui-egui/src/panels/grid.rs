@@ -1586,6 +1586,9 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
     if Row::new(crate::i18n::tr("Paste Selected Settings…")).enabled(pasteable).show(ui) {
         let _ = app.run("dialog.pasteSettings", json!({}));
     }
+    if Row::new(crate::i18n::tr("Clear Copied Settings")).enabled(pasteable).show(ui) {
+        let _ = app.run("develop.clearCopied", json!({}));
+    }
     if Row::new(crate::i18n::tr("Reset Edits")).show(ui) {
         let _ = app.run("develop.reset", json!({}));
     }

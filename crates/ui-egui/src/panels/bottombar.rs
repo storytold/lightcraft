@@ -169,7 +169,11 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
     let copy_r = Rect::from_min_size(pos2(pill.right() + 10.0, pill.top()), vec2(copy_width, 30.0));
     let gear_r = Rect::from_min_size(pos2(copy_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
-    settings_transfer_sdk(app, ui, &t, copy_r, gear_r, label, active.is_some());
+    // while settings are copied a clear button follows the gear, only where it fits without moving
+    // anything: Paste and the gear stay put, and a narrow bar drops the × first (Edit menu has it, #4511)
+    let clear_r = Rect::from_min_size(pos2(gear_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
+    let clear_r = (has_clip && clear_r.right() <= to).then_some(clear_r);
+    settings_transfer_sdk(app, ui, &t, SettingsTransferRects { copy: copy_r, clear: clear_r, gear: gear_r }, label, active.is_some());
 }
 
 // A held transfer belongs to its library, active source, ordered selection, view context,
@@ -186,7 +190,15 @@ fn settings_transfer_owner(app: &LightcraftApp) -> egui::Id {
     ))
 }
 
-fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, copy_r: Rect, gear_r: Rect, label: &str, can_copy: bool) {
+/// Where the copy/paste button, the clear button (while settings are copied and it fits) and the gear go.
+struct SettingsTransferRects {
+    copy: Rect,
+    clear: Option<Rect>,
+    gear: Rect,
+}
+
+fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rects: SettingsTransferRects, label: &str, can_copy: bool) {
+    let SettingsTransferRects { copy: copy_r, clear: clear_r, gear: gear_r } = rects;
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let enabled = ui.is_enabled();
     let has_clip = app.session.clipboard.is_some();
@@ -211,6 +223,27 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
         app.toast(ui.ctx(), crate::i18n::tr(msg));
         context = settings_transfer_owner(app);
+    }
+    if let Some(clear_r) = clear_r {
+        let glyph = ClearCopiedGlyph { ink: t.icon };
+        let clear = craft::ui::buttons::IconButton::new(craft::ui::primitives::IconSpec::glyph(&glyph))
+            .id(context.with("clear"))
+            .label(crate::i18n::tr("Clear Copied Settings"))
+            .enabled(real && enabled && has_clip)
+            .show_at(ui, clear_r);
+        crate::widgets::register_response("icon:clearCopied", clear.response.rect, &clear.response);
+        if real
+            && enabled
+            && has_clip
+            && ui.is_visible()
+            && ui.clip_rect().intersects(clear.response.rect)
+            && clear.clicked()
+            && settings_transfer_owner(app) == context
+            && app.run("develop.clearCopied", json!({})).is_ok()
+        {
+            app.toast(ui.ctx(), crate::i18n::tr("Copied settings cleared"));
+            context = settings_transfer_owner(app);
+        }
     }
     let glyph = SettingsGearGlyph { ink: t.icon };
     let gear = craft::ui::buttons::IconButton::new(craft::ui::primitives::IconSpec::glyph(&glyph))
@@ -239,6 +272,17 @@ struct SettingsGearGlyph {
 impl craft::ui::primitives::Glyph for SettingsGearGlyph {
     fn paint(&self, painter: &egui::Painter, _: &craft::ui::style::UiTokens, rect: Rect, _: egui::Color32, _: bool) {
         paint(painter, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::Gear, self.ink);
+    }
+}
+
+// The clear button's cross, in the gear's size and ink; the SDK owns all interaction.
+#[derive(craft::ui::contract::MemoProps)]
+struct ClearCopiedGlyph {
+    ink: egui::Color32,
+}
+impl craft::ui::primitives::Glyph for ClearCopiedGlyph {
+    fn paint(&self, painter: &egui::Painter, _: &craft::ui::style::UiTokens, rect: Rect, _: egui::Color32, _: bool) {
+        paint(painter, Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), Icon::Close, self.ink);
     }
 }
 
