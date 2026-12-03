@@ -4362,3 +4362,25 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
         }
     }
 }
+
+/// A CR3 whose white level the decoder raised to where the sensor saturates (issue #2053) fits its look without the
+/// samples the file calls clipped, as before the raise.
+#[test]
+fn samples_at_the_stated_white_level_stay_clipped_after_the_white_level_is_raised() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+    let (black, stated) = (raw.black.mean(), raw.white_at(0));
+    raw.data = lightcraft_raw::RawData::U16(vec![stated as u16; raw.width * raw.height]);
+    let clipped_share = |raw: &RawImage| {
+        let mask = clip_mask(&sensor_proxy(raw, 2, 32).unwrap(), sensor_clip(raw));
+        mask.data.iter().filter(|p| p[0] == 1.0).count() as f64 / mask.data.len() as f64
+    };
+    assert_eq!(clipped_share(&raw), 1.0);
+    // the decoder's raise: a white level 0.3 EV higher, added to the baseline exposure and recorded as the extension
+    raw.white = vec![black + (stated - black) * 0.3f32.exp2()];
+    raw.color.baseline_exposure += 0.3;
+    raw.color.white_extension_ev = 0.3;
+    assert_eq!(clipped_share(&raw), 1.0);
+    raw.color.white_extension_ev = 0.0;
+    assert_eq!(clipped_share(&raw), 0.0, "without the record the old white level reads as unclipped light");
+}

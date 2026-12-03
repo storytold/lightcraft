@@ -219,12 +219,41 @@ C-RAW captures; the pinned R7 file is lossless, so R7 C-RAW still has no black-b
 
 ## White level
 
-The white level is Canon's specular white from `ColorData` (the word after the
-normal white level), not the sensor's saturation point. On the RP at ISO 100
-it is 14558 while samples clip at 16383. At the −⅓-stop ISOs, which pull a
-higher analog ISO down digitally, it drops further: 11062 at ISO 5000, where
-red saturates near 13668. Samples above the white level render as clipped.
-Whether Lightroom recovers them has not been measured.
+`ColorData`'s white level (the word after the normal white level) is Canon's
+specular white, not where the sensor saturates. On the EOS RP it is 14558 at
+every ISO while samples run on linearly to a pile-up at 16383. At the −⅓-stop
+ISOs, which pull a higher analog ISO down digitally, it drops further: 11062 on
+the RP at ISO 5000, and the CC0 EOS R100 samples at ISO 640 state 10439 under a
+pile-up spread over 13300–13700 (about 0.4 EV). Highlight reconstruction rebuilds
+every sample at the white level as clipped, so with the stated level a bright sky
+crossing it turned into a hard-edged pale band, a ring around a backlit portrait
+(#2053).
+
+When the samples run past the stated level, the decoder (`craft-raw`; how it
+finds the level is in its `docs/cr3.md` → White level) raises the white level to
+the data's saturation point and adds the difference to the baseline exposure:
+everything under the stated level renders as before, and only the highlights
+gain range. A header probe can't see the samples, so LightCraft takes the raise
+as a full decode's baseline exposure minus the probe's
+(`ColorData::white_extension_ev`, `crates/raw/src/convert.rs`), and
+`RawImage::info` leaves it out, as `probe_info` does.
+
+The camera-look fit still leaves out the samples at or above the stated level,
+which the camera clipped (`sensor_clip` in
+`crates/engine/src/camera_preview/look_fit.rs`). Counted as valid pairs, a
+heavily clipped frame's highlight pixels shifted the fitted tone and with it the
+whole frame: across 228 CR3s of 29 bodies, tones under the stated level moved by
+up to 8.9 mean dE76 on 9 frames (EOS RP, R8, R5 Mark II). With the stated level's
+clipping the fit comes out as it did before the raise (the same clipped proxy
+pixels, matrix and tone on the R100 and M50 Mark II; one proxy pixel of 6144
+rounds the other way on an RP frame). At 2000 px, tones under 0.8 stay within
+0.01 mean dE76 of the render with the raise undone on 32 of the 35 CC0 CR3s and
+12 of 17 clipped EOS RP frames, and within 0.22 on the rest: pulled ISOs (R100,
+M50 Mark II) and large clipped areas, where the render's highlight handling now
+sees the real highlights. Without it, the same files moved by up to 0.53.
+`crates/raw/tests/it/cr3_white_level.rs` renders a ramp past the stated level
+through the decoder and highlight reconstruction and checks it has no step.
+Whether Lightroom recovers the same range has not been measured.
 
 ## Colour limits
 
