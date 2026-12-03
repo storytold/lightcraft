@@ -143,20 +143,35 @@ impl Reader {
     }
 
     /// Fill `out` with the as-shot white of each image in `wanted`, from the last of its history steps that
-    /// has one. Streamed: on a large catalog this table is over what [`Self::table`] holds in memory.
-    fn as_shot_whites(&self, wanted: &HashSet<i64>, cancel: &AtomicBool, out: &mut HashMap<i64, (f64, f64)>) -> Result<(), String> {
+    /// has one. Streamed: on a large catalog this table is over what [`Self::table`] holds in memory. Each
+    /// step of a wanted photo is charged to `budget` before it is inflated, as [`Self::table_within`] charges
+    /// the settings it archives; one past the budget stops the walk with an error, keeping what was read.
+    fn as_shot_whites(&self, wanted: &HashSet<i64>, cancel: &AtomicBool, out: &mut HashMap<i64, (f64, f64)>, budget: usize) -> Result<(), String> {
         const TABLE: &str = "Adobe_libraryImageDevelopHistoryStep";
         let Some(t) = self.tables.iter().find(|t| t.name == TABLE) else { return Ok(()) };
         let columns = t.column_names.as_ref().ok_or_else(|| format!("cannot read {TABLE} columns"))?;
         let at = |name: &str| columns.iter().position(|c| c == name).ok_or_else(|| format!("{TABLE}: no {name} column"));
         let (image, text) = (at("image")?, at("text")?);
+        let mut left = budget;
         self.db.for_each_record(t.rootpage, columns.len(), &mut |record| {
             ensure_read_active(cancel)?;
             if let Some(SqlValue::Integer(id)) = record.values.get(image)
                 && wanted.contains(id)
-                && let Some(white) = record.values.get(text).and_then(step_as_shot_white)
+                && let Some(step) = record.values.get(text)
             {
-                out.insert(*id, white);
+                // charged before it is inflated, as in `table_within`: a step that then fails to decode costs
+                // too, and one past the budget is never inflated
+                let decoded = step_decoded_len(step);
+                if decoded > left {
+                    return Err(format!(
+                        "more than {} MiB of history steps for photos with a Custom white balance; kept the as-shot whites already read",
+                        budget >> 20
+                    ));
+                }
+                left -= decoded;
+                if let Some(white) = step_as_shot_white(step) {
+                    out.insert(*id, white);
+                }
             }
             Ok(())
         })
@@ -474,6 +489,16 @@ fn step_as_shot_white(step: &SqlValue) -> Option<(f64, f64)> {
     Some((number("crs:Temperature").filter(|t| *t > 0.0)?, number("crs:Tint").filter(|t| *t != -999999.0)?))
 }
 
+/// The bytes a history step's settings take up decoded: its length as text, or the length a compressed one's
+/// header declares (nothing without a valid header, which [`decode_compressed`] rejects without inflating).
+fn step_decoded_len(step: &SqlValue) -> usize {
+    match step {
+        SqlValue::Text(s) => s.len(),
+        SqlValue::Blob(b) => compressed_len(b).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// The parsed develop settings in `text` when their white balance is `mode`; `None` for another mode or text
 /// that does not parse. The substring test only skips parsing text that cannot match.
 fn settings_with_white_balance(text: &str, mode: &str) -> Option<crate::crs::Props> {
@@ -491,7 +516,7 @@ fn custom_as_shot(reader: &Reader, develops: &HashMap<i64, String>, cancel: &Ato
     let wanted: HashSet<i64> = develops.iter().filter(|(_, t)| settings_with_white_balance(t, "Custom").is_some()).map(|(id, _)| *id).collect();
     let mut found = HashMap::new();
     if !wanted.is_empty()
-        && let Err(error) = reader.as_shot_whites(&wanted, cancel, &mut found)
+        && let Err(error) = reader.as_shot_whites(&wanted, cancel, &mut found, MAX_DECODED_SETTINGS)
     {
         warnings.push(format!("as-shot white balance from Lightroom history: {error}"));
     }

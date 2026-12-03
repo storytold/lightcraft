@@ -2140,3 +2140,42 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The streamed history walk inflates within one budget, as the archived settings do: each step of a Custom
+/// photo is charged its decoded length before it is inflated, one past the budget stops the walk with an
+/// error, and the whites already read are kept.
+#[test]
+fn the_streamed_history_walk_stops_at_its_budget() {
+    use crate::lightroom_fixture::{self as fixture, Field, Table};
+    let dir = fixture::dir("history-budget-streamed");
+    let catalog = dir.join("test.lrcat");
+    let big = "x".repeat(512 << 10);
+    let rows = vec![
+        fixture::history_step(
+            1,
+            1,
+            1.0,
+            "Step",
+            Field::Blob(fixture::compressed("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")),
+        ),
+        // charged and inflated, with no white in them
+        fixture::history_step(2, 1, 2.0, "Step", Field::Blob(fixture::compressed(&big))),
+        fixture::history_step(3, 1, 3.0, "Step", Field::Blob(fixture::compressed(&big))),
+        // past the budget: never inflated, so its white never replaces the one read above
+        fixture::history_step(
+            4,
+            1,
+            4.0,
+            "Step",
+            Field::Blob(fixture::compressed("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = 73 }")),
+        ),
+    ];
+    fixture::write(&catalog, &[Table { name: "Adobe_libraryImageDevelopHistoryStep", columns: fixture::HISTORY_COLUMNS, rows }]);
+    let db = Database::open_file_with_wal(FileSource::open(&catalog).unwrap(), &[]).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let mut out = HashMap::new();
+    let error = reader.as_shot_whites(&HashSet::from([1]), &AtomicBool::new(false), &mut out, 1 << 20).unwrap_err();
+    assert_eq!(out, HashMap::from([(1, (5000.0, 10.0))]), "the white read before the budget is kept");
+    assert_eq!(error, "more than 1 MiB of history steps for photos with a Custom white balance; kept the as-shot whites already read");
+    let _ = std::fs::remove_dir_all(dir);
+}
