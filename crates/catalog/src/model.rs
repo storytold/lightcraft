@@ -219,7 +219,8 @@ pub struct Meta {
     pub creator: String,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
-    /// Removing or resizing one edits the catalog only; LightCraft never writes regions to XMP.
+    /// Written to the photo's sidecar when one is saved (`lightcraft_engine::sidecar`), the detector's unnamed boxes
+    /// excepted.
     /// Left out of the catalog JSON when empty (most photos), so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<lightcraft_meta::Region>,
@@ -228,6 +229,13 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// The photo file's own orientation, as the import read it (`ProbeInfo::upright_by`, the one that made `width` ×
+    /// `height` upright and the photo is shown by): how its stored pixels turn upright. A sidecar save writes face regions in the stored frame by
+    /// it (`lightcraft_engine::sidecar`) without reading the file. `None` for a file that states none, and for a photo
+    /// catalogued before it was kept until Read Metadata from File reads it. Left out of the catalog JSON when unknown,
+    /// so older catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_orientation: Option<lightcraft_meta::Orientation>,
 }
 
 impl Meta {

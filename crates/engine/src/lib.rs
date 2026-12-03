@@ -305,8 +305,9 @@ pub struct Session {
     pub(crate) skip_auto_write: bool,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
-    /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
-    /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
+    /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), or left out their
+    /// face regions ([`sidecar::SidecarSaved::faces_left`]), written again by [`Session::retry_unsaved_sidecars`] once
+    /// their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,

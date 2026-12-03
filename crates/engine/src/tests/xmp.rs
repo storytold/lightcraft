@@ -817,10 +817,9 @@ fn a_size_only_a_raws_xmp_states_leaves_upright_regions_as_written() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Removing a face box is a catalog-only, undoable edit: it never rewrites the sidecar (Lightroom's
-/// regions and everything else in it stay byte for byte), even with auto-write on.
+/// Removing a face box is an undoable edit; with auto-write on it reaches the sidecar's regions.
 #[test]
-fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
+fn removing_a_region_is_undoable_and_written_to_the_sidecar() {
     let src = temp_dir("region-remove");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -836,21 +835,20 @@ fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
     let r = s.execute("photo.removeRegion", &json!({"index": 0})).unwrap();
     assert_eq!(r["removed"], "Jane Doe");
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n - 1);
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
-    // an ordinary edit still auto-writes (the guard is per command)
-    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
-    assert_ne!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "auto-write still works for other edits");
-    // undo brings the region back
-    s.execute("edit.undo", &json!({})).unwrap();
+    let after = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    assert_ne!(after.as_bytes(), before.as_slice(), "the sidecar follows");
+    assert!(!after.contains("Jane Doe"), "{after}");
+    // undo brings the region back, in the file too
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n);
+    assert!(std::fs::read_to_string(src.join("portrait.xmp")).unwrap().contains("Jane Doe"));
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Resizing a face box is a catalog-only, undoable edit with strict input handling; it leaves the
-/// sidecar alone like removal does.
+/// Resizing a face box is an undoable edit with strict input handling; with auto-write on the new box reaches the
+/// sidecar.
 #[test]
-fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
+fn resizing_a_region_validates_clamps_undoes_and_writes_the_sidecar() {
     let src = temp_dir("region-resize");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -879,7 +877,10 @@ fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
     assert_eq!(r["rect"], json!({"x0": 0.0, "y0": 0.2, "x1": 0.6, "y1": 1.0}));
     let now = s.catalog.photo(id).unwrap().meta.regions[0].rect;
     assert_eq!((now.x0, now.y0, now.x1, now.y1), (0.0, 0.2, 0.6, 1.0));
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
+    assert_ne!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar follows");
+    let read = crate::sidecar::parse_sidecar(&std::fs::read_to_string(src.join("portrait.xmp")).unwrap(), crate::crs::Target::Rendered).unwrap();
+    let r = read.regions.unwrap()[0].rect;
+    assert!([(r.x0, 0.0), (r.y0, 0.2), (r.x1, 0.6), (r.y1, 1.0)].iter().all(|(g, w)| (g - w).abs() < 1e-5), "{r:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions[0].rect, original);
     let _ = std::fs::remove_dir_all(&src);
@@ -2262,5 +2263,654 @@ fn a_failed_auto_write_waits_and_is_written_on_retry() {
     s.execute("library.retrySidecars", &json!({})).unwrap();
     assert_eq!(s.unsaved_sidecars(), 0);
     std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn naming_a_face_writes_it_into_the_sidecar() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("face-write");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let rect = Rect { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 };
+    meta.regions = vec![Region { rect, kind: RegionKind::Face, name: None, description: Some("Detected by YuNet 2023mar".into()) }];
+    s.commit("Detect Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": id.0, "index": 0}], "name": "Jane Doe"})).unwrap();
+    let x = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:Name>Jane Doe</mwg-rs:Name>") && x.contains("<rdf:li>Jane Doe</rdf:li>"), "{x}");
+    if let Ok(keep) = std::env::var("LC_KEEP_FACE_SIDECAR") {
+        std::fs::copy(src.join("a.xmp"), keep).unwrap();
+    }
+    // the catalog loses the face (not written: no auto-write outside a command) and the detector finds another box
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let other = Rect { x0: 0.05, y0: 0.1, x1: 0.15, y1: 0.2 };
+    meta.regions = vec![Region { rect: other, kind: RegionKind::Face, name: None, description: Some("Detected by YuNet 2023mar".into()) }];
+    s.commit("Detect Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(std::fs::read_to_string(src.join("a.xmp")).unwrap(), x, "the sidecar is as named");
+    // reading the file brings the named face back and keeps the detector's catalog-only box
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let r = &s.catalog.photo(id).unwrap().meta.regions;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0].name.as_deref(), Some("Jane Doe"));
+    let close = |a: &Rect, b: &Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(p, q)| (p - q).abs() < 1e-5);
+    assert!(close(&r[0].rect, &rect), "{:?}", r[0].rect);
+    assert_eq!((r[1].name.as_deref(), r[1].rect), (None, other));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A face named on a photo whose file is stored sideways (Exif orientation 6) is written in the stored frame with
+/// Lightroom's `mwg-rs:Rotation`, and reading the sidecar back puts it on the same face of the upright photo.
+#[test]
+fn a_face_on_a_turned_photo_is_written_in_the_stored_frame_and_read_back_upright() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("face-write-turned");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!((s.catalog.photo(id).unwrap().width, s.catalog.photo(id).unwrap().height), (24, 32), "upright");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, Some(lightcraft_meta::Orientation::Rotate90), "kept at import");
+    let rect = Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![Region { rect, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Name", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:Rotation>-1.57080</mwg-rs:Rotation>") && x.contains("<stDim:w>24</stDim:w>"), "{x}");
+    // the catalog forgets the box; reading the sidecar brings it back where it was
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.clear();
+    s.commit("Forget", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let r = s.catalog.photo(id).unwrap().meta.regions.clone();
+    assert_eq!(r.len(), 1);
+    let g = r[0].rect;
+    assert!([(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{g:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512: removing the last face writes an empty region list, so a second library that read the face drops
+/// it when it reads the file again (keeping its own detector boxes), and undo brings the face back to both.
+#[test]
+fn a_removed_face_leaves_a_second_library_too_and_undo_brings_it_back() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("face-two-libraries");
+    write_png(&src.join("a.png"), 4);
+    let (mut a, mut b) = (Session::new().with_fs(), Session::new().with_fs());
+    for s in [&mut a, &mut b] {
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    }
+    let (ida, idb) = (a.catalog.photos().next().unwrap().id, b.catalog.photos().next().unwrap().id);
+    let face = Rect { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 };
+    let det = |rect| Region { rect, kind: RegionKind::Face, name: None, description: Some("Detected by YuNet 2023mar".into()) };
+    for (s, id, extra) in [(&mut a, ida, None), (&mut b, idb, Some(Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 }))] {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = std::iter::once(det(face)).chain(extra.map(det)).collect();
+        s.commit("Detect Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let names = |s: &Session, id| s.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+
+    // A names the face; B reads it (its own box on that face gives way to the file's, its other box stays)
+    a.execute("faces.nameFaces", &json!({"faces": [{"photo": ida.0, "index": 0}], "name": "Jane"})).unwrap();
+    b.execute("photo.readMetadataFromFile", &json!({"ids": [idb.0]})).unwrap();
+    assert_eq!(names(&b, idb), [Some("Jane".to_string()), None]);
+
+    // A removes it: the file says there are no regions, and B drops Jane on reading it
+    a.execute("photo.removeRegion", &json!({"id": ida.0, "index": 0})).unwrap();
+    let x = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:RegionList>") && !x.contains("Jane"), "{x}");
+    let sc = crate::sidecar::parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+    assert_eq!(sc.regions.map(|r| r.len()), Some(0), "an empty list, not a missing one: {x}");
+    b.execute("photo.readMetadataFromFile", &json!({"ids": [idb.0]})).unwrap();
+    assert_eq!(names(&b, idb), [None], "B keeps only its own detector box");
+
+    // undo in A writes Jane back; B gets her again
+    a.execute("edit.undo", &json!({})).unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).unwrap().contains("<mwg-rs:Name>Jane</mwg-rs:Name>"));
+    b.execute("photo.readMetadataFromFile", &json!({"ids": [idb.0]})).unwrap();
+    assert_eq!(names(&b, idb), [Some("Jane".to_string()), None]);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512 and #4973: a save takes the orientation from the catalog; for a photo catalogued before it was kept,
+/// the save reads it from the file, so the boxes are written in the stored frame without the catalog changing, and
+/// Read Metadata from File keeps it (with or without a packet to read).
+#[test]
+fn the_orientation_comes_from_the_catalog_and_read_metadata_fills_it_in() {
+    use lightcraft_meta::{Orientation, Rect, Region, RegionKind};
+    for with_packet in [true, false] {
+        let src = temp_dir(if with_packet { "face-orientation-packet" } else { "face-orientation-bare" });
+        write_turned_jpeg(&src.join("t.jpg"), None);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        // as a photo catalogued before: no orientation kept
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.file_orientation = None;
+        // (a face: the orientation is needed, and read, only for a photo with boxes to write)
+        meta.regions =
+            vec![Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+        s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        if with_packet {
+            // saved in the stored frame, as Lightroom places it: the file is read for it; a save changes no catalog
+            s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+            assert!(std::fs::read_to_string(src.join("t.xmp")).unwrap().contains("<mwg-rs:Rotation>-1.57080</mwg-rs:Rotation>"));
+            assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, None);
+        }
+        // Read Metadata from File reads it
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, Some(Orientation::Rotate90), "packet: {with_packet}");
+        if with_packet {
+            // the same box, read back upright, and written in the stored frame from now on
+            let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+            assert!([(r.x0, 0.1), (r.y0, 0.2), (r.x1, 0.3), (r.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{r:?}");
+            s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+            assert!(std::fs::read_to_string(src.join("t.xmp")).unwrap().contains("<mwg-rs:Rotation>-1.57080</mwg-rs:Rotation>"));
+        }
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+/// Review of #4973: a photo catalogued before its orientation was kept, whose file's orientation can't be read, has no
+/// frame to write its face boxes in: a save leaves the sidecar's boxes and names as they are, and writes the rest.
+#[test]
+fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("face-orientation-untold");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    meta.regions =
+        vec![Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let before = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(before.contains("<mwg-rs:Name>Ann</mwg-rs:Name>"), "{before}");
+    // the original can't be read for its orientation now; Ann is renamed and the photo rated
+    std::fs::write(src.join("t.jpg"), b"not a photo any more").unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["facesNotWritten"].as_array().map(Vec::len), Some(1), "the save says so: {r}");
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    let d = lightcraft_meta::parse_xmp(&x).unwrap();
+    assert_eq!(d.values.get("xmp:Rating").and_then(|v| v.text()), Some("4"), "the rest is written: {x}");
+    assert!(x.contains("<mwg-rs:Name>Ann</mwg-rs:Name>") && !x.contains("Bea"), "the boxes are left: {x}");
+    let people: Vec<&str> =
+        d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text()).collect()).unwrap_or_default();
+    assert_eq!(people, ["Ann"], "and the names with them: {x}");
+    // written automatically, the photo waits until its orientation can be read, and its faces are written then
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Cy"})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1, "the faces wait");
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r["waiting"], 1, "still unreadable: {r}");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r["waiting"], 0, "{r}");
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:Name>Cy</mwg-rs:Name>") && !x.contains(">Ann<"), "{x}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512: a face on a photo stored turned and mirrored (Exif 5) is written in the frame of the photo as
+/// stored, with the stored size, and reading the sidecar back puts it on the same face of the upright photo.
+#[test]
+fn a_face_on_a_turned_mirrored_photo_is_written_in_the_stored_frame() {
+    use lightcraft_meta::{Orientation, Rect, Region, RegionKind};
+    let src = temp_dir("face-write-transpose");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(Orientation::Transpose), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    std::fs::write(
+        src.join("m.jpg"),
+        lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+    )
+    .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(((p.width, p.height), p.meta.file_orientation), ((24, 32), Some(Orientation::Transpose)));
+    let rect = Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    let mut meta = p.meta.clone();
+    meta.regions = vec![Region { rect, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Name", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("m.xmp")).unwrap();
+    // stored frame: x and y swapped, the stored size, no rotation
+    assert!(x.contains("<stDim:w>32</stDim:w>") && x.contains("<stDim:h>24</stDim:h>") && !x.contains("mwg-rs:Rotation"), "{x}");
+    assert!(x.contains("<stArea:x>0.400000</stArea:x>") && x.contains("<stArea:y>0.200000</stArea:y>"), "{x}");
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions.clear();
+    s.commit("Forget", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let g = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!([(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{g:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512: a PNG whose orientation only its XMP states (no Exif) is shown, and sized, as stored. The catalog
+/// keeps the orientation the size was made upright by (none), so face boxes are written and read back on the photo
+/// as shown, not turned for an orientation the size doesn't have. Read Metadata from File fills it in the same way.
+#[test]
+fn an_orientation_only_xmp_states_turns_neither_the_size_nor_the_boxes() {
+    use lightcraft_meta::{Orientation, Rect, Region, RegionKind};
+    let src = temp_dir("face-xmp-only-orientation");
+    let png = png_orientation_only_in_xmp();
+    assert_eq!(lightcraft_meta::extract(&png).orientation, Some(Orientation::Rotate90), "the XMP states 6");
+    assert_eq!(lightcraft_codecs::read_header(&png).unwrap().orientation, 1, "the header (what it's shown by) doesn't");
+    std::fs::write(src.join("x.png"), png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(((p.width, p.height), p.meta.file_orientation), ((32, 24), Some(Orientation::Normal)), "one rule for both");
+
+    let rect = Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    let mut meta = p.meta.clone();
+    meta.regions = vec![Region { rect, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Name", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("x.xmp")).unwrap();
+    assert!(!x.contains("mwg-rs:Rotation") && x.contains("<stArea:x>0.200000</stArea:x>") && x.contains("<stDim:w>32</stDim:w>"), "as shown: {x}");
+
+    // as catalogued before the orientation was kept: Read Metadata from File probes it the way the import does
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    meta.regions.clear();
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.meta.file_orientation, Some(Orientation::Normal));
+    let g = p.meta.regions[0].rect;
+    assert!([(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{g:?}");
+
+    // and a second library importing the photo with that sidecar reads the box where it is
+    let mut b = Session::new().with_fs();
+    b.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let idb = b.catalog.photos().next().unwrap().id;
+    let g = b.catalog.photo(idb).unwrap().meta.regions[0].rect;
+    assert!([(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{g:?}");
+
+    // another app's sidecar drawn on the turned shape (24 × 32): the import and a re-read go by the same orientation,
+    // so reading the file again changes nothing (or Synchronize Folder would report it every pass, #2857)
+    let other = temp_dir("face-xmp-only-orientation-other");
+    std::fs::copy(src.join("x.png"), other.join("y.png")).unwrap();
+    std::fs::write(
+        other.join("y.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions stDim:w="24" stDim:h="32" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-rs:Area stArea:x="0.2" stArea:y="0.3" stArea:w="0.1" stArea:h="0.2" stArea:unit="normalized"/><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Cy</mwg-rs:Name></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut c = Session::new().with_fs();
+    c.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let idc = c.catalog.photos().next().unwrap().id;
+    let imported = c.catalog.photo(idc).unwrap().meta.regions.clone();
+    assert_eq!(imported.len(), 1);
+    c.execute("photo.readMetadataFromFile", &json!({"ids": [idc.0]})).unwrap();
+    assert_eq!(c.catalog.photo(idc).unwrap().meta.regions, imported, "a re-read agrees with the import");
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512: on a photo whose catalog doesn't know its file's orientation yet, a sidecar that is there but
+/// can't be read (not UTF-8) still fails Read Metadata from File, naming the file, rather than being reported read
+/// for the orientation alone; nothing changes. With no sidecar at all, the orientation alone is read.
+#[test]
+fn an_unreadable_sidecar_fails_the_read_even_when_the_orientation_is_news() {
+    let src = temp_dir("unreadable-sidecar-orientation");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some("Ann".into()),
+        description: None,
+    }];
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    std::fs::write(src.join("t.xmp"), [0xff, 0xfe, 0x00, 0x3c]).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"], json!([]), "{read}");
+    assert_eq!(read["failed"][0]["id"], id.0, "{read}");
+    let why = read["failed"][0]["error"].as_str().unwrap();
+    assert!(why.contains("t.xmp") && why.contains("can't be read"), "{why}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, None, "nothing applied");
+
+    std::fs::remove_file(src.join("t.xmp")).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, Some(lightcraft_meta::Orientation::Rotate90));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A 32 × 24 PNG whose orientation (6) only its XMP states: no Exif.
+fn png_orientation_only_in_xmp() -> Vec<u8> {
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/></rdf:RDF></x:xmpmeta>"#;
+    let encoded = lightcraft_codecs::encode_png(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        &lightcraft_codecs::EncodeMeta { xmp: Some(xmp), ..Default::default() },
+    )
+    .unwrap();
+    // the encoder sets the XMP's orientation to 1 (it applies none to the pixels): state 6 in the XMP chunk again,
+    // with no Exif, as another app could have written it
+    let crc = |bytes: &[u8]| {
+        let mut c = 0xffff_ffffu32;
+        for &b in bytes {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    let mut png = encoded[..8].to_vec();
+    let mut at = 8;
+    while at + 8 <= encoded.len() {
+        let len = u32::from_be_bytes(encoded[at..at + 4].try_into().unwrap()) as usize;
+        let (kind, data) = (&encoded[at + 4..at + 8], &encoded[at + 8..at + 8 + len]);
+        let data = if kind == b"iTXt" {
+            String::from_utf8_lossy(data).replace(r#"tiff:Orientation="1""#, r#"tiff:Orientation="6""#).into_bytes()
+        } else {
+            data.to_vec()
+        };
+        if kind != b"eXIf" {
+            png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(&data);
+            png.extend_from_slice(&crc(&[kind, data.as_slice()].concat()).to_be_bytes());
+        }
+        at += 12 + len;
+    }
+    assert!(!png.windows(4).any(|w| w == b"eXIf"));
+    png
+}
+
+/// Review of #4512: `files::upright_by` (what Read Metadata from File fills a missing orientation in with) gives what
+/// the import probe keeps, for raws and images alike, without the rest of the probe.
+#[test]
+fn upright_by_is_the_import_probes_orientation() {
+    use lightcraft_meta::{Metadata, Orientation};
+    let jpeg = |o: Option<Orientation>| {
+        let img = lightcraft_raster::Rgba8::from_fn(32, 24, |_, _| [9, 9, 9, 255]);
+        let exif = o.map(|o| lightcraft_meta::write_exif(&Metadata { orientation: Some(o), ..Default::default() }));
+        let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), ..Default::default() };
+        lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()
+    };
+    let dng = |o| turned_dng(o, None);
+    let files: Vec<(&str, Vec<u8>, Option<Orientation>)> = vec![
+        ("a.jpg", jpeg(None), Some(Orientation::Normal)),
+        ("b.jpg", jpeg(Some(Orientation::Rotate90)), Some(Orientation::Rotate90)),
+        ("c.jpg", jpeg(Some(Orientation::Transpose)), Some(Orientation::Transpose)),
+        ("d.png", png_orientation_only_in_xmp(), Some(Orientation::Normal)),
+        ("e.dng", dng(Orientation::Rotate90), Some(Orientation::Rotate90)),
+        ("f.dng", dng(Orientation::Rotate270), Some(Orientation::Rotate270)),
+        ("g.dng", dng(Orientation::Normal), Some(Orientation::Normal)),
+        ("h.txt", b"not a photo".to_vec(), None),
+    ];
+    for (name, bytes, want) in files {
+        assert_eq!(crate::files::upright_by(&bytes), want, "{name}");
+        if want.is_some() {
+            assert_eq!(crate::files::probe_bytes(name, &bytes).unwrap().upright_by, want, "{name}: the import's");
+        }
+    }
+}
+
+/// Review of #4512: Read Metadata from File reads a photo file for its orientation only when the photo has face
+/// boxes to write: a rating-only refresh of an older photo leaves the original alone, and with no XMP at all it fails
+/// as before. A face (in the catalog or the packet) makes it probe the file, and a raw read for its embedded XMP
+/// gives the orientation from the same bytes.
+#[test]
+fn the_orientation_is_read_only_for_a_photo_with_faces() {
+    use lightcraft_meta::{Metadata, Orientation, Rect, Region, RegionKind};
+    let src = temp_dir("orientation-only-with-faces");
+    let plain = {
+        let img = lightcraft_raster::Rgba8::from_fn(32, 24, |_, _| [9, 9, 9, 255]);
+        lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &Default::default()).unwrap()
+    };
+    std::fs::write(src.join("a.jpg"), &plain).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let forget = |s: &mut Session, regions: Vec<Region>| {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.file_orientation = None;
+        meta.regions = regions;
+        s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    };
+    forget(&mut s, vec![]);
+    // the original now says something else: probing it would be seen
+    let turned = {
+        let img = lightcraft_raster::Rgba8::from_fn(32, 24, |_, _| [9, 9, 9, 255]);
+        let exif = lightcraft_meta::write_exif(&Metadata { orientation: Some(Orientation::Rotate90), ..Default::default() });
+        let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+        lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()
+    };
+    std::fs::write(src.join("a.jpg"), &turned).unwrap();
+
+    // no faces, a rating-only sidecar: read, the original isn't probed
+    std::fs::write(
+        src.join("a.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().meta.file_orientation), (3, None));
+    // no faces and no XMP at all: a failed read, as before the orientation was kept
+    std::fs::remove_file(src.join("a.xmp")).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"].as_array().map(Vec::len), Some(1), "{read}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, None);
+    // a face in the catalog: probed
+    let face = Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None };
+    forget(&mut s, vec![face.clone()]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, Some(Orientation::Rotate90));
+    let _ = std::fs::remove_dir_all(&src);
+
+    // a raw with a face only in its embedded XMP and no sidecar: probed, from the bytes read for that XMP
+    let src = temp_dir("orientation-only-with-faces-raw");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-rs:Area stArea:x="0.5" stArea:y="0.5" stArea:w="0.2" stArea:h="0.2" stArea:unit="normalized"/><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Bo</mwg-rs:Name></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("r.dng"), turned_dng(Orientation::Rotate270, Some(xmp))).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    meta.regions.clear();
+    s.commit("Old", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.meta.file_orientation, p.meta.regions.len()), (Some(Orientation::Rotate270), 1));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A synthetic DNG stored turned by `o` (its own Orientation tag, what the raw decoder reads), with `xmp` embedded.
+fn turned_dng(o: lightcraft_meta::Orientation, xmp: Option<&str>) -> Vec<u8> {
+    let mut raw = lightcraft_raw::decode(&synthetic_dng_with(None, Default::default())).unwrap();
+    raw.orientation = o;
+    lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: xmp.map(str::to_string), ..Default::default() }).unwrap()
+}
+
+/// Review of #4512: a raw described from its embedded preview keeps no orientation in the catalog, so Read Metadata
+/// from File reads its face boxes the way the import does: by the orientation the raw's metadata states, not left as
+/// drawn on the stored image. That orientation isn't stored.
+#[test]
+fn read_metadata_turns_a_preview_only_raws_boxes_as_the_import_does() {
+    let src = temp_dir("preview-only-read-by");
+    let file = src.join("p.iiq");
+    let empty = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#;
+    std::fs::write(&file, turned_preview_only_raw(empty)).unwrap();
+    std::fs::write(src.join("p.xmp"), STORED_FRAME_REGIONS).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let rects = |s: &Session| s.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.rect).collect::<Vec<_>>();
+    let imported = rects(&s);
+    let p = s.catalog.photo(id).unwrap();
+    assert!(p.preview_only.is_some() && p.meta.file_orientation.is_none(), "{:?} {:?}", p.preview_only, p.meta.file_orientation);
+    let r = imported.first().copied().expect("the sidecar's box");
+    let as_drawn = [0.2, 0.325, 0.3, 0.475];
+    assert!([r.x0, r.y0, r.x1, r.y1].iter().zip(as_drawn).any(|(g, w)| (g - w).abs() > 1e-6), "the import turned it: {r:?}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(rects(&s), imported, "read back where the import put it");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.file_orientation, None, "the metadata's orientation isn't kept");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4512: Synchronize Folder, for a photo whose orientation the catalog doesn't keep, reads its sidecar's
+/// boxes by the import's rule, as Read Metadata from File does: a PNG whose only orientation is in its XMP is shown,
+/// and its boxes read, as stored (no Exif to turn it), not by the XMP's 6.
+#[test]
+fn synchronize_reads_boxes_by_the_imports_orientation_as_read_metadata_does() {
+    use lightcraft_meta::Orientation;
+    let src = temp_dir("sync-read-by");
+    let png = src.join("x.png");
+    let bytes = png_orientation_only_in_xmp();
+    std::fs::write(&png, &bytes).unwrap();
+    assert_eq!(lightcraft_meta::extract(&bytes).orientation, Some(Orientation::Rotate90), "the XMP says 6");
+    let want = crate::files::orientations(&bytes).read_by;
+    assert_eq!(want, Some(Orientation::Normal), "the import's rule: the header's");
+    let sc = crate::sidecar::parse_sidecar(STORED_FRAME_REGIONS, crate::crs::Target::Rendered).unwrap();
+    assert!(sc.regions_drawn_on.is_some(), "the boxes were drawn on a stated size");
+    // the fallback Synchronize Folder takes when the catalog has no orientation (`sync::read_sidecar`, `sidecar_has_news`)
+    let path = png.to_string_lossy();
+    assert_eq!(sc.clone().with_orientation_known(None, &path).orientation, want);
+    // and the catalog's own wins without the file being read
+    assert_eq!(sc.with_orientation_known(Some(Orientation::Rotate180), "/no/such/file").orientation, Some(Orientation::Rotate180));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A 1024 × 1024 8-bit grey TIFF, padded past [`crate::files::ORIENTATION_HEAD`], stating orientation 6 as `typ`
+/// (3 SHORT, 8 SSHORT), its strip at `strip_at`.
+fn grey_tiff(typ: u16, strip_at: u32) -> Vec<u8> {
+    let entries: [(u16, u16, u32); 10] = [
+        (256, 3, 1024),
+        (257, 3, 1024),
+        (258, 3, 8),
+        (259, 3, 1),
+        (262, 3, 1),
+        (273, 4, strip_at),
+        (274, typ, 6),
+        (277, 3, 1),
+        (278, 3, 1024),
+        (279, 4, 1 << 20),
+    ];
+    let mut t = b"II*\0\x08\0\0\0".to_vec();
+    t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, kind, value) in entries {
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&kind.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&if kind == 4 { value.to_le_bytes() } else { [value as u8, (value >> 8) as u8, 0, 0] });
+    }
+    t.extend_from_slice(&[0; 4]);
+    t.resize(256 + (1 << 20), 0x80);
+    t
+}
+
+/// Review of #4512: an image past the first MiB is read only where its header reader finds the orientation, not whole;
+/// and whole, within the limit, where the header probe can't tell.
+#[test]
+fn a_large_images_orientation_is_read_from_its_header() {
+    use lightcraft_meta::Orientation;
+    let dir = temp_dir("header-orientation");
+    // its strip runs past the end of the file: read whole, the header reader refuses it, so only a header read gives 6
+    let cut = grey_tiff(3, 1 << 30);
+    assert!(cut.len() as u64 > crate::files::ORIENTATION_HEAD);
+    assert_eq!(crate::files::orientations(&cut), crate::files::Orientations::default(), "the whole file gives none");
+    let path = dir.join("cut.tif");
+    std::fs::write(&path, &cut).unwrap();
+    let six = Some(Orientation::Rotate90);
+    let read = crate::files::orientations_of_file(&path.to_string_lossy(), crate::read_file::MAX_MEDIA_BYTES);
+    assert_eq!(read, crate::files::Orientations { kept: six, read_by: six }, "read from its header");
+    // a SSHORT orientation the header probe doesn't follow: the file is read whole, and gives the header reader's 6
+    let signed = grey_tiff(8, 256);
+    assert_eq!(crate::files::orientations(&signed).kept, six, "the header reader takes a SSHORT");
+    let path = dir.join("signed.tif");
+    std::fs::write(&path, &signed).unwrap();
+    let file = path.to_string_lossy();
+    assert_eq!(crate::files::orientations_of_file(&file, crate::read_file::MAX_MEDIA_BYTES).kept, six, "read whole");
+    // over the limit: not read at all
+    assert_eq!(crate::files::orientations_of_file(&file, signed.len() as u64 - 1), crate::files::Orientations::default());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4993: another app turns a file by its Exif orientation (here from 6 back to 1). Reload from Disk turns the
+/// photo's face boxes with it, the ones kept only in the catalog included, so each stays on its face; a second reload
+/// of the unchanged file turns nothing.
+#[test]
+fn reload_turns_face_boxes_when_the_files_orientation_changed() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("reload-turn");
+    let file = src.join("t.jpg");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // on the upright photo (the stored one turned a quarter clockwise): a named face and a detector's box
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![
+        Region { rect: Rect { x0: 0.6, y0: 0.1, x1: 0.8, y1: 0.3 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None },
+        Region {
+            rect: Rect { x0: 0.1, y0: 0.5, x1: 0.3, y1: 0.9 },
+            kind: RegionKind::Face,
+            name: None,
+            description: Some("Detected by YuNet 2023mar".into()),
+        },
+    ];
+    s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    // the same pixels, now stated upright as stored
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let exif =
+        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.width, p.height), (32, 24), "the photo is shown as stored now");
+    assert_eq!(p.meta.file_orientation, Some(lightcraft_meta::Orientation::Normal), "the new orientation is kept");
+    let close = |r: &Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    // where the stored pixels have the faces: the upright boxes turned a quarter back
+    assert!(close(&p.meta.regions[0].rect, [0.1, 0.2, 0.3, 0.4]), "the named face: {:?}", p.meta.regions[0].rect);
+    assert!(close(&p.meta.regions[1].rect, [0.5, 0.7, 0.9, 0.9]), "the catalog-only box: {:?}", p.meta.regions[1].rect);
+
+    let before = p.meta.regions.clone();
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions, before, "an unchanged file turns nothing");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #4997: a photo without face boxes, catalogued before its file's orientation was kept, isn't reported as
+/// reloaded (nor given an undo step) when its file hasn't changed.
+#[test]
+fn reload_of_an_unchanged_file_does_not_only_keep_its_orientation() {
+    let src = temp_dir("reload-keep");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.file_orientation = None;
+    s.commit("Older catalog", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([]));
     let _ = std::fs::remove_dir_all(&src);
 }

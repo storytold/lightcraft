@@ -38,6 +38,8 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         keywords: lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
         focus: m.focus.clone(),
+        // (the import keeps `ProbeInfo::upright_by`)
+        file_orientation: None,
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -142,6 +144,88 @@ fn ext_upper(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()
 }
 
+/// The orientation a file's size is made upright by on import ([`ProbeInfo::upright_by`]) and nothing else: a raw's
+/// from its decoder, an image's from its header's Exif (what [`probe_bytes`] turns them by). `None` where the import
+/// has none: a raw described from its embedded preview, or a file it can't read. No hashing, no metadata.
+pub fn upright_by(bytes: &[u8]) -> Option<Orientation> {
+    orientations(bytes).kept
+}
+
+/// A file's orientations, from its bytes, by the import's rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Orientations {
+    /// What the catalog keeps as the file's orientation: [`upright_by`].
+    pub kept: Option<Orientation>,
+    /// What the import reads the file's face boxes by: `kept`, else (a raw described from its embedded preview) the
+    /// orientation its metadata states ([`ProbeInfo::orientation`]). Not kept: it isn't what the size was turned by.
+    pub read_by: Option<Orientation>,
+}
+
+/// [`Orientations`] of a file's bytes. Like [`upright_by`], no hashing; the metadata is read only for a raw the decoder
+/// can't describe.
+pub fn orientations(bytes: &[u8]) -> Orientations {
+    if lightcraft_raw::probe(bytes).is_some() {
+        return match lightcraft_raw::probe_info(bytes) {
+            Ok(raw) => Orientations { kept: Some(raw.orientation), read_by: Some(raw.orientation) },
+            Err(_) => Orientations { kept: None, read_by: lightcraft_meta::extract(bytes).orientation },
+        };
+    }
+    let Some(fmt) = lightcraft_codecs::sniff(bytes) else { return Orientations::default() };
+    if fmt.not_decodable().is_some() {
+        return Orientations::default();
+    }
+    let kept = lightcraft_codecs::read_header(bytes).ok().map(|h| Orientation::from_exif(h.orientation));
+    Orientations { kept, read_by: kept }
+}
+
+/// [`Orientations`] of the file at `path` (none when it can't be read or is over `max` bytes), reading no more of it
+/// than its orientation needs. A raw, and a file of at most [`ORIENTATION_HEAD`] bytes, is read whole (within `max`)
+/// and given [`orientations`]. Any other image is read where its header reader finds the orientation
+/// ([`lightcraft_codecs::orientation::header_orientation`]: a few reads, however large the file), and whole only where
+/// that can't tell.
+pub fn orientations_of_file(path: &str, max: u64) -> Orientations {
+    orientations_read(path, max).unwrap_or_default()
+}
+
+/// How much of a file [`orientations_of_file`] reads first: enough to tell a raw (as upstream's sync did) and to
+/// take a small file whole.
+pub const ORIENTATION_HEAD: u64 = 1 << 20;
+
+fn orientations_read(path: &str, max: u64) -> Option<Orientations> {
+    use std::io::{Read, Seek};
+    let mut file = crate::read_file::open_for_read(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let len = meta.len();
+    let mut head = Vec::new();
+    (&mut file).take(ORIENTATION_HEAD.min(len)).read_to_end(&mut head).ok()?;
+    if head.len() as u64 >= len {
+        return Some(orientations(&head));
+    }
+    let whole = |mut file: std::fs::File| -> Option<Orientations> {
+        file.rewind().ok()?;
+        crate::read_file::read_open(file, max).ok().map(|bytes| orientations(&bytes))
+    };
+    // a raw's orientation is its decoder's, which needs the file
+    if lightcraft_raw::probe(&head).is_some() {
+        return whole(file);
+    }
+    let format = lightcraft_codecs::sniff(&head)?;
+    if format.not_decodable().is_some() {
+        return None;
+    }
+    match lightcraft_codecs::orientation::header_orientation(&mut file, len, format) {
+        Ok(Some(o)) => {
+            let o = Some(Orientation::from_exif(o));
+            Some(Orientations { kept: o, read_by: o })
+        }
+        Ok(None) => whole(file),
+        Err(_) => None,
+    }
+}
+
 /// Probe a file's bytes: kind, dimensions (oriented), metadata. No pixel data is decompressed:
 /// raws are described from their headers ([`lightcraft_raw::probe_info`]), other images too
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
@@ -204,6 +288,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
+            upright_by: Some(raw.orientation),
             preview_only: None,
         });
     }
@@ -250,6 +335,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         embedded_lens: None,
         xmp,
         orientation: m.orientation,
+        // the header's: what the size was turned by, and what the decoder shows
+        upright_by: Some(o),
         preview_only: None,
     })
 }
