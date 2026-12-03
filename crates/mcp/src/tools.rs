@@ -2,7 +2,9 @@
 //! per command in the engine's command registry (`cmd_<id with . → _>`), all forwarded to a
 //! [`Backend`] as control-channel methods.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
@@ -392,24 +394,119 @@ fn annotations(name: &str, title: &str) -> Value {
         "idempotentHint": read_only || matches!(name, "render_photo" | "screenshot"), "openWorldHint": false})
 }
 
-/// Helpers have fixed keys; generated command tools retain the registry's free-form params.
+/// The helper input schemas by tool name, built once (`check_args` runs on every `tools/call`).
+static HELPER_SCHEMAS: LazyLock<HashMap<String, Value>> =
+    LazyLock::new(|| helper_tools(true).into_iter().filter_map(|t| Some((t["name"].as_str()?.to_string(), t["inputSchema"].clone()))).collect());
+
+/// Helpers have fixed keys, types and required arguments; generated command tools retain the
+/// registry's free-form params and are not checked here.
 pub(crate) fn check_args(name: &str, args: &Value) -> Result<(), String> {
-    if args.is_null() {
-        return Ok(());
+    let empty = Map::new();
+    let m = match args {
+        Value::Null => &empty,
+        Value::Object(m) => m,
+        _ => return Err("tool arguments must be an object".into()),
+    };
+    match HELPER_SCHEMAS.get(name) {
+        Some(schema) => check_object(name, "", schema, m),
+        None => Ok(()),
     }
-    let Some(m) = args.as_object() else {
-        return Err("tool arguments must be an object".into());
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn type_matches(t: &str, v: &Value) -> bool {
+    match t {
+        // not 800.0: handlers read integers with `as_u64`/`as_i64`, which would drop it to the default
+        "integer" => v.is_i64() || v.is_u64(),
+        "number" => v.is_number(),
+        "string" => v.is_string(),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+fn join_path(path: &str, key: &str) -> String {
+    if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
+}
+
+/// Check `v` against the subset of JSON Schema the helper tools use: `type`, `required`,
+/// `properties`, `additionalProperties`, `items`, `minItems`, `maxItems`. Other keywords are ignored;
+/// `enum` is too, because the engine also takes case variants and aliases it does not list.
+fn check_value(tool: &str, path: &str, schema: &Value, v: &Value) -> Result<(), String> {
+    let types: Vec<&str> = match &schema["type"] {
+        Value::String(t) => vec![t.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
     };
-    let defs = helper_tools(true);
-    let Some(def) = defs.iter().find(|t| t["name"] == name) else {
-        return Ok(());
-    };
-    let Some(props) = def["inputSchema"]["properties"].as_object() else {
-        return Ok(());
-    };
-    if let Some(bad) = m.keys().find(|k| !props.contains_key(*k)) {
+    if !types.is_empty() && !types.iter().any(|t| type_matches(t, v)) {
+        return Err(format!("`{path}` for {tool}: expected {}, got {}", types.join(" or "), type_name(v)));
+    }
+    match v {
+        Value::Object(m) => check_object(tool, path, schema, m),
+        Value::Array(a) => {
+            if let Some(min) = schema["minItems"].as_u64()
+                && (a.len() as u64) < min
+            {
+                return Err(format!("`{path}` for {tool}: expected at least {min} items, got {}", a.len()));
+            }
+            if let Some(max) = schema["maxItems"].as_u64()
+                && (a.len() as u64) > max
+            {
+                return Err(format!("`{path}` for {tool}: expected at most {max} items, got {}", a.len()));
+            }
+            match schema.get("items").filter(|i| i.is_object()) {
+                Some(items) => a.iter().enumerate().try_for_each(|(i, x)| check_value(tool, &format!("{path}[{i}]"), items, x)),
+                None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_object(tool: &str, path: &str, schema: &Value, m: &Map<String, Value>) -> Result<(), String> {
+    let empty = Map::new();
+    let props = schema["properties"].as_object().unwrap_or(&empty);
+    let extra = &schema["additionalProperties"];
+    if *extra == Value::Bool(false)
+        && let Some(bad) = m.keys().find(|k| !props.contains_key(*k))
+    {
         let accepted: Vec<&str> = props.keys().map(String::as_str).collect();
-        return Err(format!("unknown argument \"{bad}\" for {name}; expected: {}", accepted.join(", ")));
+        return Err(if path.is_empty() {
+            format!("unknown argument \"{bad}\" for {tool}; expected: {}", accepted.join(", "))
+        } else {
+            format!("unknown key \"{bad}\" in `{path}` for {tool}; expected: {}", accepted.join(", "))
+        });
+    }
+    for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !m.contains_key(k) {
+            return Err(if path.is_empty() {
+                format!("missing required argument `{k}` for {tool}")
+            } else {
+                format!("missing required `{}` for {tool}", join_path(path, k))
+            });
+        }
+    }
+    for (k, v) in m {
+        let sub = match props.get(k) {
+            Some(s) => s,
+            None if extra.is_object() => extra,
+            None => continue,
+        };
+        check_value(tool, &join_path(path, k), sub, v)?;
     }
     Ok(())
 }
@@ -679,7 +776,6 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "import" => {
             let paths: Vec<String> = match args.get("paths") {
                 Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-                Some(Value::String(p)) => vec![p.clone()],
                 _ => return ToolResult::error("missing `paths`"),
             };
             let files = expand_paths(&paths);
@@ -743,7 +839,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             })();
             ToolResult::from(r)
         }
-        "apply_preset" => match s("preset").or(s("id")) {
+        "apply_preset" => match s("preset") {
             Some(p) => {
                 let mut params = obj(args, &["amount", "ids"]);
                 params["id"] = json!(p);
