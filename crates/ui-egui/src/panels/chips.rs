@@ -176,7 +176,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             Menu::new(more_label.clone()).id_salt("lc-chips-more").opened_by(&more.response, Trigger::Click).show(&mut child, |ui, _| {
                 for (i, c) in hidden.iter().enumerate() {
                     let label = display_label(c, &app.session.filter, &app.session.catalog).replace('&', "&&");
-                    let item = MenuItem::new(format!("{label}  ✕"))
+                    let item = MenuItem::new(format!("{label}  ×"))
                         .id_salt(("lc-chips-more-item", i))
                         .tooltip(crate::i18n::tr("Remove this filter").to_owned())
                         .show(ui);
