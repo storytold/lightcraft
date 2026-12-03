@@ -1,31 +1,31 @@
-# Colour Grading, measured (process V9)
+# Colour Grading, measured (process V17)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V9 renders Colour Grading (the shadows, midtones, highlights and global wheels with Blending and Balance) the
-way Lightroom does, with LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V8 are unchanged
+Process V17 renders Colour Grading (the shadows, midtones, highlights and global wheels with Blending and Balance) the
+way Lightroom does, with LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V16 are unchanged
 (`docs/process-versions.md`). The code is `crates/pipeline/src/grading_stage.rs`, the model's fitted constants
 `crates/pipeline/src/grading_stage_model.rs`, and the GPU kernel's `measured_grade` in
 `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
-Up to V8 each wheel adds a fixed OkLab tint, 0.09 at saturation 100, in the direction of the pure sRGB colour of the
+Up to V16 each wheel adds a fixed OkLab tint, 0.09 at saturation 100 (from V13 the global wheel 0.45 of it), in the direction of the pure sRGB colour of the
 wheel's hue, weighted by smooth steps in lightness. Measured against Camera Raw on charts of grey steps and colour
 patches:
 
 - **The tints are the wrong size and direction.** Lightroom's tint at saturation 100 is 0.08 to 0.16 depending on
-  the hue. Wheel hue 0 points to OkLab hue 11 to 15 in Lightroom, 29 in V8.
+  the hue. Wheel hue 0 points to OkLab hue 11 to 15 in Lightroom, 29 in V16.
 - **The wheels reach different tones.** At Blending 50 Lightroom's shadows wheel peaks at lightness 0.33 and gives
-  at least half its tint from 0.12 to 0.52, so it barely touches the deepest shadows. V8's is strongest at black and
-  gone by 0.6. Lightroom's global wheel peaks in the midtones (0.62, half or more from 0.23 to 0.89). V8's is the
+  at least half its tint from 0.12 to 0.52, so it barely touches the deepest shadows. V16's is strongest at black and
+  gone by 0.6. Lightroom's global wheel peaks in the midtones (0.62, half or more from 0.23 to 0.89). V16's is the
   same at every lightness. Midtones peak at 0.59 and highlights at 0.84.
 - **Colours that already lean the tint's way get less of it.** A saturated colour in the tint's direction gets 62%
-  of the shadows tint and about 90% of the highlights and global tints. V8 adds the full tint to every colour.
+  of the shadows tint and about 90% of the highlights and global tints. V16 adds the full tint to every colour.
 
-## What V9 does
+## What V17 does
 
-At the end of the colour tools, where V8 grades (`ColorOps::grade`), in OkLab:
+After the other colour tools, where V16 and earlier grade (`colorops::ColorOps::apply`), in OkLab:
 
 1. Each wheel with a saturation above 0 adds its tint times its share at the pixel's lightness, times the damping.
    - The tint comes from the model (below): its direction and size around the hue circle, the wheel's size and its
@@ -37,7 +37,7 @@ At the end of the colour tools, where V8 grades (`ColorOps::grade`), in OkLab:
 2. Each wheel's Luminance adds a lightness change by lightness, from the model.
 3. The wheels act on the same input colour and their changes add.
 
-V8's grading is off under V9 (`ColorOps::grading` is `None`). With Colour Grading neutral the stage does not run.
+The earlier grading is off under V17 (`ColorOps::grading` is `None`). With Colour Grading neutral the stage does not run.
 
 ## The model
 
@@ -86,7 +86,7 @@ angle (the midtones wheel's at chroma 0.12 go 1.02, 0.99, 0.90, 0.92, 0.96, 1.02
 that out.
 
 On 5 held-out Panasonic DC-S9 photos (24 edits each plus Neutral, 1,500 px, aligned against Camera Raw's renders),
-the whole V9 series with every stage's fitted model (curves, mixer, this stage, the default base curve, Highlights and
+the whole series with every stage's fitted model (curves, mixer, this stage, the default base curve, Highlights and
 Calibration) is 2.424 in tone and 0.557 in colour (OkLab × 100, lower is better), against 2.418 and 0.556 with the
 measured tables it replaces, and 6.98 and 1.52 before the series (V7).
 
@@ -101,5 +101,6 @@ measured tables it replaces, and 6.98 and 1.52 before the series (V7).
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-10 | minor | Process V9: Colour Grading measured against Lightroom |
+| 2026-11-10 | minor | Process V17: Colour Grading measured against Lightroom |
 | 2026-11-24 | minor | Colour Grading is a fitted model of 262 constants instead of measured tables |
+| 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |

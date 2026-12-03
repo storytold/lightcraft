@@ -1,4 +1,4 @@
-//! Process V9's Colour Grading ([`lightcraft_develop::Process::V9`]), from a fitted model (`grading_stage_model`,
+//! Process V17's Colour Grading ([`lightcraft_develop::Process::V17`]), from a fitted model (`grading_stage_model`,
 //! written by `tools/lr_grading_charts.py fit`). `docs/grading-stage.md` records how it was measured and fitted. Per
 //! wheel (shadows, midtones, highlights, global):
 //! - an OkLab tint (a, b) by wheel hue and saturation: one smooth shape around the hue circle shared by the wheels,
@@ -9,7 +9,7 @@
 //!   direction), by their chroma and the angle between their hue and the tint's;
 //! - the wheel's Luminance as a lightness change by lightness.
 //!
-//! The wheels act on the same input colour and their changes add. The stage replaces V8's grading at the end of
+//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V16 and earlier at the end of
 //! [`crate::colorops::ColorOps`], in the same place.
 
 use lightcraft_develop::{ColorGrading, DevelopSettings, Process, Wheel};
@@ -145,9 +145,9 @@ fn damping(w: usize) -> [[f32; 6]; 3] {
 }
 
 impl GradingStage {
-    /// The stage for `s`: `None` before V9 or when Colour Grading is neutral.
+    /// The stage for `s`: `None` before V17 or when Colour Grading is neutral.
     pub fn new(s: &DevelopSettings) -> Option<GradingStage> {
-        if s.process.process() < Process::V9 || s.grading.is_neutral() {
+        if s.process.process() < Process::V17 || s.grading.is_neutral() {
             return None;
         }
         let g: &ColorGrading = &s.grading;
@@ -206,22 +206,22 @@ impl GradingStage {
 mod tests {
     use super::*;
 
-    /// Default settings on process V9.
-    fn v9() -> DevelopSettings {
-        DevelopSettings { process: Process::V9.version(), ..Default::default() }
+    /// Default settings on process V17.
+    fn v17() -> DevelopSettings {
+        DevelopSettings { process: Process::V17.version(), ..Default::default() }
     }
 
-    /// The stage for V9 settings with Colour Grading set by `f`.
+    /// The stage for V17 settings with Colour Grading set by `f`.
     fn stage(f: impl Fn(&mut ColorGrading)) -> GradingStage {
-        let mut s = v9();
+        let mut s = v17();
         f(&mut s.grading);
         GradingStage::new(&s).expect("stage")
     }
 
     #[test]
     fn only_v8_with_grading_gets_the_stage() {
-        assert!(GradingStage::new(&v9()).is_none());
-        let mut s = v9();
+        assert!(GradingStage::new(&v17()).is_none());
+        let mut s = v17();
         s.grading.shadows.hue = 200.0;
         assert!(GradingStage::new(&s).is_none(), "a hue without saturation is neutral");
         s.grading.shadows.sat = 30.0;
