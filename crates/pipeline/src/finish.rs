@@ -1197,7 +1197,9 @@ mod tests {
             src.data[16 + x] = [0.01, 1.5, 0.02]; // row 2: green edge
             src.data[24 + x] = [0.02, 0.05, 1.8]; // row 3: blue edge
         }
-        let mut s = DevelopSettings::default();
+        // the legacy pipeline: from V17 Highlights scales with the frame's tonal range (`crate::hs_range`), which
+        // this 8 px chart barely has, so -30 no longer pulls the green edge out of the clip
+        let mut s = DevelopSettings { process: Process::V16.version(), ..Default::default() };
         s.light.highlights = -30.0;
         s.light.shadows = 20.0;
         s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.5, 0.56), Point::new(1.0, 0.96)];
