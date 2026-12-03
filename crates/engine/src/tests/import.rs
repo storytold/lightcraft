@@ -5636,15 +5636,23 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
             std::fs::remove_file(&old).unwrap();
         }
         let second = job.prepare(&source[1..], &cancel);
+        let replacement = matches!(*case, 2 | 4).then(|| {
+            let mut image = lightcraft_raw::decode(&raw).unwrap();
+            crate::camera_preview::with_starting_colour(&mut image, &raw);
+            image.orientation = lightcraft_geom::Orientation::Rotate90;
+            let changed = lightcraft_raw::write_dng(&image, &Default::default()).unwrap();
+            assert_ne!(changed, output);
+            assert_eq!(changed.len(), output.len());
+            assert_eq!(lightcraft_raw::decode(&changed).unwrap().orientation, image.orientation);
+            changed
+        });
         if *case == 1 {
             std::fs::remove_file(&old).unwrap();
         } else if *case == 2 {
             use std::io::Write;
             let mtime = std::fs::metadata(&old).unwrap().modified().unwrap();
-            let mut different = output.clone();
-            different[0] ^= 1;
             let mut f = std::fs::File::create(&old).unwrap();
-            f.write_all(&different).unwrap();
+            f.write_all(replacement.as_ref().unwrap()).unwrap();
             f.set_modified(mtime).unwrap();
             assert_eq!(std::fs::metadata(&old).unwrap().modified().unwrap(), mtime);
         } else if *case == 3 {
@@ -5654,9 +5662,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         } else if *case == 4 {
             let mtime = std::fs::metadata(&old).unwrap().modified().unwrap();
             let incoming = dir.join("incoming.dng");
-            let mut changed = output.clone();
-            changed[0] ^= 1;
-            std::fs::write(&incoming, changed).unwrap();
+            std::fs::write(&incoming, replacement.as_ref().unwrap()).unwrap();
             std::fs::File::options().write(true).open(&incoming).unwrap().set_modified(mtime).unwrap();
             std::fs::rename(&incoming, &old).unwrap();
             assert_eq!(std::fs::metadata(&old).unwrap().modified().unwrap(), mtime);
@@ -5672,8 +5678,9 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         if *case == 3 {
             assert_eq!(path, &old, "a new modification time alone does not move the restored photo");
             assert_eq!(copy_dng_output_names(&destination).len(), 1);
-        } else if *case == 4 {
+        } else if let Some(replacement) = replacement {
             assert_ne!(path, &old, "a different file with the same mtime is not the original");
+            assert_eq!(std::fs::read(old).unwrap(), replacement);
         }
     }
 }

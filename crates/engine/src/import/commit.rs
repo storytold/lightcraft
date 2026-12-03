@@ -1063,7 +1063,8 @@ mod tests {
                     backup: None,
                 }))
             };
-            let mut items = vec![ready(raw.clone(), converted, Some("input raw hash".into())), ready(dir.join("./ordinary.dng"), stored, None)];
+            let mut items =
+                vec![ready(raw.clone(), converted.clone(), Some("input raw hash".into())), ready(dir.join("./ordinary.dng"), stored.clone(), None)];
             if !converted_first {
                 items.reverse();
             }
@@ -1075,6 +1076,11 @@ mod tests {
             assert_eq!(r.duplicates[0].existing, Some(r.imported[0]));
             assert_eq!(std::fs::read(&original).unwrap(), b"same DNG output", "an in-place original or alias is never removed");
             assert_eq!(std::fs::read(&raw).unwrap(), b"input raw");
+            if !converted_first {
+                assert!(!converted.exists(), "remove the redundant converted output");
+            } else if copied {
+                assert!(!stored.exists(), "remove the redundant copied output");
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
