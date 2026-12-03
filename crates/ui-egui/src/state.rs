@@ -18,6 +18,17 @@ pub use view::{
     ToolOverlay, ViewMode, Zoom,
 };
 
+/// What a click on an unnamed face can change, as it was before the click: a double click on that face puts it back.
+#[derive(Clone, Debug)]
+pub struct UnnamedBeforeClick {
+    /// The face clicked (photo, region).
+    pub face: (u64, usize),
+    pub selected: std::collections::HashSet<(u64, usize)>,
+    pub anchor: Option<usize>,
+    /// The name being typed, which is cleared when the click leaves nothing selected.
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -194,9 +205,9 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
-    /// The unnamed face last clicked and the selection before that click, as `more_before_click`.
+    /// The unnamed face last clicked and what that click changed, as `more_before_click`.
     #[serde(skip)]
-    pub unnamed_before_click: Option<((u64, usize), std::collections::HashSet<(u64, usize)>, Option<usize>)>,
+    pub unnamed_before_click: Option<UnnamedBeforeClick>,
     /// The suggested ("More") faces selected on a person's page, to Confirm or Hide together: whose page, which faces
     /// (photo, region) and the one last clicked, for Shift-click ranges.
     #[serde(skip)]

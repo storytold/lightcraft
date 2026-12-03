@@ -1435,6 +1435,62 @@ fn a_double_click_on_an_unnamed_face_opens_it_without_selecting_it() {
     assert_eq!(h.app.ui.unnamed_selected, selected, "the face looked at isn't selected; the one selected before still is");
 }
 
+/// A double click on an unnamed face puts back what its first click changed: the name being typed too, but not a face
+/// that is no longer unnamed by the second click.
+#[test]
+fn a_double_click_on_an_unnamed_face_keeps_the_name_typed_and_drops_faces_gone_meanwhile() {
+    use lightcraft_catalog::Op;
+    let t = Duration::from_secs(10);
+    for gone_meanwhile in [false, true] {
+        let mut h = demo([1400.0, 900.0]);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+        for id in &ids {
+            let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+            meta.regions = vec![lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.55 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+            }];
+            h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+        }
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.settle(SETTLE);
+        h.step();
+        let tile = |i: usize| format!("unnamed-face:{}:0", ids[i].0);
+        // face 0 is selected, alone or with face 1 (long before the double click, else it would be a triple click)
+        h.request("ui.clickWidget", json!({"id": tile(0)}), t);
+        for _ in 0..90 {
+            h.step();
+        }
+        if gone_meanwhile {
+            h.request("ui.clickWidget", json!({"id": tile(1)}), t);
+            for _ in 0..90 {
+                h.step();
+            }
+        }
+        assert_eq!(h.app.ui.unnamed_selected.len(), if gone_meanwhile { 2 } else { 1 });
+        h.app.ui.unnamed_name = "Jane".into();
+        h.request("ui.clickWidget", json!({"id": tile(0)}), t);
+        h.step();
+        if gone_meanwhile {
+            // (removed rather than named: a new person's card would move the faces)
+            let mut meta = h.app.session.catalog.photo(ids[1]).unwrap().meta.clone();
+            meta.regions.clear();
+            h.app.session.commit("remove", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+            h.step();
+        } else {
+            assert!(h.app.ui.unnamed_selected.is_empty(), "the first click unselects the face");
+        }
+        h.request("ui.clickWidget", json!({"id": tile(0)}), t);
+        h.step();
+        h.step();
+        assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "the double click opens the photo");
+        assert_eq!(h.app.ui.unnamed_selected, [(ids[0].0, 0)].into(), "gone meanwhile: {gone_meanwhile}");
+        assert_eq!(h.app.ui.unnamed_name, "Jane");
+    }
+}
+
 /// By keyboard, Space on a focused unnamed face selects it (the focus stays, to go on to the next) and Return opens its
 /// photo, as a double click does.
 #[test]

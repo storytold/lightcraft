@@ -281,11 +281,13 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     if resp.double_clicked() || returned {
         // looking at a face doesn't change what is selected: undo what the double click's first click did
         if !returned
-            && let Some((clicked, selected, anchor)) = app.ui.unnamed_before_click.take()
-            && clicked == key
+            && let Some(before) = app.ui.unnamed_before_click.take()
+            && before.face == key
         {
-            app.ui.unnamed_selected = selected;
-            app.ui.unnamed_anchor = anchor;
+            // only the faces still unnamed: one may have been named (or removed) since the first click
+            app.ui.unnamed_selected = list.faces.iter().map(|f| (f.photo, f.index)).filter(|k| before.selected.contains(k)).collect();
+            app.ui.unnamed_anchor = before.anchor;
+            app.ui.unnamed_name = before.name;
             app.ui.unnamed_focus = false;
         }
         super::person::open_in_its_folder(app, f.photo);
@@ -293,7 +295,12 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         app.ui.person_from = Some((None, f.photo));
     } else if resp.clicked() {
         let shift = ui.input(|i| i.modifiers.shift);
-        app.ui.unnamed_before_click = Some((key, app.ui.unnamed_selected.clone(), app.ui.unnamed_anchor));
+        app.ui.unnamed_before_click = Some(crate::state::UnnamedBeforeClick {
+            face: key,
+            selected: app.ui.unnamed_selected.clone(),
+            anchor: app.ui.unnamed_anchor,
+            name: app.ui.unnamed_name.clone(),
+        });
         click(app, list, i, shift);
         // Space on the focused face keeps the keyboard there, to go on to the next one; a mouse click goes to the name
         if ui.input(|i| i.key_pressed(egui::Key::Space)) {
