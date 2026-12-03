@@ -239,9 +239,7 @@ impl eframe::App for App {
             log::error!("saving the library failed: {e}");
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
-        if !self.0.shutdown(EXIT_WAIT) {
-            log::warn!("quit: background work was still running after {EXIT_WAIT:?}");
-        }
+        stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
         // the library's lock here, saved or not (we leave either way). Elsewhere eframe drops the
@@ -271,6 +269,12 @@ impl eframe::App for App {
 /// How long quitting waits for renders that are running (issue #620). A GPU render takes well under
 /// a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time::Duration) {
+    if !app.shutdown(render_wait) {
+        log::warn!("quit: background work was still running past the exit wait ({render_wait:?}; longer for a GPU device start-up)");
+    }
+}
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
 /// startup view; Grid and Last keep the existing Photo Grid launch behavior.
