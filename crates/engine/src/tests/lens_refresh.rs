@@ -156,12 +156,9 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
 }
 
-/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
-/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
-/// file's lens specification picks one when it is read, so the photo is listed.
-#[test]
-fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
-    let db = lightcraft_lensdb::LensDb::parse(&DB.replace(
+/// [`DB`] with two compacts: C1 has the lens alone and with a converter on its mount, C2 one profile.
+fn compacts() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(&DB.replace(
         "</lensdatabase>",
         r#"<camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
   <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
@@ -172,13 +169,24 @@ fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
   <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
     <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens></lensdatabase>"#,
     ))
-    .unwrap();
+    .unwrap()
+}
+
+/// A raw of compact C1 that names no lens.
+fn compact(id: u64) -> Photo {
+    let mut p = raw(id, "", false);
+    p.meta.camera = "Testcam Compact C1".into();
+    p
+}
+
+/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
+/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
+/// file's lens specification picks one when it is read, so the photo is listed.
+#[test]
+fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    let db = compacts();
     let mut s = Session::new();
-    let mut compact = raw(1, "", false);
-    compact.meta.camera = "Testcam Compact C1".into();
-    let mut profiled = with_lens(raw(3, "", false), Some(lens(-0.03)), true);
-    profiled.meta.camera = "Testcam Compact C1".into();
-    for p in [compact, raw(2, "", false), profiled] {
+    for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
@@ -187,6 +195,43 @@ fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
     // a make of several words, as the library joins EXIF make "Testcam Imaging" and model "Compact C2"
     assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Imaging Compact C2"));
     assert!(!crate::lens_profiles::has_built_in_lens(&db, "Testcam TC-1") && !crate::lens_profiles::has_built_in_lens(&db, ""));
+}
+
+/// Raws that name no lens and got no profile are not read at every start, only when the rules that find a lens change,
+/// the database's files are replaced or the user asks.
+#[test]
+fn unnamed_lenses_are_looked_up_once_per_rules() {
+    use crate::cmd::lens_refresh::{Missing, automatic, looked_up, missing, unread};
+    let dir = std::env::temp_dir().join(format!("lc-lens-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = compacts();
+    let ids = |v: Vec<Missing>| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    s.execute_fn("test.add", |s| {
+        for p in [compact(1), raw(2, "50mm F1.8", false), compact(3)] {
+            s.apply_system(Op::AddPhoto { photo: Box::new(p) })?;
+        }
+        Ok(serde_json::Value::Null)
+    })
+    .unwrap();
+    let listed = automatic(&s, &db, false);
+    assert_eq!(ids(listed.clone()), [1, 2, 3], "never looked up");
+    let results = listed.into_iter().map(|m| if m.id.0 == 3 { (m, Err("offline".into())) } else { (m, Ok(Default::default())) }).collect();
+    let offline = unread(&s, &results);
+    looked_up(&mut s, offline).unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3], "the next start reads only the unnamed lens that was offline");
+    looked_up(&mut s, Vec::new()).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2], "and none once that was read");
+    assert_eq!(ids(automatic(&s, &db, true)), [1, 2, 3], "the database's files were replaced");
+    assert_eq!(ids(missing(&s.catalog, &db, Some(&[PhotoId(1)]), false)), [1], "the user asked");
+    s.lens_rules = 0;
+    assert_eq!(ids(automatic(&s, &db, false)), [1, 2, 3], "other rules");
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {

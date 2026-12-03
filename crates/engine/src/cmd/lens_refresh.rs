@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
-use crate::{Result, Session};
+use crate::{Result, Session, lens_profiles};
+
+/// What [`probe`] read for each photo.
+pub type Probed = Vec<(Missing, std::result::Result<ProbeInfo, String>)>;
 
 /// A photo to probe again, and its file when listed (a result for a photo moved meanwhile is dropped).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +53,40 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         .filter_map(|p| p.library_file().map(|path| Missing { id: p.id, path: path.to_string() }))
         .filter(|m| seen.insert(m.id))
         .collect()
+}
+
+/// What the app looks up by itself: [`missing`] in the whole library. Raws that name no lens are left out once they were
+/// read with the current rules ([`looked_up`]), so they are not read at every start.
+pub fn automatic(s: &Session, db: &lightcraft_lensdb::LensDb, again: bool) -> Vec<Missing> {
+    let mut listed = missing(&s.catalog, db, None, again);
+    if !again && s.lens_rules == lens_profiles::RULES {
+        let unread: std::collections::HashSet<PhotoId> = s.lens_unread.iter().copied().collect();
+        listed.retain(|m| !names_no_lens(s, m.id) || unread.contains(&m.id));
+    }
+    listed
+}
+
+fn names_no_lens(s: &Session, id: PhotoId) -> bool {
+    s.catalog.photo(id).is_some_and(|p| p.meta.lens.trim().is_empty())
+}
+
+/// The photos of `results` that name no lens and couldn't be read (an offline drive) or moved meanwhile.
+pub fn unread(s: &Session, results: &Probed) -> Vec<PhotoId> {
+    let moved = |m: &Missing| s.catalog.photo(m.id).and_then(|p| p.library_file()) != Some(m.path.as_str());
+    results.iter().filter(|(m, info)| names_no_lens(s, m.id) && (info.is_err() || moved(m))).map(|(m, _)| m.id).collect()
+}
+
+/// What [`automatic`] listed was looked up, except `unread`, which the next start tries again. The profiles found are on
+/// disk before that is remembered.
+pub fn looked_up(s: &mut Session, unread: Vec<PhotoId>) -> Result<()> {
+    if s.lens_rules == lens_profiles::RULES && s.lens_unread == unread {
+        return Ok(());
+    }
+    s.persist()?;
+    s.flush_log()?;
+    s.lens_rules = lens_profiles::RULES;
+    s.lens_unread = unread;
+    s.save_prefs()
 }
 
 /// Probe each listed photo's file as Reload would. Doesn't touch the session.
