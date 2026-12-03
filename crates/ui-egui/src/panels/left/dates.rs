@@ -173,14 +173,15 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let style = StyleCx::of_env(ui.ctx(), &env);
         let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];
         let width = if show_counts {
-            let width = count_width(&style, source.shown.iter().map(|item| item.count.to_string()));
+            let width = count_width(&style, source.shown.iter().map(|item| (item.count.to_string(), None)));
             columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
             width
         } else {
             0.0
         };
+        note_count_room(ui, width);
         let mut selected = picked.cloned().map(Selection::single).unwrap_or_default();
-        let out = List::<String>::new(crate::i18n::tr("By Date").to_owned())
+        List::<String>::new(crate::i18n::tr("By Date").to_owned())
             .id_salt("by-date-tree")
             .header(false)
             .tree(true)
@@ -211,13 +212,12 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     row = row.cell(COUNT, item.count.to_string()).cell_muted(COUNT);
                 }
                 row
-            });
-        (out, width)
+            })
     });
     if below > 0.0 {
         ui.add_space(below);
     }
-    let Some((out, width)) = out else { return };
+    let Some(out) = out else { return };
     let live = ui.is_enabled()
         && ui.is_visible()
         && !ui.is_sizing_pass()
@@ -227,7 +227,6 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !live {
         return;
     }
-    note_count_room(ui, width);
     if let Some(first) = out.shown.first() {
         super::rows::note_row_height(ui, SALT, first.rect.height());
     }

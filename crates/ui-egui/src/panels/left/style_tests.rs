@@ -46,6 +46,10 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
 
 fn painted_count(h: &Headless, key: &str, count: usize) -> egui::Rect {
     let slot = widget(h, &format!("count:{key}"));
+    painted_count_in_slot(h, key, slot, count)
+}
+
+fn painted_count_in_slot(h: &Headless, key: &str, slot: egui::Rect, count: usize) -> egui::Rect {
     let expected = count.to_string();
     let ink = h
         .view
@@ -99,4 +103,62 @@ fn narrow_library_sidebar_keeps_date_count_ink_inside_the_viewport() {
         let ink = painted_count(&h, key, count);
         assert!(ink.right() <= right, "{count} ink {ink:?} exceeds the visible sidebar at {right}");
     }
+}
+
+#[test]
+fn a_dialog_does_not_change_the_narrow_sidebar_count_room() {
+    let (mut h, _, long) = fixture(205.0);
+    let mut parent = None;
+    for i in 0..6 {
+        let folder = h.app.session.execute("album.create", &json!({"name":format!("Level {i}"),"folder":true,"parent":parent})).unwrap();
+        parent = folder["id"].as_u64();
+        assert!(parent.is_some());
+    }
+    let leaf = h.app.session.execute("album.create", &json!({"name":"Deep fixture","parent":parent})).unwrap()["id"].as_u64().unwrap();
+    for _ in 0..8 {
+        h.step();
+    }
+    let extent = |h: &Headless| (super::rows::content_width(&h.view.ctx), super::rows::indent_step(&h.view.ctx));
+    assert!(widget(&h, &format!("source:album:{leaf}")).is_positive(), "deep album is drawn");
+    let before = extent(&h);
+    assert!(before.0 > h.app.ui.left_width, "the deep tree exercises horizontally scrollable content");
+    let slot = format!("count:album:{long}");
+    let before_slot = widget(&h, &slot);
+
+    let r = h.request("ui.clickWidget", json!({"id":"icon:keywordNew"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::KeywordTag { .. })), "genuine modal is open");
+    assert_eq!(extent(&h), before, "opening the modal does not replan behind it");
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(extent(&h), before, "the blocked sidebar preserves width and indent");
+    }
+    let r = h.request("ui.dialog.cancel", json!({}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(extent(&h), before, "closing the modal does not replan in its sizing frame");
+    h.step();
+    assert_eq!(widget(&h, &slot), before_slot, "same slot after dismiss");
+}
+
+#[test]
+fn a_folded_keyword_header_paints_its_full_four_digit_count() {
+    let mut session = lightcraft_engine::Session::new();
+    let id = session.catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::Demo { scene: 1 }, "Fixture.jpg", "JPEG", 8, 6, "2026-03-14T10:00:00Z");
+    photo.meta.keywords = (0..LONG).map(|i| format!("Fixture {i:04}")).collect();
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, local_places: Some(Vec::new()), ..Default::default() });
+    app.ui.settings.gpu = false;
+    app.ui.show_counts = true;
+    app.ui.sidebar.toggle_collapsed(crate::sidebar::SidebarSection::Keywords);
+    let mut h = Headless::new(app, [1100.0, 960.0], 2.0);
+    let r = h.request("ui.set", json!({"leftPanel":true,"leftWidth":205.0}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(h.app.caches.keyword_tree(&h.app.session.catalog).len(), LONG);
+    let key = "sidebarSectionCount:keywords";
+    painted_count_in_slot(&h, key, widget(&h, key), LONG);
 }

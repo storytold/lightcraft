@@ -249,19 +249,22 @@ pub(super) fn heading_gutter(ui: &egui::Ui) -> f32 {
 /// The exact laid-out target, passed to the outer ScrollArea only once its children have drawn.
 pub(super) const REVEAL_RECT: &str = "left-reveal-rect";
 
-/// Width of a count column after SDK cell padding, in both font weights so navigating to a row
-/// never changes its count column. Measure only distinct values among the rows built this pass.
-pub(super) fn count_width(style: &StyleCx<'_>, texts: impl IntoIterator<Item = String>) -> f32 {
+/// Width of a count column after SDK cell padding. Measure each distinct text in its fixed role,
+/// or both body weights for source rows that change weight with selection.
+pub(super) fn count_width(style: &StyleCx<'_>, texts: impl IntoIterator<Item = (String, Option<TypeRole>)>) -> f32 {
     let mut seen = std::collections::HashSet::new();
     let ink = texts
         .into_iter()
-        .filter(|text| seen.insert(text.clone()))
-        .map(|text| style.text_width(TypeRole::Body, &text).max(style.text_width(TypeRole::BodyStrong, &text)))
+        .filter(|value| seen.insert(value.clone()))
+        .map(|(text, role)| match role {
+            Some(role) => style.text_width(role, &text),
+            None => style.text_width(TypeRole::Body, &text).max(style.text_width(TypeRole::BodyStrong, &text)),
+        })
         .fold(0.0, f32::max);
     (ink.ceil() + 2.0 * style.control().pad_x).max(MIN_COUNT_WIDTH)
 }
 
-/// Retain the largest live section’s trailing slots for the sidebar’s next layout pass.
+/// Retain the largest section’s trailing slots for the next layout pass, even when input is blocked.
 pub(super) fn note_count_room(ui: &egui::Ui, width: f32) {
     ui.data_mut(|d| {
         let room = d.get_temp_mut_or_insert_with::<f32>(egui::Id::unique("left-count-room"), || 0.0);
@@ -961,13 +964,19 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     let counts = Counts { shown: show_counts, column: show_counts || has_notes, tree };
     let gap = if has_marks { GAP_MARK } else { GAP_PLAIN };
     let width = if counts.column {
-        let width = count_width(&style, source.rows.iter().filter_map(|item| counts.text(item)));
+        let width = count_width(
+            &style,
+            source.rows.iter().filter_map(|item| counts.text(item).map(|text| (text, (!item.register).then(|| item.label_role())))),
+        );
         columns.push(ColumnSpec::new(GAP, "", ColumnWidth::Fixed(gap)));
         columns.push(ColumnSpec::new(COUNT, "", ColumnWidth::Fixed(width)).align(ColumnAlign::End));
         width + gap
     } else {
         0.0
     };
+    if source.rows.iter().any(|row| row.register) {
+        note_count_room(ui, width);
+    }
     // The collection's lead is transient navigation, not the sidebar's choice: only its real
     // Activate event runs the row's command.
     let mut chosen = selected.map(|key| Selection::single(key.to_owned())).unwrap_or_default();
@@ -1021,9 +1030,6 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     }
     if let Some(first) = out.shown.iter().find(|row| source.rows[source.index[&row.key]].fill.is_none()) {
         note_row_height(ui, salt, first.rect.height());
-    }
-    if source.rows.iter().any(|row| row.register) {
-        note_count_room(ui, width);
     }
     let shown = list_shown(ui, &out, source, selected, counts, &style);
     let mut events = list_events(&out, source);
