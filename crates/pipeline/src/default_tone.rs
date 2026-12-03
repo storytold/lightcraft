@@ -1,9 +1,9 @@
-//! The default base curve for a profile without a tone curve of its own (process V17). `docs/default-tone.md`
+//! The default base curve for a profile without a tone curve of its own (process V18). `docs/default-tone.md`
 //! records how it was measured and fitted.
 //!
 //! A camera profile without a tone curve of its own (a DCP without `ProfileToneCurve`) leaves the base tone to the
-//! raw converter. Up to V16 LightCraft keeps the photo's own tone (the curve fitted to its camera JPEG,
-//! `lightcraft_engine::files`). From V17 such a raw ([`SourceInfo::default_tone`]) gets a fitted default curve
+//! raw converter. Up to V17 LightCraft keeps the photo's own tone (the curve fitted to its camera JPEG,
+//! `lightcraft_engine::files`). From V18 such a raw ([`SourceInfo::default_tone`]) gets a fitted default curve
 //! (`tools/lr_tone_charts.py base`, [`crate::default_tone_model`]): a monotone curve through 12 knots evenly spaced
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
@@ -26,10 +26,10 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
     CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
-/// The default curve of `info` under `s`: from process V17, for a raw whose profile has no tone curve.
+/// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
-    let v17 = s.process.process() >= Process::V17;
-    curve(info.default_tone.filter(|_| v17 && info.raw)?)
+    let v18 = s.process.process() >= Process::V18;
+    curve(info.default_tone.filter(|_| v18 && info.raw)?)
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.
@@ -110,12 +110,12 @@ mod tests {
 
     #[test]
     fn only_v9_raws_whose_profile_has_no_curve_get_it() {
-        assert!(for_source(&on(Process::V17), &raw(Some(0.0))).is_some());
+        assert!(for_source(&on(Process::V18), &raw(Some(0.0))).is_some());
         assert!(for_source(&on(Process::V7), &raw(Some(0.0))).is_none());
-        assert!(for_source(&on(Process::V16), &raw(Some(0.0))).is_none());
-        assert!(for_source(&on(Process::V17), &raw(None)).is_none());
+        assert!(for_source(&on(Process::V17), &raw(Some(0.0))).is_none());
+        assert!(for_source(&on(Process::V18), &raw(None)).is_none());
         let rendered = SourceInfo { raw: false, ..raw(Some(0.0)) };
-        assert!(for_source(&on(Process::V17), &rendered).is_none());
+        assert!(for_source(&on(Process::V18), &rendered).is_none());
     }
 
     #[test]

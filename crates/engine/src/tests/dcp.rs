@@ -70,7 +70,7 @@ fn a_profile_without_a_tone_curve_keeps_the_photos_contrast() {
     assert!((tone.apply(0.18) - 0.45).abs() < 0.01, "{}", tone.apply(0.18));
 }
 
-/// Process V17 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
+/// Process V18 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
 /// default curve (a camera with no measured offset: 0 stops); a profile with a curve, or no profile, does not. Up to
 /// V7 the base tone stays the file's own.
 #[test]
@@ -87,7 +87,7 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v9() {
     assert_eq!(crate::files::load_bytes_with(&dng, 64, Some(&curved)).unwrap().1.default_tone, None);
     let on = |p: Process| DevelopSettings { process: p.version(), ..Default::default() };
     let (v7, v17) =
-        (lightcraft_pipeline::finish::base_tone(&on(Process::V7), &info, 1.0), lightcraft_pipeline::finish::base_tone(&on(Process::V17), &info, 1.0));
+        (lightcraft_pipeline::finish::base_tone(&on(Process::V7), &info, 1.0), lightcraft_pipeline::finish::base_tone(&on(Process::V18), &info, 1.0));
     let lr = lightcraft_pipeline::default_tone::curve(0.0).unwrap();
     assert!((v17.apply(0.18) - lr.apply(0.18)).abs() < 0.01, "{} vs {}", v17.apply(0.18), lr.apply(0.18));
     assert!((v7.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V7 keeps the file's own tone: {}", v7.apply(0.18));

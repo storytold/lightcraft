@@ -1,31 +1,31 @@
-# Colour Grading, measured (process V17)
+# Colour Grading, measured (process V18)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V17 renders Colour Grading (the shadows, midtones, highlights and global wheels with Blending and Balance) the
-way Lightroom does, with LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V16 are unchanged
+Process V18 renders Colour Grading (the shadows, midtones, highlights and global wheels with Blending and Balance) the
+way Lightroom does, with LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
 (`docs/process-versions.md`). The code is `crates/pipeline/src/grading_stage.rs`, the model's fitted constants
 `crates/pipeline/src/grading_stage_model.rs`, and the GPU kernel's `measured_grade` in
 `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
-Up to V16 each wheel adds a fixed OkLab tint, 0.09 at saturation 100 (from V13 the global wheel 0.45 of it), in the direction of the pure sRGB colour of the
+Up to V17 each wheel adds a fixed OkLab tint, 0.09 at saturation 100 (from V13 the global wheel 0.45 of it), in the direction of the pure sRGB colour of the
 wheel's hue, weighted by smooth steps in lightness. Measured against Camera Raw on charts of grey steps and colour
 patches:
 
 - **The tints are the wrong size and direction.** Lightroom's tint at saturation 100 is 0.08 to 0.16 depending on
-  the hue. Wheel hue 0 points to OkLab hue 11 to 15 in Lightroom, 29 in V16.
+  the hue. Wheel hue 0 points to OkLab hue 11 to 15 in Lightroom, 29 in V17.
 - **The wheels reach different tones.** At Blending 50 Lightroom's shadows wheel peaks at lightness 0.33 and gives
-  at least half its tint from 0.12 to 0.52, so it barely touches the deepest shadows. V16's is strongest at black and
-  gone by 0.6. Lightroom's global wheel peaks in the midtones (0.62, half or more from 0.23 to 0.89). V16's is the
+  at least half its tint from 0.12 to 0.52, so it barely touches the deepest shadows. V17's is strongest at black and
+  gone by 0.6. Lightroom's global wheel peaks in the midtones (0.62, half or more from 0.23 to 0.89). V17's is the
   same at every lightness. Midtones peak at 0.59 and highlights at 0.84.
 - **Colours that already lean the tint's way get less of it.** A saturated colour in the tint's direction gets 62%
-  of the shadows tint and about 90% of the highlights and global tints. V16 adds the full tint to every colour.
+  of the shadows tint and about 90% of the highlights and global tints. V17 adds the full tint to every colour.
 
-## What V17 does
+## What V18 does
 
-After the other colour tools, where V16 and earlier grade (`colorops::ColorOps::apply`), in OkLab:
+After the other colour tools, where V17 and earlier grade (`colorops::ColorOps::apply`), in OkLab:
 
 1. Each wheel with a saturation above 0 adds its tint times its share at the pixel's lightness, times the damping.
    - The tint comes from the model (below): its direction and size around the hue circle, the wheel's size and its
@@ -37,7 +37,7 @@ After the other colour tools, where V16 and earlier grade (`colorops::ColorOps::
 2. Each wheel's Luminance adds a lightness change by lightness, from the model.
 3. The wheels act on the same input colour and their changes add.
 
-The earlier grading is off under V17 (`ColorOps::grading` is `None`). With Colour Grading neutral the stage does not run.
+The earlier grading is off under V18 (`ColorOps::grading` is `None`). With Colour Grading neutral the stage does not run.
 
 ## The model
 
@@ -50,7 +50,7 @@ The earlier grading is off under V17 (`ColorOps::grading` is `None`). With Colou
   whose gain and exponents are quadratic in Blending and in Balance. 30 constants per wheel.
 - **Luminance.** Per wheel and direction, two bumps whose gain and exponents change with the amount. 24 constants
   per wheel.
-- **Damping.** Per wheel, `1 + (C / 0.12)^e (d0 + d1 cos a + d2 cos 2a)` for chroma `C` and angle `a` between the
+- **Damping.** Per wheel, `1 + (C / 0.12)^exp(e) (d0 + d1 cos a + d2 cos 2a)` for chroma `C` and angle `a` between the
   colour's hue and the tint's. 4 constants per wheel.
 
 ## How it was measured
@@ -64,7 +64,7 @@ The earlier grading is off under V17 (`ColorOps::grading` is `None`). With Colou
 - Blending 0, 25, 75 and 100, and Balance ±50 and ±100;
 - two combinations used only as checks.
 
-The charts are original test data. Every chart was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF.
+The charts are original test data. Every chart was rendered through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF.
 Only that output is measured, and nothing of Adobe's is copied or shipped.
 
 `tools/lr_grading_charts.py fit RENDER_DIR OUT_RS` reads each render's patches as OkLab, measures the following in
@@ -101,6 +101,8 @@ measured tables it replaces, and 6.98 and 1.52 before the series (V7).
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-10 | minor | Process V17: Colour Grading measured against Lightroom |
+| 2026-11-10 | minor | Process V18: Colour Grading measured against Lightroom |
 | 2026-11-24 | minor | Colour Grading is a fitted model of 262 constants instead of measured tables |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
+| 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-03 | patch | The damping's chroma exponent is `exp(e)`, as the model computes it (review on #4084) |

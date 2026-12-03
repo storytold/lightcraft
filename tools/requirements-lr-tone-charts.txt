@@ -3,6 +3,7 @@
 # tools/lr_grading_charts.py (crates/pipeline/src/grading_stage_model.rs, docs/grading-stage.md).
 # Needs Python 3.12 or newer (numpy 2.5); use a matching interpreter, e.g. python3.12 -m venv.
 #   python3.12 -m venv .venv-lr-tone && .venv-lr-tone/bin/pip install -r tools/requirements-lr-tone-charts.txt
+# The tools read uncompressed TIFF exports only: tifffile needs imagecodecs for LZW, and the tools refuse such a file.
 numpy==2.5.4
 scipy==1.18.1
 tifffile==2026.11.8

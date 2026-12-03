@@ -1,8 +1,8 @@
-//! Highlights relative to the photo's own tonal range (process V17, `docs/hs-range.md`).
+//! Highlights relative to the photo's own tonal range (process V18, `docs/hs-range.md`).
 //!
-//! Up to V16 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V17 it acts
+//! Up to V17 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V18 it acts
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
-//! frame's range from the base layer's percentiles ([`FrameRange`]). Shadows keeps V16's rule (`docs/hs-range.md`).
+//! frame's range from the base layer's percentiles ([`FrameRange`]). Shadows keeps V17's rule (`docs/hs-range.md`).
 
 use lightcraft_develop::Process;
 
@@ -26,10 +26,10 @@ pub const H_POW: f32 = 2.4;
 pub const H_REACH: f32 = 0.8;
 pub const H_AMP_RANGE: (f32, f32) = (0.2, 8.0);
 
-/// Whether `s` uses the frame's range: process V17 with Highlights, globally or in a visible mask.
+/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask.
 pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
-    let v17 = s.process.process() >= Process::V17;
-    v17 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
+    let v18 = s.process.process() >= Process::V18;
+    v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
 }
 
 impl FrameRange {
@@ -87,9 +87,9 @@ mod tests {
 
     #[test]
     fn only_v9_with_highlights_uses_the_range() {
-        assert!(wanted(&on(Process::V17, -40.0)));
-        assert!(!wanted(&on(Process::V17, 0.0)));
-        assert!(!wanted(&on(Process::V16, -40.0)));
+        assert!(wanted(&on(Process::V18, -40.0)));
+        assert!(!wanted(&on(Process::V18, 0.0)));
+        assert!(!wanted(&on(Process::V17, -40.0)));
         assert!(!wanted(&on(Process::V7, -40.0)));
     }
 
@@ -122,7 +122,7 @@ mod tests {
         // below the narrow frame's reach (−1 stop), the wide frame's still acts
         assert_eq!(narrow.highlights(-1.0, -1.5), 0.0);
         assert!(wide.highlights(-1.0, -1.5) < 0.0);
-        // a 5-stop frame at full Highlights is about V16's strength at the top (0.7 against 1.7: a gentler start)
+        // a 5-stop frame at full Highlights is about V17's strength at the top (0.7 against 1.7: a gentler start)
         assert!((narrow.highlights(-1.0, 2.8) - -0.7).abs() < 1e-4);
     }
 }
