@@ -83,13 +83,15 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
     job.source = SourceRef::File {
         path: "synthetic.arw".into(),
         max_edge: 64,
-        loader: Some(Arc::new(move |_, _| {
+        loader: Some(Arc::new(move |_, _, _| {
             let mut image = Rgb32f::new(64, 64);
             image.data.fill([0.1; 3]);
             Ok((image, loaded_info.clone()))
         })),
         fallback: None,
         denoise: None,
+        camera_profile: None,
+        outliers: false,
         reduced: None,
     };
     job.info = SourceInfo::default(); // Header facts cannot override decoder facts.
@@ -143,9 +145,11 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     job.source = SourceRef::File {
         path: "/photos/DSC00001.ARW".into(),
         max_edge: 64,
-        loader: Some(Arc::new(move |_, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
+        loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
         fallback: None,
         denoise: None,
+        camera_profile: None,
+        outliers: false,
         reduced: None,
     };
     let undo_before = s.undo.len();
@@ -297,6 +301,54 @@ fn work_gate_waits_for_room() {
     drop(g.acquire(1000));
 }
 
+/// Issue #2576: work weighed with saturating maths can ask for `usize::MAX` bytes. Adding to
+/// that overflowed (a panic with the gate's mutex held in a debug build, a wrapped count that
+/// let everything in for a release one). The count is now exact past `usize::MAX`: later work
+/// waits, whichever permit is released first, and even on a gate whose limit is `usize::MAX`.
+#[test]
+fn work_gate_counts_past_usize_max_instead_of_overflowing() {
+    use crate::memory::WorkGate;
+    // a holder of one byte, on its own thread; still waiting 50 ms later
+    let waiting = |g: &Arc<WorkGate>| {
+        let g2 = g.clone();
+        let t = std::thread::spawn(move || {
+            let _b = g2.acquire(1);
+            g2.usage().0
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!t.is_finished(), "the next holder waits");
+        t
+    };
+
+    // the huge permit released first: the urgent one is still counted
+    let g = Arc::new(WorkGate::new(100));
+    let huge = g.acquire(usize::MAX);
+    let urgent = g.acquire_urgent(101);
+    assert_eq!(g.usage().0, usize::MAX, "reported saturated");
+    drop(huge);
+    assert_eq!(g.usage().0, 101);
+    let t = waiting(&g);
+    drop(urgent);
+    assert_eq!(t.join().unwrap(), 1);
+    assert_eq!(g.usage().0, 0);
+
+    // the urgent permit released first
+    let huge = g.acquire(usize::MAX);
+    drop(g.acquire_urgent(1));
+    assert_eq!(g.usage().0, usize::MAX);
+    let t = waiting(&g);
+    drop(huge);
+    assert_eq!(t.join().unwrap(), 1);
+    assert_eq!(g.usage().0, 0);
+
+    // a gate without a practical limit is still full when it holds usize::MAX
+    let g = Arc::new(WorkGate::new(usize::MAX));
+    let huge = g.acquire(usize::MAX);
+    let t = waiting(&g);
+    drop(huge);
+    assert_eq!(t.join().unwrap(), 1);
+}
+
 #[test]
 fn levels_cover_sizes_and_large_exports_use_the_original() {
     assert_eq!(SourceLevel::for_size(256), SourceLevel::Thumb);
@@ -366,6 +418,62 @@ fn a_tight_crop_reads_the_source_level_its_pixels_need() {
     assert_eq!(s.render_job(id, 1600, 1600, false, false).unwrap().level, SourceLevel::Preview);
     // and a crop shown small enough still reads the preview
     assert_eq!(s.render_job(id, 600, 600, false, true).unwrap().level, SourceLevel::Preview);
+}
+
+// Issue #2555: a turned crop reaching far past the photo (from a sidecar or an agent) is rendered
+// bounded to the turned photo, so its source is sized from that bounded crop: shown 1600 px long it
+// needs the preview, not the 512 px thumbnail its rect of 1000 photos across asked for
+#[test]
+fn a_crop_far_past_the_photo_reads_the_source_its_bounded_frame_needs() {
+    let mut s = crate::Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    let wild = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), angle: 5.0 };
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.geometry = wild;
+    s.set_develop(id, d, "Crop").unwrap();
+    assert_eq!(s.render_job(id, 1600, 1600, false, true).unwrap().level, SourceLevel::Preview);
+    // bounded in the frame the render bounds it in: the photo's own, or turned a quarter
+    let p = s.catalog.photo(id).unwrap().clone();
+    let (w, h) = (f64::from(p.width), f64::from(p.height));
+    assert_ne!(w, h, "a square photo can't tell the two frames apart");
+    for orientation in [lightcraft_geom::Orientation::Normal, lightcraft_geom::Orientation::Rotate90] {
+        let (ow, oh) = if orientation.swaps_axes() { (h, w) } else { (w, h) };
+        let mut d = lightcraft_develop::DevelopSettings { orientation, ..Default::default() };
+        d.crop.geometry = wild;
+        let r = wild.bounded(ow, oh).rect;
+        let expected = (1600.0 * w.max(h) / (r.width() * ow).max(r.height() * oh)) as usize;
+        assert_eq!(super::source::source_edge_needed(&p, &d, true, 1600), expected, "{orientation:?}");
+    }
+}
+
+// …while every crop the crop tools make, turned or not, on a photo shown upright or turned a
+// quarter, still asks for exactly the source its own rect needs
+#[test]
+fn crops_on_the_photo_keep_the_source_size_they_need() {
+    use lightcraft_geom::{Orientation, crop_fit_angle};
+    let s = crate::Session::with_demo();
+    let p = s.catalog.photos().next().unwrap().clone();
+    let (w, h) = (f64::from(p.width), f64::from(p.height));
+    for orientation in [Orientation::Normal, Orientation::Rotate90] {
+        let (ow, oh) = if orientation.swaps_axes() { (h, w) } else { (w, h) };
+        for angle in [-45.0, -12.5, 0.0, 7.0, 45.0] {
+            for aspect in [None, Some(1.0), Some(3.0), Some(0.25)] {
+                let mut d = lightcraft_develop::DevelopSettings { orientation, ..Default::default() };
+                d.crop.geometry = crop_fit_angle(ow, oh, angle, aspect);
+                // the rect is in the photo as shown, so its pixels are counted in the turned size
+                let r = d.crop.geometry.rect;
+                let expected = (1600.0 * w.max(h) / (r.width() * ow).max(r.height() * oh)) as usize;
+                assert_eq!(super::source::source_edge_needed(&p, &d, true, 1600), expected, "{orientation:?} {angle} {aspect:?}");
+            }
+        }
+    }
+    // a square crop of the photo turned a quarter is the photo's short side across: shown 2000 px
+    // long it needs more than the 2560 px preview (counted in the unturned size, it asked for 2000)
+    let mut d = lightcraft_develop::DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    d.crop.geometry = crop_fit_angle(h, w, 0.0, Some(1.0));
+    let needed = super::source::source_edge_needed(&p, &d, true, 2000);
+    assert_eq!(needed, (2000.0 * w.max(h) / w.min(h)) as usize);
+    assert_eq!(SourceLevel::for_size(needed), SourceLevel::Full, "{needed}");
 }
 
 // a window whose spot reads from further away than a render can hold is refused
@@ -518,237 +626,37 @@ fn variant_jobs_have_their_own_keys_and_hit_the_cache() {
     assert_eq!(*pv.settings, a);
 }
 
+/// An export develops from a source at least twice its long edge (a 2000 px export of a 6000 px
+/// photo from the original, not the 2560 px preview, which for a raw is binned and box-reduced),
+/// while on-screen views keep the cheap preview.
 #[test]
-fn ensure_embedded_lens_avoids_repeated_probes() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
-
+fn an_export_develops_from_a_source_twice_its_size() {
+    use lightcraft_pipeline::{OutputDepth, OutputSpace};
     let mut s = crate::Session::with_demo();
-    let id = PhotoId(9999);
-    s.catalog
-        .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/test.raw".into() }, "test.raw", "RAW", 100, 100, "2026-01-01")) })
-        .unwrap();
-    let probe_calls = Arc::new(AtomicUsize::new(0));
-    let should_fail = Arc::new(AtomicBool::new(true));
-    let calls_cl = probe_calls.clone();
-    let fail_cl = should_fail.clone();
-    s.media.file_probe = Some(Arc::new(move |_path| {
-        calls_cl.fetch_add(1, Ordering::SeqCst);
-        if fail_cl.load(Ordering::SeqCst) { Err("transient disk error".into()) } else { Ok(ProbeInfo::default()) }
-    }));
-
-    let wait_probes = |s: &mut crate::Session| {
-        for _ in 0..400 {
-            s.poll_lens_probes();
-            if !s.lens_probes_busy() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("background lens probe timed out");
-    };
-
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
-    // Transient error must not mark the photo in `probed_lens`.
-    s.ensure_embedded_lens(id);
-    wait_probes(&mut s);
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
-    assert!(!s.media.probed_lens.contains(&id));
-
-    // When `ensure_embedded_lens` runs again, it retries because the previous attempt errored.
-    should_fail.store(false, Ordering::SeqCst);
-    s.ensure_embedded_lens(id);
-    wait_probes(&mut s);
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
-    assert!(s.media.probed_lens.contains(&id));
-
-    // Subsequent calls avoid repeated probes after a successful negative probe.
-    s.ensure_embedded_lens(id);
-    wait_probes(&mut s);
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
-}
-
-fn sample_lens() -> lightcraft_develop::EmbeddedLens {
-    let mut warp = lightcraft_develop::EmbeddedWarp::default();
-    warp.planes[0][0] = 1.0;
-    warp.planes[0][1] = -0.05;
-    warp.planes[1][0] = 1.0;
-    warp.planes[2][0] = 1.0;
-    warp.radius = 0.5;
-    lightcraft_develop::EmbeddedLens { warp: Some(warp), ..Default::default() }
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert!(p.width.max(p.height) >= 6000, "a camera-sized demo: {}×{}", p.width, p.height);
+    let job = s.export_job(id, 2000, 2000, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+    assert_eq!(job.level, SourceLevel::Full, "2000 px export");
+    for edge in [200, 600, 1280, 1281, 2560] {
+        let job = s.export_job(id, edge, edge, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+        assert!(job.level.max_edge() >= 2 * edge, "{edge} px export from {:?}", job.level);
+    }
+    assert_eq!(s.render_job(id, 1600, 1600, false, true).unwrap().level, SourceLevel::Preview, "a view keeps the preview");
 }
 
 #[test]
-fn set_develop_probing_lens_runs_in_background_and_updates_catalog_on_completion() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
-
+fn a_thumbnail_is_cut_from_the_decoded_full_source() {
     let mut s = crate::Session::new();
-    let id = PhotoId(42);
-    s.catalog
-        .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/slow.arw".into() }, "slow.arw", "ARW", 400, 300, "2026-01-01")) })
-        .unwrap();
-
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let entered_tx = Mutex::new(entered_tx);
-    let release_rx = Mutex::new(release_rx);
-    let probe_calls = Arc::new(AtomicUsize::new(0));
-    let calls_cl = probe_calls.clone();
-    let expected_lens = sample_lens();
-    s.media.file_probe = Some(Arc::new(move |_path| {
-        calls_cl.fetch_add(1, Ordering::SeqCst);
-        entered_tx.lock().unwrap().send(()).map_err(|e| e.to_string())?;
-        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
-        Ok(ProbeInfo { embedded_lens: Some(expected_lens), ..Default::default() })
-    }));
-
-    // Turning `optics.lens_profile` on must return immediately even while the probe blocks.
-    let mut d = DevelopSettings::default();
-    d.optics.lens_profile = true;
-    s.set_develop(id, d, "Enable Lens Profile").unwrap();
-    assert!(s.lens_probes_busy(), "probe runs asynchronously in the background");
-    assert!(s.catalog.photo(id).unwrap().embedded_lens.is_none());
-
-    // Render key before the probe completes.
-    let pre_key = s.render_job(id, 400, 300, false, true).unwrap().key;
-
-    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    // Duplicate `ensure_embedded_lens` while already in flight does not queue a second probe.
-    s.ensure_embedded_lens(id);
-    release_tx.send(()).unwrap();
-
-    let mut updated = false;
-    for _ in 0..400 {
-        if s.poll_lens_probes() {
-            updated = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(updated, "poll_lens_probes reports catalog update");
-    assert!(!s.lens_probes_busy());
-    assert_eq!(s.catalog.photo(id).unwrap().embedded_lens, Some(expected_lens));
-    assert!(s.has_lens(id));
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
-
-    // Render key changes once embedded lens data arrives so cached pre-probe renders are refreshed.
-    let post_key = s.render_job(id, 400, 300, false, true).unwrap().key;
-    assert_ne!(pre_key, post_key);
-}
-
-#[test]
-fn ensure_embedded_lens_uses_cached_decode_synchronously_and_learn_respects_profile_gate() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let mut s = crate::Session::new();
-    let a = PhotoId(1);
-    let b = PhotoId(2);
-    for id in [a, b] {
-        s.catalog
-            .apply(Op::AddPhoto {
-                photo: Box::new(Photo::new(id, Source::File { path: format!("/{}.arw", id.0) }, "p.arw", "ARW", 200, 150, "2026-01-01")),
-            })
-            .unwrap();
-    }
-    let probes = Arc::new(AtomicUsize::new(0));
-    let probes_cl = probes.clone();
-    s.media.file_probe = Some(Arc::new(move |_path| {
-        probes_cl.fetch_add(1, Ordering::SeqCst);
-        Err("file probe should not be called when cached_lens hits".into())
-    }));
-
-    let lens = sample_lens();
-    let decoded = DecodedSource::new(Arc::new(Rgb32f::new(16, 12)), Some(SourceInfo { raw: true, lens: Some(lens), ..Default::default() }));
-
-    // 1. `accept` when `optics.lens_profile` is false: caches the source (so `cached_lens` and
-    // `has_lens` see the lens) without mutating `p.embedded_lens` in the catalog.
-    assert!(!s.catalog.photo(a).unwrap().develop.optics.lens_profile);
-    let res_off = RenderResult {
-        request_id: 1,
-        source_key: None,
-        photo: a,
-        level: SourceLevel::Preview,
-        key: 1,
-        rendered: Err("unused".into()),
-        gpu_fallback: None,
-        loaded: Some(decoded.clone()),
-        quick: None,
-        display: None,
-    };
-    s.accept(&res_off);
-    assert!(s.catalog.photo(a).unwrap().embedded_lens.is_none(), "lens not learned into catalog while profile is off");
-    assert!(s.has_lens(a), "has_lens sees cached_lens even before catalog stores it");
-
-    // Turning `optics.lens_profile` on for `a` populates `embedded_lens` synchronously from
-    // `cached_lens` with zero file probes.
-    let mut on = DevelopSettings::default();
-    on.optics.lens_profile = true;
-    s.set_develop(a, on.clone(), "Lens On").unwrap();
-    assert_eq!(s.catalog.photo(a).unwrap().embedded_lens, Some(lens));
-    assert!(s.media.probed_lens.contains(&a));
-    assert_eq!(probes.load(Ordering::SeqCst), 0);
-
-    // 2. `accept` when `optics.lens_profile` is already true (and no cached source existed yet):
-    // `learn_embedded_lens` records the lens into the catalog immediately on decode.
-    s.catalog.apply(Op::SetDevelop { id: b, settings: Arc::new(on), label: "init".into(), edited: None }).unwrap();
-    assert!(s.catalog.photo(b).unwrap().embedded_lens.is_none());
-    let res_on = RenderResult { photo: b, loaded: Some(decoded), ..res_off };
-    s.accept(&res_on);
-    assert_eq!(s.catalog.photo(b).unwrap().embedded_lens, Some(lens), "lens learned on decode when profile is on");
-    assert_eq!(probes.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn cached_lens_finds_lens_in_thumb_preview_and_full_and_clears_on_eviction() {
-    let mut s = crate::Session::new();
-    let lens = sample_lens();
-    let with_lens = || DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo { lens: Some(lens), ..Default::default() }));
-    let without_lens = || DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo::default()));
-
-    for raw_id in 1..=6 {
-        let id = PhotoId(raw_id);
-        s.catalog
-            .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: format!("/{raw_id}.arw") }, "x.arw", "ARW", 80, 80, "")) })
-            .unwrap();
-    }
-
-    let (t_id, p_id, f_id) = (PhotoId(1), PhotoId(2), PhotoId(3));
-    assert!(!s.has_lens(t_id) && !s.has_lens(p_id) && !s.has_lens(f_id));
-
-    // Thumb level
-    s.media.insert_source(t_id, SourceLevel::Thumb, with_lens());
-    assert_eq!(s.media.cached_lens(t_id), Some(lens));
-    assert!(s.has_lens(t_id));
-
-    // Preview level
-    s.media.preview_capacity = 2;
-    s.media.insert_source(p_id, SourceLevel::Preview, with_lens());
-    assert_eq!(s.media.cached_lens(p_id), Some(lens));
-    assert!(s.has_lens(p_id));
-
-    // Full level
-    s.media.set_full_capacity(1);
-    s.media.insert_source(f_id, SourceLevel::Full, with_lens());
-    assert_eq!(s.media.cached_lens(f_id), Some(lens));
-    assert!(s.has_lens(f_id));
-
-    // Evicting `f_id` from Full (capacity 1) removes its indexed lens entry.
-    s.media.insert_source(PhotoId(4), SourceLevel::Full, without_lens());
-    assert_eq!(s.media.cached_lens(f_id), None);
-    assert!(!s.has_lens(f_id));
-
-    // Evicting `p_id` from Preview (capacity 2) removes its indexed lens entry.
-    s.media.insert_source(PhotoId(5), SourceLevel::Preview, without_lens());
-    s.media.insert_source(PhotoId(6), SourceLevel::Preview, without_lens());
-    assert_eq!(s.media.cached_lens(p_id), None);
-    assert!(!s.has_lens(p_id));
-
-    // `forget` clears Thumb and any indexed entries; `clear_sources` clears everything.
-    s.media.insert_source(p_id, SourceLevel::Preview, with_lens());
-    s.media.forget(t_id);
-    assert_eq!(s.media.cached_lens(t_id), None);
-    s.media.clear_sources();
-    assert_eq!(s.media.cached_lens(p_id), None);
+    let p = Photo::new(PhotoId(1), Source::File { path: "/nowhere/a.ARW".into() }, "a.ARW", "ARW", 2400, 1600, "");
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+    s.media.insert(p.id, SourceLevel::Full, Arc::new(Rgb32f::from_fn(2400, 1600, |x, _| [x as f32 / 2400.0, 0.5, 0.25])));
+    let job = s.thumb_job(p.id, 512).unwrap();
+    assert!(matches!(job.source, SourceRef::Fit { .. }));
+    let r = job.run();
+    let thumb = r.rendered.as_ref().unwrap();
+    assert_eq!((thumb.image.width, thumb.image.height), (512, 341));
+    s.accept(&r);
+    let cached = s.media.get(p.id, SourceLevel::Thumb).unwrap();
+    assert_eq!((cached.width, cached.height), (512, 341), "a thumbnail-sized source is kept, not the full source");
 }

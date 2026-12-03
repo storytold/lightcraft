@@ -1,7 +1,8 @@
-use super::quick::{QuickJob, content_key, source_info};
+use super::quick::{QuickJob, content_key, embedded_thumb_key, source_info};
 use super::render::{RenderJob, RenderResult};
+use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
-use super::*;
+use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
 impl crate::Session {
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
@@ -11,7 +12,11 @@ impl crate::Session {
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
     /// (≥ `long_edge`) and the result comes from / goes to the thumbnail cache (memory + disk).
+    /// `None` for a video: the image decoders can't read one, so none is asked to (issue #2682).
     pub fn thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
+            return None;
+        }
         let b = thumb_bucket(long_edge);
         let mut job = self.build_job(id, b, b, false, true, Some(b))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps)
@@ -19,6 +24,24 @@ impl crate::Session {
             reduced.clone_from(&self.media.reduced_loader);
         }
         Some(job)
+    }
+
+    /// A historical edit may need a different denoised source than the one indexed for the live edit.
+    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel) -> (SourceRef, u64) {
+        let mut q = p.clone();
+        q.develop = settings.clone();
+        if settings.denoise_amount() > 0.0 && settings.enhance.denoise_model != p.develop.enhance.denoise_model {
+            self.denoise_refresh_active(false);
+            let wanted = self.denoise_for_settings(&q, settings, self.denoise_auto()).ok().flatten();
+            let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
+            let mut source = self.media.source_ref_uncached(&q, level);
+            if let SourceRef::File { denoise, .. } = &mut source {
+                *denoise = wanted;
+            }
+            (source, salt)
+        } else {
+            (self.media.source_ref(&q, level), self.media.denoise_salt(p.id, settings))
+        }
     }
 
     fn build_job(
@@ -30,7 +53,6 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        self.poll_lens_probes();
         let p = self.catalog.photo(id)?.clone();
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         let level = SourceLevel::for_size(if thumb_bucket.is_some() {
@@ -38,18 +60,28 @@ impl crate::Session {
         } else {
             source_edge_needed(&p, &settings, apply_crop, max_w.max(max_h))
         });
-        let source = self.media.source_ref(&p, level);
+        // the Before side develops with the Before settings' camera profile (or none), not the edit's
+        let (source, denoise_salt) = if before {
+            self.snapshot_source(&p, &settings, level)
+        } else {
+            (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
+        };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
         // the photo id is part of the key: two photos with the same settings and size must not
         // share a result (a view slot showing photo A would otherwise look current for photo B)
         // …and so is the file's content: a file changed on disk (Reload) renders afresh
         let content_key = content_key(&p);
-        let source_key = Hasher128::new().str(&content_key).finish();
-        let content = source_key.0 as u64;
+        let content = Hasher128::new().str(&content_key).finish().0 as u64;
+        let source_key = super::quick::source_identity(&p);
+        let decoder = super::quick::decoder_key(&p);
         // Temporary "before" settings must not replace the photo's cached develop hash.
-        let settings_hash = if before { settings.hash64() } else { self.media.settings_hashes.get(id, &settings) };
-        let lens_salt = if settings.optics.lens_profile && p.embedded_lens.is_some() { 0x517c_c1b7_2722_0a95 } else { 0 };
-        let salt = self.media.denoise_salt(id, &settings) ^ lens_salt;
+        let settings_hash =
+            if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
+        // AI Defringe's correction, when it is on and made: its key is part of the render's
+        let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
+        let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
+        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let lens = super::quick::lens_key(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -57,13 +89,29 @@ impl crate::Session {
             ^ (level as u64) << 60
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17)
-            ^ salt;
+            ^ salt
+            ^ self.denoise.texture_epoch(denoise_salt)
+            ^ profile_salt.rotate_left(29)
+            ^ lens.rotate_left(37)
+            ^ decoder.rotate_left(43);
         let cache = thumb_bucket.map(|b| {
             let mut k = Hasher128::new();
-            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION).u64(crate::camera_profiles::cache_key());
+            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
+            with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
             // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
             if salt != 0 {
                 k.u64(salt);
+            }
+            // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
+            if profile_salt != 0 {
+                k.str("dcp").u64(profile_salt);
+            }
+            // (likewise a database lens profile: thumbnails of every other photo keep their keys)
+            if lens != 0 {
+                k.u64(lens);
+            }
+            if decoder != 0 {
+                k.str("decoder").u64(decoder);
             }
             (self.media.rendered.clone(), k.finish())
         });
@@ -83,9 +131,12 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
+            on_screen: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
+            ai_defringe,
+            curve_input: None,
         })
     }
 
@@ -93,21 +144,69 @@ impl crate::Session {
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        // the source as these settings develop it: another camera profile (or none) decodes anew
+        let mut p = (**self.catalog.photo(id)?).clone();
         job.settings = Arc::new(settings.clone());
-        job.key = settings.hash64() ^ ((max_w as u64) << 40) ^ ((max_h as u64) << 20) ^ (apply_crop as u64) ^ (job.level as u64) << 60;
+        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level);
+        job.source = source;
+        p.develop = job.settings.clone();
+        job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
+        // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
+        // same id is a new picture)
+        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
+        let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
+        let decoder = super::quick::decoder_key(&p);
+        job.key = settings.hash64()
+            ^ denoise_salt
+            ^ self.denoise.texture_epoch(denoise_salt)
+            ^ crate::files::hot_pixel_key(settings)
+            ^ ((max_w as u64) << 40)
+            ^ ((max_h as u64) << 20)
+            ^ (apply_crop as u64)
+            ^ (job.level as u64) << 60
+            ^ profile_salt.rotate_left(29)
+            ^ lens.rotate_left(37)
+            ^ decoder.rotate_left(43)
+            ^ job.ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         Some(job)
     }
 
+    /// `ck` with AI Defringe's correction in it, when the render uses one: a thumbnail rendered before the correction
+    /// was there is not taken for one with it.
+    fn with_ai_defringe(ck: Hash128, a: Option<&crate::aidefringe::ForRender>) -> Hash128 {
+        match a {
+            Some(a) => {
+                let mut k = Hasher128::new();
+                k.u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("aidefringe").u64(a.key());
+                k.finish()
+            }
+            None => ck,
+        }
+    }
+
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
-    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        Hasher128::new()
-            .str(&content_key(p))
+    /// `profile_salt`: [`MediaCache::camera_profile_salt`] of `settings`' profile.
+    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, profile_salt: u64) -> Hash128 {
+        let mut k = Hasher128::new();
+        k.str(&content_key(p))
             .str("variant")
-            .u64(settings.hash64())
+            .u64(settings.hash64() ^ crate::files::hot_pixel_key(settings))
             .u64(edge as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key())
-            .finish()
+            .u64(RENDER_CACHE_VERSION);
+        with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
+        if profile_salt != 0 {
+            k.str("dcp").u64(profile_salt);
+        }
+        let lens = super::quick::lens_key(p);
+        if lens != 0 {
+            k.u64(lens);
+        }
+        let decoder = super::quick::decoder_key(p);
+        if decoder != 0 {
+            k.str("decoder").u64(decoder);
+        }
+        k.finish()
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -116,30 +215,43 @@ impl crate::Session {
     /// hash, so a variant renders once; `key` is derived from the same hash, so a frontend can
     /// keep one texture per variant.
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
-        let p = self.catalog.photo(id)?.clone();
+        let mut p = (**self.catalog.photo(id)?).clone();
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
-        let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, settings, edge);
+        let settings = Arc::new(settings.clone());
+        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level);
+        p.develop = settings.clone();
+        // with AI Defringe's correction when these settings use it and it is made
+        let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
+        let mut ck = Self::with_ai_defringe(
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            ai_defringe.as_ref(),
+        );
+        if denoise_salt != 0 {
+            ck = Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish();
+        }
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&content_key(&p)).finish()),
+            source_key: Some(super::quick::source_identity(&p)),
             photo: id,
             level,
             source,
             origin: p.source.clone(),
             info: source_info(&p),
-            settings: Arc::new(settings.clone()),
+            settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
-            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
+            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
             display: None,
+            on_screen: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
+            ai_defringe,
+            curve_input: None,
         })
     }
 
@@ -174,12 +286,18 @@ impl crate::Session {
         let needed = (edge as f64 * w.max(h) / side).ceil().min(SourceLevel::Preview.max_edge() as f64);
         let level = SourceLevel::for_size(needed as usize);
         let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, &settings, edge);
-        let preview_cut = self.face_preview_cut(&p, rect, edge, needed as usize);
+        // the photo's own look, so with its AI Defringe correction when it is on and made
+        let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
+        let ck = Self::with_ai_defringe(
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            ai_defringe.as_ref(),
+        );
+        // (a raw's embedded preview has no correction: a corrected tile is rendered)
+        let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&content_key(&p)).finish()),
+            source_key: Some(super::quick::source_identity(&p)),
             photo: id,
             level,
             source,
@@ -192,9 +310,12 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
+            on_screen: false,
             slide: None,
             preview_cut,
             display_fit: None,
+            ai_defringe,
+            curve_input: None,
         })
     }
 
@@ -214,19 +335,35 @@ impl crate::Session {
         Some(crate::face_tiles::PreviewCut { path, loader, want, min, rect, aspect, edge })
     }
 
-    /// Size-independent cache key of a photo's view render (loupe) for its current settings.
-    fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        let mut h = Hasher128::new();
-        h.str(&content_key(p))
+    /// Size-independent cache key of a photo's view render (loupe) for its current settings. The
+    /// denoised picture, camera profile and lens profile in use are part of it (as of the render's own
+    /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
+    /// not shown as the denoised one.
+    pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
+        let salt = self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11);
+        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let mut k = Hasher128::new();
+        k.str(&content_key(p))
             .str("view")
-            .u64(p.develop.hash64())
+            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
             .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key());
-        if p.develop.optics.lens_profile && p.embedded_lens.is_some() {
-            h.u64(0x517c_c1b7_2722_0a95);
+            .u64(RENDER_CACHE_VERSION);
+        with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
+        if salt != 0 {
+            k.u64(salt);
         }
-        h.finish()
+        if profile_salt != 0 {
+            k.str("dcp").u64(profile_salt);
+        }
+        let lens = super::quick::lens_key(p);
+        if lens != 0 {
+            k.u64(lens);
+        }
+        let decoder = super::quick::decoder_key(p);
+        if decoder != 0 {
+            k.str("decoder").u64(decoder);
+        }
+        k.finish()
     }
 
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
@@ -234,7 +371,7 @@ impl crate::Session {
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.catalog.photo(id)?;
-        job.view_cache = Some((self.media.rendered.clone(), Self::view_key(p, apply_crop)));
+        job.view_cache = Some((self.media.rendered.clone(), self.view_key(p, apply_crop)));
         Some(job)
     }
 
@@ -284,7 +421,7 @@ impl crate::Session {
             p.height.max(1) as usize,
             &job.settings,
             apply_crop,
-            p.embedded_lens.as_ref(),
+            p.embedded_lens.as_deref(),
         );
         let ppl = frame.px_per_long(full_w);
         lightcraft_pipeline::spots::window_for_reads_checked(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
@@ -343,11 +480,56 @@ impl crate::Session {
         let p = self.catalog.photo(id)?.clone();
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
-        let h = Hasher128::new().str(&content_key(&p)).str("quick").u64(p.develop.hash64()).u64(apply_crop as u64).finish();
-        let key = h.0 as u64;
+        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let cached = vec![(self.media.rendered.clone(), self.view_key(&p, apply_crop))];
+        // (the photo too: a virtual copy shares the file and, unedited, the settings)
+        let h = Hasher128::new()
+            .str(&content_key(&p))
+            .str("quick")
+            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+            .u64(apply_crop as u64)
+            .u64(id.0)
+            .u64(profile_salt)
+            .finish();
+        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
-        Some(QuickJob { request_id: 0, photo: id, key, cached, embedded, small: apply_crop.then(|| Box::new(small)) })
+        let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
+            let cache = self.media.rendered.clone();
+            let generation = cache.generation();
+            (cache, Hasher128::new().str(&content_key(&p)).str("embedded").u64(*edge as u64).finish(), generation)
+        });
+        Some(QuickJob {
+            request_id: 0,
+            photo: id,
+            key,
+            cached,
+            embedded,
+            embedded_cache,
+            embedded_on_disk: false,
+            minimum_embedded_edge: None,
+            small: apply_crop.then(|| Box::new(small)),
+        })
+    }
+
+    /// The camera's embedded JPEG of an unedited raw at up to `max_edge` pixels (its full size for
+    /// a camera that stores one), for the loupe zoomed to 100 % while LightCraft renders the window
+    /// on screen: a focus check needs the pixels at once, and a 45 MP render of the window takes
+    /// seconds. Not kept in any cache (a full-size picture is 180 MB). `None` for other photos.
+    pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize) -> Option<QuickJob> {
+        let p = self.catalog.photo(id)?.clone();
+        let (path, l) = self.embedded_of(&p)?;
+        let key = Hasher128::new().str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64).finish().0 as u64;
+        Some(QuickJob {
+            request_id: 0,
+            photo: id,
+            key,
+            cached: Vec::new(),
+            embedded: Some((path, l, max_edge.max(1))),
+            embedded_cache: None,
+            embedded_on_disk: false,
+            minimum_embedded_edge: None,
+            small: None,
+        })
     }
 
     /// A first grid thumbnail for an unedited raw: the cached render for `job` (the real
@@ -366,98 +548,31 @@ impl crate::Session {
             key: job.key,
             cached: job.cache.clone().into_iter().collect(),
             embedded: Some((path, l, edge)),
+            // the camera JPEG is this thumbnail (an unedited raw): kept with the rendered ones, under
+            // a key of its own, so the folder's next visit reads it from the thumbnail cache
+            embedded_cache: job.cache.as_ref().map(|(c, k)| (c.clone(), embedded_thumb_key(*k), c.generation())),
+            embedded_on_disk: true,
+            minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
         })
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_embedded_lens`]).
+    /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(src) = &r.loaded
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| Hasher128::new().str(&content_key(p)).finish() == key))
+            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key))
         {
+            if let Some(twin) = &src.denoised {
+                self.denoise_note_product(&twin.product_key);
+            }
+            if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
+                return;
+            }
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
-                self.learn_embedded_lens(r.photo, info);
             }
             self.media.insert_source(r.photo, r.level, src.clone());
-        }
-    }
-
-    /// Whether `id` has embedded or profile-matched lens correction data (in the catalog or a
-    /// decoded source in memory).
-    pub fn has_lens(&self, id: PhotoId) -> bool {
-        self.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some()) || self.media.cached_lens(id).is_some()
-    }
-
-    /// Ensure `id`'s catalog entry has its embedded/profile lens data: synchronously when already
-    /// held in a cached decode, or via a background file-probe job when uncached so command and UI
-    /// callers never block on disk I/O. Photos without lens data are marked as probed once the
-    /// probe succeeds so subsequent edits avoid repeated file reads.
-    pub(crate) fn ensure_embedded_lens(&mut self, id: PhotoId) {
-        self.poll_lens_probes();
-        let Some(p) = self.catalog.photo(id) else { return };
-        if p.embedded_lens.is_some() || self.media.probed_lens.contains(&id) {
-            return;
-        }
-        if let Some(lens) = self.media.cached_lens(id) {
-            self.media.probed_lens.insert(id);
-            if let Err(e) = self.apply_system(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }) {
-                log::warn!("photo {}: embedded lens data not recorded: {e}", id.0);
-            }
-            return;
-        }
-        if let (Source::File { path }, Some(probe)) = (&p.source, &self.media.file_probe) {
-            self.media.lens_prober.submit(id, path.clone(), probe.clone());
-        }
-    }
-
-    /// Whether any background file probes for embedded lens data are currently running.
-    pub fn lens_probes_busy(&self) -> bool {
-        self.media.lens_prober.busy()
-    }
-
-    /// Apply finished background file probes for embedded lens data. Returns `true` when any
-    /// photo's catalog `embedded_lens` was updated.
-    pub fn poll_lens_probes(&mut self) -> bool {
-        let mut changed = false;
-        for (id, res) in self.media.lens_prober.drain() {
-            let Ok(lens) = res else {
-                // Leave `probed_lens` unset on I/O or decode failure so a subsequent attempt retries.
-                continue;
-            };
-            self.media.probed_lens.insert(id);
-            let Some(lens) = lens else { continue };
-            let Some(p) = self.catalog.photo(id) else { continue };
-            if p.embedded_lens.is_some() {
-                continue;
-            }
-            let constrain = p.develop.geometry.constrain_crop && p.develop.optics.lens_profile && p.develop.section_enabled("optics");
-            if let Err(e) = self.apply_system(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }) {
-                log::warn!("photo {}: embedded lens data not recorded: {e}", id.0);
-                continue;
-            }
-            if constrain && let Some(d) = self.develop_of(id) {
-                let fitted = self.fit_constrained_crop(id, (*d).clone());
-                if fitted.crop.geometry != d.crop.geometry {
-                    let _ = self.apply_system(Op::SetDevelop { id, settings: Arc::new(fitted), label: "Lens Profile".into(), edited: None });
-                }
-            }
-            changed = true;
-        }
-        changed
-    }
-
-    /// Record embedded/profile lens data read during decode (`info`) when the catalog entry has
-    /// lens corrections enabled (`optics.lens_profile`) and no lens data stored yet.
-    fn learn_embedded_lens(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(p) = self.catalog.photo(id) else { return };
-        if p.embedded_lens.is_some() || !p.develop.optics.lens_profile {
-            return;
-        }
-        let Some(lens) = info.lens else { return };
-        if let Err(e) = self.apply_system(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }) {
-            log::warn!("photo {}: embedded lens data not recorded: {e}", id.0);
         }
     }
 
@@ -482,6 +597,7 @@ impl crate::Session {
 
     /// Synchronous render (CLI, MCP, tests).
     pub fn render_now(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
+        lightcraft_pipeline::check_output_size(max_w, max_h)?;
         let job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         let r = job.run();
         self.accept(&r);
@@ -512,7 +628,17 @@ impl crate::Session {
         space: lightcraft_pipeline::OutputSpace,
         depth: lightcraft_pipeline::OutputDepth,
     ) -> Result<RenderJob, String> {
+        lightcraft_pipeline::check_output_size(max_w, max_h)?;
         let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
+        // An export develops from a source at least twice its size, so it is resized down with a good filter
+        // rather than made from a preview just covering it (for a raw, a binned and box-reduced image)
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let level = SourceLevel::for_size(source_edge_needed(&p, &job.settings, true, max_w.max(max_h)).saturating_mul(2));
+        if level.max_edge() > job.level.max_edge() {
+            job.source = self.media.source_ref(&p, level);
+            job.key ^= ((job.level as u64) << 60) ^ ((level as u64) << 60);
+            job.level = level;
+        }
         // An export renders the full image: never a thumbnail's source developed from a smaller copy of the raw
         // image that the file keeps (Lightroom's merged DNGs)
         let reduced = match &job.source {
@@ -533,16 +659,24 @@ impl crate::Session {
                 *denoise = Some(wanted);
             }
         }
+        // …and with AI Defringe's correction, made when the job runs if it isn't yet
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        job.ai_defringe = self.aidefringe_for_render(&p, &job.settings, true)?;
         job.request.space = space;
         job.request.depth = depth;
-        job.key ^= (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db);
+        // an export shrinks with a sharp filter: a preview's soft one leaves a small export blurred (#2970)
+        job.request.downscale = lightcraft_pipeline::Downscale::Sharp;
+        job.key ^=
+            (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db) ^ 0x9e37_79b9_7f4a_7c15;
         Ok(job)
     }
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.
     pub fn source_info(&self, id: PhotoId) -> SourceInfo {
-        let header = self.catalog.photo(id).map(|p| source_info(p)).unwrap_or_default();
-        self.media.source_facts(id, header)
+        let photo = self.catalog.photo(id);
+        let header = photo.map(|p| source_info(p)).unwrap_or_default();
+        let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
+        self.media.source_facts(id, header, profile.as_deref())
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -555,5 +689,38 @@ impl crate::Session {
         }
         self.media.insert_source(id, level, r);
         Ok(image)
+    }
+
+    /// [`Session::source_now`] for several photos at once, each with the facts its decoder gave
+    /// ([`Session::source_info`], read before another photo can push it out of the cache): the
+    /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,
+    /// not one after another. In the order of `ids`. Callers pass a few at a time (all of them are
+    /// held decoded until this returns).
+    pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+        use rayon::prelude::*;
+        let refs: Vec<(PhotoId, Option<SourceRef>)> =
+            ids.iter().map(|&id| (id, self.catalog.photo(id).cloned().map(|p| self.media.source_ref(&p, level)))).collect();
+        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> =
+            refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
+        loaded
+            .into_iter()
+            .map(|(id, r)| {
+                let r = r.map(|r| {
+                    let image = r.image.clone();
+                    if let Some(info) = &r.info {
+                        self.learn_as_shot_wb(id, info);
+                    }
+                    // read before the insert: the cache's budget may evict this very entry, and
+                    // the header facts alone lack the decoder's camera colour
+                    let facts = match r.info {
+                        Some(_) => r.info_or(self.catalog.photo(id).map(|p| source_info(p)).unwrap_or_default()),
+                        None => self.source_info(id),
+                    };
+                    self.media.insert_source(id, level, r);
+                    (image, facts)
+                });
+                (id, r)
+            })
+            .collect()
     }
 }
