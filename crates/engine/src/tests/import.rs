@@ -5443,6 +5443,7 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
     let dir = super::TestDir::new("copy-dng-output-facts");
     let library = dir.join("library");
     let destination = dir.join("destination");
+    let backup = dir.join("backup");
     let paths: Vec<_> = ["first.orf", "second.orf"].map(|name| dir.join(name).to_string_lossy().to_string()).into();
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmp:Rating="2" crs:Exposure2012="+0.7"/></rdf:RDF></x:xmpmeta>"#;
     let input = crate::tests_xmp::synthetic_dng_with(Some(xmp), Default::default());
@@ -5468,6 +5469,7 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
     let opts = ImportOptions {
         mode: ImportMode::Copy,
         destination: Some(destination.to_string_lossy().into()),
+        backup: Some(backup.to_string_lossy().into()),
         organize: Organize::Flat,
         convert_dng: true,
         ..Default::default()
@@ -5484,6 +5486,10 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
     let photo = s.catalog.photo(id).unwrap().clone();
     let Source::File { path: output } = &photo.source else { panic!("file photo") };
     let bytes = std::fs::read(output).unwrap();
+    assert!(report.backup_failed.is_empty(), "{report:?}");
+    assert_eq!(report.backups.len(), 1, "{report:?}");
+    assert_eq!(report.backups[0].path, *output);
+    assert_eq!(std::fs::read(backup.join(Path::new(output).file_name().unwrap())).unwrap(), bytes);
     assert_eq!((photo.kind, photo.format.as_str(), &photo.preview_only), (MediaKind::Raw, "DNG", &None));
     assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
     assert_ne!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&input).to_string()));
