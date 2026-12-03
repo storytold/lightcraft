@@ -362,17 +362,26 @@ pub fn command_tools(backend: &mut dyn Backend) -> Vec<Value> {
             if let Some(s) = c["shortcut"].as_str() {
                 d.push_str(&format!(" Shortcut: {s}."));
             }
+            // a command that does not say it only reads (UI-only commands) stays an edit
+            let read_only = c["read_only"].as_bool().unwrap_or(false);
             Some(json!({
                 "name": command_tool_name(id),
                 "title": label,
                 "description": d,
                 "inputSchema": {"type": "object", "additionalProperties": true},
+                "annotations": hints(label, read_only, read_only),
             }))
         })
         .collect()
 }
 
-/// Conservative hints: generated command tools may edit; optional output paths make a helper a writer.
+/// The four MCP hints of a tool.
+fn hints(title: &str, read_only: bool, idempotent: bool) -> Value {
+    json!({"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": idempotent, "openWorldHint": false})
+}
+
+/// Conservative hints for helpers: optional output paths make a helper a writer. Generated command
+/// tools carry their own (read-only only when the command says so: see [`command_tools`]).
 fn annotations(name: &str, title: &str) -> Value {
     let read_only = matches!(
         name,
@@ -388,8 +397,7 @@ fn annotations(name: &str, title: &str) -> Value {
             | "ui_inspect"
             | "ui_screenshot"
     );
-    json!({"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only,
-        "idempotentHint": read_only || matches!(name, "render_photo" | "screenshot"), "openWorldHint": false})
+    hints(title, read_only, read_only || matches!(name, "render_photo" | "screenshot"))
 }
 
 /// Helpers have fixed keys; generated command tools retain the registry's free-form params.
@@ -421,6 +429,9 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> Vec<V
         v.extend(command_tools(backend));
     }
     for t in &mut v {
+        if t.get("annotations").is_some() {
+            continue;
+        }
         let name = t["name"].as_str().unwrap_or_default().to_string();
         let title = t["title"].as_str().unwrap_or(&name).to_string();
         t["annotations"] = annotations(&name, &title);

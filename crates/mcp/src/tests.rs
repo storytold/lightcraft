@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -327,6 +327,18 @@ fn command_tools_run_commands() {
     let r = call_tool(&mut b, "cmd_edit_undo", &json!({}));
     assert!(!r.is_error);
     assert_eq!(b.session.catalog.photo(first).unwrap().rating, 0);
+}
+
+#[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let tools = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
 }
 
 #[test]
