@@ -108,8 +108,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // …and Albums itself is shown and opened, so the new album can be seen
                 app.ui.sidebar.reveal(SidebarSection::Albums);
             }
-            // the keyword just made from Keywords' header: the section and the keywords above it open
-            if let Some(path) = app.ui.reveal_keyword.take() {
+            // The keyword just made from the header opens its section and ancestors. A sizing pass
+            // can run first while the dialog closes, but cannot scroll; do not consume its reveal.
+            if !rows::measuring(ui)
+                && ui.is_enabled()
+                && let Some(path) = app.ui.reveal_keyword.take()
+            {
                 app.ui.sidebar.reveal(SidebarSection::Keywords);
                 let mut above = String::new();
                 let mut names = path.split('|').peekable();
