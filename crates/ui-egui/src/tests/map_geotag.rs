@@ -637,3 +637,36 @@ fn pins_work_by_keyboard() {
     }
     panic!("no arrow key moved the focus off the first pin");
 }
+
+/// A focused group shows its hover card, and Shift+← / Shift+→ step through its photos (wrapping)
+/// while the focus stays on the group.
+#[test]
+fn a_focused_group_steps_its_card_by_keyboard() {
+    let (mut h, _) = demo();
+    view(&mut h, 45.0, -36.0, 3.0);
+    let s = state(&mut h);
+    let group = pins(&s).into_iter().find(|p| p["count"].as_u64() > Some(1)).expect("a group of photos");
+    let focus = crate::panels::map::pin_focus_id(group["ids"][0].as_u64().unwrap());
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 3);
+    let index = |h: &mut Headless| state(h)["hoverCard"]["index"].as_u64();
+    assert_eq!(index(&mut h), Some(0), "the focused group's card");
+    let step = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k, "shift": true}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    step(&mut h, "ArrowRight");
+    assert_eq!(index(&mut h), Some(1), "Shift+→ steps on");
+    step(&mut h, "ArrowLeft");
+    step(&mut h, "ArrowLeft");
+    assert_eq!(index(&mut h), group["count"].as_u64().map(|n| n - 1), "Shift+← wraps to the last photo");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(focus), "the focus stays on the group");
+    // selected (Return), the group keeps its card and still steps
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    let before = index(&mut h);
+    step(&mut h, "ArrowRight");
+    assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
+}
