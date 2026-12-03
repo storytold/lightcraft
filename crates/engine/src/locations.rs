@@ -390,17 +390,30 @@ impl SavedLocations {
     /// valid location or folder, a duplicate id, past [`MAX_LOCATIONS`] / [`MAX_FOLDERS`]) or put
     /// back at the top level (a missing folder, a loop, nested past [`MAX_DEPTH`]).
     pub(crate) fn load(file: LocationsFile, revision: u64) -> (SavedLocations, usize) {
+        // a link that isn't a folder id (or null) is taken off before the entry is read, so the
+        // entry itself (a private location, say) is kept, at the top level
+        fn drop_bad_link(v: &mut Value, key: &str) -> bool {
+            let bad = v.get(key).is_some_and(|l| !l.is_null() && l.as_u64().is_none());
+            if bad && let Some(o) = v.as_object_mut() {
+                o.remove(key);
+            }
+            bad
+        }
         let last_id = file.last_id;
         let mut dropped = 0usize;
         let mut folders: Vec<LocationFolder> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for v in file.folders {
+        for mut v in file.folders {
+            let bad_link = drop_bad_link(&mut v, "parent");
             let ok = serde_json::from_value::<LocationFolder>(v).ok().and_then(|mut f| {
                 f.name = check_name(&f.name).ok()?;
                 (f.id > 0 && f.id < u64::MAX && folders.len() < MAX_FOLDERS && seen.insert(f.id)).then_some(f)
             });
             match ok {
-                Some(f) => folders.push(f),
+                Some(f) => {
+                    folders.push(f);
+                    dropped += usize::from(bad_link);
+                }
                 None => dropped += 1,
             }
         }
@@ -417,7 +430,8 @@ impl SavedLocations {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        for v in file.locations {
+        for mut v in file.locations {
+            let bad_link = drop_bad_link(&mut v, "folder");
             let ok = serde_json::from_value::<SavedLocation>(v).ok().and_then(|mut l| {
                 l.name = check_name(&l.name).ok()?;
                 check_circle(l.lat, l.lon, l.radius).ok()?;
@@ -429,6 +443,7 @@ impl SavedLocations {
                         l.folder = None;
                         dropped += 1;
                     }
+                    dropped += usize::from(bad_link);
                     s.list.push(l);
                 }
                 None => dropped += 1,
@@ -719,12 +734,14 @@ mod tests {
                 {"id": 5, "name": "Orphan", "parent": 99},
                 {"id": 6, "name": ""},
                 {"id": 2, "name": "Duplicate"},
+                {"id": 7, "name": "Bad parent", "parent": "1"},
                 "not a folder",
             ],
             "locations": [
                 {"id": 1, "name": "In Inside", "lat": 1.0, "lon": 1.0, "radius": 10.0, "folder": 2},
                 {"id": 2, "name": "In nothing", "lat": 1.0, "lon": 1.0, "radius": 10.0, "folder": 42},
                 {"id": 3, "name": "Top", "lat": 1.0, "lon": 1.0, "radius": 10.0},
+                {"id": 4, "name": "Private", "lat": 1.0, "lon": 1.0, "radius": 10.0, "private": true, "folder": "17"},
             ]
         }))
         .unwrap();
@@ -735,8 +752,12 @@ mod tests {
         assert!([3, 4].iter().all(|&id| !s.subtree(id).iter().any(|&f| f != id && s.subtree(f).contains(&id))));
         assert_eq!(s.get(1).and_then(|l| l.folder), Some(2));
         assert_eq!(s.get(2).and_then(|l| l.folder), None, "a missing folder: back at the top level");
-        // left out: the empty name, the duplicate, the non-object; repaired: the loop, the orphan, the location
-        assert_eq!(dropped, 3 + 1 + 1 + 1);
+        // a link that isn't an id: the entry is kept (still private), at the top level
+        assert!(s.get(4).is_some_and(|l| l.private && l.folder.is_none()), "the private location is kept");
+        assert_eq!(parent(7), Some(None), "the folder is kept");
+        // left out: the empty name, the duplicate, the non-object; repaired: the loop, the orphan,
+        // the location, and the two links that weren't ids
+        assert_eq!(dropped, 3 + 1 + 1 + 1 + 2);
         // written back and read again: the same, nothing to repair
         let (t, d) = SavedLocations::load(serde_json::from_slice(&s.to_file()).unwrap(), 0);
         assert_eq!((t.list(), t.folders(), d), (s.list(), s.folders(), 0));
