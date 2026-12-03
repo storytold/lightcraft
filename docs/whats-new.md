@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Cloud folders are browsed without downloading them
+- A folder kept in OneDrive, iCloud Drive, Dropbox or another sync client on Windows or macOS can be browsed and
+  imported without its online-only files being downloaded: each is listed from its name, size and date, and its
+  thumbnail shows a cloud instead of reading the file. Opening a photo in the loupe downloads it and reads its size
+  and details, as Reload from Disk does (#4857).
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is

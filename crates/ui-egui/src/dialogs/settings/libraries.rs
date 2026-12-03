@@ -102,6 +102,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.brief_info = crate::state::BriefInfo::default();
     // (masks hidden with O, and the hovered mask, are keyed by photo ID too)
     app.ui.mask_overlay_hidden.clear();
+    // (the photos re-read on open for their size are keyed by photo ID too)
+    app.ui.sized_on_open.clear();
     app.ui.mask_hover = None;
     app.ui.mask_hover_prev = None;
     // a keyword picked in the Keyword List belongs to the library being left

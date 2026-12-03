@@ -184,6 +184,10 @@ pub struct UiState {
     /// "More" faces the user hid with ×, for this session: (photo, region index).
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
+    /// Photos opened in the loupe without a size in pixels (an online-only file of a cloud folder,
+    /// listed from its metadata), whose file was re-read for it this session (#4857).
+    #[serde(skip)]
+    pub sized_on_open: std::collections::HashSet<u64>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
     /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -610,6 +614,7 @@ impl Default for UiState {
             cull_burst: None,
             cull_stack: false,
             dismissed_faces: Default::default(),
+            sized_on_open: Default::default(),
             unnamed_selected: Default::default(),
             unnamed_name: String::new(),
             unnamed_anchor: None,

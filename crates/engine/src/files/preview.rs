@@ -121,7 +121,12 @@ pub(super) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
 /// the whole file, which is what the decode of one can hold.
 pub fn fs_preview_loader() -> PreviewLoader {
     Arc::new(|path: &str, max_edge: usize| {
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+        let meta = std::fs::metadata(path).ok();
+        // an online-only file of a cloud folder is not read for a grid thumbnail: that would download it (#4857)
+        if crate::memory::is_background() && meta.as_ref().is_some_and(crate::cloud_files::is_placeholder) {
+            return None;
+        }
+        let len = meta.map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
         let gate = crate::memory::work_gate();
         let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
         if let Some(image) = preview_window(path, max_edge)

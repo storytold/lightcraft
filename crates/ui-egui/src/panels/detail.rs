@@ -145,6 +145,16 @@ pub enum Gesture {
     },
 }
 
+/// Read a photo with no size in pixels (an online-only file of a cloud folder, listed from its
+/// metadata) when it is opened, as Reload from Disk reads it: the sync client downloads it and the
+/// photo gets its size, details and thumbnail (#4857). Once per photo and session.
+fn read_if_unsized(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo) {
+    let no_size = photo.width == 0 || photo.height == 0;
+    if no_size && matches!(photo.source, lightcraft_catalog::Source::File { .. }) && app.ui.sized_on_open.insert(photo.id.0) {
+        let _ = app.run("photo.reload", serde_json::json!({"ids": [photo.id.0]}));
+    }
+}
+
 /// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"
@@ -165,6 +175,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    read_if_unsized(app, &photo);
     brief_info(app, ui.ctx(), id);
     let d = (*photo.develop).clone();
     // the full-screen preview shows the photo only: no tool overlays
