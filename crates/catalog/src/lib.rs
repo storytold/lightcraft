@@ -45,7 +45,7 @@ use index::file_path;
 pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
 pub use journal::{Journal, LoadReport, PersistStats, SnapshotPolicy, SnapshotTiming};
 pub use keywords::KeywordNode;
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DenoiseModelPin, DevelopSettings};
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
@@ -750,6 +750,27 @@ impl Catalog {
     }
 
     // ---- writes
+
+    /// Freeze a pre-v15 library's global denoiser before writing its upgraded snapshot.
+    fn pin_legacy_denoise(&mut self, resolve: impl FnOnce() -> Result<DenoiseModelPin>) -> Result<()> {
+        let needs_pin = |settings: &DevelopSettings| settings.enhance.needs_denoise_model();
+        let mut photos = self.photos.values_mut().filter(|photo| photo.settings_holders().any(|s| needs_pin(s)));
+        let Some(first) = photos.next() else { return Ok(()) };
+        let pin = resolve()?;
+        for p in std::iter::once(first).chain(photos) {
+            let p = Arc::make_mut(p);
+            self.index.text_moved(p.id, p);
+            let at_baseline = p.local_baseline.is_some_and(|b| b == p.fingerprint());
+            for settings in p.settings_holders_mut().filter(|s| needs_pin(s)) {
+                Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
+                *settings = shared::settings(settings.clone());
+            }
+            if at_baseline {
+                p.set_local_baseline();
+            }
+        }
+        Ok(())
+    }
 
     fn photo_mut(&mut self, id: PhotoId) -> Result<&mut Photo> {
         self.touch(id);

@@ -18,6 +18,7 @@ mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+pub(crate) mod host;
 mod info;
 mod lens_blur;
 mod look_ahead;
@@ -27,10 +28,12 @@ mod window;
 
 pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
+#[cfg(test)]
+pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
+pub(crate) use crop::crop_size_text;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
-pub(crate) use crop::{crop_angle_label, crop_size_text};
 #[cfg(test)]
 use crop::{flipped_corners, outside_crop_mesh, rotate_cursor_turn};
 #[cfg(test)]
@@ -391,7 +394,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, &resp, id, &shown_photos(split, [(img_rect, main_area), (before_img, areas[0])]));
+    loupe_context_menu(app, ui, &resp, id, &shown_photos(split, [(img_rect, main_area), (before_img, areas[0])]));
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -408,7 +411,8 @@ fn shown_photos(split: bool, [(after, after_pane), (before, before_pane)]: [(Rec
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu on the photo; around it,
 /// the Loupe Background colours (issue #4102).
-fn loupe_context_menu(app: &mut LightcraftApp, resp: &egui::Response, id: PhotoId, photos: &[Rect]) {
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Rect]) {
+    use craft::ui::contract::Show as _;
     // where the right-click that opened the menu landed, kept while the menu stays open
     let key = egui::Id::unique("loupe-menu-background");
     if resp.secondary_clicked() {
@@ -416,19 +420,19 @@ fn loupe_context_menu(app: &mut LightcraftApp, resp: &egui::Response, id: PhotoI
         resp.ctx.data_mut(|d| d.insert_temp(key, around));
     }
     let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-    crate::widgets::context_menu(resp, |ui| {
+    host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
         if around {
             background_menu(app, ui);
             return;
         }
-        crate::widgets::menu_button(ui, crate::i18n::tr("Zoom"), |ui| {
+        craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
-                if ui.button(crate::i18n::tr(label)).clicked() {
+                if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
                     let _ = app.run(cmd, json!({}));
                 }
             }
         });
-        ui.separator();
+        craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
 }
@@ -464,14 +468,14 @@ pub(crate) fn canvas_palette(bg: Color32) -> (Color32, Color32) {
 /// The right-click menu around the photo: the Loupe Background colours, the current one checked.
 fn background_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use crate::state::LoupeBackground;
+    use craft::ui::contract::{Props as _, Show as _};
     let current = app.ui.settings.loupe_background;
     for b in LoupeBackground::ALL {
-        if ui.selectable_label(current == b, crate::i18n::tr(b.label())).clicked() {
+        if craft::ui::menu::MenuItem::new(crate::i18n::tr(b.label())).check(current == b).show(ui).ran {
             let _ = app.run("view.loupeBackground", json!({"color": b.id()}));
-            ui.close();
         }
         if b == LoupeBackground::Theme {
-            ui.separator();
+            craft::ui::display::Divider::horizontal().show(ui);
         }
     }
 }
@@ -716,7 +720,7 @@ fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, settled: bool, shown: 
 /// The pill over the photo (the After in two views; in the crop tool's wide margin, under it): the
 /// failure, or View Options' "Show message when loading or rendering photos".
 fn status_pill(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     app: &LightcraftApp,
     photo: &lightcraft_catalog::Photo,
     [canvas, over]: [Rect; 2],
@@ -839,7 +843,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
         RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
-        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map),
+        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map, d),
         _ => {
             // side by side / stacked: Before shows the same frame, so a click in its view (white
             // balance, colour samples, targeted adjustment) means the same point of the photo.
@@ -1241,6 +1245,8 @@ pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
+    // The local scalar row uses a namespaced marker to own its edit; the overlay only needs the control id.
+    let id = id.strip_prefix("mask-local:").unwrap_or(id);
     matches!(id, "refine" | "smoothness" | "edge" | "feather")
 }
 
