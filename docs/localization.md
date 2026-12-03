@@ -39,18 +39,20 @@ are in [`localization-zh-hans.md`](localization-zh-hans.md), [`localization-zh-h
    ```
 
    The fields are the BCP-47 code (also the settings-file value), the **endonym** shown in the
-   Language menu, the ISO 15924 script (`Latn`, `Jpan`, `Hans`, `Hant`, `Kore`…), and the embedded
+   Settings language row, the ISO 15924 script (`Latn`, `Jpan`, `Hans`, `Hant`, `Kore`…), and the embedded
    catalog. `build.rs` picks up `<code>-formats.json` by name, so the macro and the format lookup
    follow automatically. Add the corresponding `app.language.<name>` entry to
    `LANGUAGE_COMMANDS` and `language_from_command` in `src/menus.rs`, and to the
-   `language_commands_cover_every_language` test. Settings read the locale table; menus and
-   the control channel share the language-command mapping.
+   `language_commands_cover_every_language` test. Settings read the locale table; the control
+   channel uses the language commands (they are in no menu).
 3. **Make sure the glyphs exist.** The script drives which craft-fonts faces the UI installs: a
    language whose script has no face in the build shows boxes (the test says so instead of failing).
    Fonts live in [storytold/craft-fonts](https://github.com/storytold/craft-fonts), never here; a
    missing face is added there, not worked around in this repository. Sentence-cased messages go
    through `i18n::upper_first`, which leaves Georgian lowercase (upper-casing Mkhedruli would make
-   Mtavruli).
+   Mtavruli). Menu paths in messages use → ("View → Clear Filters"), in English and in
+   translations: Inter has no ▸ or ▾, so those paint as boxes (issue #1950).
+   `source_strings_use_paintable_symbols` checks every symbol in the code's string literals.
 4. Run `cargo xtask ci` (it includes `fmt`, `clippy`, the tests, `parity` and the wasm check).
 
 ## How a message is found
@@ -66,13 +68,12 @@ is used, so only the languages that need it add one. The contexts are listed in 
 - `smart album value`: the Yes / No of a yes/no rule (Has Edits, Cropped…). Japanese uses it because
   はい / いいえ answer a question rather than describe a photo (`"smart album value|Yes": "あり"`,
   `"smart album value|No": "なし"`); every other language uses its plain Yes / No.
-- `develop presets`, `filter bar`, `rename dialog`: a preset message shared by develop presets and
-  other kinds. German calls develop presets "Presets", as Lightroom does, and the others "Vorgaben":
-  `"Presets": "Presets"` names the panel, `"filter bar|Presets"` and `"rename dialog|Presets"` keep
-  "Vorgaben" there, and the `develop presets|…` entries for `Import Presets…`, `Export Presets`,
-  `Preset name` and `Rename Preset` set the panel's import, its export file dialog, the Create
-  Preset dialog and its rename prompt apart from the other kinds' ones (`Export Presets` is also
-  the `export.presets` command, which lists export presets).
+- `develop presets`, `filter bar`, `rename dialog`: preset messages shared by several kinds of
+  preset, for a language that words develop presets differently from the others. The plain
+  `Presets` names the develop presets' panel; `filter bar|Presets` and `rename dialog|Presets` are
+  those two preset lists. `develop presets|…` sets develop presets apart for `Import Presets…`,
+  `Export Presets` (their file dialog; the plain message also names the `export.presets` command),
+  `Export Presets…` (File menu), `Preset name` and `Rename Preset`.
 
 Code reads a contextual message with `i18n::tr_ctx(context, "…")`. A contextual key that names no
 real message fails the i18n tests.
@@ -133,4 +134,5 @@ Help ▸ What's New shows `docs/whats-new.md`, and each of its lines (a heading,
 bullet, without the `- ` or `### `) is looked up like any message, so a catalog can translate the notes
 line by line (German does). A line that is re-wrapped or edited no longer matches its translation and
 shows in English until the catalog is updated; the translation gaps report counts the untranslated
-lines.
+lines. The notes may write menu paths with ▸ like the other docs: the dialog shows it as → (and the
+activity stack's ✕ as ×, the sidebar's ＋ as +), since Inter has none of them.

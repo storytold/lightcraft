@@ -1,6 +1,6 @@
 # LightCraft auf Deutsch
 
-Wähle **Bearbeiten → Sprache → Deutsch** oder **Einstellungen → Allgemein → Sprache**.
+Wähle **Einstellungen → Allgemein → Sprache → Deutsch**.
 Die Auswahl gilt sofort und wird für den nächsten Start gespeichert (`language: "de"` in `ui.json`).
 
 Die deutschen Kataloge decken alle Schlüssel der bisherigen Übersetzungen sowie sämtliche
@@ -36,7 +36,6 @@ festgelegt. Neue Texte verwenden sie ebenfalls:
 | Upright | Perspektivkorrektur | |
 | Smart Album | Smart-Album | |
 | Activity stack | Aktivitätsstapel | |
-| Preset (Develop) | Preset | wie in Lightroom: gespeicherte Entwicklungseinstellungen (Bedienfeld „Presets“); andere Arten bleiben „…vorgabe“ (Export-, Filter-, Metadatenvorgabe) |
 
 Typografie: Gedankenstrich mit Leerzeichen als Halbgeviertstrich (` – `), Auslassungspunkte
 ohne Leerzeichen direkt am Wort (`Importieren…`), deutsche Anführungszeichen („…“). „Ihre“
