@@ -28,11 +28,8 @@ pub const H_AMP_RANGE: (f32, f32) = (0.2, 8.0);
 
 /// Whether `s` uses the frame's range: process V17 with Highlights, globally or in a visible mask.
 pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
-    let v8 = match s.process.process() {
-        Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 => false,
-        Process::V17 => true,
-    };
-    v8 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
+    let v17 = s.process.process() >= Process::V17;
+    v17 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
 }
 
 impl FrameRange {
