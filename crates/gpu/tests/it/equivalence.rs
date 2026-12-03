@@ -130,6 +130,56 @@ fn signed_raw_colour_noise_reduction_matches_cpu_and_window() {
     }
 }
 
+/// Defringe, spots (Clone, Heal, Remove on the device kernels and the pinned heal) and red eye on the
+/// signed samples V18 keeps through RAW joint colour noise reduction: the GPU renders them as the
+/// CPU does.
+#[test]
+fn signed_raw_retouch_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(256, 256, |x, y| {
+        let n = |k: usize| if (x * 7 + y * 13 + k * 5).is_multiple_of(3) { -1.0 } else { 0.5 };
+        let base = if (32..96).contains(&x) && (32..96).contains(&y) {
+            [0.6; 3]
+        } else if (29..99).contains(&x) && (29..99).contains(&y) {
+            [0.06, 0.01, 0.09]
+        } else if (x as f32 + 0.5 - 60.0).hypot(y as f32 + 0.5 - 200.0) < 6.0 {
+            [0.3, 0.02, 0.02]
+        } else {
+            [0.006; 3]
+        };
+        std::array::from_fn(|c| base[c] + 0.012 * n(c))
+    }));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    s.detail.nr_color = 100.0;
+    s.detail.sharpen_amount = 0.0;
+    s.optics.defringe_purple_amount = 20.0;
+    s.optics.defringe_green_amount = 20.0;
+    s.red_eye =
+        vec![lightcraft_develop::RedEye { center: Point::new(60.0 / 256.0, 200.0 / 256.0), rx: 0.04, ry: 0.04, darken: 50.0, ..Default::default() }];
+    let spot = |mode, x: f64, offset: Option<Point>| Spot {
+        mode,
+        points: vec![Point::new(x, 0.7)],
+        size: 0.06,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: offset,
+    };
+    for process in [Process::V13, Process::V18] {
+        let mut s = DevelopSettings { process: process.version(), ..s.clone() };
+        s.spots = vec![
+            spot(lightcraft_develop::SpotMode::Clone, 0.55, Some(Point::new(0.0, -0.3))),
+            spot(lightcraft_develop::SpotMode::Heal, 0.75, Some(Point::new(0.0, -0.3))),
+            spot(lightcraft_develop::SpotMode::Remove, 0.9, None),
+        ];
+        let req = RenderRequest::fit(256, 256);
+        assert_eq!(lightcraft_pipeline::plan(&src, &info, &s, &req).signed_nr, process == Process::V18);
+        check(&format!("signed retouch ({process:?})"), &src, &info, &s, &req);
+    }
+}
+
 #[test]
 fn tone_curves_1024_lut_gpu_matches_cpu_without_fallback() {
     if !gpu() {

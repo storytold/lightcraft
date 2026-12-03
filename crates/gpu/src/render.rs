@@ -1143,7 +1143,7 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
             let r = spots::spot_reads(&l, offset, method, w, h);
             let mut crop = cx.read_rect(&img, w, r);
             let (bx, by, bw, bh) = (l.bx, l.by, l.bw, l.bh);
-            spots::apply_spot(&mut crop, (r[0], r[1]), l, offset, method);
+            spots::apply_spot(&mut crop, (r[0], r[1]), l, offset, method, plan.signed_nr);
             // only the spot's box changed
             let mut words = Vec::with_capacity(bw * bh * 3);
             for y in by..by + bh {

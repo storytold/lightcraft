@@ -709,7 +709,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    spots::apply(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s));
+    spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), p.signed_nr);
     redeye::apply(img, &p.eyes);
 }
 
@@ -1055,6 +1055,8 @@ mod tests_nr_scale;
 mod tests_proraw;
 #[cfg(test)]
 mod tests_sharpen;
+#[cfg(test)]
+mod tests_signed_retouch;
 #[cfg(test)]
 mod tests_tone;
 #[cfg(test)]
