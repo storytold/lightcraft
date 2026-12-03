@@ -206,8 +206,13 @@ fn hold(app: &mut LightcraftApp, ui: &egui::Ui, now: f64) {
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
 }
 
-/// The bar along the top: the photo's name, and − / slider / + / the zoom menu at the right.
+/// The bar along the top: the photo's name, and − / slider / + / the zoom menu at the right, in the
+/// bottom bar's widgets (its menu face and value rows, and the framework slider).
 fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, fit_pct: f32, now: f64) {
+    use super::bottombar::{dropdown_face, measuring, value_row};
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::Menu;
+    use craft::ui::value_drag::{Slider, SliderScale};
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));
@@ -219,48 +224,59 @@ fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, f
         Zoom::Fill => crate::i18n::tr("Fill").to_string(),
         Zoom::Percent(p) => format!("{p:.0}%"),
     };
-    let menu = crate::widgets::dropdown(&mut child, "secondZoom", &label, t.font(13.0), t.text_label);
-    egui::Popup::menu(&menu).show(|ui| {
-        // the loupe's menu, and as there a choice shows the middle of the photo
-        for (text, z) in crate::state::ZOOM_MENU {
-            if ui.selectable_label(zoom == z, crate::i18n::tr(text)).clicked() {
-                let _ = app.run("view.secondZoom", json!({"zoom": z, "pan": (0.5, 0.5)}));
+    // the loupe's menu, and as there a choice shows the middle of the photo
+    let face = dropdown_face(&mut child, "secondZoom", &label);
+    let mut pick = None;
+    if !measuring(&child) {
+        Menu::new(crate::i18n::tr("Zoom")).id_salt("second-zoom-menu").values().opened_by(&face, Trigger::Click).show(&mut child, |ui, _| {
+            for (text, z) in crate::state::ZOOM_MENU {
+                if value_row(ui, ("second-zoom", text), crate::i18n::tr(text), zoom == z) {
+                    pick = Some(z);
+                }
             }
-        }
-    });
-    child.add_space(8.0);
-    let at_most = matches!(zoom, Zoom::Percent(p) if p >= MAX_PERCENT);
-    if crate::widgets::icon_button(&mut child, "secondZoomIn", Icon::Plus, vec2(24.0, 24.0), false, !at_most, "Zoom In").clicked() {
-        let _ = app.run("view.secondZoom", json!({"step": "in"}));
+        });
     }
-    // the slider: Fit at the left, 800 % at the right, on a log scale (each doubling the same step)
+    if let Some(z) = pick {
+        let _ = app.run("view.secondZoom", json!({"zoom": z, "pan": (0.5, 0.5)}));
+    }
+    child.add_space(8.0);
+    // the scale shown: Fit and Fill by the scale the window drew them at
     let lo = if fit_pct.is_finite() && fit_pct > 0.0 { fit_pct } else { STEPS[0] };
-    let span = (MAX_PERCENT / lo).ln();
-    let (r, resp) = child.allocate_exact_size(vec2(120.0, 20.0), if span > 0.0 { Sense::click_and_drag() } else { Sense::hover() });
-    crate::widgets::announce(&resp, crate::i18n::tr("Zoom"));
-    register(&child, "slider:secondZoom", r);
     let shown = match zoom {
         Zoom::Fit => lo,
         Zoom::Fill => app.second_scale.map_or(lo, |s| s.1),
         Zoom::Percent(p) => p,
     };
-    let f = if span > 0.0 { ((shown / lo).ln() / span).clamp(0.0, 1.0) } else { 0.0 };
-    let p = child.painter();
-    let y = r.center().y;
-    p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(2.0, t.track));
-    let x = r.left() + f * r.width();
-    let knob = if resp.hovered() || resp.dragged() { t.text } else { t.thumb_hover };
-    p.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, 14.0)), 1.0, knob);
-    if span > 0.0
-        && let Some(pp) = resp.interact_pointer_pos()
-        && (resp.dragged() || resp.clicked())
-    {
-        let f = ((pp.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0);
-        let z = if f <= 0.005 { Zoom::Fit } else { Zoom::Percent((lo * (f * span).exp()).clamp(1.0, MAX_PERCENT)) };
-        let _ = app.run("view.secondZoom", json!({"zoom": z}));
-        hold(app, &child, now);
+    // at the most (or past it: a small photo whose Fit is over 800 %), + has nowhere to go
+    let at_most = shown >= MAX_PERCENT * 0.999;
+    if crate::widgets::icon_button(&mut child, "secondZoomIn", Icon::Plus, vec2(24.0, 24.0), false, !at_most, "Zoom In").clicked() {
+        let _ = app.run("view.secondZoom", json!({"step": "in"}));
     }
-    resp.on_hover_text(crate::i18n::tr("Zoom"));
+    // the slider: Fit at the left, 800 % at the right, on a log scale (each doubling the same step); the framework
+    // slider is the screen readers' slider with its name, value and range, and the arrow keys and the wheel move it
+    let slides = lo < MAX_PERCENT;
+    let (r, _) = child.allocate_exact_size(vec2(120.0, 20.0), Sense::hover());
+    let mut value = f64::from(shown.clamp(lo, MAX_PERCENT.max(lo)));
+    let before = value;
+    let range = f64::from(lo)..=f64::from(MAX_PERCENT.max(lo * 1.01));
+    let slid = child
+        .add_enabled_ui(slides, |ui| {
+            Slider::new(Bind::bound(&mut value), range)
+                .id_salt("second-zoom")
+                .scale(SliderScale::Log)
+                .label(crate::i18n::tr("Zoom"))
+                .value_text(format!("{shown:.0}%"))
+                .show_at(ui, r)
+        })
+        .inner;
+    if !measuring(&child) {
+        crate::widgets::register_response("slider:secondZoom", r, &slid.response);
+        if slides && value != before {
+            let z = if value <= f64::from(lo) * 1.001 { Zoom::Fit } else { Zoom::Percent((value as f32).clamp(1.0, MAX_PERCENT)) };
+            let _ = app.run("view.secondZoom", json!({"zoom": z}));
+            hold(app, &child, now);
+        }
+    }
     if crate::widgets::icon_button(&mut child, "secondZoomOut", Icon::Minus, vec2(24.0, 24.0), false, zoom != Zoom::Fit, "Zoom Out").clicked() {
         let _ = app.run("view.secondZoom", json!({"step": "out"}));
     }
