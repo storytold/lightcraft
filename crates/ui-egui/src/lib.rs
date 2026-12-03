@@ -349,9 +349,9 @@ pub struct LightcraftApp {
     /// Whether the second window, as a native window, has the keyboard: the menu bar's zoom items
     /// (and on macOS their ⌘ shortcuts, which the menu bar takes before any window) then zoom it.
     pub(crate) second_focused: bool,
-    /// What Fit and Fill came to in the second window when it was last drawn (percent), for
-    /// `view.secondZoom`'s steps.
-    pub(crate) second_scale: Option<(f32, f32)>,
+    /// The second window's photo area and pixels per point when it was last drawn, for
+    /// `view.secondZoom`'s steps (which work out Fit and Fill there for the photo shown now).
+    pub(crate) second_area: Option<(egui::Rect, f32)>,
     /// Survey tiles gliding to new cells, and the render slot each surveyed photo keeps.
     pub(crate) survey_motion: panels::compare::survey::SurveyMotion,
     /// Photo Merge dialog previews and background merges.

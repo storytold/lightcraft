@@ -156,7 +156,7 @@ impl LightcraftApp {
             second_tiles: Default::default(),
             second_hold_until: f64::NEG_INFINITY,
             second_focused: false,
-            second_scale: None,
+            second_area: None,
             survey_motion: Default::default(),
             merge: merge::MergeState::default(),
             import: None,

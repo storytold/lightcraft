@@ -58,7 +58,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// Fill by the scale the window last drew them at); in from the largest step or past it is `zoom`
 /// unchanged; out past the smallest step, or to Fit's scale or below, is Fit.
 pub fn step(app: &LightcraftApp, zoom: Zoom, zoom_in: bool) -> Zoom {
-    let (fit, fill) = app.second_scale.unwrap_or((STEPS[0], STEPS[0]));
+    let (fit, fill) = app.session.active().and_then(|id| scales(app, id)).unwrap_or((STEPS[0], STEPS[0]));
     let shown = match zoom {
         Zoom::Fit => fit,
         Zoom::Fill => fill,
@@ -94,32 +94,15 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, own_keys: bool) {
     let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_H.min(full.height())));
     let area = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
     register(ui, "view:secondWindow", area);
-    let frame = lightcraft_pipeline::geometry::Frame::with_lens(
-        photo.width.max(1) as usize,
-        photo.height.max(1) as usize,
-        &photo.develop,
-        true,
-        photo.embedded_lens.as_deref(),
-    );
-    let aspect = frame.aspect() as f32;
-    let native = super::detail::output_px(&frame);
     let ppp = ui.ctx().pixels_per_point();
-    // the texture's own aspect where it really differs from the frame's (a photo whose recorded size
-    // is not the shape it renders at, an embedded preview with another crop), as in the loupe
-    let display_aspect = shown_texture(app, id)
-        .map(|t| t.size[0].max(1) as f32 / t.size[1].max(1) as f32)
-        .filter(|a| (a / aspect - 1.0).abs() > 0.02)
-        .unwrap_or(aspect);
-    // what Fit and Fill come to here, as drawn, as percentages (for the bar, and for stepping from them)
+    let (native, aspect, display_aspect) = shape(app, id, &photo);
+    // what Fit and Fill come to here, as drawn, as percentages (for the bar); steps work them out
+    // again for the photo shown then, from this area
+    app.second_area = Some((area, ppp));
     let fit = super::detail::fit_rect(area, display_aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
-    let percent = |r: Rect| r.width() * ppp * 100.0 / native[0].max(1) as f32;
-    let fit_pct = percent(fit);
-    let fill_pct = percent(super::detail::fit_rect(area, display_aspect, Zoom::Fill, native, ppp, (0.5, 0.5)));
-    if fit_pct.is_finite() && fit_pct > 0.0 && fill_pct.is_finite() {
-        app.second_scale = Some((fit_pct, fill_pct));
-    }
+    let (fit_pct, fill_pct) = fit_fill(area, ppp, native, display_aspect);
     let now = ui.input(|i| i.time);
-    zoom_bar(app, ui, bar, &photo.file_name, fit_pct, now);
+    zoom_bar(app, ui, bar, &photo.file_name, (fit_pct, fill_pct), now);
     if own_keys {
         zoom_keys(app, ui);
     }
@@ -207,9 +190,52 @@ fn hold(app: &mut LightcraftApp, ui: &egui::Ui, now: f64) {
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
 }
 
+/// The photo's output size, its frame's aspect, and the aspect it is drawn at: the texture's own
+/// where it really differs from the frame's (a photo whose recorded size is not the shape it
+/// renders at, an embedded preview with another crop), as in the loupe.
+fn shape(app: &LightcraftApp, id: PhotoId, photo: &lightcraft_catalog::Photo) -> ([usize; 2], f32, f32) {
+    let frame = lightcraft_pipeline::geometry::Frame::with_lens(
+        photo.width.max(1) as usize,
+        photo.height.max(1) as usize,
+        &photo.develop,
+        true,
+        photo.embedded_lens.as_deref(),
+    );
+    let aspect = frame.aspect() as f32;
+    let display_aspect = shown_texture(app, id)
+        .map(|t| t.size[0].max(1) as f32 / t.size[1].max(1) as f32)
+        .filter(|a| (a / aspect - 1.0).abs() > 0.02)
+        .unwrap_or(aspect);
+    (super::detail::output_px(&frame), aspect, display_aspect)
+}
+
+/// What Fit and Fill come to (percent) for a picture of `native` pixels drawn at `display_aspect`
+/// in `area` at `ppp` pixels per point.
+fn fit_fill(area: Rect, ppp: f32, native: [usize; 2], display_aspect: f32) -> (f32, f32) {
+    let percent = |zoom: Zoom| {
+        let r = super::detail::fit_rect(area, display_aspect, zoom, native, ppp, (0.5, 0.5));
+        r.width() * ppp * 100.0 / native[0].max(1) as f32
+    };
+    (percent(Zoom::Fit), percent(Zoom::Fill))
+}
+
+/// What Fit and Fill come to (percent) for photo `id` in the second window's photo area as last
+/// drawn (`None`: it has not drawn, or there is no such photo). Worked out for the photo, not kept
+/// from the last draw: a step that runs after the photo changed (`library.next`, a new crop) and
+/// before the window draws it steps from that photo's Fit.
+pub(crate) fn scales(app: &LightcraftApp, id: PhotoId) -> Option<(f32, f32)> {
+    let (area, ppp) = app.second_area?;
+    let photo = app.session.catalog.photo(id)?;
+    let (native, _, display_aspect) = shape(app, id, photo);
+    let (fit, fill) = fit_fill(area, ppp, native, display_aspect);
+    (fit.is_finite() && fit > 0.0 && fill.is_finite()).then_some((fit, fill))
+}
+
 /// The bar along the top: the photo's name, and − / slider / + / the zoom menu at the right, in the
-/// bottom bar's widgets (its menu face and value rows, and the framework slider).
-fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, fit_pct: f32, now: f64) {
+/// bottom bar's widgets (its menu face and value rows, and the framework slider). `scale` is what
+/// Fit and Fill come to here (percent).
+fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, scale: (f32, f32), now: f64) {
+    let (fit_pct, fill_pct) = scale;
     use super::bottombar::{dropdown_face, measuring, value_row};
     use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
     use craft::ui::menu::Menu;
@@ -245,7 +271,7 @@ fn zoom_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, bar: Rect, name: &str, f
     let lo = if fit_pct.is_finite() && fit_pct > 0.0 { fit_pct } else { STEPS[0] };
     let shown = match zoom {
         Zoom::Fit => lo,
-        Zoom::Fill => app.second_scale.map_or(lo, |s| s.1),
+        Zoom::Fill => fill_pct,
         Zoom::Percent(p) => p,
     };
     // at the most (or past it: a small photo whose Fit is over 800 %), + has nowhere to go

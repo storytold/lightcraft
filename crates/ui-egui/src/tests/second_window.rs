@@ -37,7 +37,8 @@ fn second_window_open() -> (Headless, f32) {
     exec(&mut h, "view.photoGrid", json!({}));
     exec(&mut h, "view.secondWindow", json!({"show": true}));
     h.settle(SETTLE);
-    let (fit, _) = h.app.second_scale.expect("the window measured Fit");
+    let id = h.app.session.active().expect("an active photo");
+    let (fit, _) = crate::panels::second::scales(&h.app, id).expect("the window measured its area");
     (h, fit)
 }
 
@@ -228,11 +229,33 @@ fn second_window_zoom_in_past_the_most_keeps_the_zoom() {
     use crate::panels::second::step;
     let services = Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
-    // Fit and Fill drawn past the most
-    app.second_scale = Some((1200.0, 1500.0));
+    let id = app.session.catalog.photos().next().map(|p| p.id).expect("a demo photo");
+    app.session.selection.active = Some(id);
+    // a photo area so large that Fit and Fill are past the most
+    app.second_area = Some((egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100_000.0, 100_000.0)), 1.0));
+    let (fit, _) = crate::panels::second::scales(&app, id).expect("Fit for the photo");
+    let most = crate::panels::second::MAX_PERCENT;
+    assert!(fit > most, "Fit is past the most here: {fit}");
     assert_eq!(step(&app, Zoom::Fit, true), Zoom::Fit, "in from a Fit past the most keeps Fit");
     assert_eq!(step(&app, Zoom::Fill, true), Zoom::Fill, "in from a Fill past the most keeps Fill");
-    let most = crate::panels::second::MAX_PERCENT;
     assert_eq!(step(&app, Zoom::Percent(most), true), Zoom::Percent(most), "in at the most stays there");
     assert!(matches!(step(&app, Zoom::Percent(100.0), true), Zoom::Percent(p) if p > 100.0), "below the most, in steps up");
+}
+
+/// Zoom In right after the photo's shape changed, before the window draws it again (a command
+/// over the control channel or MCP), steps from that photo's Fit: here a crop to a fifth of each
+/// side makes its Fit five times larger, and Zoom In from Fit still enlarges it.
+#[test]
+fn second_window_zoom_in_before_a_redraw_steps_from_the_photos_fit() {
+    use crate::panels::second::{scales, step};
+    let (mut h, drawn_fit) = second_window_open();
+    let id = h.app.session.active().expect("an active photo");
+    // no frame runs between the crop and the step
+    h.app.session.execute("crop.set", &json!({"rect": [0.4, 0.4, 0.6, 0.6]})).expect("crop");
+    let (fit, _) = scales(&h.app, id).expect("Fit for the cropped photo");
+    assert!(fit > drawn_fit * 2.0, "the crop enlarged Fit: {drawn_fit} -> {fit}");
+    match step(&h.app, Zoom::Fit, true) {
+        Zoom::Percent(p) => assert!(p > fit, "in from Fit enlarges the cropped photo: {p} after a Fit of {fit}"),
+        z => assert_eq!(z, Zoom::Fit, "or, past the most, stays"),
+    }
 }
