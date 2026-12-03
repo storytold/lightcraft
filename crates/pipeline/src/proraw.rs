@@ -1,4 +1,4 @@
-//! Lightroom's global tone on Apple ProRAW (process V13).
+//! Lightroom's global tone on Apple ProRAW (process V17).
 //!
 //! Apple ProRAW's DNG `ProfileToneCurve` is applied to RGB instead of luminance: in linear ProPhoto
 //! RGB, the curve maps the largest and smallest channel, and the middle channel keeps its relative
@@ -28,7 +28,7 @@
 //! shift somewhat (up to ~0.1 log2 on average at ±1 EV). The order of 2–5 comes from pairs of
 //! sliders on the photo: each pair's combined render follows from the single ones in this order
 //! only. Only Apple ProRAW was measured, so only it takes this chain ([`active`]), and only from
-//! process V13: earlier supported processes keep the camera-curve path (`docs/process-versions.md`). An HDR
+//! process V17: earlier processes keep the camera-curve path (`docs/process-versions.md`). An HDR
 //! render keeps the chain up to white and lifts the highlights past it as it does a camera curve
 //! (`camera_hdr_lift`), so its midtones match the SDR render.
 
@@ -64,9 +64,9 @@ const LR_EV_RANGE: (f32, f32) = (-2.302, 1.698);
 pub const PRORAW_TONE_KNOTS: usize = 128;
 
 /// Whether `s` renders `info` in Lightroom's tone chain, and the source's curve if so: Apple ProRAW
-/// ([`SourceInfo::proraw`]), a raw, from process V13.
+/// ([`SourceInfo::proraw`]), a raw, from process V17.
 pub fn active<'a>(s: &DevelopSettings, info: &'a SourceInfo) -> Option<&'a ProRawTone> {
-    if s.process.process() == Process::V13 && info.raw { info.proraw.as_deref() } else { None }
+    if s.process.process() >= Process::V17 && info.raw { info.proraw.as_deref() } else { None }
 }
 
 // The existing camera HDR shoulder, applied only to the ProRAW chain's output. The shared
@@ -913,19 +913,20 @@ mod tests {
         assert!(g > 0.5 && g < 1.0, "{g}");
     }
 
-    /// Only Apple ProRAW on the explicit provisional process takes the chain.
+    /// Only Apple ProRAW raw sources from process V17 take the chain.
     #[test]
-    fn only_explicit_v13_proraw_takes_the_chain() {
+    fn only_v17_proraw_takes_the_chain() {
         let tone = std::sync::Arc::new(curve(PRORAW_TONE_KNOTS, |x| x.powf(0.6)));
         let info = SourceInfo { raw: true, proraw: Some(tone), ..Default::default() };
         let mut s = DevelopSettings::default();
-        assert_eq!(s.process.process(), Process::V10);
-        assert!(active(&s, &info).is_none(), "V10 keeps the camera-curve path");
+        assert_eq!(s.process.process(), Process::V17);
+        assert!(active(&s, &info).is_some(), "V17 activates ProRAW");
+        s.process = Process::V16.version();
+        assert!(active(&s, &info).is_none(), "V16 keeps the camera-curve path");
         s.process = lightcraft_develop::ProcessVersion(9);
         assert_eq!(s.process.process(), Process::V8);
         assert!(active(&s, &info).is_none(), "numeric 9 keeps the V8 fallback");
-        s.process = Process::V13.version();
-        assert!(active(&s, &info).is_some(), "the explicit candidate activates ProRAW");
+        s.process = Process::V17.version();
         assert!(active(&s, &SourceInfo { raw: false, ..info.clone() }).is_none());
         assert!(active(&s, &SourceInfo { proraw: None, ..info }).is_none());
     }

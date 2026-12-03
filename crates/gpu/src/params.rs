@@ -218,7 +218,7 @@ pub struct Present {
     pub chroma: bool,
 }
 
-/// Apple ProRAW's Lightroom chain (process V13): its tables appended to `aux`, and the fields
+/// Apple ProRAW's Lightroom chain (process V17): its tables appended to `aux`, and the fields
 /// that switch the finish kernel to it and point at them.
 fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     let mut push = |t: &[f32]| {
