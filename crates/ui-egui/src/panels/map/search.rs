@@ -105,13 +105,16 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     let t = Tokens::get(ui.ctx());
     let at = origin(canvas, top)?;
     let mut field_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, vec2(WIDTH, 28.0))));
+    // (the text compared: the framework field doesn't mark its response changed)
+    let before = m.search.clone();
+    let had_focus = crate::text_field::focused(ui.ctx(), "map:search") || crate::text_field::was_editing(ui.ctx(), "map:search");
     let r = TextField::singleline("map:search", &mut m.search)
         .hint(crate::i18n::tr("Search places or coordinates"))
         .label(crate::i18n::tr("Search the map"))
         .width(WIDTH)
         .select_on_focus(true)
         .show(&mut field_ui);
-    if r.response.changed() {
+    if m.search != before {
         (m.search_hits, m.search_error) = match hits(app, &m.search) {
             Ok(h) => (h, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -119,7 +122,22 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     }
     let list = list_rect(canvas, at, m);
     let mut picked = None;
-    match r.ending {
+    // Return or Esc on the text kept, unedited (the framework field then reports no ending): Return
+    // looks it up again, Esc clears it, as after an edit
+    // (an Esc the field left: the runtime holds it for the focused stop, as the top bar's search does)
+    let field_id = crate::text_field::id("map:search");
+    let ending = r.ending.or_else(|| {
+        if had_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            Some(Ending::Return)
+        } else {
+            crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field_id || rec.stop.root == field_id).then_some(Ending::Escape)
+        }
+    });
+    if r.ending.is_none() && ending.is_some() {
+        // the field gives up the keyboard, as after an edit: the next key is a shortcut again
+        crate::text_field::blur(ui.ctx(), "map:search");
+    }
+    match ending {
         // nothing listed (the text was picked before and kept, or the place names came since): look it up again
         Some(Ending::Return) if m.search_hits.is_empty() => match hits(app, &m.search) {
             Ok(h) => {

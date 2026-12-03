@@ -116,7 +116,7 @@ fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let mut load = None;
     let mut clear = false;
-    let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Recent Tracklogs"), |ui| {
+    let menu = ui.menu_button(crate::i18n::tr("Recent Tracklogs"), |ui| {
         for (i, path) in app.ui.map.recent_tracks.iter().enumerate() {
             let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
             let there = cfg!(target_arch = "wasm32") || std::path::Path::new(path).is_file();

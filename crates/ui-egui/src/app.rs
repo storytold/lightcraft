@@ -9,18 +9,54 @@ use super::{
     merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 
+mod completion;
 mod control;
 mod frame;
 mod input;
 mod prefs;
 mod screenshot;
+mod shell;
 
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
+/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
+    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    ctx.options(|options| {
+        spec.wheel.zoom = options.input_options.zoom_modifier;
+        spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
+    });
+    // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
+    ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    match craft::ui::install(ctx, spec) {
+        Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
+        Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
+    }
+}
+
 impl LightcraftApp {
+    /// Installs the framework runtime before this context's first pass and supplies the shell's
+    /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
+    pub fn install_framework(&self, ctx: &egui::Context) {
+        // A host that cannot install the runtime cannot draw the app at all; `assert!` reports it,
+        // since the crate denies `expect` and `panic!`.
+        let installed = self.try_install_framework(ctx);
+        assert!(installed.is_ok(), "LightCraft requires the UI runtime before the first pass: {installed:?}");
+    }
+
+    /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
+        install_runtime(ctx)?;
+        // (before LightCraft's own fonts reach the context in its first pass)
+        theme::tell_framework_fonts(ctx);
+        completion::install(ctx);
+        shell::prepare(self, ctx);
+        Ok(())
+    }
+
     /// Build the app with default UI, renderer, cache and control state, and move AI segmentation
     /// to a worker so frames apply results instead of waiting.
     pub fn new(mut session: Session, services: Services) -> Self {
@@ -44,6 +80,7 @@ impl LightcraftApp {
             updates_rt: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
+            smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
             pending_screenshots: vec![],
@@ -71,6 +108,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
@@ -695,6 +733,7 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        self.drain_ui_completions(ctx);
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
@@ -744,10 +783,15 @@ impl LightcraftApp {
     /// button in no layout (full screen and the slideshow don't run the panels that end it).
     /// The frame a button is released in is left to the drop targets, except in full screen, which has none.
     fn end_drags(&mut self, ctx: &egui::Context) {
-        if self.drawing_offscreen || !self.ui.drag_active() {
+        if self.drawing_offscreen {
+            return;
+        }
+        let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        if !self.ui.drag_active() {
             return;
         }
         let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = escape_requested || esc;
         // a release is left to the drop targets, except in full screen, where there are none: the
         // drag ends on that frame, so an Esc on the next one can't find it still going
         if !esc && (down || (released && !self.ui.fullscreen)) {
@@ -769,14 +813,16 @@ impl LightcraftApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.drain_ui_completions(&ctx);
         if !self.fonts_ready {
             ctx.request_repaint();
             return;
         }
         self.sync_theme(&ctx);
+        crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
-        self.finish_ui_pass(&ctx);
+        self.capture_ui_completion(&ctx);
     }
 }
 

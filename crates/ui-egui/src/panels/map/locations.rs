@@ -263,6 +263,8 @@ impl Tree<'_> {
             resp.scroll_to_me(None);
         }
         ui.painter().rect_stroke(resp.rect, 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Inside);
+        // the app's shortcuts leave this row its keys ([`row_has_focus`])
+        ui.data_mut(|d| d.insert_temp(row_focus_key(), resp.id));
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false })
         });
@@ -492,12 +494,16 @@ impl Tree<'_> {
             let mut done = None;
             ui.horizontal(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
+                let before = text.clone();
+                let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
                 let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
+                    .begin_edit(begin)
                     .label(crate::i18n::tr("Radius"))
                     .width(64.0)
                     .select_on_focus(true)
                     .show(ui);
-                m.radius_typed |= r.response.changed();
+                // (the text compared: the framework field doesn't mark its response changed)
+                m.radius_typed |= text != before;
                 if r.ending == Some(crate::text_field::Ending::Return) {
                     done = Some(true);
                 } else if r.cancelled() {
@@ -532,7 +538,7 @@ impl Tree<'_> {
     /// those inside it left out; where the row is now greyed). Returns where to (none: the top level).
     fn move_menu(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>) -> Option<Option<u64>> {
         let mut to = None;
-        let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Move To"), |ui| {
+        let menu = ui.menu_button(crate::i18n::tr("Move To"), |ui| {
             let top = ui.add_enabled(now.is_some(), egui::Button::new(crate::i18n::tr("Top Level")));
             crate::widgets::register(ui, "map:move:top", top.rect);
             if top.clicked() {
@@ -562,6 +568,22 @@ impl Tree<'_> {
     }
 }
 
+fn row_focus_key() -> egui::Id {
+    egui::Id::unique("map-location-row-focused")
+}
+
+/// Whether a saved-location or folder row holds the keyboard focus: it keeps the arrows, Return,
+/// Space, F2 and its menu keys (Menu, Shift+F10) from the app's shortcuts (F2: Rename Photos…).
+pub(crate) fn row_has_focus(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(row_focus_key()))
+}
+
+/// Set when Edit Radius… opens: its field takes the keyboard the first time it shows.
+fn radius_begin_key() -> egui::Id {
+    egui::Id::unique("map-location-radius-begin")
+}
+
 /// A row's right-click menu, which the Menu key or Shift+F10 also opens while the row has the
 /// focus: then under the row (a context menu opens at the pointer, and a key press has none).
 fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
@@ -587,7 +609,7 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
 fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
     let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
     if !r.editing {
-        r.response.request_focus();
+        crate::text_field::focus(ui.ctx(), "field:locationName");
     }
     if r.committed() {
         Some(Some(text.clone()))
@@ -852,7 +874,8 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut
         "radius" => {
             m.editing_radius = app.session.map.locations.get(id).map(|l| (id, radius_text(l.radius, unit_of(&m.radius_unit))));
             m.radius_typed = false;
-            ctx.memory_mut(|mem| mem.request_focus(crate::text_field::id("field:locationRadius")));
+            // the field takes the keyboard when it first shows (it doesn't exist yet)
+            ctx.data_mut(|d| d.insert_temp(radius_begin_key(), true));
             Ok(Value::Null)
         }
         // the number typed, in the unit picked (a decimal comma is read as a point); the engine
