@@ -7,7 +7,7 @@
 //! validated before they become folder names, and nothing outside a model's own folder is ever touched.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_denoise::archive;
@@ -27,6 +27,13 @@ fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
 
 fn models_dir(s: &Session, cmd: &str) -> Result<PathBuf> {
     s.denoise.models_dir.clone().ok_or_else(|| bad(cmd, "this build has nowhere to keep denoise models (the desktop app does)"))
+}
+
+/// Remember the pre-upgrade default before a change can replace its settings or weights.
+fn model_change_dir(s: &Session, cmd: &str) -> Result<PathBuf> {
+    let dir = models_dir(s, cmd)?;
+    crate::denoise::ensure_legacy_settings(&dir).map_err(EngineError::Other)?;
+    Ok(dir)
 }
 
 /// What a command says about a model.
@@ -240,11 +247,7 @@ fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoi
     }
     s.denoise.touch();
     s.denoise_refresh_active(true);
-    if let Some(a) = &s.denoise.active
-        && a.id == id
-    {
-        *a.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(model);
-    }
+    s.denoise_keep_model(id, model);
     let mut v = result.clone();
     v["installed"]["selected"] = json!(st.model.as_deref() == Some(id));
     v["model"] = json!(st.model);
@@ -256,7 +259,7 @@ fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, veri
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
     }
-    let dir = models_dir(s, C)?;
+    let dir = model_change_dir(s, C)?;
     let loader = s.denoise.loader.clone();
     let run_on = s.denoise.settings.run_on();
     let at = (s.clock)();
@@ -299,7 +302,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let (result, model) = install_file(
         &s.denoise.loader,
         InstallFile {
-            dir: &models_dir(s, C)?,
+            dir: &model_change_dir(s, C)?,
             run_on: s.denoise.settings.run_on(),
             accepted_at: (s.clock)(),
             command: C,
@@ -447,7 +450,7 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.remove";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
-    let dir = models_dir(s, C)?;
+    let dir = model_change_dir(s, C)?;
     if !lightcraft_denoise::licence::valid_id(id) {
         return Err(bad(C, "not a model id"));
     }
@@ -469,7 +472,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.select";
-    let dir = models_dir(s, C)?;
+    let dir = model_change_dir(s, C)?;
     let id = match p.get("id") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| bad(C, "`id` must be a model id or null"))?.to_string()),
@@ -518,9 +521,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
         // a choice of where denoise runs is also a go-ahead to try the card again: a set-up that crashed or gave up
         // before is forgotten, and the loaded model sets the card up afresh for the next photo
         forget_gpu_set_ups(&dir);
-        if let Some(a) = &s.denoise.active {
-            *a.model.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        }
+        s.denoise_forget_loaded_models();
     }
     s.denoise.touch();
     s.denoise_refresh_active(true);
@@ -557,10 +558,7 @@ fn status_json(s: &Session, photo: Option<PhotoId>) -> Value {
 /// A per-photo switch, carried by Auto Sync like any other develop setting. Turning on starts at 50%.
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.toggle";
-    let id = match p.get("id") {
-        Some(v) => PhotoId(v.as_u64().ok_or_else(|| bad(C, "`id` must be a photo id"))?),
-        None => s.active().ok_or_else(|| bad(C, "select a raw photo"))?,
-    };
+    let id = target_photo(s, p, C)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
     if !crate::denoise::eligible(photo) {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));
@@ -570,14 +568,16 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`enabled` must be true or false"))?,
         None => !d.enhance.denoise_enabled(),
     };
+    let assign = on && d.enhance.denoise_model.is_none();
     if on {
         if !d.enhance.denoise.is_finite() {
             return Err(bad(C, "the photo has an invalid Denoise amount"));
         }
         s.denoise_refresh_active(true);
-        if s.denoise.active.is_none() {
-            return Err(bad(C, "AI Denoise needs a model: install one in Settings > AI Denoise"));
+        if assign {
+            d.enhance.denoise_model = Some(s.denoise_assignment_pin());
         }
+        s.denoise_validate_settings(&d).map_err(EngineError::Other)?;
     }
     // The switch is its own setting: the Amount stays where it is (0 included) when it is flipped, so flipping compares
     // with and without. A photo that never had an Amount starts at 50 the first time.
@@ -669,15 +669,25 @@ fn clear(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(query "denoise.photo.info", "Photo Denoise Model", [], None, "{id?} → the assigned or default denoiser and available models", always, photo_info),
+        cmd!(
+            "denoise.photo.model",
+            "Choose Photo Denoise Model",
+            [],
+            None,
+            "{id?, model} → remember an installed denoiser or builtin for this raw photo",
+            always,
+            photo_model
+        ),
         cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, installed, selected, accepted}]}", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from an adjacent manifest; never executes the file", always, inspect),
-        cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the model in use", always, install),
+        cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the default for new denoise edits", always, install),
         cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen by itself; `denoise.models.downloads` shows how far it is", always, download),
         cmd!(query "denoise.models.downloads", "Denoise Model Downloads", [], None, "{} → {running, downloads: [{id, state: running | done | installed | failed | cancelled, bytes, total, error, from}]} — also installs any download that has arrived", always, downloads),
         cmd!(query "denoise.models.downloadCancel", "Cancel Denoise Model Download", [], None, "{id} → {discarded} — stop a download, or delete a finished one that was not installed", always, download_cancel),
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),
         cmd!(query "denoise.models.remove", "Remove Denoise Model", [], None, "{id} → {removed, model} — delete an installed model (its cached pictures stay until they are evicted)", always, remove),
-        cmd!(query "denoise.models.select", "Choose Denoise Model", [], None, "{id: installed model | null} → {model} — null uses the built-in denoiser", always, select),
+        cmd!(query "denoise.models.select", "Choose Denoise Model", [], None, "{id: installed model | null} → {model} — choose the default for new denoise edits; null uses the built-in denoiser", always, select),
         cmd!(query "denoise.settings", "Denoise Settings", [], None, "{auto?: bool, cacheGb?: 1..10000, threads?: 1..64 | null, runOn?: auto | gpu | cpu} → the settings — `auto`: make the picture of the photos being looked at that have a Denoise amount; `cacheGb`: how much the cached pictures may take; `threads`: most tiles run at once; `runOn`: where the model runs — `auto` (the default) the graphics card where it is faster than the processor (both timed on this computer when the card is set up), `gpu` the card whenever it can run the model, `cpu` the processor. Setting `runOn` also lets the card be tried again after a set-up that failed or closed LightCraft", always, settings),
         cmd!(
             "denoise.toggle",

@@ -253,6 +253,9 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
+            // shows and closes a panel within one frame doesn't leave it stale
+            self.ui.forget_hidden_panels_once_shown();
             if r.is_ok() {
                 docking::reveal_command(self, id)?;
             }
@@ -769,6 +772,21 @@ impl LightcraftApp {
         self.ui_pass(&ctx);
         self.draw_window(ui);
         self.finish_ui_pass(&ctx);
+    }
+}
+
+/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
+/// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
+/// which decides that itself; any other end (a test returning, a headless run) passes through here
+/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
+/// and the web host moves fields out of the app.)
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LightcraftApp {
+    fn drop(&mut self) {
+        if !lightcraft_engine::gpu::shutting_down() {
+            let _ = lightcraft_engine::gpu::wait_warm_up(std::time::Duration::from_secs(30));
+        }
     }
 }
 

@@ -27,10 +27,10 @@ mod window;
 
 pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
-pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
+pub(crate) use crop::{crop_angle_label, crop_size_text};
 #[cfg(test)]
 use crop::{flipped_corners, outside_crop_mesh, rotate_cursor_turn};
 #[cfg(test)]
@@ -778,7 +778,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
         RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
-        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map),
+        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map, d),
         _ => {
             // side by side / stacked: Before shows the same frame, so a click in its view (white
             // balance, colour samples, targeted adjustment) means the same point of the photo.
