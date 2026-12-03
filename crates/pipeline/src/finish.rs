@@ -381,16 +381,8 @@ impl FinishParams {
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
-            // Apple ProRAW's chain applies Whites itself (`crate::proraw`), so its curve stage keeps only the curves
             sample_at_curve_stage: false,
-            curve_stage: match &proraw {
-                Some(_) => {
-                    let mut no_whites = s.clone();
-                    no_whites.light.whites = 0.0;
-                    crate::curve_stage::CurveStage::new(&no_whites)
-                }
-                None => crate::curve_stage::CurveStage::new(s),
-            },
+            curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
             to_out: space.from_working(),
@@ -525,6 +517,19 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },
+    }
+}
+
+/// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
+/// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
+/// ([`crate::curve_input`]) both build it here, so Whites applies once in each.
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate::curve_stage::CurveStage> {
+    if proraw && s.light.whites != 0.0 {
+        let mut no_whites = s.clone();
+        no_whites.light.whites = 0.0;
+        crate::curve_stage::CurveStage::new(&no_whites)
+    } else {
+        crate::curve_stage::CurveStage::new(s)
     }
 }
 
