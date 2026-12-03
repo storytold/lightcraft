@@ -55,9 +55,11 @@ fn input_follows_exposure_but_not_its_own_curve_or_later_curves() {
     assert_ne!(a.image, b.image);
 }
 
+/// Up to V17 the curves act on the encoded output, so a curve's input is the output of its predecessors. (V18:
+/// `v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools`.)
 #[test]
 fn each_curve_sees_exactly_its_predecessors_including_profile_contributions() {
-    let mut s = DevelopSettings::default();
+    let mut s = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     s.profile.id = "lc.film.golden-hour".into();
     s.curve.shadows = 45.0;
     s.curve.master = bent();
@@ -171,7 +173,8 @@ fn diagnostic_and_normal_renders_share_spatial_cache_without_changing_pixels() {
 fn input_uses_the_display_primaries_and_effective_edit() {
     let src = source();
     let info = SourceInfo::default();
-    let mut s = DevelopSettings::default();
+    // up to V17 the curves act on the encoded output, in the display's primaries (V18's read ProPhoto)
+    let mut s = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     s.light.exposure = 1.0;
     s.curve.lights = 55.0;
     s.curve.master = bent();
@@ -181,7 +184,7 @@ fn input_uses_the_display_primaries_and_effective_edit() {
     let mut effective = s.effective().into_owned();
     effective.curve = CurveInput::Red.predecessors(&effective.curve);
     assert_eq!(disabled.image, crate::render(&src, &info, &effective, &req).image);
-    let mut previous = DevelopSettings::default();
+    let mut previous = DevelopSettings { process: lightcraft_develop::Process::V17.version(), ..DevelopSettings::default() };
     previous.curve.lights = 45.0;
     let srgb = render(&src, &info, &previous, &req, None, CurveInput::Red).unwrap();
     for space in [OutputSpace::DisplayP3, OutputSpace::Rec2020] {
@@ -219,4 +222,20 @@ fn an_over_budget_brush_mask_fails_the_sample_instead_of_dropping_strokes() {
     let mut s = DevelopSettings::default();
     s.masks.push(brush(vec![stroke(0.2, 0.6)]));
     assert!(render(&source(), &SourceInfo::default(), &s, &full_size, None, CurveInput::Master).is_ok());
+}
+
+/// Under V18 the curves read the colour where the curve stage runs, after the tone map and before the colour tools:
+/// Saturation, which comes after them, leaves every curve's input alone; on V17 it is part of it (review on #4076).
+#[test]
+fn v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools() {
+    use lightcraft_develop::Process;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let on = |p: Process, saturation: f64| {
+            let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+            s.color.saturation = saturation;
+            sample(&s, ch).histogram
+        };
+        assert_eq!(on(Process::V18, -100.0), on(Process::V18, 0.0), "V18 {ch:?}: Saturation is after the curves");
+        assert_ne!(on(Process::V17, -100.0), on(Process::V17, 0.0), "V17 {ch:?}: the curves read the encoded output");
+    }
 }

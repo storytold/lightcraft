@@ -275,6 +275,9 @@ pub struct FinishParams {
     pub curves: Option<[Lut1; 3]>,
     /// Process V18's Whites and tone curves (they replace `curves`, which stays `None` from V18 on).
     pub curve_stage: Option<crate::curve_stage::CurveStage>,
+    /// A curve-input sample ([`crate::curve_input`]) under V18 is taken where the curve stage reads: right after it, as
+    /// sRGB-encoded linear ProPhoto, before the colour tools and the output.
+    pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
     pub vig: Option<Vig>,
@@ -368,6 +371,7 @@ impl FinishParams {
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             // Apple ProRAW's chain applies Whites itself (`crate::proraw`), so its curve stage keeps only the curves
+            sample_at_curve_stage: false,
             curve_stage: match &proraw {
                 Some(_) => {
                     let mut no_whites = s.clone();
@@ -608,6 +612,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
     let hdr = peak > 1.0;
+    let to_pro = crate::light_v3::prophoto_matrices().0;
     let mut out = vec![T::default(); w * h];
     // the vignette splits into a column term and a row term, so each is computed once
     let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
@@ -653,6 +658,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 
             // --- process V18: Whites and the tone curves, hue-preserving
             d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            if stop_after_curves && fp.sample_at_curve_stage {
+                let pro = mul3(&to_pro, d);
+                // (above SDR white stays above 1, beyond the curve's axes, as on the output path)
+                *px = store(vx_u + x, vy_u + y, pro.map(|v| linear_to_srgb(v.max(0.0))));
+                continue;
+            }
 
             // --- colour
             d = fp.ops.apply(d, l_sat, l_hue);
