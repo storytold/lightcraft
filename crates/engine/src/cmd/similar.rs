@@ -95,10 +95,10 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Search, Reads)> {
 }
 
 /// Why a content has no signature: none of its photos could be read (or `cancel` was set first), and
-/// whether one was left alone because its file is only online (#4857).
+/// how many of them were left alone because their files are only online (#4857).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Unread {
-    online_only: bool,
+    online_only: usize,
 }
 
 /// `content`'s signature, or why there is none. A decoder's panic is that photo's failure, not the
@@ -110,15 +110,14 @@ fn signature_of(content: &Content, cancel: &AtomicBool, background: bool) -> std
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let read = crate::guard::catch("Find Similar", || {
-            let load = || source.load_source();
-            let loaded = if background { crate::memory::in_background(load) } else { load() };
-            loaded.map(|decoded| lightcraft_pipeline::cull::signature(&decoded.image))
-        });
-        match read {
+        // (a decoder's panic is caught inside the background scope, so the thread's background mark is
+        // put back on the way out: the next search on this thread reads its photo as asked)
+        let read =
+            || crate::guard::catch("Find Similar", || source.load_source().map(|decoded| lightcraft_pipeline::cull::signature(&decoded.image)));
+        match if background { crate::memory::in_background(read) } else { read() } {
             Ok(Ok(v)) => return Ok(v),
-            Ok(Err(e)) => unread.online_only |= crate::cloud_files::is_online_only_error(&e),
-            Err(_) => {}
+            Ok(Err(e)) if crate::cloud_files::is_online_only_error(&e) => unread.online_only += 1,
+            Ok(Err(_)) | Err(_) => {}
         }
     }
     Err(unread)
@@ -155,10 +154,10 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
             let Some(content) = next else { break };
             match signature_of(&content, cancel, true) {
                 Ok(v) => keep(content.key, v),
-                Err(Unread { online_only: true }) => {
-                    online_only.fetch_add(1, Ordering::Relaxed);
+                // (each photo of the content counts: copies of one file are photos of their own)
+                Err(unread) => {
+                    online_only.fetch_add(unread.online_only, Ordering::Relaxed);
                 }
-                Err(_) => {}
             }
             progress(done.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         }
@@ -412,6 +411,29 @@ mod tests {
         found.sort_unstable();
         assert_eq!(found, [1, 3], "the online-only one isn't compared: {r}");
         assert_eq!(r["onlineOnly"], 1, "and the answer says so: {r}");
+    }
+
+    /// Two online-only photos with the same content are two photos not compared, not one.
+    #[test]
+    fn online_only_copies_of_one_content_count_as_photos() {
+        let files = Files::default();
+        files.online_only.lock().unwrap().extend(["/p/twin1.jpg".to_string(), "/p/twin3.jpg".to_string()]);
+        let (mut s, _) = session(&[("me1", None), ("twin1", Some("same")), ("twin3", Some("same"))], files);
+        let r = s.execute("library.findSimilar", &json!({"id": 1, "similarity": -1.0})).unwrap();
+        assert_eq!(r["onlineOnly"], 2, "{r}");
+    }
+
+    /// A decoder that panics in background work leaves the thread as it found it: a later search on
+    /// the same thread reads its searched photo as asked, even when that photo is only online.
+    #[test]
+    fn a_panic_in_background_work_leaves_the_thread_in_the_foreground() {
+        let files = Files::default();
+        *files.panics.lock().unwrap() = Some("/p/bad3.jpg".into());
+        let (mut s, _) = session(&[("bad3", None)], files);
+        let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
+        let content = reads.me.unwrap();
+        assert!(signature_of(&content, &AtomicBool::new(false), true).is_err(), "the panic is that photo's failure");
+        assert!(!crate::memory::is_background(), "the thread is back in the foreground");
     }
 
     #[test]
