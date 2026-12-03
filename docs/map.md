@@ -226,6 +226,11 @@ In the Map view (and only there; elsewhere the keys keep their meaning, see `doc
 | `=` / `-`, ⌘= / ⌘- | Zoom the map in / out |
 | ⌘0 | Fit to Photos |
 
+**By keyboard.** Tab reaches the pins; with a pin (or group) focused, the arrow keys move to the nearest pin in
+that direction, Return or Space selects its photos (⌘/Ctrl+Return adds them to the selection) and its preview
+shows, as on hover; the other Map keys keep working. Screen readers hear each pin as a button ("Photo pin" or
+"Group of 3 photos, 1 selected") that their Click action selects.
+
 **Hide Pins** (`H`, the bottom toolbar, `map.showPins {on?}`) hides the photo pins: hidden, they can't be clicked,
 hovered or dragged. Saved locations and the track log stay. The choice is saved with the window state (`ui.json`).
 
