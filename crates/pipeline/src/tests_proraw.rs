@@ -13,7 +13,7 @@ use crate::{DeepSamples, OutputDepth, PixelWindow, RenderRequest, SourceInfo, re
 
 /// A ProRAW-like curve: the same curve at 32 knots on luminance (the camera-curve path every
 /// process before V17 takes) and at 128 knots for Lightroom's chain.
-fn proraw_info() -> SourceInfo {
+pub(crate) fn proraw_info() -> SourceInfo {
     let f = |x: f32| (x.powf(0.6) * 0.98).min(0.9995);
     let at = |i: usize, n: usize| 2f32.powf(-12.0 + 12.0 * i as f32 / (n - 1) as f32);
     let camera = CameraTone::new(std::array::from_fn(|i| [at(i, 32), f(at(i, 32))])).unwrap();
