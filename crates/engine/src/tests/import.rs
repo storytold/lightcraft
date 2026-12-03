@@ -4982,6 +4982,12 @@ fn find_missing_hashless_copy_rechecks_its_originals_destination() {
     assert!(!outside.found.iter().any(|f| f.id == copy), "the original is outside this search: {outside:?}");
     let plan = plan_find_missing(&candidates, &folder.to_string_lossy()).unwrap();
     assert!(plan.found.iter().any(|f| f.id == copy), "{plan:?}");
+    let saved = std::fs::read(&target).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().file_size, saved.len() as u64);
+    std::fs::write(&target, b"x").unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert!(!result["found"].as_array().unwrap().iter().any(|f| f["id"] == copy.0), "the destination changed size: {result}");
+    std::fs::write(&target, saved).unwrap();
     s.execute("photo.relink", &json!({"id": original.0, "path": folder.join("b.png")})).unwrap();
     let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert!(!r["found"].as_array().unwrap().iter().any(|f| f["id"] == copy.0), "the original moved meanwhile: {r}");
@@ -5005,22 +5011,31 @@ fn find_missing_does_not_guess_a_hashless_copys_sibling_by_name() {
     let outside = dir.join("original.png");
     std::fs::rename(dir.join("moved/Trip-001.png"), &outside).unwrap();
     s.execute("photo.relink", &json!({"id": original.0, "path": outside})).unwrap();
+    s.execute("photo.relink", &json!({"id": copies[0].0, "path": outside})).unwrap();
     let target = dir.join("moved/a.png");
     let bytes = std::fs::read(&outside).unwrap();
     let mut impostor = bytes.clone();
     let at = impostor.len() - 20;
     impostor[at] ^= 0xff;
     std::fs::write(&target, impostor).unwrap();
-    s.execute("photo.relink", &json!({"id": copies[0].0, "path": target})).unwrap();
     let mut candidates = find_candidates(&s.catalog);
     candidates.iter_mut().find(|c| c.id == copies[1]).unwrap().hash = None;
     let folder = dir.join("moved");
+    let pending = plan_find_missing(&candidates, &folder.to_string_lossy()).unwrap();
+    assert!(pending.found.iter().any(|f| f.id == copies[1] && f.by == MatchBy::Name));
+    s.execute("photo.relink", &json!({"id": copies[0].0, "path": target})).unwrap();
+    let result = s.execute("library.findMissing", &pending.to_json()).unwrap();
+    assert!(!result["found"].as_array().unwrap().iter().any(|f| f["id"] == copies[1].0), "a sibling claimed the name-only match: {result}");
+    let mut candidates = find_candidates(&s.catalog);
+    candidates.iter_mut().find(|c| c.id == copies[1]).unwrap().hash = None;
     let plan = plan_find_missing(&candidates, &folder.to_string_lossy()).unwrap();
     assert!(!plan.found.iter().any(|f| f.id == copies[1]), "a sibling's name and size are not identity: {plan:?}");
     // A matching hash still permits sharing the sibling's file.
     std::fs::write(&target, &bytes).unwrap();
     let plan = plan_find_missing(&find_candidates(&s.catalog), &folder.to_string_lossy()).unwrap();
     assert!(plan.found.iter().any(|f| f.id == copies[1] && f.by == MatchBy::Name), "{plan:?}");
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert!(result["found"].as_array().unwrap().iter().any(|f| f["id"] == copies[1].0), "the hash confirms sharing: {result}");
 }
 
 /// A worker result is no longer a match if its destination vanished or became a directory.

@@ -273,6 +273,10 @@ impl FileOwners {
         }
     }
 
+    fn unclaimed(&self, path: &str) -> bool {
+        !self.0.contains_key(path)
+    }
+
     /// Only unclaimed paths and paths owned exclusively by this family may be used.
     fn available(&self, path: &str, master: PhotoId) -> bool {
         self.0.get(path).is_none_or(|owner| *owner == Some(master))
@@ -308,6 +312,8 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
+    /// Content hash confirmed by the worker for a same-name match, if any.
+    pub verified_name_hash: Option<String>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -329,10 +335,20 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
+    /// `{found: [{id, from, to, by, verifiedNameHash?}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
+        let found: Vec<Value> = self
+            .found
+            .iter()
+            .map(|f| {
+                let mut entry = json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()});
+                if let Some(hash) = &f.verified_name_hash {
+                    entry["verifiedNameHash"] = json!(hash);
+                }
+                entry
+            })
+            .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -352,6 +368,7 @@ impl FindPlan {
                     id: PhotoId(f.get("id")?.as_u64()?),
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
+                    verified_name_hash: str_param(f, "verifiedNameHash").map(str::to_owned),
                     by,
                 })
             })
@@ -473,7 +490,7 @@ pub fn plan_find_missing_within(candidates: &[FindCandidate], folder: &str, with
             && (c.size == 0 || size_of(path) == Some(c.size))
         {
             owners.claim(path, c.master);
-            plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path.clone(), by: MatchBy::Original });
+            plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path.clone(), by: MatchBy::Original, verified_name_hash: None });
             continue;
         }
         let name = name_key(&c.path);
@@ -486,6 +503,7 @@ pub fn plan_find_missing_within(candidates: &[FindCandidate], folder: &str, with
         // 1. same name and size, confirmed by the content hash
         let mut hit: Option<(String, MatchBy)> =
             hash.and_then(|h| named.iter().find(|f| hash_of(f).as_deref() == Some(h))).map(|f| (f.to_string(), MatchBy::Name));
+        let verified_name_hash = hit.as_ref().and(hash).map(str::to_owned);
         // 2. renamed: same content, and same size when one is on record
         if hit.is_none()
             && let Some(h) = hash
@@ -513,7 +531,7 @@ pub fn plan_find_missing_within(candidates: &[FindCandidate], folder: &str, with
         if hit.is_none() {
             // Family ownership allows sharing, but does not prove identity: a sibling may
             // have been deliberately relinked to another image with the same name and size.
-            let named: Vec<_> = named.into_iter().filter(|f| !owners.0.contains_key(f.as_str())).collect();
+            let named: Vec<_> = named.into_iter().filter(|f| owners.unclaimed(f)).collect();
             match named.as_slice() {
                 [one] => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
@@ -528,7 +546,7 @@ pub fn plan_find_missing_within(candidates: &[FindCandidate], folder: &str, with
         if originals.contains_key(&c.id) {
             located.insert(c.id, path.clone());
         }
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, verified_name_hash });
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -569,8 +587,11 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
             || (p.id != master
                 && (s.catalog.photo(master).and_then(|original| original.library_file()) == Some(f.to.as_str())
                     || accepted_originals.get(&master) == Some(&f.to)));
-        // The worker's match can disappear before its result reaches the session.
-        if !Path::new(&f.to).is_file() || !owners.available(&f.to, master) || !original_still_matches {
+        let may_share = f.by != MatchBy::Name || f.verified_name_hash.as_deref().is_some_and(|hash| stored_hash(p) == Some(hash));
+        let available = if may_share { owners.available(&f.to, master) } else { owners.unclaimed(&f.to) };
+        let file_matches =
+            std::fs::metadata(&f.to).is_ok_and(|m| m.is_file() && (f.by != MatchBy::Original || p.file_size == 0 || p.file_size == m.len()));
+        if !available || !original_still_matches || !file_matches {
             missing = missing.saturating_add(1);
             continue;
         }
