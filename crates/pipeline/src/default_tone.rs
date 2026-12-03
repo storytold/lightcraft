@@ -28,10 +28,7 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
 
 /// The default curve of `info` under `s`: from process V17, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
-    let v17 = match s.process.process() {
-        Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 => false,
-        Process::V17 => true,
-    };
+    let v17 = s.process.process() >= Process::V17;
     curve(info.default_tone.filter(|_| v17 && info.raw)?)
 }
 
