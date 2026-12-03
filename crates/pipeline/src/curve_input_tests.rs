@@ -239,3 +239,20 @@ fn v18_samples_where_the_curve_stage_reads_not_after_the_colour_tools() {
         assert_ne!(on(Process::V17, -100.0), on(Process::V17, 0.0), "V17 {ch:?}: the curves read the encoded output");
     }
 }
+
+/// On Apple ProRAW the chain applies Whites, so the curve stage the sample is built with leaves it out, as the render's
+/// does: Whites alone gives no stage, a curve a stage of its own (review on #4076).
+#[test]
+fn proraw_curve_input_applies_whites_once() {
+    use lightcraft_develop::Process;
+    let mut s = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+    s.light.whites = 40.0;
+    assert!(crate::finish::curve_stage_for(&s, false).is_some(), "elsewhere the stage applies Whites");
+    assert!(crate::finish::curve_stage_for(&s, true).is_none(), "on ProRAW the chain does");
+    s.curve.master = bent();
+    let with_curve = crate::finish::curve_stage_for(&s, true).expect("the curve");
+    let mut alone = s.clone();
+    alone.light.whites = 0.0;
+    let curve_only = crate::finish::curve_stage_for(&alone, false).expect("the curve");
+    assert_eq!(with_curve.base.v, curve_only.base.v, "the ProRAW stage is the curve without Whites");
+}
