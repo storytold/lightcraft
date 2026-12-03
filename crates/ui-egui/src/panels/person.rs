@@ -592,8 +592,8 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     } else if hovered || focused {
         p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
         // what a click does: the selection's check, dark, and blue while the pointer is on it, as ✓✓ (not while ✓✓ is
-        // in use: that one selects more)
-        if !aiming {
+        // in use: that one selects more); a click on a confirmed face selects nothing
+        if more && !aiming {
             selection_check(p, &t, r, pointing_at_check(ui, &resp, r));
         }
     }
