@@ -1629,6 +1629,42 @@ fn rating_exactly_or_at_most_zero_shows_the_unrated_photos() {
     }
 }
 
+/// The filter bar's Originals / Virtual copies choice shows the photos of one side only, combines with the other rules,
+/// and its chip names it and clears it (#5029).
+#[test]
+fn originals_or_virtual_copies_filter_shows_one_side() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let copies: Vec<u64> = made["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(copies.len(), 2);
+    let total = s.catalog.len();
+    let is_copy = |s: &crate::Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().copy_of.is_some();
+
+    s.execute("library.filter", &json!({"virtualCopy": true})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), copies.len(), "only the virtual copies");
+    assert!(copies.iter().all(|id| s.filter.matches(s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap(), &s.catalog)));
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog).iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Virtual copies"]);
+
+    s.execute("library.filter", &json!({"virtualCopy": false})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), total - copies.len(), "only the originals");
+    assert!(ids.iter().all(|id| !is_copy(&s, *id)));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Originals"]);
+
+    // it narrows together with the other rules: a copy rated 5 and the copies are one photo
+    s.execute("photo.rate", &json!({"rating": 5, "ids": [copies[0]]})).unwrap();
+    s.execute("library.filter", &json!({"virtualCopy": true, "rating": 5, "ratingOp": "exactly"})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), 1);
+
+    // the chip clears it
+    s.execute("library.filter", &json!({"rating": 0, "ratingOp": "atLeast"})).unwrap();
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.catalog.count(&s.filter), total);
+}
+
 #[test]
 fn find_similar_values_stay_within_zero_and_one() {
     let mut s = demo();
