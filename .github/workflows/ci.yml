@@ -23,10 +23,14 @@ jobs:
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      timeout-minutes: 90
-      # A green run takes about 40 min. A hung test is stopped at 80 min, so the log lists the
-      # processes still running and the leg fails as timed out instead of being cancelled at 90.
-      gate-timeout-minutes: 80
+      timeout-minutes: 150
+      # Measured on the same runner kind: main takes 32-49 min; the UI port's suite takes about 100 min (2 920
+      # UI tests, 8 of them heavy photo-rendering journeys worth ~21 min, against main's 1 982), so a hung test is
+      # stopped at 140 min. Splitting the UI suite across shard legs is the follow-up (work item: shard the gate);
+      # this ceiling is recorded, not guessed, and CI's report names each step's seconds so a further regression shows.
+      gate-timeout-minutes: 140
+      # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
+      command: RUST_TEST_THREADS=2 cargo xtask ci
       # xtask ci runs cargo test: the demo scene cache is per process, so nextest is slower here.
       tools: ""
       packages: >-
