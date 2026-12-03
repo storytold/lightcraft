@@ -107,9 +107,9 @@ pub(crate) fn finish(
     if let Some(display) = &request.display {
         fp.for_display(display, request.proof);
     }
-    // only the predecessors, wherever the process applies its curves (encoded output, or V17's curve stage)
+    // only the predecessors, wherever the process applies its curves (encoded output, or V18's curve stage)
     let predecessors = DevelopSettings { curve: input.predecessors(&settings.curve), ..settings.clone() };
-    fp.curves = if settings.process.process() < Process::V17 { crate::finish::curve_luts(&predecessors.curve) } else { None };
+    fp.curves = if settings.process.process() < Process::V18 { crate::finish::curve_luts(&predecessors.curve) } else { None };
     fp.curve_stage = crate::curve_stage::CurveStage::new(&predecessors);
     fp.refine_sat = 1.0;
     // the samples, and the 8-bit pixels as `finish` dithers them at the same place in the output

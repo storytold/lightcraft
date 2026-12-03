@@ -1,4 +1,4 @@
-//! Process V17's tone-curve stage ([`lightcraft_develop::Process::V17`]): Whites, the parametric curve and the point
+//! Process V18's tone-curve stage ([`lightcraft_develop::Process::V18`]): Whites, the parametric curve and the point
 //! curves. `docs/curve-stage.md` records how the model was measured and fitted.
 //!
 //! - Whites, the parametric curve, the master point curve, Contrast and Blacks act hue-preserving on linear ProPhoto
@@ -11,7 +11,7 @@
 //!   ([`response`]).
 //!
 //! The stage runs after the tone map and Process V4's calibrated Contrast and Blacks, before the colour stage. It
-//! replaces the curves of V16 and earlier on encoded output values; the tone map leaves Whites to it.
+//! replaces the curves of V17 and earlier on encoded output values; the tone map leaves Whites to it.
 
 use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
@@ -98,7 +98,7 @@ fn parametric(c: &ToneCurve) -> Lut1 {
 }
 
 /// The parametric curve as `s`'s process renders it, for the Edit panel's graph and its drag: the fitted regions
-/// under V17 at the default splits, else the analytic [`ParametricCurve`] (earlier processes, and V17 with moved
+/// under V18 at the default splits, else the analytic [`ParametricCurve`] (earlier processes, and V18 with moved
 /// splits). Whites is left out of the graph.
 #[derive(Clone, Debug)]
 pub struct ParametricGraph {
@@ -108,10 +108,10 @@ pub struct ParametricGraph {
 }
 
 impl ParametricGraph {
-    /// The graph for `s`: the fitted curve when `s`'s process is V17 or later and the splits are the defaults.
+    /// The graph for `s`: the fitted curve when `s`'s process is V18 or later and the splits are the defaults.
     pub fn new(s: &DevelopSettings) -> ParametricGraph {
         let model = ParametricCurve::new(&s.curve);
-        let fitted = (s.process.process() >= Process::V17 && default_splits(&s.curve)).then(|| fitted_parametric(model.amounts.map(|a| a as f32)));
+        let fitted = (s.process.process() >= Process::V18 && default_splits(&s.curve)).then(|| fitted_parametric(model.amounts.map(|a| a as f32)));
         ParametricGraph { model, fitted }
     }
 
@@ -222,9 +222,9 @@ fn monotone(lut: &mut Lut1) {
 }
 
 impl CurveStage {
-    /// The stage for `s`: `None` before V17, or when Whites, the parametric curve and every point curve are neutral.
+    /// The stage for `s`: `None` before V18, or when Whites, the parametric curve and every point curve are neutral.
     pub fn new(s: &DevelopSettings) -> Option<CurveStage> {
-        if s.process.process() < Process::V17 {
+        if s.process.process() < Process::V18 {
             return None;
         }
         let c = &s.curve;
@@ -312,14 +312,14 @@ fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
 
-    /// Default settings on process V17.
-    fn v17() -> DevelopSettings {
-        DevelopSettings { process: Process::V17.version(), ..Default::default() }
+    /// Default settings on process V18.
+    fn v18() -> DevelopSettings {
+        DevelopSettings { process: Process::V18.version(), ..Default::default() }
     }
 
-    /// V17 settings with only Whites at `v`.
+    /// V18 settings with only Whites at `v`.
     fn with_whites(v: f64) -> DevelopSettings {
-        let mut s = v17();
+        let mut s = v18();
         s.light.whites = v;
         s
     }
@@ -331,8 +331,8 @@ mod tests {
 
     #[test]
     fn earlier_processes_and_neutral_settings_have_no_stage() {
-        assert!(CurveStage::new(&v17()).is_none(), "neutral settings are the identity");
-        for p in Process::ALL.iter().filter(|p| **p < Process::V17) {
+        assert!(CurveStage::new(&v18()).is_none(), "neutral settings are the identity");
+        for p in Process::ALL.iter().filter(|p| **p < Process::V18) {
             let s = DevelopSettings { process: p.version(), ..with_whites(-50.0) };
             assert!(CurveStage::new(&s).is_none(), "{p:?}");
         }
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn regions_add_and_act_in_their_own_range() {
         let curve = |f: fn(&mut ToneCurve)| {
-            let mut s = v17();
+            let mut s = v18();
             f(&mut s.curve);
             CurveStage::new(&s).expect("a region set")
         };
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn other_splits_fall_back_to_the_analytic_curve() {
-        let mut s = v17();
+        let mut s = v18();
         s.curve.highlights = 50.0;
         s.curve.split_mid = 40.0;
         let stage = CurveStage::new(&s).expect("a region set");
@@ -422,7 +422,7 @@ mod tests {
     /// What the graph draws is the stage's base curve, and the analytic one where the stage uses that.
     #[test]
     fn the_graph_is_the_curve_the_stage_renders() {
-        let mut s = v17();
+        let mut s = v18();
         (s.curve.shadows, s.curve.darks, s.curve.lights, s.curve.highlights) = (40.0, -30.0, 25.0, -60.0);
         let graph = ParametricGraph::new(&s);
         assert!(graph.is_fitted());
@@ -437,14 +437,14 @@ mod tests {
         assert!(!moved.is_fitted());
         assert_eq!(moved.at(0.6), ParametricCurve::new(&s.curve).at(0.6));
         s.curve.split_mid = 50.0;
-        let v16 = DevelopSettings { process: Process::V16.version(), ..s };
-        assert!(!ParametricGraph::new(&v16).is_fitted());
+        let v17 = DevelopSettings { process: Process::V17.version(), ..s };
+        assert!(!ParametricGraph::new(&v17).is_fitted());
     }
 
     /// In every region, the amount a drag picks moves the drawn curve by the drag's motion.
     #[test]
     fn a_graph_drag_puts_the_fitted_curve_where_the_hand_is() {
-        let mut s = v17();
+        let mut s = v18();
         s.curve.darks = 30.0;
         let graph = ParametricGraph::new(&s);
         for (region, x) in [(0usize, 0.15f64), (1, 0.375), (2, 0.625), (3, 0.85)] {
@@ -468,7 +468,7 @@ mod tests {
     /// line with the hand; one that cannot reach it keeps its value instead of running to the end.
     #[test]
     fn a_graph_drag_follows_the_drawn_curve_where_it_is_flattened() {
-        let mut s = v17();
+        let mut s = v18();
         (s.curve.shadows, s.curve.darks, s.curve.lights, s.curve.highlights) = (-50.0, 100.0, 80.0, -100.0);
         let graph = ParametricGraph::new(&s);
         let x = 0.86;
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn colour_curves_act_per_channel_after_the_master() {
-        let mut s = v17();
+        let mut s = v18();
         s.curve.red = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.5, y: 0.7 }, Point { x: 1.0, y: 1.0 }];
         let stage = CurveStage::new(&s).expect("a red curve");
         let (to, from) = matrices();
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn refine_saturation_at_zero_undoes_what_the_curves_added() {
-        let mut s = v17();
+        let mut s = v18();
         s.curve.master = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.25, y: 0.15 }, Point { x: 0.75, y: 0.85 }, Point { x: 1.0, y: 1.0 }];
         let sat = |stage: &CurveStage| {
             let (to, from) = matrices();
