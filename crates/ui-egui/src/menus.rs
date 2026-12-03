@@ -17,7 +17,6 @@ pub(crate) use run::resize_brush;
 pub use run::{parse_rgb, run_ui_command};
 pub use ui_commands::{LANGUAGE_COMMANDS, UI_COMMANDS, language_from_command, ui_commands};
 
-pub mod menu_level;
 pub mod menubar;
 
 /// (id, label, shortcut, menu path)

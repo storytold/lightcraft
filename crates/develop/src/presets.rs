@@ -257,6 +257,8 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                     bv.cloned()
                 }
             }
+            // A model's id, version and digest are one discrete choice.
+            Value::Object(_) if k == "denoise_model" => interpolate_leaf(bv, pv, t),
             Value::Object(p) => Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t))),
             _ => interpolate_leaf(bv, pv, t),
         };
