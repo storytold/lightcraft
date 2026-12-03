@@ -299,7 +299,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
         inject(Fault::CorruptBackup);
     }
     match r {
-        Ok(()) => Ok(dst),
+        Ok(_) => Ok(dst),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
             Ok(true) => Ok(dst),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
