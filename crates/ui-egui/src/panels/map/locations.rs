@@ -372,7 +372,7 @@ impl Tree<'_> {
     /// those inside it left out; where the row is now greyed). Returns where to (none: the top level).
     fn move_menu(&self, ui: &mut egui::Ui, row: Moving, now: Option<u64>) -> Option<Option<u64>> {
         let mut to = None;
-        let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Move To"), |ui| {
+        let menu = ui.menu_button(crate::i18n::tr("Move To"), |ui| {
             let top = ui.add_enabled(now.is_some(), egui::Button::new(crate::i18n::tr("Top Level")));
             crate::widgets::register(ui, "map:move:top", top.rect);
             if top.clicked() {
@@ -406,7 +406,7 @@ impl Tree<'_> {
 fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
     let r = crate::text_field::TextField::singleline("field:locationName", text).width(120.0).show(ui);
     if !r.editing {
-        r.response.request_focus();
+        crate::text_field::focus(ui.ctx(), "field:locationName");
     }
     if r.committed() {
         Some(Some(text.clone()))
