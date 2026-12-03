@@ -247,7 +247,9 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         ui,
         ("unnamed-face", f.photo, f.index),
         r,
-        super::detail::host::Target::new(crate::i18n::tr("Unnamed face")).selected(selected),
+        super::detail::host::Target::new(crate::i18n::tr("Unnamed face"))
+            .tooltip(crate::i18n::tr("Click to select (Shift-click for a range), then type a name; double-click or right-click to open the photo"))
+            .selected(selected),
     );
     let real = super::detail::host::live(ui);
     if real {
@@ -296,8 +298,17 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         name(app, &[key], who);
         return;
     }
+    // a right click offers to open the photo, for a face too small or too odd to tell from its tile
+    let mut open = false;
+    super::detail::host::context_menu(ui, &host, crate::i18n::tr("Unnamed face"), |ui| {
+        let shown = craft::ui::menu::MenuItem::new(crate::i18n::tr("Open Photo").to_owned()).id_salt("unnamed-face-menu:open").show(ui);
+        if super::detail::host::live(ui) {
+            crate::widgets::register_response("unnamed-face-menu:open", shown.response.rect, &shown.response);
+            open = shown.ran;
+        }
+    });
     // a double click opens the photo, as in the grid; its second click must not undo the first one's selection
-    if host.double_clicked() {
+    if open || host.double_clicked() {
         let _ = app.run("library.select", json!({"ids": [f.photo], "active": f.photo}));
         let _ = app.run("view.detail", json!({}));
         // Escape comes back to the faces
