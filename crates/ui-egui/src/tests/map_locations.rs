@@ -1,0 +1,337 @@
+//! Saved locations on the Map view (LRC-MAP-LOCATIONS): the list with counts of the photos in
+//! view, `+` at the map's centre or around the selected photos, Go To, the checkbox selecting a
+//! location's photos, circles drawn on the map, the active one's centre and radius handles (and Lock
+//! Markers keeping them), Delete… asking first, and the Info panel hiding the map of a photo inside a
+//! private location until Show Map. The map is never online in tests.
+
+use egui::Pos2;
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+/// Paris ×3, London ×2, New York ×1 on the demo library's first six photos.
+const PLACES: [(f64, f64); 6] =
+    [(48.8584, 2.2945), (48.8606, 2.3376), (48.8530, 2.3499), (51.5007, -0.1246), (51.5081, -0.0759), (40.7484, -73.9857)];
+
+fn demo(size: [f32; 2]) -> (Headless, Vec<u64>) {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() }), size, 1.0);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(6).map(|p| p.0).collect();
+    for (id, (lat, lon)) in ids.iter().zip(PLACES) {
+        h.app.run("photo.setGps", json!({"ids": [id], "lat": lat, "lon": lon})).unwrap();
+    }
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 48.857, "lon": 2.32, "zoom": 12})).unwrap();
+    frames(&mut h, 4);
+    (h, ids)
+}
+
+fn frames(h: &mut Headless, n: usize) {
+    for _ in 0..n {
+        h.step();
+    }
+}
+
+fn state(h: &mut Headless) -> Value {
+    h.app.run("map.state", json!({})).unwrap()
+}
+
+fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn click(h: &mut Headless, at: Pos2, button: egui::PointerButton) {
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    frames(h, 2);
+}
+
+fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: a,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    for i in 1..=10 {
+        h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
+        h.step();
+    }
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: b,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    frames(h, 2);
+}
+
+fn location(h: &mut Headless, id: u64) -> Value {
+    h.app.session.execute("map.locations", &json!({})).unwrap()["locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == id)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn drawn(s: &Value, id: u64) -> Value {
+    s["locations"].as_array().unwrap().iter().find(|l| l["id"] == id).cloned().unwrap_or_else(|| panic!("location {id} drawn: {s}"))
+}
+
+#[test]
+fn the_list_makes_shows_and_selects_locations() {
+    let (mut h, ids) = demo([1300.0, 1000.0]);
+    // + with nothing placed selected: at the map's centre, then renamed in place
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    let plus = widget(&h, "map:location:new").expect("+ in the list").center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    let first = h.app.session.map.locations.list().first().cloned().expect("a location");
+    assert!((first.lat - 48.857).abs() < 0.01 && (first.lon - 2.32).abs() < 0.01, "{first:?}");
+    assert!(h.app.ui.map.renaming.is_some(), "its name is offered for editing");
+    h.request("ui.text", json!({"text": "Eiffel"}), std::time::Duration::from_secs(20));
+    h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    frames(&mut h, 3);
+    // (the text replaces the selected default name, or follows it)
+    let name = location(&mut h, first.id)["name"].as_str().unwrap().to_string();
+    assert!(name.ends_with("Eiffel"), "{name}");
+    // a location around the selected photos (Paris's three)
+    h.app.run("library.select", json!({"ids": &ids[..3]})).unwrap();
+    let r = h.app.run("map.location.new", json!({"name": "Paris"})).unwrap();
+    let paris = r["id"].as_u64().unwrap();
+    assert_eq!(r["photos"], 3, "{r}");
+    frames(&mut h, 3);
+    // the list shows it with the photos in view inside it; circles are drawn
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some());
+    let s = state(&mut h);
+    assert_eq!(drawn(&s, paris)["active"], true, "the new one is the active one");
+    // Go To from another view of the world
+    h.app.run("map.setView", json!({"lat": 0, "lon": 100, "zoom": 6})).unwrap();
+    frames(&mut h, 2);
+    let at = widget(&h, &format!("map:location:{paris}")).unwrap().center();
+    click(&mut h, at, egui::PointerButton::Primary);
+    let s = state(&mut h);
+    assert!((s["lat"].as_f64().unwrap() - 48.857).abs() < 0.05 && (s["lon"].as_f64().unwrap() - 2.33).abs() < 0.05, "{s}");
+    // the checkbox selects the location's photos in view, and clears them
+    h.app.run("library.select", json!({"ids": [ids[5]]})).unwrap();
+    frames(&mut h, 2);
+    let cb = widget(&h, &format!("map:location:check:{paris}")).unwrap().center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    let mut want = vec![ids[0], ids[1], ids[2], ids[5]];
+    want.sort_unstable();
+    assert_eq!(sel, want, "added to the selection");
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert_eq!(h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(), vec![ids[5]]);
+    // the commands
+    h.app.run("map.location.select", json!({"id": paris})).unwrap();
+    assert_eq!(h.app.session.selection.ids.len(), 3);
+    assert!(h.app.run("map.location.show", json!({"id": 999})).is_err());
+}
+
+#[test]
+fn the_active_locations_handles_move_it_unless_markers_are_locked() {
+    let (mut h, _) = demo([1300.0, 1000.0]);
+    let r = h.app.run("map.location.new", json!({"name": "Here"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.app.run("map.location.show", json!({"id": id})).unwrap();
+    frames(&mut h, 3);
+    let before = location(&mut h, id);
+    let d = drawn(&state(&mut h), id);
+    let (c, r_px) = (egui::pos2(d["x"].as_f64().unwrap() as f32, d["y"].as_f64().unwrap() as f32), d["radiusPx"].as_f64().unwrap() as f32);
+    // the radius handle: twice as far
+    drag(&mut h, egui::pos2(c.x + r_px, c.y), egui::pos2(c.x + 2.0 * r_px, c.y));
+    let after = location(&mut h, id);
+    let ratio = after["radius"].as_f64().unwrap() / before["radius"].as_f64().unwrap();
+    assert!((ratio - 2.0).abs() < 0.1, "{before} → {after}");
+    // the centre handle: moves it
+    drag(&mut h, c, c + egui::vec2(80.0, 40.0));
+    let moved = location(&mut h, id);
+    assert!(
+        moved["lat"].as_f64().unwrap() < before["lat"].as_f64().unwrap() && moved["lon"].as_f64().unwrap() > before["lon"].as_f64().unwrap(),
+        "{moved}"
+    );
+    // Lock Markers keeps it: the drag pans instead
+    h.app.run("map.lockMarkers", json!({"on": true})).unwrap();
+    frames(&mut h, 2);
+    let d = drawn(&state(&mut h), id);
+    let c = egui::pos2(d["x"].as_f64().unwrap() as f32, d["y"].as_f64().unwrap() as f32);
+    drag(&mut h, c, c + egui::vec2(60.0, 0.0));
+    assert_eq!(location(&mut h, id)["lat"], moved["lat"]);
+    assert_eq!(location(&mut h, id)["lon"], moved["lon"]);
+}
+
+#[test]
+fn delete_asks_first_and_private_hides_the_info_panel_map() {
+    let (mut h, ids) = demo([1400.0, 1800.0]);
+    // nothing selected: at the map's centre (48.857, 2.32), a kilometre round
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    let r = h.app.run("map.location.new", json!({"name": "Home"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    // Private from the row's menu
+    let row = widget(&h, &format!("map:location:{id}")).unwrap().center();
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let private = widget(&h, "map:location:menu:private").expect("the row's menu").center();
+    click(&mut h, private, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, id)["private"], true);
+    // a photo inside it: the Info panel shows no map until Show Map
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 48.857, "lon": 2.32})).unwrap();
+    h.app.run("library.select", json!({"ids": [ids[0]]})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 4);
+    assert!(widget(&h, "info:miniMap").is_none(), "hidden inside a private location");
+    let show = widget(&h, "button:showPrivateMap").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    frames(&mut h, 2);
+    assert!(widget(&h, "info:miniMap").is_some(), "shown when asked");
+    // moved into another private location, it asks again; back in the first, it doesn't
+    h.app.run("map.location.add", json!({"name": "Cabin", "lat": 45.0, "lon": 6.0, "radius": 1000.0, "private": true})).unwrap();
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 45.0, "lon": 6.0})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "info:miniMap").is_none(), "another private location: hidden again");
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 48.857, "lon": 2.32})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "info:miniMap").is_some(), "the location already shown");
+    // Delete… asks first; Delete removes it
+    let row = widget(&h, &format!("map:location:{id}")).unwrap().center();
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let del = widget(&h, "map:location:menu:delete").expect("Delete… in the menu").center();
+    click(&mut h, del, egui::PointerButton::Primary);
+    assert!(!location(&mut h, id).is_null(), "nothing deleted before the confirmation");
+    let yes = widget(&h, "map:location:confirmDelete").expect("the confirmation").center();
+    click(&mut h, yes, egui::PointerButton::Primary);
+    assert!(location(&mut h, id).is_null());
+    // a new private place where the deleted one was asks again: the approval was for that location
+    let cabin = h.app.run("map.locations", json!({})).unwrap()["locations"][0]["id"].as_u64().unwrap();
+    h.app.run("map.location.remove", json!({"id": cabin})).unwrap();
+    let flat = h.app.run("map.location.add", json!({"name": "Flat", "lat": 48.8572, "lon": 2.3203, "radius": 1000.0, "private": true})).unwrap();
+    assert_ne!(flat["id"].as_u64(), Some(id), "a deleted location's id isn't given out again");
+    frames(&mut h, 3);
+    assert!(widget(&h, "info:miniMap").is_none(), "hidden: Show Map was for another place");
+}
+
+fn folder_of(h: &Headless, location: u64) -> Option<u64> {
+    h.app.session.map.locations.get(location).and_then(|l| l.folder)
+}
+
+/// Given Europe ▸ France ▸ Paris and Europe ▸ London, When Europe is closed, Then nothing inside it
+/// is listed until it is opened again (the state saved with the folder); its checkbox selects the
+/// photos of every location inside it, at any depth.
+#[test]
+fn folders_open_and_close_and_their_checkbox_selects_every_location_inside() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let europe = h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap()["id"].as_u64().unwrap();
+    let france = h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap()["id"].as_u64().unwrap();
+    let paris = h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": france})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let london =
+        h.app.run("map.location.add", json!({"name": "London", "lat": 51.505, "lon": -0.1, "radius": 5000, "folder": europe})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "an open folder lists what it holds");
+    let toggle = widget(&h, &format!("icon:map:folder:toggle:{europe}")).expect("Europe's disclosure button").center();
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:folder:{france}")).is_none() && widget(&h, &format!("map:location:{london}")).is_none(), "closed");
+    assert_eq!(h.app.session.map.locations.folder(europe).map(|f| f.open), Some(false), "kept with the folder");
+    click(&mut h, toggle, egui::PointerButton::Primary);
+    assert!(widget(&h, &format!("map:location:{paris}")).is_some(), "open again");
+    // Europe's checkbox: the photos of Paris (in France) and London
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 2);
+    let cb = widget(&h, &format!("map:folder:check:{europe}")).unwrap().center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    let mut want = ids[..5].to_vec();
+    want.sort_unstable();
+    assert_eq!(sel, want, "Paris's three and London's two");
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(h.app.session.selection.ids.is_empty(), "and cleared");
+}
+
+/// A location dragged onto a folder goes into it, dragged onto the list's header back to the top
+/// level; the right-click menu's Move To does the same; a folder dropped on itself stays put.
+#[test]
+fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let row = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} listed")).center();
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, &format!("map:folder:{trips}")));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), Some(trips), "dropped on the folder");
+    let (from, onto) = (row(&h, &format!("map:location:{home}")), row(&h, "map:locations:header"));
+    drag(&mut h, from, onto);
+    assert_eq!(folder_of(&h, home), None, "dropped on the header: the top level");
+    // Move To ▸ Trips from the row's menu
+    let at = row(&h, &format!("map:location:{home}"));
+    click(&mut h, at, egui::PointerButton::Secondary);
+    let move_to = row(&h, "map:menu:moveTo");
+    h.app.synthetic.push(egui::Event::PointerMoved(move_to));
+    frames(&mut h, 3);
+    let at = row(&h, &format!("map:move:{trips}"));
+    click(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
+    // a folder dropped on itself: refused, nothing changes
+    let at = row(&h, &format!("map:folder:{trips}"));
+    drag(&mut h, at, at + egui::vec2(30.0, 0.0));
+    assert_eq!(h.app.session.map.locations.folder(trips).and_then(|f| f.parent), None);
+}
+
+/// Given a folder picked inside a closed folder, both closed, When `+` makes a location, Then it
+/// goes into the picked folder and both open, so the new row is listed with its name to edit.
+#[test]
+fn a_new_location_in_a_closed_folder_opens_it_to_be_named() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let outer = h.app.run("map.folder.add", json!({"name": "Outer"})).unwrap()["id"].as_u64().unwrap();
+    let inner = h.app.run("map.folder.add", json!({"name": "Inner", "parent": outer})).unwrap()["id"].as_u64().unwrap();
+    for id in [inner, outer] {
+        h.app.run("map.folder.update", json!({"id": id, "open": false})).unwrap();
+    }
+    h.app.ui.map.active_folder = Some(inner);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    frames(&mut h, 3);
+    let plus = widget(&h, "map:location:new").unwrap().center();
+    click(&mut h, plus, egui::PointerButton::Primary);
+    let made = h.app.ui.map.active_location.expect("a location was made");
+    assert_eq!(folder_of(&h, made), Some(inner));
+    let open = |id| h.app.session.map.locations.folder(id).is_some_and(|f| f.open);
+    assert!(open(inner) && open(outer), "the folders above it opened");
+    assert!(h.app.ui.map.renaming.as_ref().is_some_and(|(id, _)| *id == made), "named in place");
+}
+
+/// Location ids start at 1 in every library: opening another one forgets the Map view's
+/// saved-location state, so library B's location 3 doesn't inherit A's Delete… confirmation.
+#[test]
+fn opening_another_library_forgets_the_saved_location_state() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    let m = &mut h.app.ui.map;
+    m.active_location = Some(id);
+    m.confirm_delete = Some(id);
+    m.renaming = Some((id, "Home".into()));
+    m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
+    let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
+    assert!(r.is_ok(), "{r:?}");
+    let m = &h.app.ui.map;
+    assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
