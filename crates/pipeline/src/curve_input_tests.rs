@@ -256,3 +256,28 @@ fn proraw_curve_input_applies_whites_once() {
     let curve_only = crate::finish::curve_stage_for(&alone, false).expect("the curve");
     assert_eq!(with_curve.base.v, curve_only.base.v, "the ProRAW stage is the curve without Whites");
 }
+
+/// On Apple ProRAW under V18, Whites moves the curve editor's input histogram as far as it moves the render, not
+/// twice as far: the sample's stage leaves Whites to the ProRAW chain as the render's does (review on #4076).
+#[test]
+fn proraw_whites_moves_the_input_histogram_once() {
+    use lightcraft_develop::Process;
+    let info = crate::tests_proraw::proraw_info();
+    let src = Arc::new(lightcraft_scenes::demo_library()[0].render(160, 106));
+    let req = RenderRequest::fit(160, 106);
+    let mean = |h: &crate::Histogram| {
+        let n: u64 = h.luma.iter().map(|&c| u64::from(c)).sum();
+        h.luma.iter().enumerate().map(|(i, &c)| i as f64 * f64::from(c)).sum::<f64>() / n.max(1) as f64
+    };
+    let at = |whites: f64| {
+        let mut s = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::for_raw(5200.0, 4.0) };
+        s.light.whites = whites;
+        let input = render(&src, &info, &s, &req, None, CurveInput::Parametric).unwrap().histogram;
+        let output = crate::render(&src, &info, &s, &req).histogram;
+        (mean(&input), mean(&output))
+    };
+    let ((i0, o0), (i1, o1)) = (at(0.0), at(60.0));
+    let (moved_in, moved_out) = (i1 - i0, o1 - o0);
+    assert!(moved_out > 1.0, "Whites brightens the ProRAW render: {o0} -> {o1}");
+    assert!(moved_in < 1.15 * moved_out, "the input histogram moves {moved_in} bins for the render's {moved_out}");
+}
