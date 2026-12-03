@@ -355,6 +355,15 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
     if keymap.iter().any(|(other, sc)| other != id && find_bindable(other).is_some() && parse(sc) == Some(shortcut)) { None } else { Some(command) }
 }
 
+/// Whether the Map view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
+/// map style there, not the Light section): the menus then don't show it on `id`, so the macOS menu
+/// bar doesn't claim the key before the Map view sees it.
+pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
+    let (Some(b), Some(key)) = (find_bindable(id), parse(sc)) else { return false };
+    app.ui.view == crate::state::ViewMode::Map
+        && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id)
+}
+
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
