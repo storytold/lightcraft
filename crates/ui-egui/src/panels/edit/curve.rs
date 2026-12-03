@@ -78,6 +78,12 @@ fn drag_ends(ui: &egui::Ui, dragging: bool, stopped: bool) -> bool {
     dragging && (stopped || released)
 }
 
+/// Begin a graph drag's history for [`settled_release`] at the press, which egui's first dragged
+/// frame has usually left already (past the drag threshold).
+fn start_drag_settle<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, press: Pos2) {
+    ui.data_mut(|d| d.insert_temp(id, ReleaseSettle::<V>::from_press([press.x, press.y])));
+}
+
 /// Keep one frame of a graph drag (the time, the pointer, the value it set) for [`settled_release`].
 fn record_drag_frame<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value: V) {
     let (t, pos) = ui.input(|i| (i.time, i.pointer.latest_pos()));
@@ -91,8 +97,9 @@ fn record_drag_frame<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::I
 /// frames before the click ends: that motion arrives as drag motion and would land in the undo step.
 /// When the pointer rested and then only jerked like that, this is the value from the rest (#4228).
 fn settled_release<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id) -> Option<V> {
-    let t = ui.input(|i| i.time);
-    ui.data_mut(|d| d.remove_temp::<ReleaseSettle<V>>(id)).and_then(|s| s.on_release(t))
+    // the release's own frame records nothing, so where it left the pointer is passed on
+    let (t, at) = ui.input(|i| (i.time, i.pointer.latest_pos()));
+    ui.data_mut(|d| d.remove_temp::<ReleaseSettle<V>>(id)).and_then(|s| s.on_release(t, at.map(|p| [p.x, p.y])))
 }
 
 /// How close (screen points) to the curve a press counts as grabbing it.
@@ -138,10 +145,8 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         let initial_amount = model.amounts.get(region).copied().unwrap_or(0.0);
         let start_pos = to_screen(x, model.at(x));
         dragged = Some((region, x, initial_amount, start_pos.y));
-        ui.data_mut(|dd| {
-            dd.insert_temp(cursor_id, start_pos);
-            dd.remove::<ReleaseSettle<f64>>(settle_id);
-        });
+        ui.data_mut(|dd| dd.insert_temp(cursor_id, start_pos));
+        start_drag_settle::<f64>(ui, settle_id, q);
     }
     if let Some((region, x, initial_amount, start_y)) = dragged
         && resp.dragged()
@@ -431,7 +436,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     {
         // pick the point under the press, not where the pointer is once the drag threshold passed
         let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-        ui.data_mut(|dd| dd.remove::<ReleaseSettle<Point>>(settle_id));
+        start_drag_settle::<Point>(ui, settle_id, q);
         match nearest(q) {
             Some((i, dist)) if dist < 10.0 => dragging = Some(i),
             _ => {

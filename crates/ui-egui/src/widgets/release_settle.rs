@@ -54,6 +54,13 @@ impl<V: Copy> Default for ReleaseSettle<V> {
 }
 
 impl<V: Copy> ReleaseSettle<V> {
+    /// A drag pressed at `press` (screen points). egui reports a drag only once the pointer has
+    /// passed its drag threshold, so the first frame pushed may already be far from the press: a
+    /// pull of one frame and a rest there would otherwise not count as having moved.
+    pub(crate) fn from_press(press: [f32; 2]) -> Self {
+        Self { origin: press.iter().all(|c| c.is_finite()).then_some(press), ..Self::default() }
+    }
+
     /// One frame of the drag: the time (seconds), the pointer (screen points) and the value the
     /// frame set. A frame with a time or position that is not finite, or older than the last one,
     /// is left out.
@@ -73,11 +80,12 @@ impl<V: Copy> ReleaseSettle<V> {
         }
     }
 
-    /// The value to commit when the drag is released at time `t` instead of the last one pushed,
-    /// or `None` to keep the last one: `Some` only when the pointer had rested after moving and
-    /// then jerked briefly and not far (no frame since the rest farther than [`JERK_DISTANCE`]) before
-    /// the release.
-    pub(crate) fn on_release(&self, t: f64) -> Option<V> {
+    /// The value to commit when the drag is released at time `t`, with the pointer `at` (if known),
+    /// instead of the last one pushed, or `None` to keep the last one: `Some` only when the pointer
+    /// had rested after moving and then jerked briefly and not far (no frame since the rest, nor the
+    /// release, farther than [`JERK_DISTANCE`]) before the release. The release's own frame pushes
+    /// nothing, so its motion counts only through `at`.
+    pub(crate) fn on_release(&self, t: f64, at: Option<[f32; 2]>) -> Option<V> {
         let last = self.samples.back()?;
         let moved_at = self.moved_at?;
         if !t.is_finite() {
@@ -91,7 +99,8 @@ impl<V: Copy> ReleaseSettle<V> {
         })?;
         // the farthest the pointer got from the rest, not only where it ended: a pull out and back
         // is the hand's
-        let reach = self.samples.iter().skip(i + 1).map(|s| distance(end.pos, s.pos)).fold(0.0_f32, f32::max);
+        let released = at.filter(|p| p.iter().all(|c| c.is_finite()));
+        let reach = self.samples.iter().skip(i + 1).map(|s| s.pos).chain(released).map(|p| distance(end.pos, p)).fold(0.0_f32, f32::max);
         // a rest may begin on the frame that moved the pointer there
         (moved_at <= rest_start && t - end.t <= JERK_SECONDS && distance(end.pos, last.pos) > 0.0 && reach <= JERK_DISTANCE).then_some(end.value)
     }
@@ -155,7 +164,7 @@ mod tests {
         // the finger springs back up 17 pt over 5 frames before the click ends
         path.extend(line(*path.last().unwrap(), [rested[0] - 10.0, rested[1] - 17.0], 5));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), resting_value);
+        assert_eq!(s.on_release(up, None), resting_value);
     }
 
     #[test]
@@ -163,7 +172,7 @@ mod tests {
         let mut path = vec![[0.0, 0.0]];
         path.extend(line([0.0, 0.0], [0.0, 120.0], 40));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -173,7 +182,7 @@ mod tests {
         // 20 pt, slowly enough to take twice the jerk window
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] - 20.0], frames_for(JERK_SECONDS * 2.0)));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -182,7 +191,7 @@ mod tests {
         path.extend(rest(rested, frames_for(REST_SECONDS / 2.0)));
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] - 15.0], 4));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -191,7 +200,7 @@ mod tests {
         path.extend(rest(rested, frames_for(REST_SECONDS * 2.0)));
         path.push(*path.last().unwrap());
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -200,7 +209,7 @@ mod tests {
         let mut path = rest([0.0, 0.0], frames_for(REST_SECONDS * 2.0));
         path.extend(line(*path.last().unwrap(), [0.0, 40.0], 5));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -209,7 +218,7 @@ mod tests {
         path.extend(rest(rested, frames_for(REST_SECONDS * 2.0)));
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] - (JERK_DISTANCE + 120.0)], 8));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -220,7 +229,7 @@ mod tests {
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] + 110.0], 4));
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] + 40.0], 4));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), None);
+        assert_eq!(s.on_release(up, None), None);
     }
 
     #[test]
@@ -231,7 +240,46 @@ mod tests {
         let resting_value = path.last().map(|p| p[1]);
         path.extend(line(*path.last().unwrap(), [0.0, 12.0], 4));
         let (s, up) = drag(&path, 1.0);
-        assert_eq!(s.on_release(up), resting_value);
+        assert_eq!(s.on_release(up, None), resting_value);
+    }
+
+    /// The drag `path` describes, pressed at `press` before its first frame.
+    fn drag_pressed_at(press: [f32; 2], path: &[[f32; 2]], t0: f64) -> ReleaseSettle<f32> {
+        let mut s = ReleaseSettle::from_press(press);
+        for (k, &p) in path.iter().enumerate() {
+            s.push(t0 + k as f64 * DT, p, p[1]);
+        }
+        s
+    }
+
+    #[test]
+    fn a_rest_right_after_the_drag_threshold_counts_once_the_press_is_known() {
+        // egui reports the drag only past its threshold: the first frame is already 30 pt from the
+        // press, and the pointer rests there before the jerk
+        let mut path = rest([0.0, 30.0], frames_for(REST_SECONDS * 2.0));
+        let resting_value = path.last().map(|p| p[1]);
+        path.extend(line(*path.last().unwrap(), [0.0, 12.0], 4));
+        let (unseeded, up) = drag(&path, 1.0);
+        assert_eq!(unseeded.on_release(up, None), None, "without the press, the drag seems to begin at the rest");
+        assert_eq!(drag_pressed_at([0.0, 0.0], &path, 1.0).on_release(up, None), resting_value);
+        // a press held still is no rest after moving, also when the press is known
+        let mut held = rest([0.0, 0.0], frames_for(REST_SECONDS * 2.0));
+        held.extend(line(*held.last().unwrap(), [0.0, 20.0], 4));
+        assert_eq!(drag_pressed_at([0.0, 0.0], &held, 1.0).on_release(1.0 + held.len() as f64 * DT, None), None);
+    }
+
+    #[test]
+    fn a_release_that_lands_farther_than_a_jerk_is_kept() {
+        let (mut path, rested) = rocked_down();
+        path.extend(rest(rested, frames_for(REST_SECONDS * 2.0)));
+        let resting_value = path.last().map(|p| p[1]);
+        path.extend(line(*path.last().unwrap(), [rested[0], rested[1] - 20.0], 3));
+        let (s, up) = drag(&path, 1.0);
+        // the release's own frame pushes nothing: only its position tells how far it went
+        let far = [rested[0], rested[1] - JERK_DISTANCE - 20.0];
+        assert_eq!(s.on_release(up, Some(far)), None, "motion beyond a jerk in the release frame is the hand's");
+        assert_eq!(s.on_release(up, Some([rested[0], rested[1] - 25.0])), resting_value, "a release within reach still settles");
+        assert_eq!(s.on_release(up, Some([f32::NAN, 0.0])), resting_value, "a position that is not finite is left out");
     }
 
     #[test]
@@ -241,7 +289,7 @@ mod tests {
         path.extend(line(*path.last().unwrap(), [rested[0], rested[1] - 10.0], 3));
         let (s, last) = drag(&path, 1.0);
         // no frame ran between the jerk and a release that came well after it
-        assert_eq!(s.on_release(last + JERK_SECONDS * 2.0), None);
+        assert_eq!(s.on_release(last + JERK_SECONDS * 2.0, None), None);
     }
 
     #[test]
@@ -255,9 +303,9 @@ mod tests {
         s.push(up, [f32::INFINITY, 0.0], 0.0);
         s.push(up, [0.0, f32::NAN], 0.0);
         s.push(0.5, [500.0, 500.0], 500.0);
-        assert_eq!(s.on_release(up), resting_value);
-        assert_eq!(s.on_release(f64::NAN), None);
-        assert_eq!(ReleaseSettle::<f32>::default().on_release(up), None);
+        assert_eq!(s.on_release(up, None), resting_value);
+        assert_eq!(s.on_release(f64::NAN, None), None);
+        assert_eq!(ReleaseSettle::<f32>::default().on_release(up, None), None);
     }
 
     #[test]

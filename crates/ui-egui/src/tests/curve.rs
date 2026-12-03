@@ -814,6 +814,13 @@ impl<'a> Hand<'a> {
         self.h.step();
         self.h.step();
     }
+
+    /// A last move of `dy` points and the release, in one frame.
+    fn lift_after(&mut self, dy: f32) {
+        self.at[1] += dy;
+        self.h.events.push(egui::Event::PointerMoved(egui::pos2(self.at[0], self.at[1])));
+        self.lift();
+    }
 }
 
 fn button(at: [f32; 2], pressed: bool) -> egui::Event {
@@ -862,6 +869,60 @@ fn lifting_the_finger_after_a_rest_leaves_the_point_where_it_rested() {
     hand.lift();
     assert_eq!(pts(&develop(&h).curve.master), rested, "the point stays where the hand rested");
     assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for the gesture");
+}
+
+/// egui starts a drag only once the pointer has passed its threshold, so a pull of one frame lands
+/// the drag's first frame already where the hand then rests: the rest still counts as coming after
+/// a move, on both curves.
+#[test]
+fn a_rest_right_after_a_one_frame_pull_still_drops_the_jerk() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let c = develop(&h).curve;
+    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    hand.slide(30.0, 1).rest(12);
+    let rested = develop(hand.h).curve.lights;
+    assert!(rested < 60.0, "the pull moved Lights: {rested}");
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(develop(&h).curve.lights, rested, "parametric: the release keeps the rested amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 1).rest(12);
+    let rested = pts(&develop(hand.h).curve.master);
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(pts(&develop(&h).curve.master), rested, "point curve: the point stays where the hand rested");
+}
+
+/// The release's own frame moves nothing on the graph, but how far the pointer went in it still
+/// counts: past a jerk's reach, the motion is the hand's and the drag keeps its last held value.
+#[test]
+fn a_release_frame_that_goes_farther_than_a_jerk_keeps_the_last_value() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let c = develop(&h).curve;
+    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = develop(hand.h).curve.lights;
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(develop(&h).curve.lights, held, "parametric: the release keeps the last held amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = pts(&develop(hand.h).curve.master);
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(pts(&develop(&h).curve.master), held, "point curve: the point stays where it was last held");
 }
 
 /// A drag that keeps moving until the click ends is the hand's own motion: it ends where the pointer
