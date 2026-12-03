@@ -336,9 +336,9 @@ fn read_capped(path: &Path) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The [`tokens`] of each word, the "mm" belonging to its focal length ("18-46 mm f/3.5" → [18, 46, mm], [f, 3.5]).
+/// The [`tokens`] of each word, a range and its "mm" being one word ("18 - 46 mm f/3.5" → [18, 46, mm], [f, 3.5]).
 fn words(s: &str) -> Vec<Vec<String>> {
-    s.to_lowercase().replace(" mm", "mm").split_whitespace().map(tokens).collect()
+    s.to_lowercase().replace(" mm", "mm").replace(" -", "-").replace("- ", "-").split_whitespace().map(tokens).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").

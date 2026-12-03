@@ -492,6 +492,9 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
         ("Testcam 8.8-36.8mm f/1.8-4", false),
         ("Testcam 4-8.8-36.8mm f/1.8-2.8", false),
         ("Testcam 36.8mm f/1.8-2.8", false),
+        ("Testcam C1 8.8 - 36.8 mm f/1.8 - 2.8", true),
+        ("Testcam 4 - 8.8-36.8mm f/1.8-2.8", false),
+        ("Testcam 4 mm - 8.8-36.8 mm f/1.8-2.8", false),
     ] {
         let mut named = db.clone();
         named.lenses[0].models = vec![name.into()];
