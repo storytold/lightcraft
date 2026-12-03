@@ -613,6 +613,11 @@ fn main() -> eframe::Result {
                 // HDR display: SDR unless the surface, platform and display all allow HDR
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
+                #[cfg(target_os = "macos")]
+                {
+                    // The SDK needs the same menu choice at install time as the desktop host uses below.
+                    app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
+                }
                 app.try_install_framework(&cc.egui_ctx)?;
                 // Nightly is updated by the Launcher, never by the app's own release feed.
                 if !nightly {
@@ -698,8 +703,7 @@ fn main() -> eframe::Result {
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
-                let menu =
-                    (std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none()).then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
+                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
                 // the GPU renderer on the window's device, when GPU rendering is on
                 // (LIGHTCRAFT_GPU_WINDOW=0: a device of its own, renders read back - for comparison or a driver
                 // that misbehaves with compute and drawing on one device)
