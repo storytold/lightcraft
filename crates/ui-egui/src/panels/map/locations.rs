@@ -847,8 +847,9 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         "setRadius" => {
             let typed = v.as_str().unwrap_or_default().trim().replace(',', ".");
             let unit = unit_of(&m.radius_unit);
-            // the radius as shown, unedited: kept as it is (its shown decimals may have rounded it)
-            let unchanged = app.session.map.locations.get(id).is_some_and(|l| radius_text(l.radius, unit) == typed);
+            // the radius as shown, unedited: kept as it is (its shown decimals may have rounded it); a
+            // number typed is read in the unit picked, even one that matches the rounded display
+            let unchanged = !m.radius_typed && app.session.map.locations.get(id).is_some_and(|l| radius_text(l.radius, unit) == typed);
             match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
                 Some(_) if unchanged => {
                     m.editing_radius = None;

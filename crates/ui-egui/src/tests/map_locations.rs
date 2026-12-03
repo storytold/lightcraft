@@ -597,6 +597,32 @@ fn edit_radius_switching_the_unit_keeps_the_radius() {
     assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(1500.0), "unchanged");
 }
 
+/// Given a 1.5 km location in Edit Radius…, When 0.932 is typed (what 1.5 km shows in miles) and
+/// miles picked, Then Apply saves 0.932 miles: a typed number is read in the unit picked.
+#[test]
+fn edit_radius_reads_a_typed_number_in_the_unit_picked() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    // the field has the focus with its text selected: typing replaces it
+    h.app.synthetic.push(egui::Event::Text("0.932".into()));
+    frames(&mut h, 2);
+    let unit = at(&h, "dropdown:map:radiusUnit");
+    click(&mut h, unit, egui::PointerButton::Primary);
+    let mi = at(&h, "map:radiusUnit:mi");
+    click(&mut h, mi, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"), "the typed text stays");
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    let r = location(&mut h, spot)["radius"].as_f64().unwrap();
+    assert!(r != 1500.0 && (r - 0.932 * 1609.344).abs() < 0.01, "0.932 mi saved: {r}");
+}
+
 /// Given more saved locations than the list shows, When photos are let go where a scrolled-out
 /// row's rect lies (under the Albums section), Then no location takes them.
 #[test]
