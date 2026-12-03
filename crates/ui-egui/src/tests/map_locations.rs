@@ -470,6 +470,48 @@ fn the_saved_locations_tree_works_by_keys() {
     assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
 }
 
+/// Given a saved location's row with the keyboard focus, When the Menu key is pressed, Then its menu
+/// opens (as a right-click does), and Tab and Return reach and run Rename…; Shift+F10 opens it too.
+#[test]
+fn a_saved_location_rows_menu_opens_by_keyboard() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": shift}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let focus_row = |h: &mut Headless| {
+        let rows: Vec<(String, egui::Id)> =
+            h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+        let focus = rows.iter().find(|(name, _)| *name == format!("map:location:{spot}")).expect("Spot listed").1;
+        h.view.ctx.memory_mut(|m| m.request_focus(focus));
+        frames(h, 2);
+    };
+    focus_row(&mut h);
+    assert!(widget(&h, "map:location:menu:rename").is_none(), "no menu yet");
+    key(&mut h, "Menu", false);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "the Menu key opens the row's menu");
+    // its items by keyboard: Tab until Rename… has the focus, then Return
+    for _ in 0..8 {
+        let rename = widget(&h, "map:location:menu:rename").map(|r| r.center());
+        let focused = h.view.ctx.memory(|m| m.focused()).and_then(|f| h.view.ctx.read_response(f)).map(|r| r.rect);
+        if focused.zip(rename).is_some_and(|(r, c)| r.contains(c)) {
+            break;
+        }
+        key(&mut h, "Tab", false);
+    }
+    key(&mut h, "Enter", false);
+    assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(spot), "Rename… ran from the keyboard");
+    key(&mut h, "Escape", false);
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 2);
+    focus_row(&mut h);
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "Shift+F10 opens it too");
+}
+
 /// Given a 1.5 km location in Edit Radius…, When the unit is switched to miles and Apply pressed
 /// without typing, Then the field showed the same length in miles and the radius is unchanged.
 #[test]

@@ -362,7 +362,7 @@ impl Tree<'_> {
             if resp.clicked() {
                 *ask = Some(Ask::Folder(f.id, "pick", Value::Null));
             }
-            resp.context_menu(|ui| {
+            row_menu(ui, &resp, |ui| {
                 for (key, label) in [("newFolder", "New Folder Inside"), ("rename", "Rename…"), ("delete", "Delete…")] {
                     let b = ui.button(crate::i18n::tr(label));
                     crate::widgets::register(ui, format!("map:folder:menu:{key}"), b.rect);
@@ -435,7 +435,7 @@ impl Tree<'_> {
                     *ask = Some(Ask::Location(l.id, "dropPhotos", Value::Null));
                 }
             }
-            resp.context_menu(|ui| {
+            row_menu(ui, &resp, |ui| {
                 for (key, label) in [
                     ("goto", "Go To"),
                     ("select", "Select Photos"),
@@ -560,6 +560,27 @@ impl Tree<'_> {
             self.move_targets(ui, row, now, Some(f.id), depth + 1, to);
         }
     }
+}
+
+/// A row's right-click menu, which the Menu key or Shift+F10 also opens while the row has the
+/// focus: then under the row (a context menu opens at the pointer, and a key press has none).
+fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    let by_key = egui::Popup::default_response_id(resp).with("by-key");
+    let pressed = resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Menu) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(by_key, true));
+    } else if resp.secondary_clicked() {
+        ui.data_mut(|d| d.remove::<bool>(by_key));
+    }
+    let mut popup = egui::Popup::context_menu(resp);
+    if ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false) {
+        popup = popup.at_position(resp.rect.left_bottom());
+    }
+    if pressed {
+        popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+    }
+    popup.show(add);
 }
 
 /// An inline rename field: `Some(Some(name))` when committed, `Some(None)` when cancelled or left.

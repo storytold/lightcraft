@@ -175,7 +175,8 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   use Move To in its right-click menu. A folder never goes inside itself or a folder it holds.
 - **By keys.** With a row's name focused (Tab), Up and Down move to the row above and below, Right opens a
   closed folder (an open one: to its first row), Left closes an open folder (else to the folder holding the
-  row), Return goes to a location or picks a folder, and F2 renames the row.
+  row), Return goes to a location or picks a folder, F2 renames the row, and the Menu key or Shift+F10 opens
+  the row's menu (Tab moves through its items, Return runs one).
 - **On the map** every location in view is drawn as a circle with its name; private ones are red. The active
   one has a centre handle and a radius handle: drag them to move it or change its size (saved when let go over
   the map). Lock Markers keeps them in place; a drag then pans the map.
