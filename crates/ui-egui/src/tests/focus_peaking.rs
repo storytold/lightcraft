@@ -1,4 +1,4 @@
-//! Headless tests of focus peaking (#4396): View ▸ Focus Peaking paints the sharp edges of the photo
+//! Headless tests of focus peaking (#4396): View ▸ Loupe Overlay ▸ Focus Peaking paints the sharp edges of the photo
 //! in Detail and Survey, as a view setting that never touches the edit, and refuses malformed
 //! parameters.
 
@@ -111,7 +111,7 @@ fn focus_peaking_refuses_malformed_parameters_and_changes_nothing() {
 
 #[test]
 fn focus_peaking_is_in_the_view_menu_and_settings_are_sanitized() {
-    assert!(crate::menus::ui_commands().any(|c| c.0 == "view.focusPeaking" && c.3 == "View"));
+    assert!(crate::menus::ui_commands().any(|c| c.0 == "view.focusPeaking" && c.3 == "View>Loupe Overlay"));
     let mut ui = crate::state::UiState { peaking_sensitivity: f32::NAN, ..Default::default() }.sanitized();
     assert_eq!(ui.peaking_sensitivity, lightcraft_pipeline::visualize::PEAKING_SENSITIVITY as f32);
     ui.peaking_sensitivity = 900.0;
