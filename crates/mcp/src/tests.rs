@@ -62,7 +62,7 @@ fn tools_list_has_helpers_and_every_command() {
     }
     // Headless: no UI tools.
     assert!(!names.contains(&"screenshot"));
-    let hl = Headless::demo();
+    let mut hl = Headless::demo();
     for c in hl.session.commands() {
         assert!(!c.id.contains('_'), "command ids must not contain `_` ({})", c.id);
         let n = command_tool_name(c.id);
@@ -638,7 +638,7 @@ fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
 /// selection moving; unknown and malformed ids are not found.
 #[test]
 fn resource_templates_read_any_photo_without_changing_the_selection() {
-    let hl = Headless::demo();
+    let mut hl = Headless::demo();
     let ids: Vec<u64> = hl.session.visible_cloned().iter().map(|p| p.0).collect();
     let mut s = Server::new(Box::new(hl));
     let r = rpc(&mut s, 1, "resources/templates/list", json!({}));
