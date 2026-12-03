@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use craft_print::spool::Spool;
 use craft_print::ui::{Destination, Destinations, Feedback, PrintPanel, PrintPanelLayout, Settings, State};
-use craft_ui::contract::Bind;
+use craft_ui_print::contract::Bind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

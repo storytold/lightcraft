@@ -1,0 +1,64 @@
+name: LightCraft Windows desktop photo printing
+on:
+  push:
+    branches: [verify/lightcraft-windows-output-4859]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 115
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the desktop and its Windows printing helper once
+        shell: pwsh
+        run: |
+          cargo update -p rustix@1.1.5 --precise 1.1.6
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p lightcraft --bin lightcraft
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash target/debug/lightcraft.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lightcraft-print-desktop
+          path: target/debug/lightcraft.exe
+      - name: Send the same photo in colour and grayscale from the running app
+        shell: pwsh
+        run: ./.github/qa/measure-photo-windows.ps1 -Binary ./target/debug/lightcraft.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lightcraft-windows-photo-output
+          path: lightcraft-print-output
+          if-no-files-found: warn
+  inspect:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: lightcraft-windows-photo-output
+          path: captured
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: poppler-utils
+      - name: Measure page size and rendered photo colour
+        run: |
+          set -euo pipefail
+          for job in letter-color a4-gray; do
+            pdfinfo "captured/$job.pdf" > "captured/$job.pdfinfo"
+            pdftoppm -r 36 -singlefile "captured/$job.pdf" "captured/$job"
+          done
+          python3 .github/qa/check-photo-pages.py captured | tee captured/render-summary.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lightcraft-windows-photo-measurements
+          path: captured
