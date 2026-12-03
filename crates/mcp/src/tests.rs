@@ -666,7 +666,7 @@ fn resource_templates_read_any_photo_without_changing_the_selection() {
     assert_eq!(r["result"]["contents"][0]["uri"], develop_uri.as_str(), "{r}");
     let develop: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     assert!(develop.is_object());
-    assert_eq!(before, read(&mut s, "lightcraft://library"), "reading by id leaves the selection alone");
+    assert_eq!(before["result"], read(&mut s, "lightcraft://library")["result"], "reading by id leaves the selection alone");
     // the literal URIs still read the active photo
     let active: Value = serde_json::from_str(read(&mut s, "lightcraft://photo/active")["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(active["id"], ids[0]);
