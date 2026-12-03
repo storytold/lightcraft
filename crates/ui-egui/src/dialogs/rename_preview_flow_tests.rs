@@ -27,6 +27,7 @@ struct Review {
     app: LightcraftApp,
     ctx: egui::Context,
     tick: u32,
+    pass_index: usize,
     ids: [PhotoId; 2],
     rects: Vec<(String, Rect)>,
     hits: Vec<(String, crate::widgets::WidgetHit)>,
@@ -52,8 +53,19 @@ impl Review {
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
         app.install_framework(&ctx);
-        let mut this =
-            Self { app, ctx, tick: 0, ids, rects: vec![], hits: vec![], sdk: BTreeMap::new(), painted: vec![], unchanged: Value::Null, old_language };
+        let mut this = Self {
+            app,
+            ctx,
+            tick: 0,
+            pass_index: 0,
+            ids,
+            rects: vec![],
+            hits: vec![],
+            sdk: BTreeMap::new(),
+            painted: vec![],
+            unchanged: Value::Null,
+            old_language,
+        };
         this.unchanged = this.document();
         this.app.run("dialog.rename", json!({"template":"{name}","start":5})).unwrap();
         this.idle();
@@ -108,9 +120,10 @@ impl Review {
                 // Only the actual dialog. Never app.ui/logic/renderer or a grid thumbnail pass.
                 crate::dialogs::show(app, &ctx, false);
             });
-            last = Some((crate::widgets::take_registries(&ctx), recorded));
+            last = Some((crate::widgets::take_registries(&ctx), recorded, ctx.current_pass_index()));
         }));
-        let ((rects, hits), recorded) = last.unwrap();
+        let ((rects, hits), recorded, pass_index) = last.unwrap();
+        self.pass_index = pass_index;
         self.sdk.clear();
         for (name, hit) in &hits {
             if let Some(element) =
@@ -170,11 +183,37 @@ impl Review {
     }
     fn click(&mut self, id: &str) {
         self.settle_target(id);
-        let at = self.visible(id).center();
+        let rect = self.visible(id);
+        let at = rect.center();
+        // Observe what actually painted in this pass, not whether the planner published after it.
+        let readback = |review: &Self, rect| {
+            let hit = review.hits.iter().find(|(name, _)| name == id).unwrap().1;
+            let preview = if review.painted.iter().any(|text| text == "Checking names…") {
+                "pending"
+            } else if review.ids.iter().all(|&photo| review.painted.iter().any(|text| text == review.originals(photo).0)) {
+                "rows painted"
+            } else {
+                "not visible"
+            };
+            (review.tick, review.pass_index, rect, hit, review.rect("dialog:window"), preview, review.ctx.memory(|m| m.focused()))
+        };
+        let mut previous = readback(self, rect);
         self.frame(vec![Event::PointerMoved(at)]);
         for pressed in [true, false] {
-            self.visible(id);
-            assert!(self.hits.iter().find(|(name, _)| name == id).unwrap().1.interact_rect.contains(at), "{id} moved away from the real pointer");
+            let rect = self.visible(id);
+            let current = readback(self, rect);
+            assert!(
+                current.3.interact_rect.contains(at),
+                "{id} moved away from the real pointer: phase={}, fixed_point={at:?}, ppP={}, viewport={:?}, layer_to_global={:?},                  editor={:?}, sdk_owner={:?}, selected={:?};                  (frame, pass, field rect, clipped hit/id/layer, dialog rect, painted preview, focus): previous={previous:?}, current={current:?}",
+                if pressed { "after hover, before press" } else { "after press, before release" },
+                self.ctx.pixels_per_point(),
+                self.ctx.content_rect(),
+                self.ctx.layer_transform_to_global(current.3.layer_id),
+                self.app.ui.dialog,
+                self.sdk.get(id),
+                self.app.session.selected(),
+            );
+            previous = current;
             self.frame(vec![
                 Event::PointerMoved(at),
                 Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
