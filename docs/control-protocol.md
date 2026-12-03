@@ -157,6 +157,10 @@ x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when
 `view.reduceMotion {on?, follow?}` (follows macOS Reduce Motion until set; `{on}` sets it, `{follow: true}` goes back to the system (refused, changing nothing, where the host has no system setting to read, or its reader has not answered yet), no params toggles what is in effect, and `{follow: false}` is the same as no params; replies `{on, followsSystem}`) is Settings ▸ Interface ▸ Reduce motion: the
 click-zoom and `view.zoomToggle` land at once, egui's widget easing and every spinner (a busy button's too) stop, scrolling to a photo jumps instead of gliding, and every indeterminate progress bar's sweep
 stands still; fades (toasts, the slideshow) stay.
+`view.focusPeaking {on?, color?, sensitivity?}` paints the sharp edges of the photo over it in Detail and Survey (off
+by default; no params toggles, a `color` (`"#rrggbb"` or `[r, g, b]`, whole numbers 0 to 255) or `sensitivity` (0 to
+100, higher marks softer edges) alone changes only the setting; a malformed value is refused and changes nothing;
+replies `{on, color, sensitivity}`). It is a view setting: the edit, its history and exports never include it.
 `photo.readFocusPoints {ids?, wait?}` reads the point for photos imported before it was read, from a few KB of each
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
