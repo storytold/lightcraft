@@ -201,10 +201,26 @@ pub struct Interaction {
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
+    /// The timestamp paired with the original settings, including an originally unedited photo.
+    pub original_edited: Option<String>,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
     pub crop_edited: bool,
+    /// What an edit committed to this photo during the interaction left (its settings and its
+    /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
+    /// untouched — the interaction is still told apart by it — so ending or cancelling the
+    /// interaction comes back to this state, not to the settings from before the drag.
+    pub superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
+}
+
+/// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
+fn sets_develop(op: &Op, id: PhotoId) -> bool {
+    match op {
+        Op::SetDevelop { id: target, .. } => *target == id,
+        Op::Batch { ops } => ops.iter().any(|op| sets_develop(op, id)),
+        _ => false,
+    }
 }
 
 /// The most photos an edit may touch for the view to follow it photo by photo; a larger edit is worked out whole.
@@ -741,6 +757,17 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
+        // A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
+        // it leaves is where the interaction comes back to, and the drag's own previews from then
+        // on are drawn on top of it (CodeRabbit #4750).
+        let changed = if failure.is_some() { &inv } else { &fwd };
+        if let Some(id) = self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo)).map(|i| i.photo) {
+            let after = self.develop_of(id);
+            let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
+            if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
+                i.superseded = Some((after, edited));
+            }
+        }
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
         self.commits = self.commits.wrapping_add(1);
@@ -765,6 +792,7 @@ impl Session {
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
         // batch here also cloned every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut pending = vec![&op];
@@ -773,6 +801,11 @@ impl Session {
                 Op::SetContent { id, .. } => {
                     invalidated.push(*id);
                     replaced.push(*id);
+                }
+                Op::SetDevelop { id, settings, .. }
+                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
+                {
+                    denoise_changed.push(*id);
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
@@ -784,6 +817,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        for id in denoise_changed {
+            self.denoise_photo_changed(id);
         }
         for id in invalidated {
             self.media.forget(id);
@@ -889,7 +925,7 @@ impl Session {
 
     /// Apply without recording undo (interactive previews).
     fn apply_silent(&mut self, op: Op) -> Result<()> {
-        self.catalog.apply(op)?;
+        self.apply_catalog(op)?;
         Ok(())
     }
 
@@ -1096,7 +1132,8 @@ impl Session {
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
-    pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+    pub fn set_develop(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str) -> Result<()> {
+        self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
@@ -1175,6 +1212,13 @@ impl Session {
             for k in ["spots", "red_eye", "version", "process"] {
                 o.remove(k);
             }
+            // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.
+            if let Some(enhance) = o.get_mut("enhance").and_then(Value::as_object_mut) {
+                enhance.remove("denoise_model");
+                if enhance.is_empty() {
+                    o.remove("enhance");
+                }
+            }
             // AI Defringe is per photo, like AI Denoise's switch: its switch and Amount stay with the photo they were set on
             if let Some(optics) = o.get_mut("optics").and_then(Value::as_object_mut) {
                 optics.remove("ai_defringe");
@@ -1216,10 +1260,18 @@ impl Session {
             && !label.starts_with("Restore ")
     }
 
+    /// Amount edits, presets and the first toggle all remember which denoiser made the picture.
+    fn pin_denoiser(&self, id: PhotoId, settings: &mut DevelopSettings) {
+        if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
+            settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
+        }
+    }
+
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
+        self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
@@ -1282,15 +1334,16 @@ impl Session {
             self.end_interaction()?;
         }
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
+        let original_edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
         // old masks go onto the photo before a drag moves the frame under them (they then stay on
         // their content while it does, not only once it ends)
         if let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
             let mut on = (*d).clone();
             self.attach_masks(id, &d, &mut on);
-            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, crop_edited: false });
+        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
     }
 
@@ -1298,23 +1351,39 @@ impl Session {
     pub fn end_interaction(&mut self) -> Result<()> {
         let Some(i) = self.interaction.take() else { return Ok(()) };
         let Some(cur) = self.develop_of(i.photo) else { return Ok(()) };
-        if *cur == *i.original {
+        // What the drag started from: its own snapshot, or the edit committed over it mid-drag
+        // (which is then what Undo of this step goes back to).
+        let (start, start_edited) = match i.superseded {
+            Some((settings, edited)) => (settings, edited),
+            None => (i.original, i.original_edited),
+        };
+        if *cur == *start {
+            // Live previews can change only the timestamp when a drag returns to its start.
+            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) {
+                self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
+            }
             return Ok(());
         }
-        // Restore the original silently, then commit the final value as one step. A crop nobody
+        // Restore the start silently, then commit the final value as one step. A crop nobody
         // edited goes back to the original's: Constrain Crop fits it again for the final warp, and
         // Auto Sync carries the edit, not the active photo's fitted crop (review of #1990).
-        self.apply_silent(Op::SetDevelop { id: i.photo, settings: i.original.clone(), label: i.label.clone(), edited: None })?;
+        self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         let mut last = (*cur).clone();
         if !i.crop_edited {
-            last.crop.geometry = i.original.crop.geometry;
+            last.crop.geometry = start.crop.geometry;
         }
         self.set_develop(i.photo, last, &i.label)
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        // A snapshot an edit was committed over is not the photo's: the previews drawn after that
+        // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
-            self.apply_silent(Op::SetDevelop { id: i.photo, settings: i.original, label: i.label, edited: None })?;
+            let (settings, edited) = match i.superseded {
+                Some((settings, edited)) => (settings, edited),
+                None => (i.original, i.original_edited),
+            };
+            self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
         }
         Ok(())
     }
