@@ -583,7 +583,7 @@ fn a_callers_user_agent_replaces_the_default() {
             agents
         });
         let cancel = AtomicBool::new(false);
-        let limits = crate::http::Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel };
+        let limits = crate::http::Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
         assert_eq!(crate::http::get(&url, headers, &limits).unwrap().status, 204);
         worker.join().unwrap()
     }

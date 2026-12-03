@@ -154,6 +154,9 @@ pub struct SavedLocations {
     folders: Vec<LocationFolder>,
     /// Changes so far this session (what the UI caches its counts under).
     revision: u64,
+    /// The highest id ever given out (saved): a deleted location's id is never reused, so a caller
+    /// holding it gets "no such location", not another one.
+    last_id: u64,
 }
 
 /// The file's layout. Entries are read one by one ([`SavedLocations::load`]), so a bad one costs
@@ -164,6 +167,9 @@ pub(crate) struct LocationsFile {
     pub version: u32,
     pub locations: Vec<Value>,
     pub folders: Vec<Value>,
+    /// The highest id given out so far (0 in files of older builds).
+    #[serde(rename = "lastId")]
+    pub last_id: u64,
 }
 
 impl SavedLocations {
@@ -195,7 +201,7 @@ impl SavedLocations {
     }
 
     fn next_id(&self) -> u64 {
-        self.list.iter().map(|l| l.id).max().unwrap_or(0).saturating_add(1)
+        self.list.iter().map(|l| l.id).max().unwrap_or(0).max(self.last_id).saturating_add(1)
     }
 
     /// `folder` names an existing folder (or the top level).
@@ -219,6 +225,7 @@ impl SavedLocations {
             return Err("no location id left".into());
         }
         let l = SavedLocation { id, name, lat, lon, radius, private, folder };
+        self.last_id = id;
         self.list.push(l.clone());
         self.revision = self.revision.wrapping_add(1);
         Ok(l)
@@ -383,6 +390,7 @@ impl SavedLocations {
     /// valid location or folder, a duplicate id, past [`MAX_LOCATIONS`] / [`MAX_FOLDERS`]) or put
     /// back at the top level (a missing folder, a loop, nested past [`MAX_DEPTH`]).
     pub(crate) fn load(file: LocationsFile, revision: u64) -> (SavedLocations, usize) {
+        let last_id = file.last_id;
         let mut dropped = 0usize;
         let mut folders: Vec<LocationFolder> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -398,7 +406,7 @@ impl SavedLocations {
         }
         // parents: missing ones, loops and too deep go back to the top level, one folder at a time
         // (each pass looks at the folders as repaired so far)
-        let mut s = SavedLocations { list: Vec::new(), folders, revision: revision.wrapping_add(1) };
+        let mut s = SavedLocations { list: Vec::new(), folders, revision: revision.wrapping_add(1), last_id: 0 };
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
             if f.parent.is_some() && s.depth(f.id).is_none_or(|d| d > MAX_DEPTH) {
@@ -426,6 +434,7 @@ impl SavedLocations {
                 None => dropped += 1,
             }
         }
+        s.last_id = s.list.iter().map(|l| l.id).max().unwrap_or(0).max(last_id);
         (s, dropped)
     }
 
@@ -436,14 +445,16 @@ impl SavedLocations {
             version: u32,
             locations: &'a [SavedLocation],
             folders: &'a [LocationFolder],
+            #[serde(rename = "lastId")]
+            last_id: u64,
         }
-        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list, folders: &self.folders }).unwrap_or_default()
+        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list, folders: &self.folders, last_id: self.last_id }).unwrap_or_default()
     }
 
     /// Replace them all (a library opened, or one with none).
     pub(crate) fn replace(&mut self, other: SavedLocations) {
         let revision = self.revision.max(other.revision).wrapping_add(1);
-        *self = SavedLocations { list: other.list, folders: other.folders, revision };
+        *self = SavedLocations { list: other.list, folders: other.folders, revision, last_id: other.last_id };
     }
 }
 
@@ -566,7 +577,7 @@ mod tests {
         let locations: Vec<Value> = (1..=MAX_LOCATIONS as u64 + 5)
             .map(|i| json!({"id": i, "name": format!("L{i}"), "lat": (i % 170) as f64 - 85.0, "lon": (i % 360) as f64 - 180.0, "radius": 1000.0}))
             .collect();
-        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations, folders: Vec::new() }, 0);
+        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations, folders: Vec::new(), last_id: 0 }, 0);
         assert_eq!((s.len(), dropped), (MAX_LOCATIONS, 5));
         assert!(s.add("One more", 0.0, 0.0, 10.0, false, None).is_err());
     }
@@ -608,6 +619,21 @@ mod tests {
         let fiji = GpsCircle::new(0.0, 179.5, 1_000_000.0).unwrap();
         let lons: Vec<f64> = idx.band(&fiji).iter().filter(|p| fiji.contains(p.0, p.1)).map(|p| p.1).collect();
         assert!(lons.iter().any(|l| *l > 170.0) && lons.iter().any(|l| *l < -170.0), "{lons:?}");
+    }
+
+    /// A deleted location's id is never given out again, also after the file is written and read back.
+    #[test]
+    fn ids_of_deleted_locations_are_not_reused() {
+        let mut s = SavedLocations::default();
+        let home = s.add("Home", 48.86, 2.33, 500.0, false, None).unwrap();
+        s.remove(home.id);
+        let park = s.add("Park", 48.85, 2.29, 500.0, false, None).unwrap();
+        assert_ne!(park.id, home.id, "not reused");
+        s.remove(park.id);
+        let file: LocationsFile = serde_json::from_slice(&s.to_file()).unwrap();
+        let (mut back, _) = SavedLocations::load(file, 0);
+        let next = back.add("Office", 48.87, 2.35, 500.0, false, None).unwrap();
+        assert!(next.id > park.id, "not reused after a reopen either: {} vs {}", next.id, park.id);
     }
 
     #[test]

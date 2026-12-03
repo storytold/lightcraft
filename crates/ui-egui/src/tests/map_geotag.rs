@@ -573,3 +573,67 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     assert!(h.app.run("map.hoverCard", json!({"step": 1})).is_err(), "nothing to step");
     assert!(h.app.run("map.hoverCard", json!({"photo": 987_654_321})).is_err(), "no such pin");
 }
+
+/// Pins work by keyboard: a focused pin shows its preview, Return selects its photos (as a click
+/// does), and an arrow key moves the focus to another pin.
+#[test]
+fn pins_work_by_keyboard() {
+    let (mut h, ids) = demo();
+    view(&mut h, 45.0, -36.0, 3.0);
+    let s = state(&mut h);
+    // (a pin's focus id is its first photo in its own order; only pins on the canvas take focus)
+    let c = &s["canvas"];
+    let (x0, y0) = (c["x"].as_f64().unwrap(), c["y"].as_f64().unwrap());
+    let (x1, y1) = (x0 + c["width"].as_f64().unwrap(), y0 + c["height"].as_f64().unwrap());
+    let first: Vec<u64> = pins(&s)
+        .iter()
+        .filter(|p| (x0..x1).contains(&p["x"].as_f64().unwrap()) && (y0..y1).contains(&p["y"].as_f64().unwrap()))
+        .filter_map(|p| p["ids"][0].as_u64())
+        .collect();
+    assert!(first.len() >= 2, "{s}");
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(first[0])));
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:hoverThumb").is_some(), "the focused pin shows its preview");
+    let key = |h: &mut Headless, k: &str| {
+        let r = h.request("ui.key", json!({"key": k}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    key(&mut h, "Enter");
+    let pin = pin_of(&state(&mut h), first[0]);
+    let mut selected: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, ids_of(&pin), "Return selects the pin's photos");
+    // a map shortcut still works with a pin focused
+    let zoom = state(&mut h)["zoom"].as_f64().unwrap();
+    key(&mut h, "Minus");
+    assert!(state(&mut h)["zoom"].as_f64().unwrap() < zoom, "- zooms out with a pin focused");
+    view(&mut h, 45.0, -36.0, 3.0);
+    // a screen reader's Click on a pin selects it
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.view.owed.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: crate::panels::map::pin_focus_id(first[1]).accesskit_id(),
+        data: None,
+    }));
+    frames(&mut h, 3);
+    let pin = pin_of(&state(&mut h), first[1]);
+    let mut selected: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, ids_of(&pin), "AccessKit Click selects the pin's photos");
+    h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(first[0])));
+    frames(&mut h, 3);
+    // an arrow key: the focus goes to another pin
+    for k in ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"] {
+        key(&mut h, k);
+        let now = h.view.ctx.memory(|m| m.focused());
+        if now != Some(crate::panels::map::pin_focus_id(first[0])) {
+            assert!(first.iter().any(|f| Some(crate::panels::map::pin_focus_id(*f)) == now), "{k}: focus on another pin, not elsewhere");
+            let _ = ids;
+            return;
+        }
+    }
+    panic!("no arrow key moved the focus off the first pin");
+}
