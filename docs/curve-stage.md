@@ -33,8 +33,10 @@ After the tone map and V4's calibrated Contrast and Blacks, before the colour st
 3. Apply the base table to the largest and smallest channel. The middle channel keeps its relative position between
    them in linear light.
 4. Apply the red, green and blue point curves to each channel.
-5. Refine Saturation (below 100) moves saturation back towards the input's, as in V17, and then rescales to the
-   curves' linear luminance, so the tone change stays.
+5. Refine Saturation (below 100) moves saturation back towards the colour after Whites, and then rescales to the
+   curves' linear luminance, so the tone change stays. In Lightroom it belongs to the tone curve, and Whites comes
+   before it, so Whites keeps its saturation change whether a curve is set or not (V17 and earlier refine on encoded
+   output, where there is no Whites).
 6. Values above SDR white (an HDR render) continue with slope 1.
 
 The tone map no longer applies Whites under V18 (`finish::base_tone`), and the V17 output-curve tables are not built
@@ -111,3 +113,4 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 | 2026-12-02 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-11-24 | minor | Whites and the regions are a fitted model instead of measured tables |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-03 | patch | Refine Saturation restores the colour after Whites, so Whites alone and Whites with a curve agree (review on #4099) |

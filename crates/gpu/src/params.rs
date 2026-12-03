@@ -26,6 +26,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE", 1),
     ("STAGE_OFF", 1),
     ("STAGE_REFINE", 1),
+    ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EV", 1),
     ("AIR", 1),
@@ -301,7 +302,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     let curve_off = aux.len();
     let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
     // process V18's stage (red, green, blue, then the base table) or the earlier processes' curves
-    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base])));
+    // (and Whites alone after the base table, when Refine Saturation needs it)
+    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base]).chain(c.whites.iter())));
     for l in tables {
         if l.v.len() != CURVE_N as usize {
             // a wrong-length curve would shift every later aux offset (CURVE_OFF, MASK_OFF and
@@ -365,6 +367,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.b("STAGE", fp.curve_stage.is_some());
     p.u("STAGE_OFF", stage_off as u32);
     p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
+    p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EV", fp.ev);

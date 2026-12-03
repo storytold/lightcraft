@@ -137,6 +137,24 @@ fn stage_lut(o: u32, x: f32) -> f32 {
 
 // `CurveStage::apply`: the base table on the largest and smallest channel of sRGB-encoded linear ProPhoto, the
 // middle one keeping its place between them in linear light, then the red, green and blue curves per channel.
+// `curve_stage::hue_preserving`: the table at `o` on the largest and smallest channel of `e`, the middle one keeping
+// its place between them in linear light (`pc`). Linear, in [0, 1].
+fn stage_hue_preserving(o: u32, e: vec3<f32>, pc: vec3<f32>, hi: u32, lo: u32) -> vec3<f32> {
+    let la = srgb_linear(stage_lut(o, e[hi]));
+    let lb = srgb_linear(stage_lut(o, e[lo]));
+    let pa = pc[hi];
+    let pb = pc[lo];
+    var out = vec3<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        var t = 1.0;
+        if (pa > pb) {
+            t = (pc[k] - pb) / (pa - pb);
+        }
+        out[k] = clamp(lb + (la - lb) * t, 0.0, 1.0);
+    }
+    return out;
+}
+
 fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     let p = mul3(PRO_FROM_2020, d);
     var pc = clamp(p, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -152,18 +170,10 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
         }
     }
     let off = pu(F_STAGE_OFF);
-    let base = off + 3u * CURVE_N;
-    let la = srgb_linear(stage_lut(base, e[hi]));
-    let lb = srgb_linear(stage_lut(base, e[lo]));
-    let pa = pc[hi];
-    let pb = pc[lo];
+    let base = stage_hue_preserving(off + 3u * CURVE_N, e, pc, hi, lo);
     var curved = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
-        var t = 1.0;
-        if (pa > pb) {
-            t = (pc[k] - pb) / (pa - pb);
-        }
-        curved[k] = stage_lut(off + k * CURVE_N, srgb_exact(clamp(lb + (la - lb) * t, 0.0, 1.0)));
+        curved[k] = stage_lut(off + k * CURVE_N, srgb_exact(base[k]));
     }
     var q = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
@@ -171,8 +181,13 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     }
     let rs = pf(F_STAGE_REFINE);
     if (rs < 1.0) {
-        // the saturation back towards the input's, at the curves' luminance
-        let rr = refine_saturation(e, curved, rs);
+        // the saturation back towards the input's after Whites, at the curves' luminance
+        var reference = e;
+        if (pu(F_STAGE_WHITES) != 0u) {
+            let w = stage_hue_preserving(off + 4u * CURVE_N, e, pc, hi, lo);
+            reference = vec3<f32>(srgb_exact(w.x), srgb_exact(w.y), srgb_exact(w.z));
+        }
+        let rr = refine_saturation(reference, curved, rs);
         var r = vec3<f32>(0.0);
         for (var k = 0u; k < 3u; k++) {
             r[k] = srgb_linear(clamp(rr[k], 0.0, 1.0));
