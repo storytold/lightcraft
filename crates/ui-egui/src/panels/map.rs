@@ -535,8 +535,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
     follow_view_area(app, ui, &mut map_ui, center, zoom);
 
-    // Tiles (the service is asked for the view plus one ring)
-    tiles::draw(&mut app.session, &painter, canvas_rect, center, zoom, 1);
+    // Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
+    // saved location nobody asked to see: then none are fetched, as for the Info panel's map
+    let private_gate = private_view_gate(app, center, &map_ui);
+    if private_gate.is_some() {
+        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
+    } else {
+        tiles::draw(&mut app.session, &painter, canvas_rect, center, zoom, 1);
+    }
     app.map_drawn.canvas = Some(canvas_rect);
 
     // Photos carried from the filmstrip: a pin with their count follows the pointer over the map;
@@ -569,7 +575,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     pin_menu(app, &canvas_response, &clusters, local, &mut map_ui);
     if let Some(d) = map_ui.pin_drag {
         app.map_drawn.moving = Some((d.id, d.at));
-        render_single_pin(&painter, d.at, app.session.selection.contains(PhotoId(d.id)), true);
+        render_single_pin(&painter, &t, d.at, app.session.selection.contains(PhotoId(d.id)), true);
     }
 
     // 4. Render Active Pin Loupe Popover Card
@@ -609,6 +615,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.drop = drop;
 
     map_notes(app, ui, canvas_rect, &map_ui);
+    if let Some((key, name)) = private_gate
+        && private_view_note(ui, canvas_rect, &name)
+    {
+        map_ui.private_view_shown.push(key);
+    }
 
     // 5. Top Location Filter Bar & Breadcrumb
     if map_ui.show_filter_bar {
@@ -794,14 +805,14 @@ pub fn mini_map(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pos:
     // the pin (near the poles the map stops short of the photo's place: keep it on the map)
     let p = vp.to_screen(pos);
     let pin = keep_on_map(pos2(rect.min.x + p.x as f32, rect.min.y + p.y as f32), rect);
-    render_single_pin(&painter, pin, true, false);
+    render_single_pin(&painter, &t, pin, true, false);
     // the tile provider's credit, always visible (tile licences require it)
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
-        let g = painter.layout(credit, FontId::proportional(9.5), CREDIT_TEXT, (w - 8.0).max(20.0));
+        let g = painter.layout(credit, FontId::proportional(9.5), t.map_credit_text, (w - 8.0).max(20.0));
         let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 6.0, rect.bottom() - g.size().y - 4.0), g.size() + vec2(6.0, 4.0));
-        painter.rect_filled(r, 2.0, CREDIT_PLATE);
-        painter.galley(r.min + vec2(3.0, 2.0), g, CREDIT_TEXT);
+        painter.rect_filled(r, 2.0, t.map_credit_plate);
+        painter.galley(r.min + vec2(3.0, 2.0), g, t.map_credit_text);
         crate::widgets::register(ui, "info:miniMapAttribution", r);
     }
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
@@ -858,6 +869,42 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 
 /// The notes over the map: what Untagged shows (and what to do with it), and "N photos without GPS"
 /// at the bottom left.
+/// The private saved location the Map view is centred inside, when it wasn't asked to show it (Show Map): its
+/// approval key (its id and centre, so another place under a reused id asks again) and its name. While there is
+/// one the view fetches no tiles, so a place the person marked private isn't sent to a tile server unasked, as
+/// for the Info panel's map. Panning the view out of the location, or approving it, ends it.
+fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<((u64, u64, u64), String)> {
+    let at = Some((center.lat, center.lon));
+    app.session
+        .map
+        .locations
+        .list()
+        .iter()
+        .filter(|l| l.private && l.contains(at))
+        .map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
+        .find(|(key, _)| !m.private_view_shown.contains(key))
+}
+
+/// What the Map view says in place of its tiles while it is centred inside a private location, with Show Map.
+/// True when Show Map was clicked.
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, name: &str) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let text = crate::i18n::tr_format!("In private location “{name}”", name = name);
+    let galley = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let button_h = 24.0;
+    let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
+    let card = Rect::from_center_size(canvas_rect.center(), size);
+    ui.painter().rect_filled(card, 6.0, t.chrome);
+    ui.painter().rect_stroke(card, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
+    let label_at = pos2(card.center().x - galley.size().x / 2.0, card.top() + 12.0);
+    let label_bottom = label_at.y + galley.size().y;
+    ui.painter().galley(label_at, galley, t.text);
+    crate::widgets::register(ui, "map:privateNote", card);
+    let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
+    child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner
+}
+
 fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
     // Untagged: what the filmstrip holds, and what to do with it
@@ -939,7 +986,8 @@ fn draw_pins(
 ) -> PinInput {
     let pointer = canvas_response.hover_pos();
     let mut input = PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None };
-    let accent = Tokens::get(ui.ctx()).accent;
+    let t = Tokens::get(ui.ctx());
+    let accent = t.accent;
     // while photos are carried over the map, or a pin is moved, pins are not hovered or clicked
     let busy = app.ui.dragging_photos.is_some() || map_ui.pin_drag.is_some();
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
@@ -1016,12 +1064,12 @@ fn draw_pins(
         if let [id] = c.ids[..] {
             if moving == Some(id) {
                 // the pin being moved: a faint mark where it was
-                painter.circle_stroke(pos2(at.x, at.y - 12.0), 7.0, Stroke::new(1.5, MARK_EDGE_HOVER.gamma_multiply(0.5)));
+                painter.circle_stroke(pos2(at.x, at.y - 12.0), 7.0, Stroke::new(1.5, t.map_edge_hover.gamma_multiply(0.5)));
                 continue;
             }
-            render_single_pin(painter, at, n_selected > 0, is_hovered);
+            render_single_pin(painter, &t, at, n_selected > 0, is_hovered);
         } else {
-            render_cluster_badge(painter, at, c.len(), n_selected, is_hovered);
+            render_cluster_badge(painter, &t, at, c.len(), n_selected, is_hovered);
         }
         if !is_hovered {
             continue;
@@ -1109,7 +1157,7 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &egui::Ui, t: &Tokens, at: Pos2,
     if ids.len() > 1 {
         let text = ids.len().to_string();
         let b = Rect::from_min_size(pos2(card.right() - 30.0, card.top() + 4.0), vec2(26.0, 16.0));
-        p.rect_filled(b, 8.0, SELECTED_BUBBLE);
+        p.rect_filled(b, 8.0, t.map_selected_bubble);
         p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
     }
     crate::widgets::register(ui, "map:hoverThumb", card);
@@ -1127,9 +1175,9 @@ fn select_pin(app: &mut LightcraftApp, ui: &egui::Ui, ids: &[PhotoId], m: egui::
     }
 }
 
-fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
-    let pin_color = if selected { PIN_SELECTED } else { PIN };
-    let border_color = if hovered { MARK_EDGE_HOVER } else { MARK_EDGE };
+fn render_single_pin(p: &Painter, t: &Tokens, pos: Pos2, selected: bool, hovered: bool) {
+    let pin_color = if selected { t.map_pin_selected } else { t.map_pin };
+    let border_color = if hovered { t.map_edge_hover } else { t.map_edge };
 
     // Pin head circle
     let head_center = pos2(pos.x, pos.y - 12.0);
@@ -1137,7 +1185,7 @@ fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
     p.circle_stroke(head_center, 7.0, Stroke::new(1.5, border_color));
 
     // Center dot
-    p.circle_filled(head_center, 2.5, MARK_TEXT);
+    p.circle_filled(head_center, 2.5, t.map_mark_text);
 
     // Pin point
     p.line_segment([pos2(pos.x, pos.y - 5.0), pos], Stroke::new(2.0, pin_color));
@@ -1145,12 +1193,12 @@ fn render_single_pin(p: &Painter, pos: Pos2, selected: bool, hovered: bool) {
 
 /// A cluster's badge: its photo count, yellow when some of them are selected, and then a small
 /// bubble at its top right with how many are selected.
-fn render_cluster_badge(p: &Painter, pos: Pos2, count: usize, selected_count: usize, hovered: bool) {
+fn render_cluster_badge(p: &Painter, t: &Tokens, pos: Pos2, count: usize, selected_count: usize, hovered: bool) {
     let selected = selected_count > 0;
-    let badge_color = if selected { PIN_SELECTED } else { GROUP_BADGE };
+    let badge_color = if selected { t.map_pin_selected } else { t.map_badge };
     // (dark on the light yellow, white on the orange)
-    let text_color = if selected { Color32::BLACK } else { MARK_TEXT };
-    let border_stroke = Stroke::new(if hovered { 2.0 } else { 1.2 }, if hovered { MARK_EDGE_HOVER } else { MARK_EDGE });
+    let text_color = if selected { t.map_mark_text_on_light } else { t.map_mark_text };
+    let border_stroke = Stroke::new(if hovered { 2.0 } else { 1.2 }, if hovered { t.map_edge_hover } else { t.map_edge });
 
     let label = count.to_string();
     let badge_w = (label.len() as f32 * 8.0 + 16.0).max(28.0);
@@ -1163,29 +1211,11 @@ fn render_cluster_badge(p: &Painter, pos: Pos2, count: usize, selected_count: us
         let text = selected_count.to_string();
         let w = (text.len() as f32 * 6.5 + 8.0).max(16.0);
         let bubble = Rect::from_center_size(pos2(badge_rect.right() - 2.0, badge_rect.top() - 2.0), vec2(w, 16.0));
-        p.rect_filled(bubble, 8.0, SELECTED_BUBBLE);
-        p.rect_stroke(bubble, 8.0, Stroke::new(1.0, MARK_EDGE_HOVER), StrokeKind::Inside);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), MARK_TEXT);
+        p.rect_filled(bubble, 8.0, t.map_selected_bubble);
+        p.rect_stroke(bubble, 8.0, Stroke::new(1.0, t.map_edge_hover), StrokeKind::Inside);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.map_mark_text);
     }
 }
-
-/// The selected-count bubble on a cluster (dark, so it reads on the yellow badge and the map).
-// Marks drawn on the map's tiles: the tiles are pictures no theme changes, so these are picked to
-// stand out on them (light streets, green parks, blue water), not from the theme's tokens.
-/// A photo pin, and one selected.
-const PIN: Color32 = Color32::from_rgb(255, 115, 0);
-const PIN_SELECTED: Color32 = Color32::from_rgb(255, 204, 0);
-/// A group's badge (selected: [`PIN_SELECTED`]).
-const GROUP_BADGE: Color32 = Color32::from_rgb(240, 100, 20);
-/// The outline of a mark, and of a hovered one.
-const MARK_EDGE: Color32 = Color32::from_black_alpha(170);
-const MARK_EDGE_HOVER: Color32 = Color32::WHITE;
-/// Text and dots on a mark.
-const MARK_TEXT: Color32 = Color32::WHITE;
-/// The tile credit: dark text on a light plate, as on the tiles it sits on.
-const CREDIT_TEXT: Color32 = Color32::from_gray(38);
-const CREDIT_PLATE: Color32 = Color32::from_rgba_premultiplied(205, 205, 205, 205);
-const SELECTED_BUBBLE: Color32 = Color32::from_rgb(30, 110, 230);
 
 /// Photos carried from the filmstrip over the map (`zone`: not over its filter bar or toolbar):
 /// returns how many, the pointer and where they would land (`place`: the latitude stays inside
@@ -1215,13 +1245,13 @@ fn drop_photos(app: &mut LightcraftApp, ui: &egui::Ui, zone: Rect, place: impl F
 /// Where carried photos would land: a pin at the point with the photo count, and a ring.
 fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
     p.circle_stroke(at, 20.0, Stroke::new(2.0, t.accent.gamma_multiply(0.8)));
-    render_single_pin(p, at, true, true);
+    render_single_pin(p, t, at, true, true);
     if n > 1 {
         let text = if n > 9999 { format!("{}k", n / 1000) } else { n.to_string() };
         let w = (text.len() as f32 * 6.5 + 10.0).max(18.0);
         let bubble = Rect::from_center_size(pos2(at.x + 12.0, at.y - 22.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.accent);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), MARK_TEXT);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), t.map_mark_text);
     }
 }
 
@@ -1344,10 +1374,10 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
         let p = ui.painter();
-        let g = p.layout(credit, FontId::proportional(10.0), CREDIT_TEXT, (canvas.width() - 24.0).max(40.0));
+        let g = p.layout(credit, FontId::proportional(10.0), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
         let r = Rect::from_min_size(pos2(canvas.right() - g.size().x - 8.0, bar_rect.top() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
-        p.rect_filled(r, 2.0, CREDIT_PLATE);
-        p.galley(r.min + vec2(4.0, 2.0), g, CREDIT_TEXT);
+        p.rect_filled(r, 2.0, t.map_credit_plate);
+        p.galley(r.min + vec2(4.0, 2.0), g, t.map_credit_text);
         crate::widgets::register(ui, "map:attribution", r);
     }
     fit_clicked
@@ -1362,7 +1392,7 @@ fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::s
     p.rect_filled(legend_rect, 6.0, t.chrome);
     p.rect_stroke(legend_rect, 6.0, Stroke::new(1.0, t.divider), StrokeKind::Inside);
 
-    let items = [(PIN, "Unselected photo"), (PIN_SELECTED, "Selected photo"), (GROUP_BADGE, "Group / cluster")];
+    let items = [(t.map_pin, "Unselected photo"), (t.map_pin_selected, "Selected photo"), (t.map_badge, "Group / cluster")];
 
     for (i, (color, text)) in items.iter().enumerate() {
         let y = legend_rect.top() + 20.0 + i as f32 * 28.0;
@@ -1479,7 +1509,10 @@ fn render_left_navigator(
         nav_painter.rect_filled(mini_rect, 4.0, t.inset);
 
         // Render overview map tiles (only what it shows: no ring)
-        tiles::draw(&mut app.session, &nav_painter, mini_rect, *center, nav_zoom, 0);
+        // (not while the view is inside a private location it wasn't asked to show: the same view)
+        if private_view_gate(app, *center, map_ui).is_none() {
+            tiles::draw(&mut app.session, &nav_painter, mini_rect, *center, nav_zoom, 0);
+        }
 
         // Viewport rectangle showing the visible area on the main map
         let scale_diff = 2.0_f64.powf(nav_zoom - *zoom);
@@ -1489,9 +1522,9 @@ fn render_left_navigator(
         let box_h_clamped = box_h.clamp(6.0, mini_rect.height() * 1.5);
         let view_rect = Rect::from_center_size(mini_rect.center(), vec2(box_w_clamped, box_h_clamped));
 
-        nav_painter.rect_filled(view_rect, 1.0, MARK_EDGE_HOVER.gamma_multiply(0.14));
-        nav_painter.rect_stroke(view_rect, 1.0, Stroke::new(1.5, MARK_EDGE_HOVER), StrokeKind::Middle);
-        nav_painter.circle_filled(mini_rect.center(), 2.0, PIN_SELECTED);
+        nav_painter.rect_filled(view_rect, 1.0, t.map_edge_hover.gamma_multiply(0.14));
+        nav_painter.rect_stroke(view_rect, 1.0, Stroke::new(1.5, t.map_edge_hover), StrokeKind::Middle);
+        nav_painter.circle_filled(mini_rect.center(), 2.0, t.map_pin_selected);
 
         // Frame
         ui.painter().rect_stroke(mini_rect, 4.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);

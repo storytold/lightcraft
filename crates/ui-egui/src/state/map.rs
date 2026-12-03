@@ -56,6 +56,12 @@ pub struct MapUi {
     /// asks again. Cleared when another library is opened. Not saved.
     #[serde(skip)]
     pub private_shown: Vec<(u64, u64, u64, u64)>,
+    /// Private saved locations whose surroundings the Map view was asked to show (Show Map): the
+    /// location's id and its centre (bits), as for [`MapUi::private_shown`]. While the view's centre is
+    /// inside a private location not listed here, the Map view fetches no tiles. Cleared when another
+    /// library is opened. Not saved.
+    #[serde(skip)]
+    pub private_view_shown: Vec<(u64, u64, u64)>,
 }
 
 impl MapUi {
@@ -72,6 +78,7 @@ impl MapUi {
         self.renaming = None;
         self.confirm_delete = None;
         self.private_shown.clear();
+        self.private_view_shown.clear();
     }
 }
 
@@ -102,6 +109,7 @@ impl Default for MapUi {
             renaming: None,
             confirm_delete: None,
             private_shown: Vec::new(),
+            private_view_shown: Vec::new(),
         }
     }
 }

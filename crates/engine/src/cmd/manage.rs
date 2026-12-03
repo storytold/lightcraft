@@ -70,13 +70,15 @@ fn set_names_ops(s: &crate::Session, names: &[String; 5]) -> Vec<Op> {
 fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
     use lightcraft_meta::{DateTime, Match, parse_gpx};
     const C: &str = "photo.autoTagTracklog";
+    // the bound this command always had; the Map view's track log (which keeps the parsed file) has less
+    const MAX_GPX_BYTES: u64 = 256 << 20;
     let from_map = bool_or(p, "loaded", false);
     // the Map view's track log (its active track and offset), or a file / text given here
     let (log, map_offset) = if from_map {
         let t = s.map.track.as_ref().ok_or_else(|| bad(C, "no track log is loaded in the Map view (map.trackLog {path})"))?;
         (t.active_log.clone(), t.offset_minutes)
     } else {
-        let (text, _) = crate::tracklog::read_gpx(C, p)?.ok_or_else(|| bad(C, "missing `path` (a .gpx file) or `gpx` (its text)"))?;
+        let (text, _) = crate::tracklog::read_gpx(C, p, MAX_GPX_BYTES)?.ok_or_else(|| bad(C, "missing `path` (a .gpx file) or `gpx` (its text)"))?;
         (std::sync::Arc::new(parse_gpx(&text).map_err(|e| bad(C, e.to_string()))?), None)
     };
     let (start, end) = log.span().ok_or_else(|| bad(C, "the track log has no timed track points"))?;

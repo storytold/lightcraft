@@ -140,13 +140,14 @@ pub(crate) fn parse_offset(cmd: &str, v: &Value) -> Result<Option<i64>> {
     }
 }
 
-/// The GPX text a command was given: `gpx` (the text) or `path` (a file, at most
-/// [`MAX_GPX_BYTES`]), and the path.
-pub(crate) fn read_gpx(cmd: &str, p: &Value) -> Result<Option<(String, Option<String>)>> {
+/// The GPX text a command was given: `gpx` (the text) or `path` (a file), at most `max` bytes
+/// ([`MAX_GPX_BYTES`] for the Map view's track log, which keeps the parsed file in memory; the older
+/// `photo.autoTagTracklog` keeps its larger cap), and the path.
+pub(crate) fn read_gpx(cmd: &str, p: &Value, max: u64) -> Result<Option<(String, Option<String>)>> {
     match (p.get("gpx"), p.get("path")) {
         (Some(Value::String(t)), _) => {
-            if t.len() as u64 > MAX_GPX_BYTES {
-                return Err(bad(cmd, format!("the track log is larger than {} MB", MAX_GPX_BYTES >> 20)));
+            if t.len() as u64 > max {
+                return Err(bad(cmd, format!("the track log is larger than {} MB", max >> 20)));
             }
             Ok(Some((t.clone(), None)))
         }
@@ -156,9 +157,9 @@ pub(crate) fn read_gpx(cmd: &str, p: &Value) -> Result<Option<(String, Option<St
                 return Err(bad(cmd, format!("{path} is not a file")));
             }
             // read through the opened regular file under the byte cap (as every user-named file, #3703)
-            let bytes = crate::read_file::read_regular(path, MAX_GPX_BYTES).map_err(|e| match e.kind() {
+            let bytes = crate::read_file::read_regular(path, max).map_err(|e| match e.kind() {
                 // (read_regular's "more than the cap" and "not a regular file")
-                std::io::ErrorKind::InvalidData => bad(cmd, format!("{path} is larger than {} MB: too big for a track log", MAX_GPX_BYTES >> 20)),
+                std::io::ErrorKind::InvalidData => bad(cmd, format!("{path} is larger than {} MB: too big for a track log", max >> 20)),
                 std::io::ErrorKind::InvalidInput => bad(cmd, format!("{path} is not a file")),
                 _ => bad(cmd, format!("can't read {path}: {e}")),
             })?;
@@ -274,7 +275,7 @@ pub fn report(t: Option<&LoadedTrack>, generation: u64) -> Value {
 /// thread, then [`install`]s it): the checks and caps of `map.trackLog {path}`.
 pub fn prepare_file(path: &str) -> std::result::Result<LoadedTrack, String> {
     const C: &str = "map.trackLog";
-    let (text, path) = read_gpx(C, &json!({"path": path})).map_err(|e| e.to_string())?.ok_or_else(|| format!("{C}: no file"))?;
+    let (text, path) = read_gpx(C, &json!({"path": path}), MAX_GPX_BYTES).map_err(|e| e.to_string())?.ok_or_else(|| format!("{C}: no file"))?;
     load(C, &text, path).map_err(|e| e.to_string())
 }
 
@@ -297,7 +298,7 @@ pub(crate) fn track_log(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`clear` is true or false"))?,
     };
     // everything is checked before anything changes
-    let loaded = match read_gpx(C, p)? {
+    let loaded = match read_gpx(C, p, MAX_GPX_BYTES)? {
         Some((text, path)) => Some(load(C, &text, path)?),
         None => None,
     };

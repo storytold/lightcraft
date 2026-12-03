@@ -222,6 +222,39 @@ fn delete_asks_first_and_private_hides_the_info_panel_map() {
     assert!(widget(&h, "info:miniMap").is_none(), "hidden: Show Map was for another place");
 }
 
+/// The Map view is gated like the Info panel's map: centred inside a private location (Show Map not
+/// yet asked) it fetches no tiles and says so; panning out of it, or Show Map, ends that, and the approval is
+/// for that location only.
+#[test]
+fn a_map_view_centred_in_a_private_location_asks_before_it_shows_tiles() {
+    let (mut h, _) = demo([1400.0, 1000.0]);
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    // a kilometre round the map's centre
+    let id = h.app.run("map.location.new", json!({"name": "Home"})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:privateNote").is_none(), "a public location asks nothing");
+    h.app.run("map.location.update", json!({"id": id, "private": true})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:privateNote").is_some(), "a view inside a private location says so");
+    assert!(widget(&h, "button:showPrivateMapView").is_some(), "and offers Show Map");
+    // out of it: nothing to ask
+    h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:privateNote").is_none(), "centred elsewhere");
+    // back in it: asks again; Show Map ends it
+    h.app.run("map.setView", json!({"lat": 48.857, "lon": 2.32, "zoom": 12})).unwrap();
+    frames(&mut h, 3);
+    let show = widget(&h, "button:showPrivateMapView").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    frames(&mut h, 2);
+    assert!(widget(&h, "map:privateNote").is_none(), "shown when asked");
+    // another private location asks again
+    h.app.run("map.location.add", json!({"name": "Cabin", "lat": 45.0, "lon": 6.0, "radius": 1000.0, "private": true})).unwrap();
+    h.app.run("map.setView", json!({"lat": 45.0, "lon": 6.0, "zoom": 12})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:privateNote").is_some(), "the approval was for Home, not Cabin");
+}
+
 /// Location ids start at 1 in every library: opening another one forgets the Map view's
 /// saved-location state, so library B's location 3 doesn't inherit A's Delete… confirmation.
 #[test]
@@ -235,10 +268,12 @@ fn opening_another_library_forgets_the_saved_location_state() {
     m.confirm_delete = Some(id);
     m.renaming = Some((id, "Home".into()));
     m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
+    m.private_view_shown.push((id, 1, 2));
     let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
     assert!(r.is_ok(), "{r:?}");
     let m = &h.app.ui.map;
     assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
+    assert!(m.private_view_shown.is_empty(), "the Map view's Show Map approvals are for the library they were given in");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

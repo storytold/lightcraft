@@ -141,9 +141,12 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   on for it: no GPS and no place fields (sublocation, city, state, country) in rendered exports. An Original or
   DNG export of such a photo is refused when the file itself carries GPS or place names, as with Remove location
   info. The photo keeps its position in the library. The Info panel shows no map for it (so no tiles of the
-  place are fetched) until you click Show Map. The Map view is not covered: opening it (Show in Map, Fit to
-  Photos, panning to a pin) is asking for the map, and it fetches the tiles around private places and their
-  photos like any others; use the offline map style (Settings › Map) to keep it off the network.
+  place are fetched) until you click Show Map. The Map view asks the same: while its centre is inside a private
+  location (after Show in Map, Fit to Photos, or panning there) it draws no tiles and fetches none, in the
+  navigator's overview map either, and says "In private location" with Show Map; panning the centre out of the
+  location, or Show Map, ends that (asked once per location until another library is opened). Pins and
+  circles are your own data and are still drawn. A wide view whose centre is outside the location can still
+  include it; use the offline map style (Settings › Map) to keep the Map view off the network.
 - **Where they are kept.** In `locations.json` in the library folder, written atomically on every change, outside
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't
@@ -170,7 +173,7 @@ The rule editor and smart albums also have **GPS Radius** (`gpsRadius`, Location
 `map.location.remove` (ids are numbers now). `map.state` reports `locations` (each drawn: `{id, x, y, radiusPx,
 active}`), `activeLocation` and `locationDrag`. Widgets: `map:location:new`, `map:location:<id>`,
 `map:location:check:<id>`, `map:location:menu:<goto|select|rename|private|delete>`, `map:location:confirmDelete`,
-`button:showPrivateMap`.
+`button:showPrivateMap`, and the Map view's `map:privateNote` and `button:showPrivateMapView`.
 
 The list stays in the navigator panel of this branch's Map view rather than over the map's top-left corner.
 

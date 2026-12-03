@@ -15,7 +15,7 @@
 //! exactly where Auto-Tag would put that photo; they are recomputed when the selection, the catalog or the track changes, for
 //! at most [`MAX_TICKS`] selected photos.
 
-use egui::{Color32, Pos2, Rect, Stroke, pos2};
+use egui::{Pos2, Rect, Stroke, pos2};
 use lightcraft_engine::map::track::Level;
 use lightcraft_engine::map::{Bounds, Viewport, fit_bounds};
 use lightcraft_geom::LatLon;
@@ -26,10 +26,6 @@ use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The track's colour (a pink that stands out from the tiles, the orange pins and the blue saved
-/// locations).
-pub const TRACK: Color32 = Color32::from_rgb(0xff, 0x3d, 0x8b);
-const CASING: Color32 = Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0);
 /// Selected photos marked on the track, at most.
 pub const MAX_TICKS: usize = 5000;
 /// Tracks listed in the menu (the rest are picked with `map.trackLog {active}`).
@@ -161,18 +157,18 @@ pub fn draw(app: &mut LightcraftApp, painter: &egui::Painter, t: &Tokens, canvas
     order.extend(active.filter(|a| *a < s.lines.len()));
     for i in order {
         let on = active.is_none_or(|a| a == i);
-        let (w, color) = if on { (3.0, TRACK) } else { (2.0, TRACK.gamma_multiply(0.45)) };
+        let (w, color) = if on { (3.0, t.map_track) } else { (2.0, t.map_track.gamma_multiply(0.45)) };
         for line in s.lines.get(i).map(Vec::as_slice).unwrap_or(&[]) {
             let pts: Vec<Pos2> = line.iter().map(at).filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
             drawn += pts.len();
             match pts.as_slice() {
                 [] => {}
                 [one] => {
-                    painter.circle(*one, w + 1.0, color, Stroke::new(1.5, CASING));
+                    painter.circle(*one, w + 1.0, color, Stroke::new(1.5, t.map_track_casing));
                 }
                 _ => {
                     if on {
-                        painter.add(egui::Shape::line(pts.clone(), Stroke::new(w + 2.5, CASING)));
+                        painter.add(egui::Shape::line(pts.clone(), Stroke::new(w + 2.5, t.map_track_casing)));
                     }
                     painter.add(egui::Shape::line(pts, Stroke::new(w, color)));
                 }
@@ -189,7 +185,7 @@ pub fn draw(app: &mut LightcraftApp, painter: &egui::Painter, t: &Tokens, canvas
         if !canvas.expand(4.0).contains(q) {
             continue;
         }
-        painter.circle(q, 4.0, Color32::WHITE, Stroke::new(2.0, t.accent));
+        painter.circle(q, 4.0, t.map_edge_hover, Stroke::new(2.0, t.accent));
         shown.push((*id, q));
     }
     app.map_tracks.shown_ticks = shown;

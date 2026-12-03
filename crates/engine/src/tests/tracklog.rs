@@ -150,8 +150,15 @@ fn bad_files_are_refused_and_the_loaded_log_stays() {
     assert!(refused(s.execute("map.trackLog", &json!({"active": 0}))).contains("no track log"));
     assert!(refused(s.execute("map.trackLog", &json!({"offset": 2}))).contains("no track log"));
     assert!(refused(s.execute("photo.autoTagTracklog", &json!({"loaded": true, "ids": [one]}))).contains("no track log"));
-    // the existing command takes the same size bound
-    assert!(refused(s.execute("photo.autoTagTracklog", &json!({"path": huge.to_string_lossy(), "ids": [one]}))).contains("50 MB"));
+    // the existing command keeps the larger bound it always had: a file past the Map view's 50 MB is read
+    // (here it holds no GPX), one past 256 MB is refused
+    let msg = refused(s.execute("photo.autoTagTracklog", &json!({"path": huge.to_string_lossy(), "ids": [one]})));
+    assert!(!msg.contains("larger than"), "{msg}");
+    let enormous = dir.join("enormous.gpx");
+    let f = std::fs::File::create(&enormous).unwrap();
+    f.set_len((256 << 20) + 1).unwrap();
+    drop(f);
+    assert!(refused(s.execute("photo.autoTagTracklog", &json!({"path": enormous.to_string_lossy(), "ids": [one]}))).contains("256 MB"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

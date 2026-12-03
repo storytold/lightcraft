@@ -7,7 +7,7 @@
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::rules::{EARTH_RADIUS_M, distance_m};
 use lightcraft_engine::locations::SavedLocation;
 use lightcraft_engine::map::Viewport;
@@ -20,11 +20,6 @@ use crate::theme::Tokens;
 
 /// How far from a handle a press still takes it (points).
 const HANDLE_HIT: f32 = 9.0;
-/// The colour of saved locations' circles; private ones are drawn dashed-red. (Drawn on the map's
-/// tiles, which no theme changes: picked to stand out on them, not from the theme's tokens.)
-const CIRCLE: Color32 = Color32::from_rgb(255, 204, 0);
-const PRIVATE: Color32 = Color32::from_rgb(230, 80, 80);
-
 /// A handle of the active location being dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Handle {
@@ -119,6 +114,7 @@ pub fn drop_drag(app: &mut LightcraftApp, ctx: &egui::Context, d: &LocationDrag,
 /// Draw every saved location in view (the active one with its handles), and record them.
 pub fn draw(app: &mut LightcraftApp, painter: &Painter, canvas: Rect, vp: &Viewport, m: &MapUi) {
     let origin = canvas.min;
+    let t = Tokens::get(painter.ctx());
     let list: Vec<SavedLocation> = app.session.map.locations.list().to_vec();
     for l in &list {
         let shown = match m.location_drag {
@@ -130,13 +126,13 @@ pub fn draw(app: &mut LightcraftApp, painter: &Painter, canvas: Rect, vp: &Viewp
             continue;
         }
         let active = m.active_location == Some(l.id);
-        let colour = if l.private { PRIVATE } else { CIRCLE };
+        let colour = if l.private { t.map_location_private } else { t.map_location };
         painter.circle_filled(c, r.max(3.0), colour.gamma_multiply(if active { 0.16 } else { 0.08 }));
         painter.circle_stroke(c, r.max(3.0), Stroke::new(if active { 2.0 } else { 1.5 }, colour.gamma_multiply(0.85)));
-        painter.text(pos2(c.x, c.y - r.max(3.0) - 4.0), Align2::CENTER_BOTTOM, &l.name, FontId::proportional(11.5), Color32::from_gray(20));
+        painter.text(pos2(c.x, c.y - r.max(3.0) - 4.0), Align2::CENTER_BOTTOM, &l.name, FontId::proportional(11.5), t.map_location_label);
         if active && !m.locked {
             for h in [c, pos2(c.x + r, c.y)] {
-                painter.circle(h, 5.0, Color32::WHITE, Stroke::new(1.5, colour));
+                painter.circle(h, 5.0, t.map_edge_hover, Stroke::new(1.5, colour));
             }
         }
         app.map_drawn.locations.push(DrawnLocation { id: l.id, at: c, radius_px: r, active });
