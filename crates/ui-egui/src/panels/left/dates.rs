@@ -161,7 +161,11 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if above > 0.0 {
         ui.add_space(above);
     }
-    let out = library_rows(ui, SALT, |ui| {
+    if source.shown.is_empty() {
+        ui.add_space(below);
+        return;
+    }
+    let out = library_rows(ui, SALT, source.shown.len() as f32 * ROW_HEIGHT, |ui| {
         let env = Env::of(ui);
         let style = StyleCx::of_env(ui.ctx(), &env);
         let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];

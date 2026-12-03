@@ -894,9 +894,27 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if above > 0.0 {
         ui.add_space(above);
     }
-    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source, want.as_ref());
+    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source);
     // Headers and the title do not register source rows and keep their original List style.
-    let out = if source.rows.iter().any(|row| row.register) { library_rows(ui, salt, draw).unwrap_or_default() } else { draw(ui) };
+    let out = if source.rows.iter().any(|row| row.register) {
+        let origin = ui.cursor().min;
+        let width = ui.available_width();
+        let rows_high = source.rows.len() as f32 * ROW_HEIGHT;
+        let out = library_rows(ui, salt, rows_high, draw).unwrap_or_default();
+        if !measuring(ui)
+            && let Some(at) = want.and_then(|want| source.rows.iter().position(|row| row.id.to_lowercase() == want))
+        {
+            // Source rows have real fixed slots even when the SDK culls their paint. Use the actual slot
+            // if it was published, otherwise the same allocation that places it when scrolled into view.
+            let row = out
+                .rect_of(&source.rows[at].key)
+                .unwrap_or_else(|| Rect::from_min_size(origin + vec2(0.0, at as f32 * ROW_HEIGHT), vec2(width, ROW_HEIGHT)));
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(REVEAL_RECT), Some(row)));
+        }
+        out
+    } else {
+        draw(ui)
+    };
     if below > 0.0 {
         ui.add_space(below);
     }
@@ -906,10 +924,13 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
 /// Install the Library density and row palette without creating another input or AX owner.
 /// Keep virtual-list spacers outside this container. SDK layers opened from the rows, such as
 /// their tooltips and drag ghosts, deliberately keep the row’s scoped style.
-pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
+pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, height: f32, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
     let scope = library_row_scope(ui.ctx());
     let mut out = None;
-    Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).fill_width().theme(scope).show(ui, |ui, _| {
+    // Closing a scope to its measured child can clip the live list when scrolling exposes rows
+    // beyond its last measurement. Reserve the actual built slots while the outer area scrolls.
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).theme(scope).show_at_taking_room(ui, rect, |ui, _| {
         let shown = draw(ui);
         if !measuring(ui) {
             out = Some(shown);
@@ -918,7 +939,7 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, mut draw: impl FnMu
     out
 }
 
-fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, want: Option<&String>) -> SideOut {
+fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
     let has_marks = source.rows.iter().any(|row| row.mark.is_some());
@@ -996,7 +1017,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, wan
     if source.rows.iter().any(|row| row.register) {
         note_count_room(ui, width);
     }
-    let shown = list_shown(ui, &out, source, selected, want, counts, &style);
+    let shown = list_shown(ui, &out, source, selected, counts, &style);
     let mut events = list_events(&out, source);
     // the menu opens from a row's triangle too (the list reports a request for the row itself only)
     let secondary = ui.input(|i| if i.pointer.button_clicked(egui::PointerButton::Secondary) { i.pointer.interact_pos() } else { None });
@@ -1017,7 +1038,6 @@ fn list_shown<E>(
     out: &CollectionResponse<String, E>,
     source: &SideRows,
     selected: Option<&str>,
-    want: Option<&String>,
     counts: Counts,
     style: &StyleCx<'_>,
 ) -> Vec<SideShown> {
@@ -1036,9 +1056,6 @@ fn list_shown<E>(
             for (_, response) in &row.openers {
                 crate::widgets::register_response(toggle.clone(), response.rect, response);
             }
-        }
-        if want.is_some_and(|want| item.id.to_lowercase() == *want) {
-            ui.data_mut(|d| d.insert_temp(egui::Id::unique(REVEAL_RECT), Some(row.rect)));
         }
         shown.push(SideShown { key: row.key.clone(), rect: row.rect, count: pinned.count });
     }
