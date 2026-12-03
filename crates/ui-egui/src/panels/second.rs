@@ -55,8 +55,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 }
 
 /// The zoom `zoom_in` (or out) of `zoom` goes to: the next of [`STEPS`] past what is shown (Fit and
-/// Fill by the scale the window last drew them at); out past the smallest step, or to Fit's scale
-/// or below, is Fit.
+/// Fill by the scale the window last drew them at); in from the largest step or past it is `zoom`
+/// unchanged; out past the smallest step, or to Fit's scale or below, is Fit.
 pub fn step(app: &LightcraftApp, zoom: Zoom, zoom_in: bool) -> Zoom {
     let (fit, fill) = app.second_scale.unwrap_or((STEPS[0], STEPS[0]));
     let shown = match zoom {
@@ -65,7 +65,8 @@ pub fn step(app: &LightcraftApp, zoom: Zoom, zoom_in: bool) -> Zoom {
         Zoom::Percent(p) => p,
     };
     if zoom_in {
-        Zoom::Percent(STEPS.iter().copied().find(|s| *s > shown * 1.001).unwrap_or(MAX_PERCENT))
+        // at the most (or past it: a small photo's Fit can be over 800 %), in stays where it is
+        STEPS.iter().copied().find(|s| *s > shown * 1.001).map_or(zoom, Zoom::Percent)
     } else {
         match STEPS.iter().rev().copied().find(|s| *s < shown * 0.999) {
             Some(s) if s > fit * 1.001 => Zoom::Percent(s),

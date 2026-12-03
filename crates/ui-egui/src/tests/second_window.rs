@@ -220,3 +220,19 @@ fn menu_zoom_items_zoom_the_second_window_while_it_has_the_keyboard() {
     assert!(!h.app.second_focused);
     h.settle(SETTLE);
 }
+
+/// In from a scale at or past the most (a small photo whose Fit is over 800 %) stays where it is
+/// instead of shrinking to 800 %; below the most it still steps up.
+#[test]
+fn second_window_zoom_in_past_the_most_keeps_the_zoom() {
+    use crate::panels::second::step;
+    let services = Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    // Fit and Fill drawn past the most
+    app.second_scale = Some((1200.0, 1500.0));
+    assert_eq!(step(&app, Zoom::Fit, true), Zoom::Fit, "in from a Fit past the most keeps Fit");
+    assert_eq!(step(&app, Zoom::Fill, true), Zoom::Fill, "in from a Fill past the most keeps Fill");
+    let most = crate::panels::second::MAX_PERCENT;
+    assert_eq!(step(&app, Zoom::Percent(most), true), Zoom::Percent(most), "in at the most stays there");
+    assert!(matches!(step(&app, Zoom::Percent(100.0), true), Zoom::Percent(p) if p > 100.0), "below the most, in steps up");
+}
