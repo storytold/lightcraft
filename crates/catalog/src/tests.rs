@@ -1305,3 +1305,26 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     p.embedded_lens = None;
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
 }
+
+/// A Lightroom made in another language names its default colour labels in that language and keeps
+/// those names in its catalog and sidecars (`Rot`, `Rouge`, `Roja`, `Rossa`), so they stand for the
+/// colours too; a custom name still comes first, and a name no table has stays no label.
+#[test]
+fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
+    let mut c = Catalog::new();
+    for (name, label) in [
+        ("Rot", ColorLabel::Red),
+        ("Jaune", ColorLabel::Yellow),
+        ("Grün", ColorLabel::Green),
+        ("Azul", ColorLabel::Blue),
+        ("Púrpura", ColorLabel::Purple),
+        ("Rossa", ColorLabel::Red),
+        ("gialla", ColorLabel::Yellow),
+        ("VIOLET", ColorLabel::Purple),
+    ] {
+        assert_eq!(c.label_from_name(name), Some(label), "{name}");
+    }
+    assert_eq!(c.label_from_name("Orange"), None);
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
+    assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
+}
