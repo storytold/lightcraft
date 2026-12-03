@@ -7,12 +7,16 @@
 
 use std::sync::Arc;
 
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
 
+use super::detail::host;
 use crate::LightcraftApp;
 use crate::theme::Tokens;
-use crate::widgets::register;
+use crate::widgets::register_response;
 
 const PAD: f32 = 20.0;
 const SECTION_H: f32 = 56.0;
@@ -133,6 +137,7 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
     if !ctx.input(|i| i.modifiers == egui::Modifiers::NONE && i.key_pressed(egui::Key::A)) {
         return false;
     }
+
     let Some((cached_name, cached_revision, _, _, page)) = &app.caches.person_page else { return false };
     if *cached_name != name || *cached_revision != app.session.catalog.revision {
         return false;
@@ -214,7 +219,7 @@ pub(crate) fn pointing_at_check(ui: &egui::Ui, resp: &egui::Response, r: Rect) -
 
 /// The height of the bar above the faces, the same with or without buttons in it.
 pub(crate) fn bar_height(ui: &egui::Ui) -> f32 {
-    ui.spacing().interact_size.y
+    craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.button_height()).max(ui.spacing().interact_size.y)
 }
 
 /// A double click on suggestion `key` opens it: put back the selection its first click changed.
@@ -253,15 +258,17 @@ fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str, more: &
         } else {
             crate::i18n::tr_format!("Confirm {count} as {name}", count = n, name = name)
         };
-        let b = ui.button(label);
-        register(ui, "person:confirmSelected", b.rect);
-        confirm = b.clicked();
-        let b = ui.button(crate::i18n::tr("Hide")).on_hover_text(crate::i18n::tr("Hide these suggestions for this session"));
-        register(ui, "person:hideSelected", b.rect);
-        hide = b.clicked();
-        let b = ui.button(crate::i18n::tr("Clear"));
-        register(ui, "person:clearSelected", b.rect);
-        clear = b.clicked();
+        let real = host::live(ui);
+        let button = |ui: &mut egui::Ui, label: String, id: &'static str, tip: &'static str| {
+            let b = Button::new(label).id_salt(id).tooltip(tip).show(ui);
+            if real {
+                register_response(id, b.response.rect, &b.response);
+            }
+            real && b.clicked()
+        };
+        confirm = button(ui, label, "person:confirmSelected", "");
+        hide = button(ui, crate::i18n::tr("Hide").to_string(), "person:hideSelected", crate::i18n::tr("Hide these suggestions for this session"));
+        clear = button(ui, crate::i18n::tr("Clear").to_string(), "person:clearSelected", "");
     });
     ui.add_space(4.0);
     if confirm {
@@ -287,24 +294,40 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(PAD - 4.0);
-        let back = crate::widgets::arrow_button(ui, crate::i18n::tr("People"), crate::icons::Icon::ChevronLeft, true);
-        register(ui, "person:back", back.rect);
-        if back.clicked() {
-            let _ = app.run("view.people", json!({}));
+        let back = Button::new(crate::i18n::tr("People"))
+            .id_salt("person:back")
+            .icon(IconSpec::glyph(&host::IconGlyph(crate::icons::Icon::ChevronLeft)))
+            .show(ui);
+        // Measurement must not publish automation targets or dispatch page actions.
+        if host::live(ui) {
+            register_response("person:back", back.response.rect, &back.response);
+            if back.clicked() {
+                let _ = app.run("view.people", json!({}));
+            }
         }
         ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
-        let rename = ui.button(crate::i18n::tr("Rename Person…"));
-        register(ui, "person:rename", rename.rect);
-        if rename.clicked() {
+        let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").show(ui);
+        // Measurement must not publish automation targets or dispatch page actions.
+        let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        if real_pass {
+            register_response("person:rename", rename.response.rect, &rename.response);
+        }
+        if real_pass && rename.clicked() {
             super::people::open_rename(app, &shown_name);
         }
         let count = if page.total == 1 { "1 face".to_string() } else { format!("{} faces", page.total) };
         ui.label(RichText::new(count).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
-            let photos = ui.button(crate::i18n::tr("Show photos")).on_hover_text(crate::i18n::tr("Their photos in the grid"));
-            register(ui, "person:photos", photos.rect);
-            if photos.clicked() {
+            let photos =
+                Button::new(crate::i18n::tr("Show photos")).id_salt("person:photos").tooltip(crate::i18n::tr("Their photos in the grid")).show(ui);
+            let clicked = photos.clicked();
+            let response = photos.response;
+            let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+            if real_pass {
+                register_response("person:photos", response.rect, &response);
+            }
+            if real_pass && clicked {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
                 let _ = app.run("view.photoGrid", json!({}));
             }
@@ -400,13 +423,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         if !recognising {
             let r = Rect::from_min_size(pos2(area.left() + PAD + 330.0, area.top() + more_top + 8.0), vec2(120.0, 24.0));
             let label = if step == super::faces::Setup::TurnOn { "Turn on" } else { "Open Settings" };
-            let b = ui.put(r, egui::Button::new(label));
-            register(ui, "faces:setup", b.rect);
-            if b.clicked() {
-                if step == super::faces::Setup::TurnOn {
-                    super::faces::take_step(app, ui.ctx(), step);
-                } else {
-                    let _ = app.run("app.settings", json!({"tab": "faces"}));
+            let b = Button::new(label).id_salt("faces:setup").show_at(ui, r);
+            if host::live(ui) {
+                register_response("faces:setup", r, &b.response);
+                if b.clicked() {
+                    if step == super::faces::Setup::TurnOn {
+                        super::faces::take_step(app, ui.ctx(), step);
+                    } else {
+                        let _ = app.run("app.settings", json!({"tab": "faces"}));
+                    }
                 }
             }
         }
@@ -505,25 +530,42 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let t = Tokens::get(ui.ctx());
     let salt = if more { "more-face" } else { "person-face" };
     let selected = more && app.ui.more_selected.1.contains(&(f.photo, f.index));
-    let resp = ui.interact(r, egui::Id::unique((salt, f.photo, f.index)), Sense::click());
-    if more {
-        crate::widgets::announce_selected(&resp, name.to_string(), selected);
+    let tip = if more {
+        crate::i18n::tr_format!(
+            "Looks like {name} (similarity {score}). Click to select, double-click to open this photo.",
+            name = name,
+            score = format!("{:.2}", f.score)
+        )
     } else {
-        crate::widgets::announce(&resp, name.to_string());
+        crate::i18n::tr_format!("{name} — double-click to open this photo", name = name)
+    };
+    let resp = host::target(ui, (salt, f.photo, f.index), r, host::Target::new(name).tooltip(tip).selected(selected).own_return());
+    let real = host::live(ui);
+    if real {
+        register_response(format!("{salt}:{}:{}", f.photo, f.index), r, &resp);
     }
-    register(ui, format!("{salt}:{}:{}", f.photo, f.index), r);
     // ✓✓ at the top right, added after the tile so it wins there and Tab reaches it next; the top left shows the
     // selection's check, as on the unnamed faces
     let above_rect = Rect::from_min_size(pos2(r.right() - 24.0, r.top() + 4.0), vec2(20.0, 20.0));
     let above_resp = more.then(|| {
-        let b = ui.interact(above_rect, egui::Id::unique(("more-face-above", f.photo, f.index)), Sense::click());
-        let label = if all_selected {
-            crate::i18n::tr_format!("Unselect this and all before it ({count} faces)", count = above_count)
+        let (label, tip) = if all_selected {
+            (
+                crate::i18n::tr_format!("Unselect this and all before it ({count} faces)", count = above_count),
+                crate::i18n::tr_format!("Unselect this and all before it: {count} faces. Press A.", count = above_count),
+            )
         } else {
-            crate::i18n::tr_format!("Select this and all before it ({count} faces)", count = above_count)
+            (
+                crate::i18n::tr_format!("Select this and all before it ({count} faces)", count = above_count),
+                crate::i18n::tr_format!(
+                    "Select this and all before it: {count} faces (this face and every shown face with equal or higher similarity), to confirm or hide together. Press A.",
+                    count = above_count
+                ),
+            )
         };
-        crate::widgets::announce(&b, label);
-        register(ui, format!("more-face-above:{}:{}", f.photo, f.index), above_rect);
+        let b = host::target(ui, ("more-face-above", f.photo, f.index), above_rect, host::Target::new(label).tooltip(tip));
+        if real {
+            register_response(format!("more-face-above:{}:{}", f.photo, f.index), above_rect, &b);
+        }
         b
     });
     // the ✓✓ in use: every face it would select (or unselect) shows it from the next frame on
@@ -552,10 +594,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
             selection_check(p, r, pointing_at_check(ui, &resp, r));
         }
     }
-    if resp.has_focus() {
-        crate::widgets::focus_ring(p, r.expand(2.0), &t);
-    }
-    if let Some(above) = above_resp.as_ref().filter(|_| hovered || focused || preview) {
+    if more && (hovered || focused || preview) {
         // ✓✓: this face and every one before it (they come in order of similarity, so before it in the grid, above or
         // to the left). The one in use and those of the faces it covers are blue, so the batch shows before the click
         let backing = check_backing(aiming || preview);
@@ -567,30 +606,10 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
             p.line_segment([tick[0], tick[1]], stroke);
             p.line_segment([tick[1], tick[2]], stroke);
         }
-        if above.has_focus() {
-            crate::widgets::focus_ring(p, above_rect.expand(2.0), &t);
-        }
     }
     // Return on the focused tile opens it, as a double click does; Space (a click) selects
-    let returned = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let returned = resp.returned();
     if more {
-        let tip = crate::i18n::tr_format!(
-            "Looks like {name} (similarity {score}). Click to select, double-click to open this photo.",
-            name = name,
-            score = format!("{:.2}", f.score)
-        );
-        let _ = resp.clone().on_hover_text(tip);
-        if let Some(above) = above_resp.as_ref() {
-            let tip = if all_selected {
-                crate::i18n::tr_format!("Unselect this and all before it: {count} faces. Press A.", count = above_count)
-            } else {
-                crate::i18n::tr_format!(
-                    "Select this and all before it: {count} faces (this face and every shown face with equal or higher similarity), to confirm or hide together. Press A.",
-                    count = above_count
-                )
-            };
-            let _ = above.clone().on_hover_text(tip);
-        }
         if above_resp.as_ref().is_some_and(|x| x.clicked()) {
             Hit::SelectAbove
         } else if resp.double_clicked() || returned {
@@ -600,11 +619,16 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         } else {
             Hit::Nothing
         }
+    } else if resp.double_clicked() || returned {
+        Hit::Open { double: !returned }
     } else {
-        let _ = resp.clone().on_hover_text(crate::i18n::tr_format!("{name} — double-click to open this photo", name = name));
-        if resp.double_clicked() || returned { Hit::Open { double: !returned } } else { Hit::Nothing }
+        Hit::Nothing
     }
 }
+
+#[cfg(test)]
+#[path = "tests_named_person_actions.rs"]
+mod named_person_actions_tests;
 
 #[cfg(test)]
 mod tests {
