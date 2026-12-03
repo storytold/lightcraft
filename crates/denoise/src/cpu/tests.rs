@@ -238,3 +238,18 @@ fn a_tile_spread_over_the_threads_gives_the_same_values_and_counts_its_work() {
     let r = NetRunner::new(&rgb_net(24, 4, 1, 12), 24).unwrap();
     assert!(matches!(r.run_wide(&[f32::NAN; 3 * 24 * 24]), Err(Error::Input(_))));
 }
+
+/// Wide execution's scratch counts against the tile's memory cap: a very wide layer does not fit beside a large planned
+/// workspace and runs the ordinary way, an ordinary one fits.
+#[test]
+fn wide_scratch_is_counted_against_the_tile_memory_cap() {
+    let wide = Op::Conv(Conv { src: 1, src2: None, cin: 4096, cout: 3, k: 3, weight: Vec::new(), bias: Vec::new(), activation: Activation::None });
+    // 16 threads each hold a 4096 · 9 · 256 im2col scratch: about 151 M values
+    let extra = wide_extra(&wide, 128, 16);
+    assert_eq!(extra, 16 * 4096 * 9 * 256 + 64 * 3 * 256);
+    // with a planned workspace of about 74 M values (296 MiB) the two pass the cap
+    assert!(74 * 1024 * 1024 + extra > MAX_VALUES);
+    let small = Op::Conv(Conv { src: 0, src2: None, cin: 3, cout: 32, k: 3, weight: Vec::new(), bias: Vec::new(), activation: Activation::None });
+    assert!(wide_extra(&small, 128, 16) < 1024 * 1024);
+    assert_eq!(wide_extra(&Op::MaxPool2 { src: 0 }, 128, 16), 0);
+}

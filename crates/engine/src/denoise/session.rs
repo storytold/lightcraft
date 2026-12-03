@@ -199,11 +199,13 @@ impl Session {
         let domain = domain_of(p).ok_or(Unresolved::Missing("AI Denoise does not apply to this photo".into()))?;
         let default = || self.denoise_default(domain).ok_or(Unresolved::NoModel(kind_of(domain)));
         let Some(pin) = &settings.enhance.denoise_model else { return default() };
+        // a model of the other kind (synced or pasted from a raw photo, or given by a library's upgrade) cannot denoise
+        // this photo, whichever version of it is installed: it takes the default for its own kind
+        if self.denoise.registry.get(&pin.id).is_some_and(|a| a.manifest.domain != domain) {
+            return default();
+        }
         match self.denoise_pinned(pin) {
-            Some(a) if a.manifest.domain == domain => Ok(a),
-            // a model of the other kind (synced or pasted from a raw photo, or given by a library's upgrade) cannot
-            // denoise this photo: it takes the default for its own kind
-            Some(_) => default(),
+            Some(a) => Ok(a),
             None => {
                 let hash = pin.sha256.as_ref().map(|h| format!(" (SHA-256 {h})")).unwrap_or_default();
                 Err(Unresolved::Missing(format!(

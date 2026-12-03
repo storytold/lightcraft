@@ -1220,6 +1220,13 @@ fn a_raw_model_pinned_on_a_finished_picture_gives_way_to_the_default_for_finishe
     assert_eq!(x.runs.load(Ordering::Relaxed), 0, "the raw model is not asked about a finished picture");
     let info = x.s.execute("denoise.photo.info", &json!({"id": id.0})).unwrap();
     assert_eq!(info["model"]["id"], "stand-in-rgb", "{info}");
+    // another version of the raw model than the one pinned is still a raw model: no "unavailable" for the picture
+    let mut d = (*x.s.develop_of(id).unwrap()).clone();
+    d.enhance.denoise_model.as_mut().unwrap().version = "0.0.1-older".into();
+    let pinned = d.enhance.denoise_model.clone().unwrap();
+    assert_eq!(pinned.id, "stand-in");
+    x.s.set_develop(id, d, "Paste Settings").unwrap();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 

@@ -203,6 +203,11 @@ impl NetRunner {
     }
     /// With `wide`, convolutions spread their blocks over the Rayon pool and the time the work took on its threads
     /// is added to it.
+    /// Does layer `op` on a `side × side` input fit the tile's memory cap when its blocks run wide?
+    fn wide_fits(&self, op: &Op, side: usize) -> bool {
+        let planned = self.bytes_per_tile() / 4;
+        planned.saturating_add(wide_extra(op, side, rayon::current_num_threads())) <= MAX_VALUES
+    }
     fn execute(&self, input: &[f32], w: &mut Workspace, wide: Option<&AtomicU64>) -> Result<Vec<f32>> {
         let first = self.plan.tensors.first().ok_or_else(|| bad("no input"))?;
         let want = count(first.channels, first.side)?;
@@ -229,6 +234,11 @@ impl NetRunner {
             let b = src2.map(get).transpose()?.map(|v| v.0);
             let dest = dest.get_mut(..count(out.channels, out.side)?).ok_or_else(|| bad("short output buffer"))?;
             let up_weights = || self.plan.up_weights.get(i).and_then(Option::as_deref).ok_or_else(|| bad("missing up weights"));
+            // a layer whose wide scratch would take the tile past its memory cap runs the ordinary way (same values);
+            // its time still counts
+            let narrowed = wide.filter(|_| !self.wide_fits(op, shape.side));
+            let wide = wide.filter(|_| narrowed.is_none());
+            let began = web_time::Instant::now();
             match (op, wide) {
                 (Op::Conv(c), None) => conv(c, a, b, shape.side, dest, &mut w.lower, &mut w.product)?,
                 (Op::Conv(c), Some(busy)) => conv_wide(c, a, b, shape.side, dest, busy)?,
@@ -237,6 +247,9 @@ impl NetRunner {
                 (Op::Add { .. }, _) => add(a, b.ok_or_else(|| bad("Add needs two inputs"))?, shape.side, dest)?,
                 (Op::MaxPool2 { .. }, _) => pool(a, shape.side, dest)?,
                 (Op::DepthToSpace2 { .. }, _) => shuffle(a, shape.side, dest)?,
+            }
+            if let Some(busy) = narrowed {
+                busy.fetch_add(nanos(began.elapsed()), Ordering::Relaxed);
             }
             let checked = web_time::Instant::now();
             if dest.iter().any(|v| !v.is_finite()) {
@@ -404,6 +417,19 @@ fn put_up(c: &crate::net::ConvT2, y: &[f32], start: usize, n: usize, side: usize
         }
     }
     Ok(())
+}
+/// Values wide execution of `op` on a `side × side` input holds besides the planned workspace, on `threads` threads:
+/// one scratch per thread and the products of a group of blocks.
+fn wide_extra(op: &Op, side: usize, threads: usize) -> usize {
+    let pixels = side.saturating_mul(side);
+    let n = BLOCK.min(pixels);
+    let (scratch, product) = match op {
+        Op::Conv(c) => (c.cin.saturating_mul(c.k).saturating_mul(c.k).saturating_mul(n), c.cout.saturating_mul(n)),
+        Op::ConvT2(c) => (c.cin.saturating_mul(n), c.cout.saturating_mul(4).saturating_mul(n)),
+        _ => return 0,
+    };
+    let blocks = pixels.div_ceil(BLOCK.max(1)).min(WIDE_GROUP);
+    threads.min(blocks).saturating_mul(scratch).saturating_add(blocks.saturating_mul(product))
 }
 /// Run `block(start, n, scratch)` for every block of `pixels` positions on the Rayon pool, `WIDE_GROUP` at a time,
 /// and hand each product to `put` in order. Every thread keeps one scratch of `scratch_len` values; the time the

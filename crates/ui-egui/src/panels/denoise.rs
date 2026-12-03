@@ -768,9 +768,11 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {
-                        let r = model_button(ui, &format!("denoise:off:{id}"), "Use Built-in");
+                        // finished pictures have no built-in denoiser: for their model the button only clears the default
+                        let rgb = m["domain"] == "rgbToRgb";
+                        let r = model_button(ui, &format!("denoise:off:{id}"), if rgb { "Clear Default" } else { "Use Built-in" });
                         if r.clicked() {
-                            let kind = if m["domain"] == "rgbToRgb" { "rgb" } else { "raw" };
+                            let kind = if rgb { "rgb" } else { "raw" };
                             let _ = app.run("denoise.models.select", json!({"id": null, "kind": kind}));
                             app.caches.denoise.epoch += 1;
                         }
