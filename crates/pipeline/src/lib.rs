@@ -755,7 +755,8 @@ pub fn render(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Render
 /// Evaluate a mask directly at the uncropped, oriented photo's output resolution.
 /// No corrected-frame alpha raster is made first: a compressing warp cannot erase
 /// a selection before it is mapped back. Legacy corrected-space masks use the
-/// forward warp for their coordinates; the guide is sampled on the photo grid.
+/// forward warp for their coordinates; the guide is sampled on the photo grid,
+/// with the spots and red eyes moved onto it ([`retouch_on_photo_grid`]).
 pub fn photo_mask(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, id: u32) -> Result<lightcraft_raster::Plane, String> {
     check_output_size(req.max_w, req.max_h)?;
     let req = RenderRequest { apply_crop: false, window: None, ..*req };
@@ -766,6 +767,7 @@ pub fn photo_mask(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
     plan.frame.photo_mask_warp = plan.frame.warp.take();
     plan.frame.flip_h = false;
     plan.frame.flip_v = false;
+    retouch_on_photo_grid(&mut plan, &corrected);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan);
     let noise = colour_noise(src, info, &plan);
@@ -785,6 +787,58 @@ pub fn photo_mask(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
         }
     }
     Ok(alpha)
+}
+
+/// Move `plan`'s spots and red eyes from `corrected`, the frame [`plan`] resolved them on (flips
+/// and warp included, as the render draws them), onto `plan.frame`, [`photo_mask`]'s photo grid
+/// (neither). Each centre goes through the flips and the warp's map back to the photo
+/// ([`geometry::Frame::norm_to_mask`] of a mask on the photo), each radius scales with the warp
+/// there, and a spot's source keeps its place relative to its first point. One the warp can't
+/// place on the photo is left out of the guide.
+fn retouch_on_photo_grid(plan: &mut Plan<'_>, corrected: &geometry::Frame) {
+    use lightcraft_geom::Point;
+    let photo = corrected.for_mask(true);
+    let finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+    // a point of the corrected frame (normalized) on the photo, and how much the warp scales
+    // lengths there (the square root of its Jacobian's determinant)
+    let place = |n: Point| {
+        const STEP: f64 = 1e-3;
+        let p = photo.norm_to_mask(n);
+        let (dx, dy) = (photo.norm_to_mask(Point::new(n.x + STEP, n.y)) - p, photo.norm_to_mask(Point::new(n.x, n.y + STEP)) - p);
+        (p, dx.cross(dy).abs().sqrt() / STEP)
+    };
+    // the eyes are resolved in output pixels; both frames have the same size and no crop
+    let (to_norm, to_grid) = (corrected.out_to_norm(plan.w, plan.h), plan.frame.norm_to_out(plan.w, plan.h));
+    let on_grid = |x: f32, y: f32| {
+        let (p, k) = place(to_norm.apply(Point::new(f64::from(x), f64::from(y))));
+        (to_grid.apply(p), k)
+    };
+    plan.eyes.retain_mut(|e| {
+        let (c, k) = on_grid(e.cx, e.cy);
+        (e.cx, e.cy, e.r) = (c.x as f32, c.y as f32, e.r * k as f32);
+        if let Some((x, y, r)) = e.catchlight {
+            let (l, _) = on_grid(x, y);
+            e.catchlight = Some((l.x as f32, l.y as f32, r * k as f32));
+        }
+        [e.cx, e.cy, e.r].iter().all(|v| v.is_finite()) && e.catchlight.is_none_or(|(x, y, r)| x.is_finite() && y.is_finite() && r.is_finite())
+    });
+    // without a warp, spots are on the photo already (`plan.frame` draws them without the flips)
+    if photo.mask_warp().is_none() || plan.settings.spots.is_empty() {
+        return;
+    }
+    plan.settings.to_mut().spots.retain_mut(|sp| {
+        let Some(&first) = sp.points.first() else { return true };
+        let (p, k) = place(first);
+        sp.size *= k;
+        sp.source_offset = sp.source_offset.map(|o| {
+            let d = photo.norm_to_mask(first + o.to_vec()) - p;
+            Point::new(d.x, d.y)
+        });
+        for q in &mut sp.points {
+            *q = photo.norm_to_mask(*q);
+        }
+        sp.size.is_finite() && sp.points.iter().all(|q| finite(*q)) && sp.source_offset.is_none_or(finite)
+    });
 }
 
 /// [`render`], reusing (and refreshing) the intermediate results in `cache`. The output is
