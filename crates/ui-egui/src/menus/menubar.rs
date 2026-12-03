@@ -215,7 +215,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.zoom100",
             "---",
             "view.clipping",
-            "view.focusPeaking",
             "view.visualizeHdr",
             "view.softProof",
             "view.visualizeSpots",
@@ -347,7 +346,11 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
-    ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
+    (
+        "View",
+        "Loupe Overlay",
+        &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.focusPeaking", "view.zoomToFocus", "view.faceBoxes", "---", "*"],
+    ),
     (
         "View",
         "Before/After",
