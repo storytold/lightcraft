@@ -412,10 +412,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
+            // (a browsed Duplicate's own `:dup<id>` hash: a photo of its own, never a copy of another)
             if c.local
-                && let Some(h) = hash
+                && let Some(h) = hash.as_deref().filter(|h| crate::sync::base_hash(h).len() == h.len())
             {
-                let h = crate::sync::base_hash(h);
                 match seen_hash.get(h) {
                     Some((existing, earlier)) => {
                         c.earlier = earlier.clone();

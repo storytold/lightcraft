@@ -390,8 +390,9 @@ impl ImportJob {
     fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>) -> PreparedItem {
         // a library photo with the same content comes first, and a file promoted earlier
         // (here or in a previous batch) counts as the library's from then on
-        if let Some(h) = &hash {
-            if let Some(existing) = self.by_hash.get(crate::sync::base_hash(h)) {
+        // (a browsed Duplicate's own `:dup<id>` hash: a photo of its own, never a copy of another)
+        if let Some(h) = hash.as_deref().filter(|h| crate::sync::base_hash(h).len() == h.len()) {
+            if let Some(existing) = self.by_hash.get(h) {
                 return PreparedItem::Duplicate { path: f, existing: *existing, reason: "content", hash, file: None };
             }
             index_hash(&mut self.by_hash, h, Some(id));
