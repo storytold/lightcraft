@@ -65,11 +65,11 @@ hierarchical keywords, regular collections/collection sets, virtual copies and m
 settings are imported. A Rotate Left / Right made in Lightroom carries over: the catalog keeps one
 orientation, the file's own turned by it, so the import compares it with the file's own orientation and gives the
 photo the difference as its own rotation, virtual copies from their master's file. Each photo keeps its file's
-orientation from when its file was read (an import or a folder browse, catalog format v13), so a browsed photo, a
+orientation from when its file was read (an import or a folder browse, catalog format v16), so a browsed photo, a
 virtual copy made in Lightroom later and a re-import get the same turn without reading the file again. A photo the
 library already had with edits of its own keeps its rotation, and the catalog's crop and masks go into the frame it
 shows in. A photo whose file orientation isn't known (an offline original, a raw shown from its preview, a photo
-catalogued before v13) keeps the catalog's orientation as the file's. Missing originals remain catalogued for relinking, count as added records and are reported
+catalogued before v16) keeps the catalog's orientation as the file's. Missing originals remain catalogued for relinking, count as added records and are reported
 separately from failures reading files that are present. Known-missing originals are not probed
 again. Previously browsed Local records join All Photos even when their originals are offline;
 their promotion is counted once and undone together with the catalog import.
@@ -93,8 +93,11 @@ Before changing records, the importer attempts to save source image records, dec
 verbatim develop settings, history, snapshots and collection content to compressed
 `Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. Archiving is
 best-effort: a size limit or write failure produces a warning and does not prevent photo import.
-Unchanged source data reuses its existing archive. Opaque SQL BLOBs are skipped. Each archive is
-capped at 32 MiB (uncompressed and on disk), with at most eight archives and 128 MiB total
+Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
+Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
+them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
+capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
+saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched.
 `Interop/lightroom-index.json` records imported identities. Source catalogs and originals are
 never overwritten.

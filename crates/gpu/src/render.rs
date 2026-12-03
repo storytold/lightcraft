@@ -254,6 +254,30 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// The rectangle `r` ([x0, y0, x1, y1), in pixels) of `b`, an interleaved RGB image `img_w` pixels
+    /// wide, read back (one row copy recorded per row, into a buffer of just the rectangle).
+    pub fn read_rect(&mut self, b: &Buf, img_w: usize, r: [usize; 4]) -> Rgb32f {
+        let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
+        let out = self.gpu.buffer(cw * ch * 3);
+        let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
+        for y in 0..ch {
+            let from = (((r[1] + y) * img_w + r[0]) * 3 * 4) as u64;
+            enc.copy_buffer_to_buffer(b.raw(), from, out.raw(), (y * cw * 3 * 4) as u64, (cw * 3 * 4) as u64);
+        }
+        self.read_rgb(&out, cw, ch)
+    }
+
+    /// `src`, a compact image of the rectangle `r`, written into `dst`, an interleaved RGB image
+    /// `img_w` pixels wide (one row copy recorded per row).
+    pub fn write_rect(&mut self, src: &Buf, dst: &Buf, img_w: usize, r: [usize; 4]) {
+        let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
+        let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
+        for y in 0..ch {
+            let to = (((r[1] + y) * img_w + r[0]) * 3 * 4) as u64;
+            enc.copy_buffer_to_buffer(src.raw(), (y * cw * 3 * 4) as u64, dst.raw(), to, (cw * 3 * 4) as u64);
+        }
+    }
+
     pub fn read_rgb(&mut self, b: &Buf, w: usize, h: usize) -> Rgb32f {
         Rgb32f { width: w, height: h, data: self.read(b, w * h * 3) }
     }
@@ -609,7 +633,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         Arc::new(out)
     };
     let (base, (bw, bh)) = match sp.prefilter {
-        Some(d) => (Arc::new(resize(cx, &oriented, (sp.ow, sp.oh), d, 3, Filter::Mitchell)), d),
+        Some(d) => (Arc::new(resize(cx, &oriented, (sp.ow, sp.oh), d, 3, fr.downscale)), d),
         None => (oriented, (sp.ow, sp.oh)),
     };
     let mut affine = |xf: &lightcraft_geom::Affine| {
@@ -1093,17 +1117,35 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
 }
 
 /// Spot removal (`spots::apply`), spot by spot on `img` in place: each spot reads the image as
-/// the earlier ones left it.
+/// the earlier ones left it. Process V14's heal (a membrane solve per spot) has no kernel yet: each
+/// of its spots runs on the CPU on the rectangle it reads, the only part of the image that crosses
+/// to the host and back; the rest of the render stays on the device.
 fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
     let method = spots::HealMethod::of(&plan.settings);
-    if method == spots::HealMethod::Pinned && !plan.settings.spots.is_empty() {
-        // process V14's heal (a membrane solve per spot) has no kernel yet: the spots run on the CPU
-        // between the device stages, the rest of the render stays on the device
-        let mut host = cx.read_rgb(&img, w, h);
-        spots::apply(&mut host, &plan.settings.spots, &plan.frame, plan.px_per_long, method);
-        return cx.gpu.upload(rgb_words(&host));
+    if method == spots::HealMethod::Pinned {
+        for spot in &plan.settings.spots {
+            let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
+            let Some(&first) = l.pts.first() else { continue };
+            let offset = match l.offset {
+                Some(o) => o,
+                None => auto_source(cx, &img, w, h, first, l.r),
+            };
+            let r = spots::spot_reads(&l, offset, method, w, h);
+            let mut crop = cx.read_rect(&img, w, r);
+            let (bx, by, bw, bh) = (l.bx, l.by, l.bw, l.bh);
+            spots::apply_spot(&mut crop, (r[0], r[1]), l, offset, method);
+            // only the spot's box changed
+            let mut words = Vec::with_capacity(bw * bh * 3);
+            for y in by..by + bh {
+                let row = ((y - r[1]) * crop.width + (bx - r[0])) * 3;
+                words.extend_from_slice(&rgb_words(&crop)[row..row + bw * 3]);
+            }
+            let up = cx.gpu.upload(&words);
+            cx.write_rect(&up, &img, w, [bx, by, bx + bw, by + bh]);
+        }
+        return img;
     }
     for spot in &plan.settings.spots {
         let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
@@ -1439,7 +1481,7 @@ struct Prep {
 fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
-    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.native_long as f64, req.quality);
+    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.native_long as f64, req.quality, plan.lr_tone);
     let log_l = match &planes.log_l {
         Some(b) => b.clone(),
         None => {
@@ -1450,12 +1492,15 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
             b
         }
     };
-    let base = match sig.base {
-        Some(sg) => {
-            let key = local::base_key(&plan.settings, sg, sig.base_detail);
+    // a window on Apple ProRAW reads Highlights / Shadows' neighbourhood from the whole frame
+    let whole = plan.frame_context.as_ref().zip(plan.frame.view).filter(|_| sig.base_gaussian);
+    let base = match (sig.base.zip(sig.base_key(&plan.settings)), whole) {
+        (Some((_, key)), Some((ctx, view))) => plane_at(&mut planes.base, key, || cx.gpu.upload(&local::context_window(ctx, view, w, h).data)),
+        (Some((sg, key)), None) if sig.base_gaussian => plane_at(&mut planes.base, key, || gaussian(cx, &log_l, w, h, 1, sg)),
+        (Some((sg, key)), None) => {
             plane_at(&mut planes.base, key, || tone_base(cx, &log_l, w, h, sg, sig.base_detail, local::base_keeps_gaps(&plan.settings)))
         }
-        None => log_l.clone(),
+        (None, _) => log_l.clone(),
     };
     let clarity = sig.clarity.map(|sg| plane_at(&mut planes.clarity, sg.to_bits(), || guided_fast(cx, &log_l, w, h, sg, local::CLARITY_EPS)));
     let texture = sig.texture.map(|sg| plane_at(&mut planes.texture, sg.to_bits(), || gaussian(cx, &log_l, w, h, 1, sg)));
@@ -1493,11 +1538,13 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data for `dabs`: stroke records (12 words: dab offset, dab count,
-/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto) then the dab centres.
+/// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
+/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
+/// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
+/// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
 fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
     let mut aux = Vec::new();
-    let mut off = 12 * dabs.len();
+    let mut off = 13 * dabs.len();
     for d in dabs {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for q in &d.dabs {
@@ -1506,10 +1553,11 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
         aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
         aux.extend([x0, y0, x1, y1].map(|v| v as f32));
         aux.push(d.auto as u8 as f32);
-        off += 2 * d.dabs.len();
+        aux.push(d.feather_by_stroke as u8 as f32);
+        off += 3 * d.dabs.len();
     }
     for d in dabs {
-        aux.extend(d.dabs.iter().flat_map(|q| [q.x as f32, q.y as f32]));
+        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
     }
     aux
 }
