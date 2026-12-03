@@ -16,6 +16,7 @@
 extern crate lightcraft_denoise_core as lightcraft_denoise;
 
 pub mod activity;
+pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
 pub mod availability;
@@ -96,7 +97,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont};
-use lightcraft_catalog::{Catalog, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
@@ -199,10 +200,26 @@ pub struct Interaction {
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
+    /// The timestamp paired with the original settings, including an originally unedited photo.
+    pub original_edited: Option<String>,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
     pub crop_edited: bool,
+    /// What an edit committed to this photo during the interaction left (its settings and its
+    /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
+    /// untouched — the interaction is still told apart by it — so ending or cancelling the
+    /// interaction comes back to this state, not to the settings from before the drag.
+    pub superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
+}
+
+/// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
+fn sets_develop(op: &Op, id: PhotoId) -> bool {
+    match op {
+        Op::SetDevelop { id: target, .. } => *target == id,
+        Op::Batch { ops } => ops.iter().any(|op| sets_develop(op, id)),
+        _ => false,
+    }
 }
 
 /// The most photos an edit may touch for the view to follow it photo by photo; a larger edit is worked out whole.
@@ -293,6 +310,8 @@ pub struct Session {
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
+    /// AI Defringe: the installed model, the corrections in memory and the one being made.
+    pub(crate) aidefringe: aidefringe::State,
     /// Where the host keeps face models (one folder each); `None` where there is no file system (the web).
     pub face_models_dir: Option<std::path::PathBuf>,
     /// Face model downloads started this session (the staged files wait in `<face_models_dir>/.downloads`).
@@ -510,6 +529,7 @@ impl Session {
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),
+            aidefringe: Default::default(),
             face_models_dir: None,
             face_downloads: Default::default(),
             lensfun: Default::default(),
@@ -722,9 +742,31 @@ impl Session {
     /// Apply an op as one undoable step. A new edit: one that would make a smart album include
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
+    ///
+    /// A batch that fails and cannot be rolled back whole ([`CatalogError::PartlyApplied`]) did change the catalog, so
+    /// it is journaled all the same (replaying it leaves the same changes), and what is left of its rollback is the
+    /// undo step: undoing it finishes the rollback. The error still reaches the caller.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let inv = self.apply_through(op, Catalog::apply_new)?;
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new) {
+            Ok(inv) => (inv, None),
+            Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
+                let remaining = *remaining;
+                (remaining.clone(), Some(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining: Box::new(remaining) })))
+            }
+            Err(e) => return Err(e),
+        };
+        // A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
+        // it leaves is where the interaction comes back to, and the drag's own previews from then
+        // on are drawn on top of it (CodeRabbit #4750).
+        let changed = if failure.is_some() { &inv } else { &fwd };
+        if let Some(id) = self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo)).map(|i| i.photo) {
+            let after = self.develop_of(id);
+            let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
+            if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
+                i.superseded = Some((after, edited));
+            }
+        }
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
         self.commits = self.commits.wrapping_add(1);
@@ -735,7 +777,7 @@ impl Session {
         for mut dropped in self.redo.drain(..) {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
@@ -749,6 +791,7 @@ impl Session {
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
         // batch here also cloned every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut pending = vec![&op];
@@ -758,13 +801,25 @@ impl Session {
                     invalidated.push(*id);
                     replaced.push(*id);
                 }
+                Op::SetDevelop { id, settings, .. }
+                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
+                {
+                    denoise_changed.push(*id);
+                }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
         }
-        let inv = apply(&mut self.catalog, op)?;
+        // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
+        let applied = apply(&mut self.catalog, op);
+        if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+            return applied.map_err(Into::into);
+        }
+        for id in denoise_changed {
+            self.denoise_photo_changed(id);
+        }
         for id in invalidated {
             self.media.forget(id);
         }
@@ -774,17 +829,20 @@ impl Session {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = replaced;
-        Ok(inv)
+        Ok(applied?)
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
     /// step renames it back (`folder` is the undo direction: current place → old place).
     pub(crate) fn commit_with_folder(&mut self, label: &str, op: Op, folder: FolderMove) -> Result<()> {
-        self.commit(label, op)?;
-        if let Some(e) = self.undo.last_mut() {
+        let result = self.commit(label, op);
+        // (a batch only partly taken back is journaled and has its undo step too: that step moves the folder back)
+        if (result.is_ok() || matches!(result, Err(EngineError::Catalog(CatalogError::PartlyApplied { .. }))))
+            && let Some(e) = self.undo.last_mut()
+        {
             e.folder = Some(folder);
         }
-        Ok(())
+        result
     }
 
     /// The box to cut a face's picture from: the detector's, when the scan has looked at the face (every face is then shown
@@ -803,8 +861,12 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        self.catalog.apply(op)?;
-        self.pending_log.push(fwd);
+        let applied = self.catalog.apply(op);
+        if applied.is_ok() || matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+            // (a batch only partly taken back changed the catalog all the same: the journal has to say so)
+            self.pending_log.push(fwd);
+        }
+        applied?;
         Ok(())
     }
 
@@ -862,7 +924,7 @@ impl Session {
 
     /// Apply without recording undo (interactive previews).
     fn apply_silent(&mut self, op: Op) -> Result<()> {
-        self.catalog.apply(op)?;
+        self.apply_catalog(op)?;
         Ok(())
     }
 
@@ -875,7 +937,12 @@ impl Session {
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
-                self.undo.push(e);
+                // (a step that was only partly applied cannot be tried again: what is left of it goes to the other
+                // stack, where taking it back returns the catalog to where it was before the attempt)
+                match self.rest_of_partial_step(&mut e, &err) {
+                    Some(rest) => self.redo.push(rest),
+                    None => self.undo.push(e),
+                }
                 return Err(err);
             }
         };
@@ -891,6 +958,24 @@ impl Session {
         Ok(e.label)
     }
 
+    /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
+    /// ([`CatalogError::PartlyApplied`]); `None` when it failed without changing anything. The step itself cannot be
+    /// tried again from where the catalog now is, so its sidecars to repair are handed on.
+    fn rest_of_partial_step(&mut self, e: &mut UndoEntry, err: &EngineError) -> Option<UndoEntry> {
+        let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = err else { return None };
+        self.pending_sidecar_repairs.append(&mut e.retry_sidecars);
+        // (the inverses of path corrections it kept come after what is left, as when a step succeeds)
+        let op = match (**remaining).clone() {
+            op if e.retry_inverse.is_empty() => op,
+            Op::Batch { mut ops } => {
+                ops.append(&mut e.retry_inverse);
+                Op::Batch { ops }
+            }
+            op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
+        };
+        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+    }
+
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -900,7 +985,10 @@ impl Session {
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
-                self.redo.push(e);
+                match self.rest_of_partial_step(&mut e, &err) {
+                    Some(rest) => self.undo.push(rest),
+                    None => self.redo.push(e),
+                }
                 return Err(err);
             }
         };
@@ -992,10 +1080,32 @@ impl Session {
                 }
             }
             Err(e) => {
+                if matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
+                    // the step changed the catalog in part: the journal has to say so
+                    self.pending_log.push(entry.op.clone());
+                }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                if let Err(mut be) = rename::move_all(fs, &back) {
+                let moved_back = rename::move_all(fs, &back);
+                // (what is left of a rollback that failed part-way must follow the files as far as they went back,
+                // not move them again)
+                let e = match e {
+                    EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
+                        cause,
+                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back)),
+                    }),
+                    e => e,
+                };
+                if let Err(mut be) = moved_back {
                     entry.retry_sidecars.append(&mut be.pending_sidecars);
-                    return Err(EngineError::Other(format!("{e}; the files could not all be moved back: {}", be.message)));
+                    let moved = format!("the files could not all be moved back: {}", be.message);
+                    return Err(match e {
+                        // (what is left of the rollback must reach the undo and redo stacks all the same)
+                        EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
+                            cause: Box::new(CatalogError::Invalid(format!("{cause}; {moved}"))),
+                            remaining,
+                        }),
+                        e => EngineError::Other(format!("{e}; {moved}")),
+                    });
                 }
                 undo_folder();
                 Err(e)
@@ -1021,7 +1131,8 @@ impl Session {
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
-    pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+    pub fn set_develop(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str) -> Result<()> {
+        self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
@@ -1100,6 +1211,21 @@ impl Session {
             for k in ["spots", "red_eye", "version", "process"] {
                 o.remove(k);
             }
+            // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.
+            if let Some(enhance) = o.get_mut("enhance").and_then(Value::as_object_mut) {
+                enhance.remove("denoise_model");
+                if enhance.is_empty() {
+                    o.remove("enhance");
+                }
+            }
+            // AI Defringe is per photo, like AI Denoise's switch: its switch and Amount stay with the photo they were set on
+            if let Some(optics) = o.get_mut("optics").and_then(Value::as_object_mut) {
+                optics.remove("ai_defringe");
+                optics.remove("ai_defringe_on");
+                if optics.is_empty() {
+                    o.remove("optics");
+                }
+            }
             if o.is_empty() {
                 return Vec::new();
             }
@@ -1133,10 +1259,18 @@ impl Session {
             && !label.starts_with("Restore ")
     }
 
+    /// Amount edits, presets and the first toggle all remember which denoiser made the picture.
+    fn pin_denoiser(&self, id: PhotoId, settings: &mut DevelopSettings) {
+        if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
+            settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
+        }
+    }
+
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
+        self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
@@ -1199,15 +1333,16 @@ impl Session {
             self.end_interaction()?;
         }
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
+        let original_edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
         // old masks go onto the photo before a drag moves the frame under them (they then stay on
         // their content while it does, not only once it ends)
         if let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
             let mut on = (*d).clone();
             self.attach_masks(id, &d, &mut on);
-            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, crop_edited: false });
+        self.interaction = Some(Interaction { label: label.into(), photo: id, original, original_edited, crop_edited: false, superseded: None });
         Ok(())
     }
 
@@ -1215,23 +1350,39 @@ impl Session {
     pub fn end_interaction(&mut self) -> Result<()> {
         let Some(i) = self.interaction.take() else { return Ok(()) };
         let Some(cur) = self.develop_of(i.photo) else { return Ok(()) };
-        if *cur == *i.original {
+        // What the drag started from: its own snapshot, or the edit committed over it mid-drag
+        // (which is then what Undo of this step goes back to).
+        let (start, start_edited) = match i.superseded {
+            Some((settings, edited)) => (settings, edited),
+            None => (i.original, i.original_edited),
+        };
+        if *cur == *start {
+            // Live previews can change only the timestamp when a drag returns to its start.
+            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) {
+                self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
+            }
             return Ok(());
         }
-        // Restore the original silently, then commit the final value as one step. A crop nobody
+        // Restore the start silently, then commit the final value as one step. A crop nobody
         // edited goes back to the original's: Constrain Crop fits it again for the final warp, and
         // Auto Sync carries the edit, not the active photo's fitted crop (review of #1990).
-        self.apply_silent(Op::SetDevelop { id: i.photo, settings: i.original.clone(), label: i.label.clone(), edited: None })?;
+        self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         let mut last = (*cur).clone();
         if !i.crop_edited {
-            last.crop.geometry = i.original.crop.geometry;
+            last.crop.geometry = start.crop.geometry;
         }
         self.set_develop(i.photo, last, &i.label)
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        // A snapshot an edit was committed over is not the photo's: the previews drawn after that
+        // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
-            self.apply_silent(Op::SetDevelop { id: i.photo, settings: i.original, label: i.label, edited: None })?;
+            let (settings, edited) = match i.superseded {
+                Some((settings, edited)) => (settings, edited),
+                None => (i.original, i.original_edited),
+            };
+            self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
         }
         Ok(())
     }

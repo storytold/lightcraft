@@ -1,8 +1,9 @@
 use super::geometry::CanvasMap;
 use super::{
-    Color32, DevelopSettings, Gesture, LightcraftApp, MaskShape, Point, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, ToolOverlay, json, pos2,
-    register, vec2,
+    Color32, DevelopSettings, Gesture, LightcraftApp, MaskShape, Point, Pos2, Rect, Stroke, StrokeKind, Tokens, ToolOverlay, adjusting, json,
+    overlay_shown, pos2, register, vec2,
 };
+use crate::panels::masking::controls::Hit;
 
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
@@ -51,7 +52,7 @@ pub(super) struct RegionContext<'a> {
 /// overlapping press. The press point and the box at press time are remembered, so the box follows the
 /// pointer from where it was grabbed. The move is reported on release, unless the box ends where it began.
 fn region_body_drag(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     map: &CanvasMap,
     rect: Rect,
     (index, norm): (usize, lightcraft_geom::Rect),
@@ -59,14 +60,15 @@ fn region_body_drag(
     drag_key: egui::Id,
 ) -> Option<RegionEdit> {
     let body_key = egui::Id::unique(("region-body", index));
-    let body_resp = ui.interact(rect, body_key, Sense::drag());
+    // the box's body: the pointer drags it (no keyboard stop), the framework owns the press
+    let body_resp = Hit::new(&format!("regionBody:{index}"), crate::i18n::tr("Move region")).drag(true).pointer_only(true).show_at(ui, rect);
     if body_resp.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(body_resp.interact_pointer_pos().unwrap_or(rect.center()));
         let start = map.norm(press);
         ui.data_mut(|d| d.insert_temp(body_key, (start, norm)));
     }
     // (the release frame reports `dragged()` too, so the last position is taken before the stop)
-    if body_resp.dragged() || body_resp.drag_stopped() {
+    if body_resp.dragged() || body_resp.drag_ended() {
         let pp = body_resp.interact_pointer_pos();
         let shown = ui.data(|d| d.get_temp::<(Point, lightcraft_geom::Rect)>(body_key));
         if let (Some(pp), Some((start, shown))) = (pp, shown) {
@@ -82,7 +84,7 @@ fn region_body_drag(
             ui.ctx().request_repaint();
         }
     }
-    if !body_resp.drag_stopped() {
+    if !body_resp.drag_ended() {
         return None;
     }
     let edit = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)).map(|(i, new)| RegionEdit::Resize(i, new));
@@ -92,7 +94,7 @@ fn region_body_drag(
 }
 
 pub(super) fn region_overlay(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     p: &egui::Painter,
     map: &CanvasMap,
     regions: &RegionContext,
@@ -119,8 +121,10 @@ pub(super) fn region_overlay(
         if dragging.is_some() || (live.is_none() && pointer.is_some_and(|h| rect.expand(8.0).contains(h))) {
             for (h, (fx, fy, cursor)) in REGION_HANDLES.iter().enumerate() {
                 let c = pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height());
-                let resp = ui.interact(Rect::from_center_size(c, vec2(14.0, 14.0)), egui::Id::unique(("region-handle", index, h)), Sense::drag());
-                crate::widgets::announce(&resp, crate::i18n::tr("Resize region"));
+                let resp = Hit::new(&format!("regionHandle:{index}:{h}"), crate::i18n::tr("Resize region"))
+                    .drag(true)
+                    .pointer_only(true)
+                    .show_at(ui, Rect::from_center_size(c, vec2(14.0, 14.0)));
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(*cursor);
                 }
@@ -154,7 +158,7 @@ pub(super) fn region_overlay(
                     ui.data_mut(|d| d.insert_temp(drag_key, (index, new)));
                     ui.ctx().request_repaint();
                 }
-                if resp.drag_stopped() {
+                if resp.drag_ended() {
                     if let Some((i, new)) = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)) {
                         edit = Some(RegionEdit::Resize(i, new));
                     }
@@ -164,9 +168,8 @@ pub(super) fn region_overlay(
         }
         if dragging.is_none() && live.is_none() && pointer.is_some_and(|h| rect.expand(3.0).contains(h)) {
             let xr = Rect::from_center_size(pos2(rect.right() - 13.0, rect.top() + 13.0), vec2(16.0, 16.0));
-            let resp = ui.interact(xr, egui::Id::unique(("region-x", index)), Sense::click());
-            crate::widgets::announce(&resp, crate::i18n::tr("Remove region"));
-            register(ui, format!("regionRemove:{index}"), xr);
+            // the framework owns this button's press, focus and activation; the cross is painted over it
+            let resp = Hit::new(&format!("regionRemove:{index}"), crate::i18n::tr("Remove region")).show_at(ui, xr);
             let fill = Color32::from_black_alpha(if resp.hovered() { 235 } else { 190 });
             p.rect_filled(xr, 2.0, fill);
             p.rect_stroke(xr, 2.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Inside);
@@ -214,9 +217,7 @@ pub(super) fn region_overlay(
         p.galley(label.min + pad, g, text_color);
         if is_face && live.is_none() {
             // a click on the label opens the name box, filled with the name or the guess
-            let resp = ui.interact(label, egui::Id::unique(("region-label", index)), Sense::click());
-            crate::widgets::announce(&resp, crate::i18n::tr("Click to name this face"));
-            register(ui, format!("regionLabel:{index}"), label);
+            let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
             if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
                 *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
@@ -363,7 +364,12 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
 pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
     let active = app.session.active_mask;
     let clip = app.canvas_rect.unwrap_or(map.rect);
-    let p = &ui.painter_at(clip);
+    let mut painter = ui.painter_at(clip);
+    // a slider at work: no lines, handles or pins over the effect
+    if adjusting(app) {
+        painter.set_invisible();
+    }
+    let p = &painter;
     // (mask, component, handle, screen position) of everything that can be grabbed
     let mut grips: Vec<(u32, usize, u8, Pos2)> = Vec::new();
     // pins follow Show Pins and the Tool Overlay mode (Shift+H); Auto hides them while brushing
@@ -395,6 +401,15 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
                 grips.push((m.id, ci, 0, q));
             }
         }
+    }
+    // the pointer on a pin shows that mask's overlay (as Lightroom Classic); of pins on top of each other, the
+    // selected mask's, then the nearest: the one a drag there would move ([`grip_gestures`])
+    if let Some(h) = resp.hover_pos()
+        && let Some((mid, ..)) = grips.iter().filter(|(_, _, handle, q)| *handle == 0 && q.distance(h) < 9.0).min_by(|a, b| {
+            (Some(a.0) != active, a.3.distance(h)).partial_cmp(&(Some(b.0) != active, b.3.distance(h))).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        app.ui.mask_hover = app.session.active().map(|photo| (photo, *mid));
     }
     mask_keys(app, ui, map, d, &grips);
     object_marks(app, p, map, d, active);
@@ -664,6 +679,15 @@ fn brush_tool(
     clip: Rect,
     d: &DevelopSettings,
 ) {
+    // a live stroke cut short (no release seen): what went to the photo stays, in one step
+    if matches!(app.gesture, Some(Gesture::Brush { live: Some(_), .. }))
+        && !resp.drag_stopped()
+        && !resp.clicked()
+        && !ui.input(|i| i.pointer.any_down())
+    {
+        app.gesture = None;
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
     let active = app.session.active_mask;
     // the stroke goes into the selected mask (or a new one): in its coordinates
     let map = &map.for_mask_id(d, active);
@@ -682,30 +706,39 @@ fn brush_tool(
         match &mut app.gesture {
             // a held, unmoving pointer records nothing: coverage builds by passes, not time (#518)
             Some(Gesture::Brush { points, .. }) if points.last() == Some(&n) => {}
-            Some(Gesture::Brush { points, pressure }) => {
+            Some(Gesture::Brush { points, pressure, .. }) => {
                 record_pressure(pressure, points.len(), force);
                 points.push(n);
             }
+            // a stroke starts with a press, not part-way through a drag: one ended for picking another mask
+            // or photo ([`LightcraftApp::cancel_brush_gesture`]) paints nothing more until the button is let go
+            _ if !(resp.drag_started() || resp.clicked()) => {}
             _ => {
                 let mut pressure = Vec::new();
                 record_pressure(&mut pressure, 0, force);
-                app.gesture = Some(Gesture::Brush { points: vec![n], pressure });
+                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None });
             }
         }
     }
-    // the stroke being painted (the render shows it once it's committed), with the committed
-    // stroke's dab spacing, feather and flow (issue #517), tinted only when the overlay will
-    // show it: with the overlay hidden (O, or a mask slider hid it) or a colour overlay at
-    // opacity 0, the photo stays untinted while painting, so dodging and burning is judged on
-    // the photo (issue #2549)
+    // the overlay rule: a mask with settings shows its effect while painted (the stroke goes to the photo live),
+    // never tinted; the stroke is tinted only when the overlay will show it (O, or a mask without settings yet).
+    // With the all-masks overlay it follows the mask's visibility, and a colour overlay at opacity 0 tints nothing,
+    // so dodging and burning is judged on the photo (issue #2549). The tinted stroke has the committed stroke's dab
+    // spacing, feather and flow (issue #517); the render shows it once it's committed.
     use lightcraft_pipeline::MaskView;
     let colored = matches!(MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(), MaskView::Color | MaskView::ColorOnBw);
     // the all-masks overlay ([`view_overlay`]) shows only visible masks, and gives way to the
     // selected mask's when none has anything in it (a stroke goes into the selected mask, or a new one)
-    let visible = active.and_then(|id| d.masks.iter().find(|m| m.id == id)).is_none_or(|m| m.visible);
+    let mask = active.and_then(|id| d.masks.iter().find(|m| m.id == id));
+    let visible = mask.is_none_or(|m| m.visible);
     let all = app.ui.mask_overlay_all && (visible || d.masks.iter().any(|m| m.visible && !m.components.is_empty()));
-    let shown = if all { visible } else { app.ui.mask_overlay } && !(colored && app.ui.mask_overlay_opacity <= 0.0);
-    if shown && let Some(Gesture::Brush { points, pressure }) = &app.gesture {
+    let red = if all { visible } else { mask.is_none_or(|m| overlay_shown(app, m)) } && !(colored && app.ui.mask_overlay_opacity <= 0.0);
+    if !red {
+        live_stroke(app, ui);
+    }
+    if let Some(Gesture::Brush { points, pressure, live: None }) = &app.gesture
+        && red
+    {
         let screen: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
         // opacity 0 only gets here in the image views, which ignore it: a fixed tint there
         let opacity = if app.ui.mask_overlay_opacity > 0.0 { app.ui.mask_overlay_opacity / 100.0 } else { 110.0 / 255.0 };
@@ -716,6 +749,9 @@ fn brush_tool(
             hard: r * (1.0 - (app.ui.brush_feather / 100.0).clamp(0.0, 1.0)),
             flow: (app.ui.brush_flow / 100.0).clamp(0.0, 1.0),
             density: 1.0,
+            per_radius: lightcraft_pipeline::masks::flow_per_radius(d),
+            // (an Auto Mask stroke keeps V15's accumulation, as the committed one does)
+            by_stroke: lightcraft_pipeline::masks::stroke_feather(d) && !app.ui.brush_auto_mask,
             color: app.ui.mask_overlay_color,
             opacity: opacity.clamp(0.0, 1.0),
         };
@@ -724,7 +760,7 @@ fn brush_tool(
         app.brush_live = None;
     }
     if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Brush { points, pressure }) = app.gesture.take()
+        && let Some(Gesture::Brush { points, pressure, live }) = app.gesture.take()
     {
         app.brush_live = None;
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
@@ -736,8 +772,54 @@ fn brush_tool(
         let _ = app.run(
             "mask.brushStroke",
             json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow,
-                   "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "connect": connect}),
+                   "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "connect": connect && live.is_none(),
+                   "continue": live.is_some()}),
         );
+        if live.is_some() {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
+    }
+}
+
+/// A stroke on a mask with settings goes to the photo every moment while painting, so its effect
+/// shows live (one undo step for the whole stroke).
+fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
+    let now = ui.input(|i| i.time);
+    let Some(Gesture::Brush { points, pressure, live }) = &app.gesture else { return };
+    if !live_due(*live, points.len(), now) {
+        return;
+    }
+    let (pts, pressure, first) = (points.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>(), pressure.clone(), live.is_none());
+    if first {
+        let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
+    }
+    let erase = app.ui.brush_erase != ui.input(|i| i.modifiers.alt);
+    let sent = app.run(
+        "mask.brushStroke",
+        json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow,
+               "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "continue": !first}),
+    );
+    // only a stroke that reached the photo is live: else the release would replace the mask's
+    // previous stroke instead of adding this one
+    if sent.is_ok() {
+        if let Some(Gesture::Brush { live, .. }) = &mut app.gesture {
+            *live = Some((now, pts.len()));
+        }
+    } else if first {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LIVE_STROKE_EVERY));
+}
+
+/// How often (seconds) a stroke whose effect shows while painting goes to the photo.
+const LIVE_STROKE_EVERY: f64 = 0.12;
+
+/// Whether the stroke of `len` points should go to the photo now: the first time once it has two
+/// points, then every [`LIVE_STROKE_EVERY`] when it grew.
+fn live_due(live: Option<(f64, usize)>, len: usize, now: f64) -> bool {
+    match live {
+        None => len >= 2,
+        Some((at, sent)) => len > sent && (now - at >= LIVE_STROKE_EVERY || now < at || now.is_nan()),
     }
 }
 
@@ -967,6 +1049,8 @@ mod region_drag_tests {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
+        // the face box's × is a framework control: its runtime is installed before the first pass
+        crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default()).install_framework(&ctx);
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
         let frame = lightcraft_pipeline::geometry::Frame::new(100, 100, &DevelopSettings::default(), true);
         let map = CanvasMap::new(&frame, canvas);
