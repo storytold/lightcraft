@@ -31,6 +31,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EV", 1),
     ("AIR", 1),
@@ -123,6 +124,41 @@ const FIELDS: &[(&str, usize)] = &[
     ("LIGHT_OFF", 1),
     // the render's peak over SDR white (`FinishParams::peak`; above 1: an HDR render)
     ("PEAK", 1),
+    // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
+    // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
+    // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
+    ("TONE_RGB", 1),
+    ("TONE_STAGED", 1),
+    ("TONE_PRE_OFF", 1),
+    ("TONE_BK", 1),
+    ("TONE_BK_OFF", 1),
+    ("TONE_KB", 1),
+    ("TONE_WH", 1),
+    ("TONE_WH_OFF", 1),
+    ("TONE_KW", 1),
+    ("TONE_POST_OFF", 1),
+    // Contrast as its own stage after Highlights / Shadows (`ProRawMap::apply_contrast_rgb`): on,
+    // and its table's offset in `aux`
+    ("TONE_CON", 1),
+    ("TONE_CON_OFF", 1),
+    // Highlights / Shadows inside the staged map (`ProRawMap::apply_rgb_hs`): on, the profile curve,
+    // its inverse and the neighbourhood (base operator + curve) tables' offsets in `aux`
+    ("TONE_HS_IN", 1),
+    ("TONE_PROF_OFF", 1),
+    ("TONE_PROFINV_OFF", 1),
+    ("TONE_CTX_OFF", 1),
+    // an HDR render's highlight lift over scene luminance (`ProRawMap::apply_hdr`): on, its offset
+    ("TONE_HDR", 1),
+    ("TONE_HDR_OFF", 1),
+    // Highlights / Shadows after the tone map (`proraw::LrHs`): on, then per slider its amount
+    // (relative to the reference), pixel / neighbourhood blend and table
+    ("LR_HS", 1),
+    ("LR_HL", 1),
+    ("LR_HL_ALPHA", 1),
+    ("LR_HL_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
+    ("LR_SH", 1),
+    ("LR_SH_ALPHA", 1),
+    ("LR_SH_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
     // a float render (`finish_deep`): the exact sRGB curve, and three words per pixel in `out`, each
     // a linear value with `DEEP_WRITTEN` set
     ("DEEP", 1),
@@ -191,8 +227,68 @@ pub struct Present {
     pub chroma: bool,
 }
 
+/// Apple ProRAW's Lightroom chain (process V17): its tables appended to `aux`, and the fields
+/// that switch the finish kernel to it and point at them.
+fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
+    let mut push = |t: &[f32]| {
+        let off = aux.len() as u32;
+        aux.extend_from_slice(t);
+        off
+    };
+    let proraw = fp.proraw.as_ref().map(|map| {
+        let stages = map
+            .stages()
+            .map(|s| (push(&s.pre), s.blacks.as_ref().map(|(t, k)| (push(t), *k)), s.whites.as_ref().map(|(t, k)| (push(t), *k)), push(&s.post)));
+        let contrast = map.contrast_table().map(&mut push);
+        let hs_in = map.stages().filter(|_| map.hs_inside()).map(|s| (push(&s.profile), push(&s.profile_inv), push(&s.context)));
+        let hdr = map.hdr().map(|(_, t)| push(t));
+        (stages, contrast, hs_in, hdr)
+    });
+    if let Some((stages, contrast, hs_in, hdr)) = proraw {
+        p.b("TONE_RGB", true);
+        if let Some((pre, blacks, whites, post)) = stages {
+            p.b("TONE_STAGED", true);
+            p.u("TONE_PRE_OFF", pre);
+            p.u("TONE_POST_OFF", post);
+            if let Some((off, k)) = blacks {
+                p.b("TONE_BK", true);
+                p.u("TONE_BK_OFF", off);
+                p.f("TONE_KB", k);
+            }
+            if let Some((off, k)) = whites {
+                p.b("TONE_WH", true);
+                p.u("TONE_WH_OFF", off);
+                p.f("TONE_KW", k);
+            }
+        }
+        if let Some(off) = contrast {
+            p.b("TONE_CON", true);
+            p.u("TONE_CON_OFF", off);
+        }
+        if let Some((prof, inv, ctx)) = hs_in {
+            p.b("TONE_HS_IN", true);
+            p.u("TONE_PROF_OFF", prof);
+            p.u("TONE_PROFINV_OFF", inv);
+            p.u("TONE_CTX_OFF", ctx);
+        }
+        if let Some(off) = hdr {
+            p.b("TONE_HDR", true);
+            p.u("TONE_HDR_OFF", off);
+        }
+    }
+    if let Some(lr) = &fp.lr_hs {
+        p.b("LR_HS", true);
+        p.f("LR_HL", lr.hl.1);
+        p.f("LR_HL_ALPHA", lr.hl.0.alpha);
+        p.fs("LR_HL_TAB", &lr.hl.0.tab);
+        p.f("LR_SH", lr.sh.1);
+        p.f("LR_SH_ALPHA", lr.sh.0.alpha);
+        p.fs("LR_SH_TAB", &lr.sh.0.tab);
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | light operator tables) for `fp` with `masks` (their local adjustments' terms). The crystal
+/// mask terms | light operator tables | ProRAW tone tables | LUT profile) for `fp` with `masks` (their local adjustments' terms). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// `deep`: the kernel writes float samples, as the pipeline's `finish_deep` does.
@@ -200,14 +296,19 @@ pub struct Present {
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
 pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, deep: bool) -> (Vec<u32>, Vec<f32>) {
-    let mut aux: Vec<f32> = fp.tone.lut().to_vec();
-    aux.extend_from_slice(fp.tone.chroma_lut());
+    let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
+        Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
+        None => (fp.tone.lut(), fp.tone.chroma_lut()),
+    };
+    let mut aux = tone.to_vec();
+    aux.extend_from_slice(chroma);
     let srgb_off = aux.len();
     aux.extend_from_slice(&srgb_lut()[..]);
     let curve_off = aux.len();
     let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
-    // process V17's stage (red, green, blue, then the base table) or the earlier processes' curves
-    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base])));
+    // process V18's stage (red, green, blue, then the base table) or the earlier processes' curves
+    // (and Whites alone after the base table, when Refine Saturation needs it)
+    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base]).chain(c.whites.iter())));
     for l in tables {
         if l.v.len() != CURVE_N as usize {
             // a wrong-length curve would shift every later aux offset (CURVE_OFF, MASK_OFF and
@@ -222,14 +323,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V17's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
         aux.extend(cs.chroma.iter().flatten());
         aux.extend_from_slice(&cs.light);
         aux.extend_from_slice(&cs.table[..]);
     }
-    // process V17's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {
@@ -250,6 +351,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     for op in light {
         aux.extend_from_slice(&op.lut[..]);
     }
+    let mut p = Block::new();
+    proraw_fields(&mut p, &mut aux, fp);
     let lut_off = aux.len();
     if let Some((l, _)) = &fp.lut {
         aux.extend(l.data.iter().flatten());
@@ -265,7 +368,6 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
     }
 
-    let mut p = Block::new();
     p.u("LIGHT_OPS", light.len() as u32);
     p.u("LIGHT_OFF", light_off as u32);
     if let Some(i) = index("LIGHT_MODE") {
@@ -294,6 +396,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EV", fp.ev);

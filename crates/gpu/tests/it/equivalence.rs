@@ -147,11 +147,36 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
+    // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
+    let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
+    assert!(lightcraft_pipeline::proraw::active(&lr, &proraw).is_some());
+    check("ProRAW edited", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    let neutral = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    check("ProRAW neutral", &src, &proraw, &neutral, &RenderRequest::fit(320, 240));
+    (lr.light.highlights, lr.light.shadows, lr.light.whites, lr.light.blacks) = (-36.0, 39.0, -28.0, 22.0);
+    check("ProRAW tone sliders", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    (lr.light.contrast, lr.light.whites, lr.light.blacks) = (0.0, 0.0, 0.0);
+    check("ProRAW highlights / shadows", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    (lr.light.contrast, lr.light.whites) = (40.0, 30.0);
+    check("ProRAW highlights / shadows with contrast", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
     // a camera chroma curve: richer shadows, highlights bleached toward white
     let curve = curve.with_chroma([1.4, 1.3, 1.1, 1.0, 0.7, 0.4, 0.25, 0.2]).unwrap();
     let info = SourceInfo { camera_tone: Some(curve), ..info };
     check("camera chroma curve", &src, &info, &DevelopSettings::default(), &RenderRequest::fit(320, 240));
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
+}
+
+/// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
+fn proraw_tone() -> Arc<lightcraft_pipeline::proraw::ProRawTone> {
+    let n = lightcraft_pipeline::proraw::PRORAW_TONE_KNOTS;
+    let knots = (0..n)
+        .map(|i| {
+            let x = 2f32.powf(-12.0 + 12.0 * i as f32 / (n - 1) as f32);
+            [x, (x.powf(0.6) * 0.98).min(0.9995)]
+        })
+        .collect();
+    Arc::new(lightcraft_pipeline::proraw::ProRawTone::new(knots, -0.3, Some(-4.0)).unwrap())
 }
 
 fn scene(i: usize, w: usize, h: usize) -> Arc<Rgb32f> {
@@ -963,7 +988,7 @@ fn light_v3_operators_match() {
     }
 }
 
-/// Process V17's curve stage: Whites, the parametric curve, the point curves and Refine Saturation, on a camera curve
+/// Process V18's curve stage: Whites, the parametric curve, the point curves and Refine Saturation, on a camera curve
 /// and without one, in SDR and HDR.
 #[test]
 fn curve_stage_matches() {
@@ -979,35 +1004,35 @@ fn curve_stage_matches() {
     .unwrap();
     let raw = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let v17 = || DevelopSettings { process: Process::V17.version(), ..Default::default() };
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
     for v in [-100.0, -30.0, 40.0, 100.0] {
-        let mut s = v17();
+        let mut s = v18();
         s.light.whites = v;
-        check(&format!("V17 Whites {v}"), &src, &raw, &s, &req);
+        check(&format!("V18 Whites {v}"), &src, &raw, &s, &req);
     }
-    let mut s = v17();
+    let mut s = v18();
     s.curve.highlights = -40.0;
     s.curve.lights = 25.0;
     s.curve.darks = -15.0;
     s.curve.shadows = 30.0;
-    check("V17 parametric", &src, &raw, &s, &req);
+    check("V18 parametric", &src, &raw, &s, &req);
     s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.55 }, Point { x: 1.0, y: 0.95 }];
     s.curve.red = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.4, y: 0.5 }, Point { x: 1.0, y: 1.0 }];
     s.curve.blue = vec![Point { x: 0.0, y: 0.1 }, Point { x: 1.0, y: 0.9 }];
     s.light.whites = -25.0;
-    check("V17 curves", &src, &raw, &s, &req);
+    check("V18 curves", &src, &raw, &s, &req);
     s.curve.refine_saturation = 30.0;
-    check("V17 Refine Saturation", &src, &raw, &s, &req);
-    check("V17 curves, no camera curve", &src, &SourceInfo::default(), &s, &req);
+    check("V18 Refine Saturation", &src, &raw, &s, &req);
+    check("V18 curves, no camera curve", &src, &SourceInfo::default(), &s, &req);
     s.curve.split_mid = 40.0;
-    check("V17 other splits", &src, &raw, &s, &req);
+    check("V18 other splits", &src, &raw, &s, &req);
     s.curve.split_mid = 50.0;
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
-    check("V17 HDR preview", &src, &raw, &s, &req);
+    check("V18 HDR preview", &src, &raw, &s, &req);
 }
 
-/// Process V17's mixer stage matches the CPU's, alone, with Calibration (still V7's operator), with the curve
+/// Process V18's mixer stage matches the CPU's, alone, with Calibration (still V7's operator), with the curve
 /// stage after it, and with V7's colour tools (Saturation, B&W) that still follow.
 #[test]
 fn mixer_stage_matches() {
@@ -1017,26 +1042,26 @@ fn mixer_stage_matches() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let v17 = || DevelopSettings { process: Process::V17.version(), ..Default::default() };
-    let mut s = v17();
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
     s.mixer.orange.sat = -60.0;
     s.mixer.blue.hue = -40.0;
     s.mixer.green.lum = 70.0;
     s.mixer.magenta.hue = 15.0;
-    check("V17 mixer", &src, &raw, &s, &req);
+    check("V18 mixer", &src, &raw, &s, &req);
     s.calibration.red_hue = 45.0;
     s.calibration.blue_sat = 60.0;
     s.calibration.shadows_tint = 30.0;
-    check("V17 mixer and calibration", &src, &raw, &s, &req);
+    check("V18 mixer and calibration", &src, &raw, &s, &req);
     s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
     s.color.saturation = 20.0;
-    check("V17 colour stage, curves, Saturation", &src, &raw, &s, &req);
-    check("V17 colour stage, not raw", &src, &SourceInfo::default(), &s, &req);
+    check("V18 colour stage, curves, Saturation", &src, &raw, &s, &req);
+    check("V18 colour stage, not raw", &src, &SourceInfo::default(), &s, &req);
     s.treatment = lightcraft_develop::Treatment::Bw;
-    check("V17 colour stage, B&W", &src, &raw, &s, &req);
+    check("V18 colour stage, B&W", &src, &raw, &s, &req);
 }
 
-/// Process V17's measured Colour Grading matches the CPU's: single wheels, all four with Blending and Balance,
+/// Process V18's measured Colour Grading matches the CPU's: single wheels, all four with Blending and Balance,
 /// Luminance only, and together with the mixer stage, the curves and B&W.
 #[test]
 fn grading_stage_matches() {
@@ -1046,27 +1071,27 @@ fn grading_stage_matches() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let v17 = || DevelopSettings { process: Process::V17.version(), ..Default::default() };
-    let mut s = v17();
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
     s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
-    check("V17 shadows wheel", &src, &raw, &s, &req);
+    check("V18 shadows wheel", &src, &raw, &s, &req);
     s.grading.midtones = lightcraft_develop::Wheel { hue: 45.0, sat: 22.0, lum: -20.0 };
     s.grading.highlights = lightcraft_develop::Wheel { hue: 46.0, sat: 80.0, lum: 30.0 };
     s.grading.global = lightcraft_develop::Wheel { hue: 300.0, sat: 15.0, lum: 10.0 };
     s.grading.blending = 70.0;
     s.grading.balance = -35.0;
-    check("V17 four wheels", &src, &raw, &s, &req);
-    let mut l = v17();
+    check("V18 four wheels", &src, &raw, &s, &req);
+    let mut l = v18();
     l.grading.highlights.lum = -60.0;
-    check("V17 grading Luminance only", &src, &raw, &l, &req);
+    check("V18 grading Luminance only", &src, &raw, &l, &req);
     s.mixer.orange.sat = 40.0;
     s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
-    check("V17 grading, mixer, curves", &src, &raw, &s, &req);
+    check("V18 grading, mixer, curves", &src, &raw, &s, &req);
     s.treatment = lightcraft_develop::Treatment::Bw;
-    check("V17 grading, B&W", &src, &raw, &s, &req);
+    check("V18 grading, B&W", &src, &raw, &s, &req);
 }
 
-/// Process V17's default curve for a raw whose profile has no tone curve (`default_tone`): the GPU applies it hue
+/// Process V18's default curve for a raw whose profile has no tone curve (`default_tone`): the GPU applies it hue
 /// preserving on linear ProPhoto channels as the CPU does, alone, with an exposure offset, with Exposure and
 /// Contrast, with the curves and colour stages, and in HDR.
 #[test]
@@ -1076,21 +1101,21 @@ fn default_tone_matches() {
     }
     let src = scene(0, 960, 640);
     let req = RenderRequest::fit(720, 720);
-    let v17 = || DevelopSettings { process: Process::V17.version(), ..Default::default() };
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
     let plain = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
-    check("V17 default curve", &src, &plain, &v17(), &req);
+    check("V18 default curve", &src, &plain, &v18(), &req);
     let shifted = SourceInfo { default_tone: Some(-0.1), ..plain.clone() };
-    let mut s = v17();
+    let mut s = v18();
     s.light.exposure = 0.7;
     s.light.contrast = 30.0;
-    check("V17 default curve, offset, Exposure, Contrast", &src, &shifted, &s, &req);
+    check("V18 default curve, offset, Exposure, Contrast", &src, &shifted, &s, &req);
     s.mixer.orange.sat = 40.0;
     s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
     s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
-    check("V17 default curve, mixer, grading, curves", &src, &shifted, &s, &req);
-    let mut h = v17();
+    check("V18 default curve, mixer, grading, curves", &src, &shifted, &s, &req);
+    let mut h = v18();
     h.hdr.enabled = true;
-    check("V17 default curve, HDR", &src, &plain, &h, &req);
+    check("V18 default curve, HDR", &src, &plain, &h, &req);
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
@@ -1390,6 +1415,12 @@ fn windows_match() {
     s.vignette.midpoint = 10.0;
     let corner = RenderRequest { window: Some(PixelWindow { x: 2360, y: 1520, w: 640, h: 480 }), ..RenderRequest::fit(3000, 2000) };
     check("window: vignette corner", &src, &info, &s, &corner);
+    // Apple ProRAW: Lightroom's Highlights / Shadows read the whole frame's neighbourhood
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), ..info };
+    let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    assert!(lightcraft_pipeline::proraw::active(&s, &proraw).is_some());
+    (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -60.0, 60.0, -20.0);
+    check("window: ProRAW highlights / shadows", &src, &proraw, &s, &req);
 }
 
 /// Issue #323: a window of a big photo is cut from the whole source on the device (288 MB for 24 MP).
@@ -1608,6 +1639,13 @@ fn hdr_float_render_matches() {
         edit(&mut s);
         check_hdr(name, &src, &raw, &s, &req, true);
     }
+    // Apple ProRAW: Lightroom's chain with the highlights lifted past white
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };
+    let mut s = hdr(Process::V17);
+    assert!(lightcraft_pipeline::proraw::active(&s, &proraw).is_some());
+    check_hdr("ProRAW HDR", &src, &proraw, &s, &req, true);
+    (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -40.0, 30.0, 20.0);
+    check_hdr("ProRAW HDR edited", &src, &proraw, &s, &req, true);
     let s = hdr(Process::LATEST);
     for space in lightcraft_pipeline::OutputSpace::ALL {
         check_hdr(&format!("HDR in {space:?}"), &src, &raw, &s, &RenderRequest { space, ..req }, true);

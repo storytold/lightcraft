@@ -1,4 +1,4 @@
-//! Process V17's Colour Grading ([`lightcraft_develop::Process::V17`]), from a fitted model (`grading_stage_model`,
+//! Process V18's Colour Grading ([`lightcraft_develop::Process::V18`]), from a fitted model (`grading_stage_model`,
 //! written by `tools/lr_grading_charts.py fit`). `docs/grading-stage.md` records how it was measured and fitted. Per
 //! wheel (shadows, midtones, highlights, global):
 //! - an OkLab tint (a, b) by wheel hue and saturation: one smooth shape around the hue circle shared by the wheels,
@@ -9,7 +9,7 @@
 //!   direction), by their chroma and the angle between their hue and the tint's;
 //! - the wheel's Luminance as a lightness change by lightness.
 //!
-//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V16 and earlier at the end of
+//! The wheels act on the same input colour and their changes add. The stage replaces the grading of V17 and earlier at the end of
 //! [`crate::colorops::ColorOps`], in the same place.
 
 use lightcraft_develop::{ColorGrading, DevelopSettings, Process, Wheel};
@@ -73,13 +73,13 @@ fn fourier(c: &[f64], h: f64) -> f64 {
     first + rest.as_chunks::<2>().0.iter().enumerate().map(|(k, [c, s])| c * ((k + 1) as f64 * h).cos() + s * ((k + 1) as f64 * h).sin()).sum::<f64>()
 }
 
-/// A bump of peak 1 at `p / (p + q)`, 0 at black and white and outside them.
+/// A bump of peak 1 at `p / (p + q)`, with `x` and `1 − x` held at 1e-12 or more, as the fit computes it
+/// (`tools/lr_grading_charts.py`): with a small `q` it still acts at white, and the fitted constants describe the
+/// render there too (review on #4103).
 fn bump(x: f64, p: f64, q: f64) -> f64 {
-    if x <= 0.0 || x >= 1.0 {
-        return 0.0;
-    }
     let peak = p / (p + q);
-    (p * (x / peak).ln() + q * ((1.0 - x) / (1.0 - peak)).ln()).exp()
+    let (u, v) = (x.clamp(1e-12, 1.0), (1.0 - x).clamp(1e-12, 1.0));
+    (p * (u / peak).ln() + q * (v / (1.0 - peak)).ln()).exp()
 }
 
 /// The tint of wheel `w` at `hue` (degrees) and `sat` (0..100): the shared direction and size around the hue circle,
@@ -131,7 +131,7 @@ fn luminance(w: usize, v: f32) -> [f32; GRID] {
     })
 }
 
-/// Wheel `w`'s damping by chroma level and angle bin: `1 + (C / 0.12)^e (d0 + d1 cos a + d2 cos 2a)` at the bins'
+/// Wheel `w`'s damping by chroma level and angle bin: `1 + (C / 0.12)^exp(e) (d0 + d1 cos a + d2 cos 2a)` at the bins'
 /// centres (15°, 45° … 165°).
 fn damping(w: usize) -> [[f32; 6]; 3] {
     let Some([d0, d1, d2, e]) = m::DAMPING.get(w).copied() else { return [[1.0; 6]; 3] };
@@ -145,9 +145,9 @@ fn damping(w: usize) -> [[f32; 6]; 3] {
 }
 
 impl GradingStage {
-    /// The stage for `s`: `None` before V17 or when Colour Grading is neutral.
+    /// The stage for `s`: `None` before V18 or when Colour Grading is neutral.
     pub fn new(s: &DevelopSettings) -> Option<GradingStage> {
-        if s.process.process() < Process::V17 || s.grading.is_neutral() {
+        if s.process.process() < Process::V18 || s.grading.is_neutral() {
             return None;
         }
         let g: &ColorGrading = &s.grading;
@@ -206,22 +206,32 @@ impl GradingStage {
 mod tests {
     use super::*;
 
-    /// Default settings on process V17.
-    fn v17() -> DevelopSettings {
-        DevelopSettings { process: Process::V17.version(), ..Default::default() }
+    /// The model's Luminance runs on to white as the fit computed it: highlights Luminance −100 still darkens white,
+    /// continuous with the grid step below it, instead of dropping to 0 there (review on #4103).
+    #[test]
+    fn highlights_luminance_reaches_white_as_fitted() {
+        let l = luminance(2, -100.0);
+        let (white, below) = (l[GRID - 1], l[GRID - 2]);
+        assert!(white < 0.0, "white is darkened: {white}");
+        assert!((white - below).abs() < 0.25 * below.abs(), "no step at white: {below} then {white}");
     }
 
-    /// The stage for V17 settings with Colour Grading set by `f`.
+    /// Default settings on process V18.
+    fn v18() -> DevelopSettings {
+        DevelopSettings { process: Process::V18.version(), ..Default::default() }
+    }
+
+    /// The stage for V18 settings with Colour Grading set by `f`.
     fn stage(f: impl Fn(&mut ColorGrading)) -> GradingStage {
-        let mut s = v17();
+        let mut s = v18();
         f(&mut s.grading);
         GradingStage::new(&s).expect("stage")
     }
 
     #[test]
     fn only_v8_with_grading_gets_the_stage() {
-        assert!(GradingStage::new(&v17()).is_none());
-        let mut s = v17();
+        assert!(GradingStage::new(&v18()).is_none());
+        let mut s = v18();
         s.grading.shadows.hue = 200.0;
         assert!(GradingStage::new(&s).is_none(), "a hue without saturation is neutral");
         s.grading.shadows.sat = 30.0;

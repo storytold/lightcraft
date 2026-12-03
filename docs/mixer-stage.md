@@ -1,31 +1,31 @@
-# The colour mixer, measured (process V17)
+# The colour mixer, measured (process V18)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V17 renders the colour mixer (Hue, Saturation and Luminance of the eight bands) the way Lightroom does, with
-LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V16 are unchanged
+Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands) the way Lightroom does, with
+LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
 (`docs/process-versions.md`). The code is `crates/pipeline/src/mixer_stage.rs`, the model's fitted constants
 `crates/pipeline/src/mixer_stage_model.rs`, and the GPU kernel's `mixer_stage` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
-Up to V16 the mixer is a model: eight bands with smooth weights around fixed OkLCh hues, a hue rotation, a chroma
+Up to V17 the mixer is a model: eight bands with smooth weights around fixed OkLCh hues, a hue rotation, a chroma
 scale and a lightness change, linear in the slider, applied after the tone map (so after Whites) and before the output curves. Measured against Camera Raw on
 fine colour charts:
 
-- **The bands sit in the wrong place.** V16 centres each band on the OkLab hue of the pure sRGB colour (Red 29,
+- **The bands sit in the wrong place.** V17 centres each band on the OkLab hue of the pure sRGB colour (Red 29,
   Orange 82, Yellow 110, Green 142, Aqua 195, Blue 254, Purple 312, Magenta 335). Lightroom's Saturation +50 peaks
   at 10, 50, 95, 140, 180, 255, 320 and 350 (5° bins). A red-orange such as skin or autumn leaves gets Lightroom's
-  Orange adjustment but V16's Red one.
-- **The widths differ.** At half height Lightroom's Blue band is about 85° wide against V16's 59°, its Red and Magenta
+  Orange adjustment but V17's Red one.
+- **The widths differ.** At half height Lightroom's Blue band is about 85° wide against V17's 59°, its Red and Magenta
   bands about 20° against 54° and 39°.
 - **The response is not linear.** Saturation +100 does 2.6 to 2.9 times what +50 does, Luminance +100 about 1.7
   times. At ±100 Lightroom's Hue and Saturation sliders also move lightness, by up to 3 to 17 (OkLab L × 100)
   depending on the band. Its hue shift barely depends on the input's chroma (0.8 to 1.15 times between the lowest and
-  highest measured level), while V16 scales the shift by chroma up to 0.12, so a colour of chroma 0.04 gets a third.
-- **The order differs.** Lightroom applies the mixer before Whites; V16 applies Whites in the tone map, before the mixer (below).
+  highest measured level), while V17 scales the shift by chroma up to 0.12, so a colour of chroma 0.04 gets a third.
+- **The order differs.** Lightroom applies the mixer before Whites; V17 applies Whites in the tone map, before the mixer (below).
 
-## What V17 does
+## What V18 does
 
 After the tone map and V4's calibrated Contrast and Blacks, before the curve stage ([curve-stage.md](curve-stage.md)):
 
@@ -39,10 +39,10 @@ After the tone map and V4's calibrated Contrast and Blacks, before the curve sta
    (charts with several sliders at once: closer than adding).
 4. Convert back to linear Rec.2020.
 
-V16's mixer in `ColorOps` is off under V17 (`ColorOps::mixer`), so the mixer applies once. With the mixer neutral the
-stage does not run. Saturation, Vibrance, Point Color and B&W keep their V16 operators,
-now after the curve stage (V1 to V16 run them before the output curves). Calibration stays scene linear, before the
-tone map. Colour Grading also runs after the curves, through its own measured V17 stage
+V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), so the mixer applies once. With the mixer neutral the
+stage does not run. Saturation, Vibrance, Point Color and B&W keep their V17 operators,
+now after the curve stage (V1 to V17 run them before the output curves). Calibration stays scene linear, before the
+tone map. Colour Grading also runs after the curves, through its own measured V18 stage
 ([grading-stage.md](grading-stage.md)).
 
 ## The model
@@ -67,7 +67,8 @@ and `dl` = (L − 0.75) / 0.15 for the colour's OkLCh chroma and lightness:
 lightness levels, patches outside sRGB left out), with the settings in the DNG's XMP. It writes one neutral chart and
 each band's Hue, Saturation and Luminance at each measured amount (193 charts). The charts are original test data.
 Every chart was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF. Only that output is measured, and
-nothing of Adobe's is copied or shipped. `tools/lr_mixer_charts.py fit RENDER_DIR OUT_RS` reads each render's
+nothing of Adobe's is copied or shipped. `tools/lr_mixer_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]` takes the charts' `mixer__manifest.json` from
+CHART_DIR (RENDER_DIR when the renders sit beside the charts) and reads each render's
 patches as OkLab, takes each setting's response against Camera Raw's own neutral chart, fits the model to it and
 writes only the model's constants, `mixer_stage_model.rs`. No measurement is committed. It needs numpy, scipy and
 tifffile (`tools/requirements-lr-tone-charts.txt`). Running the tool again reproduces the committed charts byte for
@@ -103,15 +104,16 @@ error (OkLab × 100), all edit groups weighted equally. Lower is better.
 
 - Camera Raw's process version 2012 controls (`crs:ProcessVersion` 11.0), one chart layout, sRGB-gamut patches. More
   saturated colours than the top measured chroma level take its response.
-- Calibration is not measured in. Its measured response matched the charts better than V16's matrix, but made the
-  held-out photos worse (OkLab colour error 1.316 to 1.331), so V17 keeps V16's Calibration.
+- Calibration is not measured in. Its measured response matched the charts better than V17's matrix, but made the
+  held-out photos worse (OkLab colour error 1.316 to 1.331), so V18 keeps V17's Calibration.
 - Masks' Hue and Saturation keep the earlier operators.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-10 | minor | Process V17: the colour mixer measured against Lightroom, before the tone curves |
-| 2026-11-11 | patch | Colour Grading under V17 has its own measured stage, not the earlier operator |
+| 2026-11-10 | minor | Process V18: the colour mixer measured against Lightroom, before the tone curves |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
+| 2026-11-11 | patch | Colour Grading under V18 has its own measured stage, not the earlier operator |
+| 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table |

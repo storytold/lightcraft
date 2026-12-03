@@ -81,10 +81,12 @@ const ENC_FIELD: &str = "enc";
 /// settings or stored facts change, so proxies an older build wrote are rebuilt: a missing field
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
-/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail. A
-/// stale proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
+/// records whether the raw's profile lacks a tone curve, for process V18's default curve. A stale
+/// proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 3;
+pub(crate) const ENCODE_VERSION: u64 = 5;
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -116,12 +118,27 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
-    /// `SourceInfo::default_tone` (absent in smart previews written before process V17's default curve).
+    /// `SourceInfo::default_tone` (absent before version 5: such a proxy is rebuilt when its original is online, and
+    /// one whose original is offline renders on the camera tone it stored, as before process V18's default curve).
     #[serde(default)]
     default_tone: Option<f32>,
+    /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
+    /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
+    #[serde(default, deserialize_with = "lenient_proraw")]
+    proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
+}
+
+/// Deserialize an optional ProRAW curve leniently so a damaged or incompatible curve is ignored
+/// instead of discarding the rest of `SmartFacts` and its stored mattes.
+fn lenient_proraw<'de, D>(deserializer: D) -> Result<Option<lightcraft_pipeline::proraw::ProRawTone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<lightcraft_pipeline::proraw::ProRawTone>(v).ok()))
 }
 
 /// One stored matte's shape; its `len` bytes of 0..255 alpha follow the facts.
@@ -228,6 +245,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
             default_tone: i.default_tone,
+            proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -278,6 +296,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        proraw: f.proraw.map(Arc::new),
         native_long: None,
     });
     Ok((img, tone, info))

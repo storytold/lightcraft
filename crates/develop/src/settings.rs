@@ -124,17 +124,20 @@ pub enum Process {
     /// build-up times the highest falloff of the dabs that reach a point, so overlapping dabs no
     /// longer pile their soft edges up into a hard one; V1 to V15 accumulate each dab's falloff.
     V16,
-    /// V16, with Whites and the parametric curve from a fitted model, and the tone curves applied
+    /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
+    /// (`lightcraft_pipeline::proraw`).
+    V17,
+    /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
     /// `docs/curve-stage.md`).
-    V17,
+    V18,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 14] = [
+    pub const ALL: [Process; 15] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -149,8 +152,9 @@ impl Process {
         Process::V15,
         Process::V16,
         Process::V17,
+        Process::V18,
     ];
-    pub const LATEST: Process = Process::V17;
+    pub const LATEST: Process = Process::V18;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -168,6 +172,7 @@ impl Process {
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
         }
     }
 }
