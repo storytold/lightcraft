@@ -238,12 +238,29 @@ pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: 
     Some(sc)
 }
 
+impl Session {
+    /// An older sidecar or preset can enable denoise without naming a model. Remember
+    /// the effective default for those settings, including the intermediate import looks.
+    pub(crate) fn pin_import_denoisers(&self, photo: &mut Photo, default: &mut Option<lightcraft_develop::DenoiseModelPin>) {
+        if !crate::denoise::eligible(photo) {
+            return;
+        }
+        for settings in photo.settings_holders_mut() {
+            if settings.enhance.needs_denoise_model() {
+                let pin = default.get_or_insert_with(|| self.denoise_assignment_pin());
+                std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
+            }
+        }
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let mut default_denoiser = None;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -379,6 +396,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
                 }
                 report.imported.push(id.0);
+                s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed: a later change keeps the record from being forgotten

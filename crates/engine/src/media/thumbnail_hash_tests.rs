@@ -42,6 +42,34 @@ fn camera_previews_are_kept_for_a_revisit_and_full_size_ones_are_not() {
     assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
 }
 
+#[test]
+fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
+    use lightcraft_develop::DenoiseModelPin;
+
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_, _| Some(Rgba8::new(16, 16))));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    let mut picked = raw.camera_defaults();
+    picked.enhance.denoise_model = Some(DenoiseModelPin { id: "example".into(), version: "1".into(), sha256: None });
+    raw.develop = Arc::new(picked.clone());
+    let id = raw.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
+    assert!(s.embedded_thumb_is_final(&raw));
+    assert_eq!(s.embedded_full_job(id, 8192).unwrap().run().quick, Some(QuickSource::Embedded));
+
+    let mut preset = picked.clone();
+    preset.light.exposure = 0.5;
+    raw.import_look = Some(Arc::new(preset.clone()));
+    raw.develop = Arc::new(preset);
+    assert!(!raw.is_edited());
+    assert!(!s.embedded_thumb_is_final(&raw), "the camera preview does not include the preset");
+
+    picked.enhance.denoise = 60.0;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(picked), label: "AI Denoise".into(), edited: None }).unwrap();
+    assert!(s.embedded_full_job(id, 8192).is_none(), "active denoising requires a render");
+}
+
 /// A virtual copy shares its master's file and, unedited, its settings; its loupe stand-ins
 /// are its own all the same (CodeRabbit on #3080).
 #[test]
