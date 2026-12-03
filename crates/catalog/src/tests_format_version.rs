@@ -97,12 +97,12 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
-/// A v13 library (before photos kept their file's own orientation), written out by hand as v13
+/// A v15 library (before photos kept their file's own orientation), written out by hand as v15
 /// wrote it: no `file_orientation` in the snapshot's photos nor in a logged `setContent`. It opens
 /// with no orientation on any photo, so a Lightroom catalog import treats them as before, and is
 /// rewritten in the current format, where a photo given one keeps it across a reload.
 #[test]
-fn v13_photo_loads_without_a_file_orientation_and_is_upgraded() {
+fn v15_photo_loads_without_a_file_orientation_and_is_upgraded() {
     let photo = |id: u64, name: &str, w: u32, h: u32| {
         format!(
             r#"{{"id":{id},"source":{{"type":"file","path":"/p/{name}"}},"file_name":"{name}","format":"JPEG","width":{w},"height":{h},"file_size":10,"imported":"2026-01-01","develop":{{}},"content_hash":"h{id}"}}"#
@@ -113,13 +113,13 @@ fn v13_photo_loads_without_a_file_orientation_and_is_upgraded() {
         photo(1, "a.jpg", 160, 120),
         photo(2, "b.jpg", 160, 120)
     );
-    // the file of photo 2 was turned on disk and reloaded under v13: new size, no orientation field
+    // the file of photo 2 was turned on disk and reloaded under v15: new size, no orientation field
     let body = r#"{"op":"setContent","id":2,"width":120,"height":160,"file_size":11,"content_hash":"h2b"}"#;
     let m = MemStore::new();
     m.set(
         SNAPSHOT,
         format!(
-            "{{\"format\":\"lightcraft-catalog\",\"version\":13,\"seq\":1,\"catalog\":{catalog}}}
+            "{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":1,\"catalog\":{catalog}}}
 "
         )
         .into_bytes(),
@@ -134,7 +134,7 @@ fn v13_photo_loads_without_a_file_orientation_and_is_upgraded() {
         .into_bytes(),
     );
     let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
-    assert_eq!((r.replayed, r.upgraded_from), (1, Some(13)));
+    assert_eq!((r.replayed, r.upgraded_from), (1, Some(15)));
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
     let (a, b) = (loaded.photo(PhotoId(1)).unwrap(), loaded.photo(PhotoId(2)).unwrap());
     assert_eq!((a.file_orientation, b.file_orientation), (None, None));
