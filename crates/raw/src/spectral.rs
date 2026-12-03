@@ -190,8 +190,7 @@ mod tests {
 
     #[test]
     fn d750_has_no_chart_matrices_and_falls_back() {
-        // The chart table's D750 row reuses the D850's matrices, so D750 raws would start from
-        // camera colour that was never measured on a D750; until real D750 captures are fitted,
+        // A D750 row must not reuse the D850's matrices: until real D750 captures are fitted,
         // the camera must have no matrices and fall back to the neutral camera-RGB model.
         assert!(chart::CAMERAS.iter().all(|c| c.model != "D750"), "chart_table.rs has no D750 row");
         let found = find(Some("NIKON CORPORATION"), "NIKON D750");
