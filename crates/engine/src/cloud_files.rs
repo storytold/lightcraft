@@ -12,23 +12,25 @@
 
 use std::path::Path;
 
+// The platform checks are compiled where they are used, and everywhere for their tests.
+
 /// `SF_DATALESS` (`<sys/stat.h>`): the file's contents are not on this computer.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 const MAC_DATALESS: u32 = 0x4000_0000;
 
 /// `FILE_ATTRIBUTE_OFFLINE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN` and
 /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` (`winnt.h`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const WINDOWS_NOT_LOCAL: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
 
 /// Whether macOS `st_flags` mark a placeholder.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn mac_flags_are_placeholder(flags: u32) -> bool {
     flags & MAC_DATALESS != 0
 }
 
 /// Whether Windows file attributes mark a placeholder.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn windows_attributes_are_placeholder(attributes: u32) -> bool {
     attributes & WINDOWS_NOT_LOCAL != 0
 }
