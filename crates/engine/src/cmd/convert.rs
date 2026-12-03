@@ -208,18 +208,26 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
 pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: crate::media::ProbeInfo) -> Option<Op> {
     let preview_checked = ph.preview_stamp(&info.preview_only);
     // (a Duplicate's hash is its original's plus a suffix: the same content)
-    let base = |h: &Option<String>| h.as_deref().map(crate::sync::base_hash).map(str::to_string);
-    let same = base(&info.content_hash) == base(&ph.content_hash)
+    let same = info.content_hash.as_deref().map(crate::sync::base_hash) == ph.content_hash.as_deref().map(crate::sync::base_hash)
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
-    (!same).then_some(Op::SetContent {
+    if same {
+        return None;
+    }
+    // A fresh byte digest replaces the old digest, not the identity of an independent copy.
+    let suffix = ph.content_hash.as_deref().and_then(|h| h.split_once(":dup")).map(|(_, suffix)| suffix);
+    let content_hash = info.content_hash.map(|h| match suffix {
+        Some(s) => format!("{h}:dup{s}"),
+        None => h,
+    });
+    Some(Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash,
+        content_hash,
         preview_only: info.preview_only,
         preview_checked,
     })

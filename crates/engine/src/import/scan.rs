@@ -415,6 +415,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             if c.local
                 && let Some(h) = hash
             {
+                let h = crate::sync::base_hash(h);
                 match seen_hash.get(h) {
                     Some((existing, earlier)) => {
                         c.earlier = earlier.clone();
@@ -424,8 +425,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     None => {
                         // (the library doesn't have it: a browsed record isn't a library photo, and
                         // the import looks the library up when it runs)
-                        seen_hash.insert(h.clone(), (None, Some(f.clone())));
-                        browsed_first.insert(h.clone(), f.clone());
+                        seen_hash.insert(h.to_owned(), (None, Some(f.clone())));
+                        browsed_first.insert(h.to_owned(), f.clone());
                     }
                 }
             }

@@ -4960,6 +4960,83 @@ fn content_duplicate_is_found_after_its_original_leaves_the_catalog() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+#[test]
+fn a_later_import_batch_names_the_surviving_import_anyway_copy() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("dup-anyway-across-batches");
+    let path = |name: &str| src.join(name).to_string_lossy().into_owned();
+    let original = path("original.png");
+    let copy = path("copy.png");
+    let later = path("later.png");
+    write_png(Path::new(&original), 1);
+    std::fs::copy(&original, &copy).unwrap();
+    std::fs::copy(&original, &later).unwrap();
+    let mut s = Session::new().with_fs();
+    let opts = ImportOptions { import_anyway: [copy.clone()].into(), ..Default::default() };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prepared = job.prepare_files(vec![original, copy], &cancel);
+    let first = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!((first.imported.len(), first.imported_anyway), (2, 1), "{first:?}");
+    let original_id = PhotoId(first.imported[0]);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: original_id }).unwrap();
+    let prepared = job.prepare_files(vec![later], &cancel);
+    let second = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!(second.duplicates[0].existing, Some(first.imported[1]), "{second:?}");
+}
+
+#[test]
+fn reloading_an_import_anyway_copy_keeps_its_own_content_key() {
+    let src = temp_dir("reload-import-anyway");
+    let original = src.join("original.png");
+    let copy = src.join("copy.png");
+    write_png(&original, 1);
+    std::fs::copy(&original, &copy).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original]})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [copy], "importAnyway": [copy]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let old = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
+    // Reload with changed bytes must refresh the digest without losing the copy's identity.
+    write_png(&copy, 2);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    let new = s.catalog.photo(id).unwrap().content_hash.as_deref().unwrap();
+    let digest = lightcraft_preview::hash_bytes(&std::fs::read(&copy).unwrap()).to_string();
+    assert_ne!(new, old);
+    assert_eq!(new, format!("{digest}:dup{}", id.0));
+}
+
+#[test]
+fn a_suffixed_browsed_copy_matches_an_import_anyway_copy() {
+    let src = temp_dir("browsed-and-import-anyway");
+    let path = |name: &str| src.join(name).to_string_lossy().into_owned();
+    let original = path("original.png");
+    let library_copy = path("library.png");
+    let browsed = path("browsed.png");
+    write_png(Path::new(&original), 1);
+    std::fs::copy(&original, &library_copy).unwrap();
+    std::fs::copy(&original, &browsed).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    let browsed_id = s.catalog.photos().find(|p| p.local).unwrap().id;
+    let r = s.execute("photo.duplicate", &json!({"ids": [browsed_id.0]})).unwrap();
+    let duplicate = PhotoId(r["ids"][0].as_u64().unwrap());
+    let lightcraft_catalog::Source::File { path: browsed_copy } = &s.catalog.photo(duplicate).unwrap().source else { panic!("expected a file") };
+    let browsed_copy = browsed_copy.clone();
+    let r = s.execute("library.import", &json!({"paths": [original]})).unwrap();
+    let original_id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let r = s.execute("library.import", &json!({"paths": [library_copy], "importAnyway": [library_copy]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    let copy_id = r["imported"][0].as_u64().unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: original_id }).unwrap();
+    let found = crate::import::scan(&mut s, std::slice::from_ref(&browsed_copy));
+    assert_eq!((found[0].duplicate.as_deref(), found[0].existing), (Some("content"), Some(copy_id)), "{found:?}");
+    let r = s.execute("library.import", &json!({"paths": [browsed_copy]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 0, "{r}");
+    assert_eq!(r["duplicates"][0]["existing"], copy_id, "{r}");
+}
+
 /// Fresh replaces every deleted instance of the incoming content, including intentional copies.
 /// Other deleted content stays available, and undo recovers each replaced photo with its edits.
 #[test]

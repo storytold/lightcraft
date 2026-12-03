@@ -359,11 +359,21 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             }
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
-                    let h = hash?;
-                    new_hash
-                        .get(&h)
-                        .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    let hash = hash?;
+                    let h = crate::sync::base_hash(&hash);
+                    new_hash.get(h).copied().or_else(|| {
+                        let mut suffixed = None;
+                        for p in s.catalog.photos().filter(|p| !p.local) {
+                            let Some(stored) = p.content_hash.as_deref() else { continue };
+                            if stored == h {
+                                return Some(p.id);
+                            }
+                            if suffixed.is_none() && crate::sync::base_hash(stored) == h {
+                                suffixed = Some(p.id);
+                            }
+                        }
+                        suffixed
+                    })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
