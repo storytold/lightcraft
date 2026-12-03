@@ -224,7 +224,7 @@ fn raw_joint_colour_nr_averages_signed_shadow_samples_before_clamping() {
         let req = RenderRequest::fit(128, 128);
         let plan = crate::plan(&src, &info, &s, &req);
         let mut img = src.clone();
-        crate::lin_cpu(&mut img, &info, &plan);
+        crate::lin_cpu(&mut img, &info, &plan, None);
         crate::local::denoise(&mut img, &s, plan.detail_scale, None);
         if plan.signed_nr {
             crate::local::clamp_after_nr(&mut img);

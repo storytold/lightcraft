@@ -694,6 +694,48 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     Some(noise)
 }
 
+/// The noise at black of the whole frame before noise reduction, linear: the scale of the signed log
+/// the spot heal works in under process V18 ([`Plan::signed_nr`], [`spots::apply_signed`]). Measured
+/// like [`colour_noise`], on the same fixed tiles of the frame (resampled, tone-mapped and
+/// white-balanced keeping the sign, before the retouching and noise reduction), so every window of
+/// the frame heals alike: the per-channel deviation at black of the fitted noise model (Y plus the
+/// mean of R−Y and B−Y). `None` unless the plan keeps signed samples and has spots.
+pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32> {
+    let s = &*p.settings;
+    if !p.signed_nr || s.spots.is_empty() {
+        return None;
+    }
+    let (full, fw, fh) = &p.full;
+    let windows = nrc_joint::tiles(*fw, *fh);
+    let sampled = full.sample_windows(src, *fw, *fh, &windows);
+    let tiles: Vec<Rgb32f> = windows
+        .into_iter()
+        .zip(sampled)
+        .map(|(t, mut img)| {
+            let frame = if (t.w, t.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, t) };
+            let tile = Plan {
+                settings: Cow::Borrowed(s),
+                frame,
+                w: t.w,
+                h: t.h,
+                eyes: Vec::new(),
+                fixed_air: None,
+                keep: None,
+                mattes: None,
+                lens_subject: None,
+                full: p.full.clone(),
+                frame_context: None,
+                ..*p
+            };
+            local_tone::apply(&mut img, info, &tile);
+            local::white_balance_for_nr(&mut img, info, s, true);
+            img
+        })
+        .collect();
+    let n = nrc_joint::noise_of_tiles(&tiles);
+    Some((n.var(0, 0.0) + 0.5 * (n.var(1, 0.0) + n.var(2, 0.0))).sqrt())
+}
+
 /// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
@@ -702,14 +744,16 @@ pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
-/// scene-linear stage, in place.
-pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+/// scene-linear stage, in place. `black`: [`black_noise`] of the source for this plan.
+pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
-    spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), p.signed_nr);
+    // (a plan that keeps signed samples heals them signed; without a measurement, at the finest scale)
+    let black = p.signed_nr.then(|| black.unwrap_or(0.0));
+    spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }
 
@@ -843,7 +887,7 @@ fn render_impl(
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
+            lin_cpu(&mut img, info, &plan, black_noise(src_img, info, &plan));
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
             }
@@ -924,7 +968,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let rendition = settings_for(&effective, req);
     let plan = plan(src, info, &rendition, req);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan);
+    lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
         local::clamp_after_nr(&mut img);
     }

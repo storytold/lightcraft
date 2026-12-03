@@ -100,9 +100,11 @@ fn linear(src: &Rgb32f, s: &DevelopSettings, signed: bool) -> (Rgb32f, Rgb32f) {
     let info = SourceInfo { raw: true, ..Default::default() };
     let mut p = plan(src, &info, s, &RenderRequest::fit(N, N));
     assert!(p.signed_nr, "V18 keeps the RAW's signed samples");
+    let black = crate::black_noise(src, &info, &p);
+    assert_eq!(black.is_some(), !s.spots.is_empty(), "the noise at black is measured for the spots");
     p.signed_nr = signed;
     let mut img = src.clone();
-    crate::lin_cpu(&mut img, &info, &p);
+    crate::lin_cpu(&mut img, &info, &p, black);
     let retouched = img.clone();
     local::denoise(&mut img, s, p.detail_scale, None);
     local::clamp_after_nr(&mut img);
@@ -178,11 +180,34 @@ fn spots_in_a_signed_shadow_match_their_surroundings() {
     let src = scene();
     for (name, s) in cases().into_iter().filter(|(n, _)| matches!(*n, "remove" | "heal" | "clone" | "fill")) {
         let (_, out) = linear(&src, &s, true);
+        let info = SourceInfo { raw: true, ..Default::default() };
+        eprintln!("{name}: noise at black {:?}", crate::black_noise(&src, &info, &plan(&src, &info, &s, &RenderRequest::fit(N, N))));
         let inside = mean_in(&out, |d| d < 12.0);
         let around = mean_in(&out, |d| (30.0..50.0).contains(&d));
         eprintln!("{name}: inside {inside:?}, around {around:?}");
         for c in 0..3 {
             assert!((inside[c] - around[c]).abs() < 0.0015, "{name}: inside {inside:?}, around {around:?}");
         }
+    }
+}
+
+/// The signed heal's log scale is the whole frame's noise at black, not anything in the spot's box:
+/// one very negative sample in the source moves only the pixels it is copied to, not the heal around
+/// them.
+#[test]
+fn one_outlier_does_not_move_the_heal() {
+    let src = scene();
+    let s = DevelopSettings { spots: vec![spot(SpotMode::Heal)], ..settings() };
+    let mut odd = src.clone();
+    // (the source pixel copied to the spot's centre: the heal's source is 80 pixels above it)
+    odd.set(176, 96, [-0.5; 3]);
+    let (a, _) = linear(&src, &s, true);
+    let (b, _) = linear(&odd, &s, true);
+    assert!(b.data.iter().flatten().all(|v| v.is_finite()));
+    let ring = |img: &Rgb32f| mean_in(img, |d| (5.0..12.0).contains(&d));
+    let (ma, mb) = (ring(&a), ring(&b));
+    eprintln!("heal without the outlier {ma:?}, with it {mb:?}");
+    for c in 0..3 {
+        assert!((ma[c] - mb[c]).abs() < 2e-4, "one sample moved the heal: {ma:?} vs {mb:?}");
     }
 }

@@ -435,13 +435,14 @@ fn pinned_distances(l: &SpotLayout, method: HealMethod) -> Vec<f32> {
 /// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit; `method`
 /// is [`HealMethod::of`] the photo's settings.
 pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod) {
-    apply_signed(img, spots, frame, ppl, method, false);
+    apply_signed(img, spots, frame, ppl, method, None);
 }
 
 /// [`apply`] on an image that keeps signed sensor noise until colour noise reduction (process V18,
-/// [`crate::Plan::signed_nr`]) when `signed`: the spots keep the sign of what they copy, so a spot
-/// in a deep shadow averages like the shadow around it instead of carrying noise clamped to black.
-pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, signed: bool) {
+/// [`crate::Plan::signed_nr`]) when `black` is its noise at black ([`crate::black_noise`]): the
+/// spots keep the sign of what they copy, so a spot in a deep shadow averages like the shadow around
+/// it instead of carrying noise clamped to black.
+pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, black: Option<f32>) {
     let (w, h) = (img.width, img.height);
     for spot in spots {
         let Some(l) = layout(spot, frame, w, h, ppl) else {
@@ -449,7 +450,7 @@ pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, m
         };
         let Some(&first) = l.pts.first() else { continue };
         let offset = l.offset.unwrap_or_else(|| auto_source(img, first, l.r));
-        apply_spot(img, (0, 0), l, offset, method, signed);
+        apply_spot(img, (0, 0), l, offset, method, black);
     }
 }
 
@@ -483,8 +484,8 @@ pub fn spot_reads(l: &SpotLayout, offset: (f32, f32), method: HealMethod, w: usi
 
 /// One spot of [`apply`] on `img`, a crop of the output whose pixel (0, 0) is output pixel `origin`;
 /// `l` is in output pixels and `offset` is the resolved source offset (auto-chosen already when the
-/// spot's is `None`). The crop must hold [`spot_reads`] of the spot. `signed`: see [`apply_signed`].
-pub fn apply_spot(img: &mut Rgb32f, origin: (usize, usize), l: SpotLayout, offset: (f32, f32), method: HealMethod, signed: bool) {
+/// spot's is `None`). The crop must hold [`spot_reads`] of the spot. `black`: see [`apply_signed`].
+pub fn apply_spot(img: &mut Rgb32f, origin: (usize, usize), l: SpotLayout, offset: (f32, f32), method: HealMethod, black: Option<f32>) {
     let pinned = method == HealMethod::Pinned;
     // (empty unless the pinned heal will use it: a box too big for its working memory gets the
     // averaged heal without the plane being built)
@@ -510,18 +511,8 @@ pub fn apply_spot(img: &mut Rgb32f, origin: (usize, usize), l: SpotLayout, offse
     if fill {
         fill_box(&mut src, &tgt, &alpha, bw, bh);
     }
-    // Signed: the pinned heal works in log space, where noise below black would count as black; it
-    // heals the box lifted by its deepest negative sample instead, and the lift is taken off again.
-    let lift = if signed { -src.iter().chain(&tgt).flatten().fold(0.0f32, |m, v| m.min(*v)) } else { 0.0 };
-    let healed = if !pinned_heal {
-        None
-    } else if lift > 0.0 {
-        let up = |px: &[[f32; 3]]| px.iter().map(|v| v.map(|c| c + lift)).collect::<Vec<_>>();
-        let (s, t) = (up(&src), up(&tgt));
-        pinned::heal(&pinned::Patch { w: bw, h: bh, src: &s, tgt: &t, dist: &dist, r }).map(|h| h.into_iter().map(|v| v.map(|c| c - lift)).collect())
-    } else {
-        pinned::heal(&pinned::Patch { w: bw, h: bh, src: &src, tgt: &tgt, dist: &dist, r })
-    };
+    let log = black.map_or(pinned::LogSpace::Floor, pinned::LogSpace::signed);
+    let healed = if pinned_heal { pinned::heal(&pinned::Patch { w: bw, h: bh, src: &src, tgt: &tgt, dist: &dist, r, log }) } else { None };
     let pinned_here = healed.is_some();
     if let Some(healed) = healed {
         src = healed;
@@ -569,7 +560,7 @@ pub fn apply_spot(img: &mut Rgb32f, origin: (usize, usize), l: SpotLayout, offse
             let t = tgt[i];
             let o = [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a];
             // (signed: the render clamps after colour noise reduction)
-            img.set(bx0 + x - ox, by0 + y - oy, if signed { o } else { o.map(|c| c.max(0.0)) });
+            img.set(bx0 + x - ox, by0 + y - oy, if black.is_some() { o } else { o.map(|c| c.max(0.0)) });
         }
     }
 }
@@ -685,7 +676,7 @@ mod tests {
                 let [x0, y0, x1, y1] = spot_reads(&l, offset, method, w, h);
                 let mut crop = Rgb32f::from_fn(x1 - x0, y1 - y0, |x, y| original.get(x0 + x, y0 + y));
                 let (bx, by, bw, bh) = (l.bx, l.by, l.bw, l.bh);
-                apply_spot(&mut crop, (x0, y0), l, offset, method, false);
+                apply_spot(&mut crop, (x0, y0), l, offset, method, None);
                 let mut pasted = original.clone();
                 for y in by..by + bh {
                     for x in bx..bx + bw {
