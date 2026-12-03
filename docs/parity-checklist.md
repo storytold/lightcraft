@@ -58,9 +58,9 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 85 | 0 | 4 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 41 | 26 | 21 | 8 | — | 24/27 (89%) |
-| **Total** | 417 | 74 | 56 | 35 | 192/203 (95%) | 146/163 (90%) |
+| **Total** | 418 | 74 | 56 | 35 | 192/203 (95%) | 146/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.0%** of 547 in-scope rows — P0 97.3% of 203 · P1 93.9% of 163 · P2 56.9% of 180.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.0%** of 548 in-scope rows — P0 97.3% of 203 · P1 93.9% of 163 · P2 57.2% of 181.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
