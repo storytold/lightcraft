@@ -198,6 +198,37 @@ fn check_warned(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSet
 
 type Edit = fn(&mut DevelopSettings);
 
+#[test]
+fn curve_input_matches_the_gpu_prefix_and_keeps_later_operations_out() {
+    use lightcraft_pipeline::curve_input::{self, CurveInput};
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(128, 64, |x, y| {
+        let v = 0.01 + x as f32 / 500.0;
+        [v, v * (0.25 + y as f32 / 100.0), v * 0.4]
+    }));
+    let mut s = DevelopSettings::default();
+    s.light.exposure = 0.5;
+    s.curve.shadows = 45.0;
+    s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.25, 0.65), Point::new(1.0, 0.95)];
+    s.curve.red = s.curve.master.clone();
+    s.curve.refine_saturation = 25.0;
+    s.grain.amount = 60.0;
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(128, 64);
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red, CurveInput::Green, CurveInput::Blue] {
+        let input = curve_input::render(&src, &info, &s, &req, None, ch).unwrap();
+        let mut previous = s.clone();
+        previous.curve = ch.predecessors(&s.curve);
+        previous.grain = Default::default();
+        let reference = lightcraft_gpu::render(&src, &info, &previous, &req, None).expect("GPU prefix");
+        let (mean, max, _) = diff(&input.image, &reference.image);
+        eprintln!("curve input {ch:?}: mean {mean:.4}, max {max} LSB");
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{ch:?}: mean {mean}, max {max}");
+    }
+}
+
 fn typical(s: &mut DevelopSettings) {
     s.light.exposure = 0.3;
     s.light.highlights = -40.0;
@@ -479,6 +510,86 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     ..Default::default()
                 },
             ];
+        }),
+        ("masks (brush, process V15: flow per radius travelled)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.04,
+                flow: 25.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V16: a soft stroke feathered as one dab)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
+            let stroke = |flow: f64, erase: bool, y: f64| BrushStroke {
+                points: vec![Point::new(0.1, y), Point::new(0.5, y + 0.1), Point::new(0.8, y + 0.05)],
+                size: 0.06,
+                feather: 100.0,
+                flow,
+                erase,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke(100.0, false, 0.3), stroke(50.0, false, 0.55), stroke(100.0, true, 0.45)] },
+                }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V16: an Auto Mask stroke keeps V15 accumulation)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.45), Point::new(0.85, 0.4)],
+                size: 0.06,
+                feather: 100.0,
+                flow: 40.0,
+                auto_mask: true,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V15: a soft stroke's dabs accumulated)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.06,
+                feather: 100.0,
+                flow: 100.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V14: flow per dab)", |s| {
+            s.process = lightcraft_develop::Process::V14.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.04,
+                flow: 25.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
         }),
         ("masks (brush + ranges)", |s| {
             let stroke = BrushStroke {
@@ -1496,8 +1607,8 @@ fn soft_proofs_match() {
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
 /// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
-/// spots cut by the image edge; on process V13 by the device kernels, on V14 (the pinned heal) on the
-/// CPU between the device stages.
+/// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
+/// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]
 fn spots_match() {
     if !gpu() {
@@ -1521,6 +1632,7 @@ fn spots_match() {
         ("remove near the edge (auto)", vec![spot(SpotMode::Remove, &[(0.04, 0.5)], 0.03, 50.0, None)]),
         ("brushed heal stroke", vec![spot(SpotMode::Heal, &[(0.2, 0.7), (0.3, 0.72), (0.4, 0.69)], 0.02, 30.0, Some((0.0, -0.15)))]),
         ("feather 0, half opacity", vec![Spot { opacity: 50.0, ..spot(SpotMode::Clone, &[(0.7, 0.3)], 0.04, 0.0, Some((-0.2, 0.0))) }]),
+        ("source past the edge", vec![spot(SpotMode::Heal, &[(0.1, 0.5)], 0.04, 50.0, Some((-0.2, 0.0)))]),
         ("cut by the edge", vec![spot(SpotMode::Heal, &[(0.99, 0.02)], 0.05, 50.0, Some((-0.2, 0.2)))]),
         (
             "overlapping, auto after manual",

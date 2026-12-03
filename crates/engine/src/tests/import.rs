@@ -4504,6 +4504,42 @@ fn session_with_raw_probe() -> Session {
     s
 }
 
+#[test]
+fn importing_denoise_settings_pins_the_default_and_keeps_an_explicit_sidecar_model() {
+    use lightcraft_catalog::{Photo, Source};
+    use lightcraft_develop::DenoiseModelPin;
+
+    let src = temp_dir("denoise-import-pins");
+    let mut s = session_with_raw_probe();
+    let default = s.denoise_assignment_pin();
+    let custom = DenoiseModelPin { id: "sidecar-model".into(), version: "2".into(), sha256: Some("a".repeat(64)) };
+    let preset = s.execute("preset.saveRecipe", &json!({"name":"RAW denoise","recipe":[{"id":"enhance.denoise","value":25}]})).unwrap();
+    s.import_defaults.raw_preset = Some(preset["id"].as_str().unwrap().to_string());
+
+    for (seed, saved) in [(1, None), (2, Some(custom.clone()))] {
+        let name = format!("raw-{seed}.png");
+        let path = src.join(&name);
+        write_png(&path, seed);
+        let mut source = Photo::new(PhotoId(1), Source::File { path: name.clone() }, &name, "DNG", 48, 32, CLOCK);
+        let edit = std::sync::Arc::make_mut(&mut source.develop);
+        edit.enhance.denoise = 65.0;
+        edit.enhance.denoise_on = Some(false);
+        edit.enhance.denoise_model = saved.clone();
+        std::fs::write(path.with_extension("xmp"), crate::sidecar::sidecar_packet(&source, &s.catalog)).unwrap();
+
+        let result = s.execute("library.import", &json!({"paths":[path],"local":true,"recipe":[{"id":"light.exposure","value":0.5}]})).unwrap();
+        assert_eq!(result["sidecars"], 1);
+        let p = s.catalog.photo(PhotoId(result["imported"][0].as_u64().unwrap())).unwrap();
+        let expected = saved.as_ref().unwrap_or(&default);
+        assert_eq!(p.develop.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.develop.enhance.denoise_on, Some(false));
+        assert_eq!(p.history.last().unwrap().settings.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.import_look.as_ref().unwrap().enhance.denoise_model.as_ref(), Some(&default));
+        assert!(p.untouched_local(), "the browse baseline must include the imported selections");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
 fn import_one(s: &mut Session, path: &Path, recipe: Value) -> lightcraft_catalog::PhotoId {
     let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()], "recipe": recipe})).unwrap();
     lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{path:?} not imported: {r}")))
