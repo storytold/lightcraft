@@ -5,7 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Make the file with `lightcraft-cli calibrate --pairs <model>-pairs.json "<your photo folders>"`. It holds aggregate colour numbers only: no images, file names, GPS, serial numbers or dates (see `docs/camera-preview-colour.md`, "Sharing colour pairs"). Zip it, then drag the zip into the box below.
+        Make the file with `lightcraft-cli calibrate --pairs <model>-pairs.json "<your photo folders>"`. Zip it, then drag the zip into the box below. This issue and its attachment are public.
+
+        **What the file shows about your photos.** It has no images, file names, paths, GPS, serial numbers or dates. It does hold, for each photo:
+        - up to 4,000 colour samples and 4,000 tone samples taken from the photo, sorted by value. Sorting removes where in the frame each sample came from, but the samples still show which colours and brightness levels the photo contains, roughly like a detailed colour histogram. Nobody has shown that a picture can or can't be pieced back together from them.
+        - a content ID: a 128-bit hash of the raw file's bytes. Anyone who has the same raw file can tell it is in your pairs file, and the same photo shared in two pairs files can be matched up.
+        - the camera model, and Sony's DRO setting when the file records it.
+
+        See `docs/camera-preview-colour.md`, "Sharing colour pairs", for the exact layout and for how accepted files are recorded.
   - type: input
     id: model
     attributes:
@@ -45,4 +52,6 @@ body:
       label: Licence
       options:
         - label: I took these photos and I release this pairs file under CC0 1.0 (public domain dedication).
+          required: true
+        - label: I have read what the file shows about my photos (above) and agree to it being public here and used to fit a built-in profile.
           required: true
