@@ -468,7 +468,7 @@ pub(crate) fn canvas_palette(bg: Color32) -> (Color32, Color32) {
 /// The right-click menu around the photo: the Loupe Background colours, the current one checked.
 fn background_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use crate::state::LoupeBackground;
-    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::contract::Show as _;
     let current = app.ui.settings.loupe_background;
     for b in LoupeBackground::ALL {
         if craft::ui::menu::MenuItem::new(crate::i18n::tr(b.label())).check(current == b).show(ui).ran {
