@@ -620,7 +620,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| app.map_drawn.pins.iter().find(|p| p.ids.contains(&id)).map(|p| (id, p.at)));
     if let Some((_, at)) = app.map_drawn.strip_hover {
         let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
-        painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, Color32::WHITE));
+        painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, MARK_EDGE_HOVER));
         ui.ctx().request_repaint();
     }
 
@@ -714,8 +714,8 @@ fn navigate(
         if let Some(p) = pointer {
             let r = Rect::from_two_pos(a, p).intersect(canvas_rect);
             let painter = ui.painter_at(canvas_rect);
-            painter.rect_filled(r, 0.0, Color32::from_white_alpha(28));
-            painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            painter.rect_filled(r, 0.0, MARK_EDGE_HOVER.gamma_multiply(0.11));
+            painter.rect_stroke(r, 0.0, Stroke::new(1.5, MARK_EDGE_HOVER), egui::StrokeKind::Inside);
             if canvas_response.drag_stopped() {
                 let top = if map_ui.show_filter_bar { f64::from(FILTER_BAR_H) } else { 0.0 };
                 vp = zoomed_to_box(vp, (local(r.min), local(r.max)), top, max_zoom);
