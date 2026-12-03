@@ -23,12 +23,11 @@ pub fn enabled(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// Multiply the resampled, not yet white-balanced source `img` (the output frame of `p`) by the
 /// local tone gain at each pixel. Blank canvas (outside a lens / perspective warp) is left alone.
 pub fn apply(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
-    apply_framed(img, info, &p.settings, &p.frame);
+    apply_in(img, info, &p.settings, &p.frame);
 }
 
-/// [`apply`] for any render of `frame` at `img`'s size, such as the small whole-frame proxy Highlights measures its
-/// range on ([`crate::local::frame_range`]).
-pub fn apply_framed(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) {
+/// [`apply`] to `img`, the output of `frame` under settings `s`.
+pub(crate) fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &crate::geometry::Frame) {
     let Some(lt) = info.local_tone.as_deref().filter(|_| enabled(info, s)) else { return };
     let (w, h) = (img.width, img.height);
     let (ow, oh) = (frame.ow.max(1e-9), frame.oh.max(1e-9));

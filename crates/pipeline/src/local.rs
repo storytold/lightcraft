@@ -9,13 +9,13 @@ use lightcraft_develop::DevelopSettings;
 use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_taps};
 use lightcraft_raster::{Plane, Rgb32f, par_join};
 
-use crate::geometry::Frame;
-use crate::{Prepared, Quality, SourceInfo, masks, timed};
+use crate::geometry::{Frame, ViewWindow};
+use crate::{Plan, Prepared, Quality, SourceInfo, for_rows, masks, timed};
 
 pub use craft_develop::local::{
     AIRLIGHT_STEP, BASE_COARSE_STEP, BASE_DETAIL, BASE_DETAIL_MAX, BASE_EPS, BaseKey, CHROMA_SIGMA, CLARITY_EPS, NRC_SAMPLES, NrColor, NrLum,
-    NrcNoise, NrcParams, NrcPass, PlaneSigmas, SHARPEN_SIGMA_MAX, SHARPEN_SIGMA_MIN, SharpenKey, airlight_of, base_detail_radius, dark_of,
-    detail_scale, fit_nonneg_line, guided_fast_step, log_lum, plane_at, sharpen_gain, sharpen_sigma, texture_sigma,
+    NrcNoise, NrcParams, NrcPass, SHARPEN_SIGMA_MAX, SHARPEN_SIGMA_MIN, SharpenKey, airlight_of, base_detail_radius, dark_of, detail_scale,
+    fit_nonneg_line, guided_fast_step, log_lum, plane_at, sharpen_gain, sharpen_sigma, texture_sigma,
 };
 
 /// White balance (relative to the source's as-shot white) and exposure, in place.
@@ -172,37 +172,79 @@ pub fn base_key(s: &DevelopSettings, sigma: f32, detail: usize) -> BaseKey {
     craft_develop::local::base_key(&crate::bridge::to_craft_settings(s), sigma, detail)
 }
 
+/// Radii (px) of the spatial planes the settings need (`None` = not needed).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlaneSigmas {
+    /// Edge-aware base for highlights/shadows ([`tone_base`]: fast guided filter, [`BASE_EPS`]; from
+    /// process V2 of a median at [`BASE_DETAIL`], from V8 of a detail-free plane), or with
+    /// `base_gaussian` the Gaussian neighbourhood Lightroom's Highlights / Shadows read on Apple
+    /// ProRAW ([`crate::proraw::LR_CONTEXT_SIGMA`]).
+    pub base: Option<f32>,
+    pub base_gaussian: bool,
+    /// Median radius (px) of that base ([`tone_base_detail`]: 0 under V1).
+    pub base_detail: usize,
+    /// Clarity band (fast guided filter, [`CLARITY_EPS`]).
+    pub clarity: Option<f32>,
+    /// Texture / sharpening band (Gaussian).
+    pub texture: Option<f32>,
+    /// Sharpening blur (exact Gaussian, see [`sharpen_sigma`]).
+    pub sharpen: Option<f32>,
+    /// Dehaze dark channel (Gaussian).
+    pub dark: Option<f32>,
+    /// Chromaticity blur for local Moiré / colour noise (Gaussian).
+    pub chroma: Option<f32>,
+}
+
 pub fn sharpen_sigma_raw(s: &DevelopSettings, px_per_long: f64, native_long: f64) -> f32 {
     craft_develop::local::sharpen_sigma_raw(&crate::bridge::to_craft_settings(s), px_per_long, native_long)
 }
 
-pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: Quality) -> PlaneSigmas {
-    craft_develop::local::plane_sigmas(&crate::bridge::to_craft_settings(s), px_per_long, native_long, crate::bridge::to_craft_quality(q))
+impl PlaneSigmas {
+    /// The [`BaseKey`] of the base plane of `s`: its σ, negated for the Gaussian kind.
+    pub fn base_key(&self, s: &DevelopSettings) -> Option<BaseKey> {
+        self.base.map(|sg| base_key(s, if self.base_gaussian { -sg } else { sg }, self.base_detail))
+    }
+}
+
+/// The planes `s` needs at `px_per_long` output px per unit of the source long edge. `lr_tone`:
+/// the tone sliders run as Lightroom applies them on Apple ProRAW ([`crate::proraw::active`]).
+pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: Quality, lr_tone: bool) -> PlaneSigmas {
+    let inner =
+        craft_develop::local::plane_sigmas(&crate::bridge::to_craft_settings(s), px_per_long, native_long, crate::bridge::to_craft_quality(q));
+    let base = if lr_tone && inner.base.is_some() { Some((crate::proraw::LR_CONTEXT_SIGMA * px_per_long as f32).max(1.0)) } else { inner.base };
+    PlaneSigmas {
+        base,
+        base_gaussian: lr_tone,
+        base_detail: if lr_tone { 0 } else { inner.base_detail },
+        clarity: inner.clarity,
+        texture: inner.texture,
+        sharpen: inner.sharpen,
+        dark: inner.dark,
+        chroma: inner.chroma,
+    }
 }
 
 /// The spatial planes the per-pixel stage needs for `img` (white-balanced, before exposure),
-/// reusing whatever `planes` already holds for it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare(
-    img: Arc<Rgb32f>,
-    s: &DevelopSettings,
-    frame: &Frame,
-    px_per_long: f64,
-    native_long: f64,
-    q: Quality,
-    planes: &mut Planes,
-    mattes: Option<&masks::Mattes>,
-) -> Prepared {
+/// reusing whatever `planes` already holds for it. Missing planes are computed side by side (each
+/// one alone scales poorly: the guided filters work on small subsampled grids). On Apple ProRAW a
+/// windowed render reads Highlights / Shadows' neighbourhood from the whole frame
+/// ([`Plan::frame_context`]).
+pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mut Planes) -> Prepared {
+    let (s, frame, px_per_long, mattes) = (&*plan.settings, &plan.frame, plan.px_per_long, plan.mattes.as_deref());
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
+    let sigmas = plane_sigmas(s, px_per_long, plan.native_long as f64, q, plan.lr_tone);
+    let base_key = sigmas.base_key(s);
     let PlaneSigmas {
         base: base_sigma,
+        base_gaussian,
         base_detail,
         clarity: clarity_sigma,
         texture: texture_sigma,
         sharpen: sharpen_sigma_px,
         dark: dark_sigma,
         chroma: chroma_sigma,
-    } = plane_sigmas(s, px_per_long, native_long, q);
+    } = sigmas;
+    let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -215,7 +257,17 @@ pub(crate) fn prepare(
     });
     let l = &log_l;
     let (base, (clarity_blur, ((texture_blur, sharpen_blur), dark))) = par_join(
-        || base_sigma.map(|sg| plane_at(sb, base_key(s, sg, base_detail), || timed("base", || tone_base(l, sg, base_detail, base_keeps_gaps(s))))),
+        || {
+            base_sigma.zip(base_key).map(|(sg, key)| {
+                plane_at(sb, key, || {
+                    timed("base", || match whole {
+                        Some((ctx, view)) => context_window(ctx, view, img.width, img.height),
+                        None if base_gaussian => gaussian(l, sg),
+                        None => tone_base(l, sg, base_detail, base_keeps_gaps(s)),
+                    })
+                })
+            })
+        },
         || {
             par_join(
                 || clarity_sigma.map(|sg| plane_at(sc, sg.to_bits(), || timed("clarity", || guided_fast(l, sg, CLARITY_EPS)))),
@@ -264,7 +316,7 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V17's Highlights ([`crate::hs_range`]): the base layer's
+/// The tonal range of the whole output frame for process V18's Highlights ([`crate::hs_range`]): the base layer's
 /// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
 /// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: the camera's local tone mapping when it is on, then the white balance (as `lin_cpu`).
@@ -277,11 +329,52 @@ pub(crate) fn frame_range(
     proxy_h: usize,
 ) -> Option<crate::hs_range::FrameRange> {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
-    crate::local_tone::apply_framed(&mut img, info, s, frame);
+    crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
     let ppl = frame.px_per_long(proxy_w);
     let base = tone_base(&img.map(log_lum), (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
     crate::hs_range::FrameRange::of(&base.data, 0.0)
+}
+
+/// The whole output frame's neighbourhood for Lightroom's Highlights / Shadows on Apple ProRAW
+/// (log luminance blurred by [`crate::proraw::LR_CONTEXT_SIGMA`] of the long edge, as the base plane
+/// of a whole render), estimated on a small render of it (`proxy_w` × `proxy_h`): its σ spans far
+/// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
+pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
+    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
+    // (with the camera's local tone mapping, as the whole render's source has it)
+    crate::local_tone::apply_in(&mut img, info, s, frame);
+    white_balance(&mut img, info, s);
+    let sigma = (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(proxy_w)).max(1.0) as f32;
+    gaussian(&img.map(log_lum), sigma)
+}
+
+/// [`frame_context`] at the pixels of a `w` × `h` window at `view` of the whole output (bilinear,
+/// clamped to the frame).
+pub fn context_window(ctx: &Plane, view: ViewWindow, w: usize, h: usize) -> Plane {
+    let (cw, ch) = (ctx.width, ctx.height);
+    if cw == 0 || ch == 0 || ctx.data.len() < cw * ch {
+        return Plane { width: w, height: h, data: vec![0.0; w * h] };
+    }
+    let (kx, ky) = (cw as f64 / view.full_w.max(1.0), ch as f64 / view.full_h.max(1.0));
+    // proxy coordinate of a window pixel: its integer part and fraction
+    let at = |o: f64, i: usize, k: f64, n: usize| {
+        let f = ((o + i as f64 + 0.5) * k - 0.5).clamp(0.0, (n - 1) as f64);
+        let i0 = (f as usize).min(n - 1);
+        (i0, (i0 + 1).min(n - 1), (f - i0 as f64) as f32)
+    };
+    let cols: Vec<(usize, usize, f32)> = (0..w).map(|x| at(view.x, x, kx, cw)).collect();
+    let mut data = vec![0.0f32; w * h];
+    let px = |r: usize, c: usize| ctx.data.get(r * cw + c).copied().unwrap_or(0.0);
+    for_rows(&mut data, w, |y, row| {
+        let (y0, y1, ty) = at(view.y, y, ky, ch);
+        for (o, &(x0, x1, tx)) in row.iter_mut().zip(&cols) {
+            let top = px(y0, x0) + (px(y0, x1) - px(y0, x0)) * tx;
+            let bottom = px(y1, x0) + (px(y1, x1) - px(y1, x0)) * tx;
+            *o = top + (bottom - top) * ty;
+        }
+    });
+    Plane { width: w, height: h, data }
 }
 
 /// How many airlight proxies [`frame_proxy`] keeps (one per photo and frame being zoomed into; each ≤ 1.8 MB).
@@ -340,7 +433,7 @@ mod tests {
             placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
         };
         let info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
-        let mut s = DevelopSettings { process: Process::V17.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
         s.light.highlights = -60.0;
         let range = |on: bool| {
             let mut s = s.clone();

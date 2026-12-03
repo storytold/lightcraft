@@ -1,25 +1,25 @@
-# Highlights relative to the frame's tonal range (process V17)
+# Highlights relative to the frame's tonal range (process V18)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V17 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V16 are unchanged
-(`docs/process-versions.md`), and Shadows keeps V16's rule. The code is `crates/pipeline/src/hs_range.rs`, the range
+Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
+(`docs/process-versions.md`), and Shadows keeps V17's rule. The code is `crates/pipeline/src/hs_range.rs`, the range
 `local::frame_range`, and the GPU kernel's `hs_range_highlights` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
 
-Up to V16 Highlights moves the base layer's log luminance by a fixed weight of its absolute level: `1.7 × amount` at
+Up to V17 Highlights moves the base layer's log luminance by a fixed weight of its absolute level: `1.7 × amount` at
 the top, fading out below −1 stop from middle grey. Lightroom's Highlights depends on the photo. Measured on Camera
 Raw renders of photos at Highlights −50 and −100, Lightroom's Highlights works relative to the frame's own tonal
 range, anchored on its darkest tones:
 
 - **On a photo with a wide tonal range it works harder.** Its pull at the top grows with the span from the frame's
   darkest to its brightest tones.
-- **It reaches further down.** On such a photo it also darkens the upper midtones, which V16 leaves alone.
+- **It reaches further down.** On such a photo it also darkens the upper midtones, which V17 leaves alone.
 
 Region size barely matters: the response follows the frame's range, not how much of the frame is bright.
 
-## What V17 does
+## What V18 does
 
 1. **The frame's range.** The base layer's 2nd and 99th percentile in log₂ luminance (`FrameRange`), plus exposure.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
@@ -29,7 +29,7 @@ Region size barely matters: the response follows the frame's range, not how much
    - `span` is the range's width in stops, at least 0.1.
    - The strength is `a = 0.7 × (span / 5)^2.4`, clamped to 0.2…8.
    - It reaches down to `low = −1 − 0.8 × max(span − 5, 0)` stops.
-3. **Shadows**, local Whites, Blacks, Contrast, Clarity and Texture are V16's.
+3. **Shadows**, local Whites, Blacks, Contrast, Clarity and Texture are V17's.
 
 It applies to global Highlights and to Highlights in masks. With Highlights at 0 (globally and in every mask) the range
 is not measured and Highlights adds nothing.
@@ -44,12 +44,12 @@ renders are the contributor's own photos and are not in the repository. Unlike t
 no synthetic chart is involved: a flat chart has no tonal range for the rule to act on.
 
 A version that also made Shadows relative to the range was measured too. It moved Shadows +100 further from Lightroom
-(4.35 to 4.53) and the Highlights and Shadows combination less than Highlights alone did, so Shadows keeps V16's rule.
+(4.35 to 4.53) and the Highlights and Shadows combination less than Highlights alone did, so Shadows keeps V17's rule.
 
 ## Results
 
 Held-out Panasonic Lumix DC-S9 photos (RW2, Adobe Standard profile, 1,500 px, aligned against Camera Raw's renders),
-lightness RMS and mean a/b error (OkLab × 100), lower is better. "Before" is process V17 without this change.
+lightness RMS and mean a/b error (OkLab × 100), lower is better. "Before" is process V18 without this change.
 
 | Edits | Tone: before → this | Colour: before → this |
 |---|---|---|
@@ -78,5 +78,6 @@ Three presets get worse: Muted (tone 4.92 → 5.35, colour 0.72 → 0.85), Sunse
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-11 | minor | Process V17: Highlights relative to the frame's tonal range |
+| 2026-11-11 | minor | Process V18: Highlights relative to the frame's tonal range |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
+| 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |

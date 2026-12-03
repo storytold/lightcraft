@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Lightroom's Colour Grading on synthetic charts (process V17, docs/grading-stage.md).
+"""Measure Lightroom's Colour Grading on synthetic charts (process V18, docs/grading-stage.md).
 
     python3 tools/lr_grading_charts.py charts OUT_DIR
         Writes linear DNG charts (the grey steps and colour patches of tools/lr_tone_charts.py) with the settings
@@ -179,7 +179,7 @@ def measure(render_dir):
 # - Share by lightness: two bumps (as the tone curve stage's), whose gain and exponents are quadratic in Blending and
 #   in Balance.
 # - Luminance: two bumps per direction, gain and exponents changing with the amount.
-# - Damping: 1 + (C / 0.12)^e (d0 + d1 cos a + d2 cos 2a), a the angle between the colour's hue and the tint's.
+# - Damping: 1 + (C / 0.12)^exp(e) (d0 + d1 cos a + d2 cos 2a), a the angle between the colour's hue and the tint's.
 
 HARMONICS = 4
 FIT_SEED = 3
@@ -335,7 +335,7 @@ def fit(render_dir, out_rs):
          "pub const LUM: [[f64; 24]; 4] = [",
          *[f"    {row(p)}," for p in lums],
          "];",
-         "/// Each wheel's damping `[d0, d1, d2, e]`: `1 + (C / 0.12)^(e^e) (d0 + d1 cos a + d2 cos 2a)`.",
+         "/// Each wheel's damping `[d0, d1, d2, e]`: `1 + (C / 0.12)^exp(e) (d0 + d1 cos a + d2 cos 2a)`.",
          "pub const DAMPING: [[f64; 4]; 4] = [" + ", ".join(row(p) for p in damps) + "];",
          ""]
     with open(out_rs, "w") as f:
