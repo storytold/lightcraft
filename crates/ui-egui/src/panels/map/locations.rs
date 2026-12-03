@@ -23,7 +23,8 @@ use crate::theme::Tokens;
 
 /// How far from a handle a press still takes it (points).
 const HANDLE_HIT: f32 = 9.0;
-/// The colour of saved locations' circles; private ones are drawn dashed-red.
+/// The colour of saved locations' circles; private ones are drawn dashed-red. (Drawn on the map's
+/// tiles, which no theme changes: picked to stand out on them, not from the theme's tokens.)
 const CIRCLE: Color32 = Color32::from_rgb(255, 204, 0);
 const PRIVATE: Color32 = Color32::from_rgb(230, 80, 80);
 
@@ -286,7 +287,7 @@ impl Tree<'_> {
             ui.horizontal(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
                 let q = crate::i18n::tr_format!("Delete “{name}”? What it holds moves up.", name = f.name);
-                ui.label(egui::RichText::new(q).small().color(Color32::WHITE));
+                ui.label(egui::RichText::new(q).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
                 crate::widgets::register(ui, "map:folder:confirmDelete", d.rect);
                 if d.clicked() {
@@ -355,7 +356,7 @@ impl Tree<'_> {
         if m.confirm_delete == Some(l.id) {
             ui.horizontal(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
-                ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(Color32::WHITE));
+                ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
                 crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
                 if d.clicked() {
@@ -427,7 +428,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let mut ask: Option<Ask> = None;
     let header = ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(Color32::WHITE));
+        ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             let b = ui.button("+").on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
@@ -454,22 +455,11 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let revision = app.session.map.locations.membership_revision();
     if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
         let saved = &app.session.map.locations;
-        // the points by latitude: each circle tests only those in its band of latitudes
+        // one index of the points by latitude: each circle looks only at those in its band
         // shortcut: each location keeps the ids of its photos (its checkbox selects them), so many large
         // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
-        let mut by_lat: Vec<&lightcraft_engine::map::MapPoint> = app.map_points.points.iter().collect();
-        by_lat.sort_by(|a, b| a.pos.lat.total_cmp(&b.pos.lat));
-        let inside: HashMap<u64, Vec<u64>> = saved
-            .list()
-            .iter()
-            .map(|l| {
-                let circle = l.circle();
-                let (south, north) = circle.lat_range();
-                let from = by_lat.partition_point(|p| p.pos.lat < south);
-                let band = by_lat.get(from..).unwrap_or_default().iter().take_while(|p| p.pos.lat <= north);
-                (l.id, band.filter(|p| circle.contains(p.pos.lat, p.pos.lon)).map(|p| p.id).collect())
-            })
-            .collect();
+        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
+        let inside: HashMap<u64, Vec<u64>> = saved.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
         let folders: HashMap<u64, Vec<u64>> = saved
             .folders()
             .iter()
@@ -496,14 +486,14 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         if locations.is_empty() && folders.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(Color32::GRAY));
+                ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(t.text_dim));
             });
         }
         tree.level(ui, m, None, 0, &mut ask);
     });
     let ctx = ui.ctx().clone();
     match ask {
-        Some(Ask::Location(id, what, v)) => act(app, &ctx, m, center, zoom, id, what, v),
+        Some(Ask::Location(id, what, v)) => act(app, &ctx, m, (center, zoom), id, what, v),
         Some(Ask::Folder(id, what, v)) => act_folder(app, &ctx, m, id, what, v),
         Some(Ask::NewFolder(parent)) => new_folder(app, &ctx, m, parent),
         Some(Ask::Move(row, to)) => {
@@ -637,8 +627,9 @@ fn select_inside(app: &mut LightcraftApp, command: &str, id: u64, add: bool) -> 
 }
 
 /// What a list row, its menu or the confirmation asked for.
-#[allow(clippy::too_many_arguments)]
-fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64, id: u64, what: &str, v: Value) {
+/// (`view`: the map's centre and zoom, which Go To moves)
+fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut LatLon, &mut f64), id: u64, what: &str, v: Value) {
+    let (center, zoom) = view;
     let r = match what {
         "goto" => {
             if let Some(l) = app.session.map.locations.get(id)

@@ -314,3 +314,24 @@ fn a_new_location_in_a_closed_folder_opens_it_to_be_named() {
     assert!(open(inner) && open(outer), "the folders above it opened");
     assert!(h.app.ui.map.renaming.as_ref().is_some_and(|(id, _)| *id == made), "named in place");
 }
+
+/// Location ids start at 1 in every library: opening another one forgets the Map view's
+/// saved-location state, so library B's location 3 doesn't inherit A's Delete… confirmation.
+#[test]
+fn opening_another_library_forgets_the_saved_location_state() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+    let m = &mut h.app.ui.map;
+    m.active_location = Some(id);
+    m.confirm_delete = Some(id);
+    m.renaming = Some((id, "Home".into()));
+    m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
+    let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
+    assert!(r.is_ok(), "{r:?}");
+    let m = &h.app.ui.map;
+    assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}

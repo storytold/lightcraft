@@ -152,7 +152,6 @@ fn album_value(ui: &mut egui::Ui, v: &mut Value, salt: &str, env: &Env) {
     }
 }
 
-/// The value editor for one rule.
 /// A GPS Area rule's value: south, west, north, east in degrees. A stored edge out of range is
 /// shown as it is, not clamped (and saved) on sight, so the rule check can still mark it; a value
 /// that isn't an area shows the whole world and is written only when an edge is changed. Ported
@@ -191,6 +190,7 @@ fn circle_value(ui: &mut egui::Ui, v: &mut Value) {
     }
 }
 
+/// The value editor for one rule.
 fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &str, env: &Env) {
     match (field_kind(field), op) {
         (_, "isEmpty" | "isNotEmpty") => {}

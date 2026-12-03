@@ -625,7 +625,7 @@ pub fn specs() -> Vec<CommandSpec> {
             folder_remove
         ),
         cmd!(query "map.folder.photos", "Photos in Location Folder", [], None, "{id, inView?: bool} → {id, ids, count}: the library's photos inside any location in the folder, at any depth (inView: only the photos in view, in their order)", always, folder_photos),
-        cmd!(query "map.filterPhotos", "Filter Photos for Map", [], None, "{bounds?: {minLat, maxLat, minLon, maxLon}, mode?: \"visible\"|\"tagged\"|\"untagged\"|\"none\"} → {photos: [{id, lat, lon, selected}]} — filters photos for map view; minLon greater than maxLon is an area across the 180° meridian, as the Map view's Visible On Map filter reads it", always, |s, p| {
+        cmd!(query "map.filterPhotos", "Filter Photos for Map", [], None, "{bounds?: {minLat, maxLat, minLon, maxLon}, mode?: \"visible\"|\"tagged\"|\"untagged\"|\"none\"} → {photos: [{id, lat, lon, selected}]} — filters photos for map view; `bounds` is the area of mode \"visible\" (the other modes don't use it); minLon greater than maxLon is an area across the 180° meridian, as the Map view's Visible On Map filter reads it; a position out of range counts as untagged", always, |s, p| {
             const C: &str = "map.filterPhotos";
             let mode = match p.get("mode") {
                 None | Some(Value::Null) => LocationFilter::None,
@@ -649,7 +649,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let Some(ph) = s.catalog.photo(id) else { continue };
                 let is_selected = s.selection.contains(id);
 
-                match (mode, ph.meta.gps) {
+                // a position that isn't one (latitude 95, say) is untagged, as the Map view and Has GPS read it
+                match (mode, lightcraft_catalog::rules::valid_gps(ph.meta.gps)) {
                     (LocationFilter::Untagged, None) => {
                         out.push(json!({ "id": id.0, "selected": is_selected }));
                     }
@@ -658,7 +659,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     (LocationFilter::VisibleOnMap, Some((lat, lon))) => {
                         if let Some(bounds) = bounds {
-                            if LatLon::new(lat, lon).is_some() && bounds.contains(lat, lon) {
+                            if bounds.contains(lat, lon) {
                                 out.push(json!({ "id": id.0, "lat": lat, "lon": lon, "selected": is_selected }));
                             }
                         } else {
