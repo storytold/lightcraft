@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Apple ProRAW tone chain fitted to Lightroom (process 17)
+- On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
+  Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
+  (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
+  Photo ▸ Update to Current Process.
+- A source without the curve, including an older offline smart preview, keeps V16 rendering.
+
 ### Zoom in the second window
 - The second window (Window ▸ Second Window) has its own zoom now, separate from the main window's. A bar along its
   top picks Fit, Fill or 50–400 % (the main view's zoom menu), steps with − and + up to 800 %, or slides from Fit to
