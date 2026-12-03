@@ -130,8 +130,8 @@ fn right_click_around_the_photo_offers_the_colours_and_on_the_photo_the_zoom_men
     let gray = text_rect(&h, "Light Gray").expect("the background menu opens around the photo");
     let r = h.request("ui.click", json!({"x": gray.center().x, "y": gray.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
+    // (the framework's menu fades out over a few frames)
+    h.settle(T);
     assert_eq!(h.app.ui.settings.loupe_background, LoupeBackground::LightGray);
     assert!(text_rect(&h, "Light Gray").is_none(), "the menu closes");
     let photo = h.app.image_rect.unwrap().center();
