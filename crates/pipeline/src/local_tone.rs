@@ -5,7 +5,6 @@ use lightcraft_geom::Point;
 use lightcraft_raster::Rgb32f;
 use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
 
-use crate::geometry::Frame;
 use crate::{Plan, SourceInfo};
 
 /// A raw's gain table map and where its developed source sits in the active area.
