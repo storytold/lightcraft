@@ -20,7 +20,8 @@ use crate::theme::Tokens;
 
 /// How far from a handle a press still takes it (points).
 const HANDLE_HIT: f32 = 9.0;
-/// The colour of saved locations' circles; private ones are drawn dashed-red.
+/// The colour of saved locations' circles; private ones are drawn dashed-red. (Drawn on the map's
+/// tiles, which no theme changes: picked to stand out on them, not from the theme's tokens.)
 const CIRCLE: Color32 = Color32::from_rgb(255, 204, 0);
 const PRIVATE: Color32 = Color32::from_rgb(230, 80, 80);
 
@@ -154,7 +155,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(Color32::WHITE));
+        ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             let b = ui.button("+").on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
@@ -169,18 +170,9 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     // which photos each location holds: found again only when the points or the locations change
     let revision = app.session.map.locations.revision();
     if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
-        let points = &app.map_points.points;
-        let inside = app
-            .session
-            .map
-            .locations
-            .list()
-            .iter()
-            .map(|l| {
-                let circle = l.circle();
-                (l.id, points.iter().filter(|p| circle.contains(p.pos.lat, p.pos.lon)).map(|p| p.id).collect())
-            })
-            .collect();
+        // one index of the points by latitude: each circle looks only at those in its band
+        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
+        let inside = app.session.map.locations.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
         app.map_points.inside = Some((revision, inside));
     }
     let held = app.map_points.inside.as_ref().map(|(_, m)| m);
@@ -191,7 +183,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         if rows.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(Color32::GRAY));
+                ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(t.text_dim));
             });
         }
         for (l, inside) in &rows {
@@ -256,7 +248,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
             if m.confirm_delete == Some(l.id) {
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(Color32::WHITE));
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(t.text));
                     let d = ui.small_button(crate::i18n::tr("Delete"));
                     crate::widgets::register(ui, "map:location:confirmDelete", d.rect);
                     if d.clicked() {
@@ -270,7 +262,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         }
     });
     if let Some((id, what, v)) = action {
-        act(app, ui.ctx(), m, center, zoom, id, what, v);
+        act(app, ui.ctx(), m, (center, zoom), id, what, v);
     }
 }
 
@@ -299,8 +291,9 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
 }
 
 /// What a list row, its menu or the confirmation asked for.
-#[allow(clippy::too_many_arguments)]
-fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64, id: u64, what: &str, v: Value) {
+/// (`view`: the map's centre and zoom, which Go To moves)
+fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut LatLon, &mut f64), id: u64, what: &str, v: Value) {
+    let (center, zoom) = view;
     let r = match what {
         "goto" => {
             if let Some(l) = app.session.map.locations.get(id)

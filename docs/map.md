@@ -141,7 +141,9 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   on for it: no GPS and no place fields (sublocation, city, state, country) in rendered exports. An Original or
   DNG export of such a photo is refused when the file itself carries GPS or place names, as with Remove location
   info. The photo keeps its position in the library. The Info panel shows no map for it (so no tiles of the
-  place are fetched) until you click Show Map.
+  place are fetched) until you click Show Map. The Map view is not covered: opening it (Show in Map, Fit to
+  Photos, panning to a pin) is asking for the map, and it fetches the tiles around private places and their
+  photos like any others; use the offline map style (Settings › Map) to keep it off the network.
 - **Where they are kept.** In `locations.json` in the library folder, written atomically on every change, outside
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't
@@ -400,7 +402,7 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.clearCache` | Deletes every cached tile |
 | `map.state` | The view, the pins drawn (with how many of their photos are selected), counts, a pin move or a drop in progress (app only; see Map view) |
 | `map.fit` | Fit the view to the photos with a position (app only) |
-| `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 1 to the source's max; anything else is refused (app only) |
+| `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 0…24 shown within the source's own range (`zoom: 22` on OpenStreetMap shows 19); anything else is refused (app only) |
 | `map.zoomIn` / `map.zoomOut` | One zoom level in / out (app only) |
 | `map.lockMarkers` | `{on?}`: Lock Markers on / off, toggles without `on` (app only) |
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |
