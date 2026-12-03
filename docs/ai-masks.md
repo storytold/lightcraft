@@ -158,7 +158,7 @@ from the camera's focus point when the file records it) use the remote worker; a
 app rejects a request it doesn't know with an error, so update both together. **Run on** (Settings
 ▸ Performance ▸ AI masks, `segment.settings`) only places local inference: the remote worker
 always runs on the Mac's Metal device, whatever is chosen here. Only the
-rendered model input (long edge at most 1008 pixels) and prompts cross the tunnel. The
+rendered model input (long edge at most 1008 pixels) and prompts cross the connection. The
 worker caches the current photo; detail crops do not replace that cache. Returned masks
 stay in the local library, so later adjustments and exports work without the connection.
 
@@ -181,6 +181,13 @@ LIGHTCRAFT_SAM3_WORKER_TOKEN=… lightcraft-sam3-worker /models/sam3 0.0.0.0:879
 LIGHTCRAFT_SAM3_WORKER_TOKEN=… LIGHTCRAFT_SAM3_REMOTE=sam3-worker:8793 lightcraft
 ```
 
+**This connection is not encrypted, on a private network too.** Without a tunnel the rendered
+model input (your photo at up to 1008 pixels on the long edge), the prompts and the masks cross
+the network as plain data: anyone who can see that traffic can see your photos, and anyone who can
+change it can change the masks. The token does not change that; it only lets both ends check each
+other when a connection opens. Where the network is not fully trusted, keep the SSH tunnel, or use
+a VPN.
+
 The client and worker both reject tokens shorter than 16 Unicode characters before connecting
 or listening. Set the same token on both ends, or unset it on both for loopback-only use.
 Hostname lookup waits at most five seconds; each authentication handshake has one ten-second
@@ -190,13 +197,12 @@ resolved addresses share a fifteen-second budget after lookup.
 `LIGHTCRAFT_SAM3_REMOTE` then takes a host name or an address. A worker off loopback refuses to
 start without the token, and a client refuses to send anything off this machine without it. On
 every connection both ends prove they know the token, with an HMAC over fresh nonces, before any
-pixels move; the token itself never crosses the network. This checks possession of the token at
-connection setup only. Subsequent requests and masks are neither encrypted nor authenticated by
-this protocol. An active intermediary can relay the
-handshake and then change inputs or results, including replacing a mask with plausible values.
-Direct connections require a trusted network that excludes active intermediaries and untrusted
-peers. Otherwise use an authenticated, integrity-protected tunnel such as SSH or a VPN; a private
-address alone does not provide that protection.
+pixels move; the token itself never crosses the network. That check happens once, when the
+connection opens: the requests and masks after it are neither encrypted nor authenticated, so an
+active intermediary can relay the handshake and then change inputs or results, including replacing
+a mask with plausible values. Use direct connections only on a trusted network that excludes
+active intermediaries and untrusted peers; otherwise use an encrypted, integrity-protected tunnel
+such as SSH or a VPN. A private address alone does not provide that protection.
 
 The worker handles one connection at a time, including authentication. A silent peer can occupy
 it for ten seconds, and repeated connections can deny service. Restrict access to trusted clients
