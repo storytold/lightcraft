@@ -75,6 +75,18 @@ fn v17_renders_everything_else_as_v16() {
     }
 }
 
+/// V18's curve stage leaves Whites to the ProRAW chain, which applies it itself: Whites alone renders a ProRAW
+/// photo as on V17, where a second Whites would brighten it again.
+#[test]
+fn v18_leaves_proraw_whites_to_the_chain() {
+    let info = proraw_info();
+    let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+    controls::set(&mut s, "light.whites", 40.0);
+    let at = |p: Process| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+    assert!(at(Process::V18) == at(Process::V17), "Whites applies once");
+    assert!(at(Process::V17) != deep(&info, &DevelopSettings { process: Process::V17.version(), ..DevelopSettings::for_raw(5200.0, 4.0) }));
+}
+
 #[test]
 fn v17_keeps_checked_white_balance_and_v9_fallback() {
     let info = SourceInfo { as_shot_temp: 5500.0, as_shot_tint: 0.0, proraw: None, ..proraw_info() };
