@@ -1,10 +1,14 @@
 //! Model-independent review and restoration of persistent ignored face crops.
 use std::collections::HashSet;
 
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
 use egui::{Color32, Rect, Sense, pos2, vec2};
 use serde_json::{Value, json};
 
-use crate::{LightcraftApp, widgets::register};
+use super::detail::host;
+use crate::{LightcraftApp, widgets::register_response};
 
 const PAGE_SIZE: usize = 1000;
 
@@ -47,6 +51,15 @@ impl View {
 /// Read a retained catalog region's stable review key.
 fn key(face: &Value) -> Option<(u64, usize)> {
     Some((face["photo"].as_u64()?, usize::try_from(face["index"].as_u64()?).ok()?))
+}
+
+fn review_button(ui: &mut egui::Ui, id: &str, button: Button<'_>) -> bool {
+    let button = button.id_salt(id).show(ui);
+    if !host::live(ui) {
+        return false;
+    }
+    register_response(id, button.response.rect, &button.response);
+    button.clicked()
 }
 
 /// Show retained crops without loading a recognition model or constructing unnamed groups.
@@ -93,13 +106,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut back = false;
     egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let button = crate::widgets::arrow_button(ui, crate::i18n::tr("People"), crate::icons::Icon::ChevronLeft, true);
-            register(ui, "ignoredFaces:back", button.rect);
-            back = button.clicked();
+            let button = Button::new(crate::i18n::tr("People")).icon(IconSpec::glyph(&host::IconGlyph(crate::icons::Icon::ChevronLeft)));
+            back = review_button(ui, "ignoredFaces:back", button);
             ui.heading(crate::i18n::tr("Ignored faces"));
-            let button = ui.button(crate::i18n::tr("Refresh ignored faces"));
-            register(ui, "ignoredFaces:refresh", button.rect);
-            if button.clicked() {
+            if review_button(ui, "ignoredFaces:refresh", Button::new(crate::i18n::tr("Refresh ignored faces"))) {
                 view.invalidate();
             }
         });
@@ -120,33 +130,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let mut restore = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(crate::i18n::tr_format!("Ignored faces: {total} · Selected: {selected}", total = view.total, selected = view.selected.len()));
-            let button = ui.button(crate::i18n::tr("Select all"));
-            register(ui, "ignoredFaces:selectAll", button.rect);
-            if button.clicked() {
+            if review_button(ui, "ignoredFaces:selectAll", Button::new(crate::i18n::tr("Select all"))) {
                 view.selected.extend(faces.iter().filter_map(key));
             }
-            let button = ui.button(crate::i18n::tr("Clear selection"));
-            register(ui, "ignoredFaces:clear", button.rect);
-            if button.clicked() {
+            if review_button(ui, "ignoredFaces:clear", Button::new(crate::i18n::tr("Clear selection"))) {
                 view.selected.clear();
                 view.anchor = None;
             }
-            let button = ui.add_enabled(!view.selected.is_empty(), egui::Button::new(crate::i18n::tr("Restore selected faces")));
-            register(ui, "ignoredFaces:restore", button.rect);
-            restore = button.clicked();
+            let button = Button::new(crate::i18n::tr("Restore selected faces")).enabled(!view.selected.is_empty());
+            restore = review_button(ui, "ignoredFaces:restore", button);
         });
         let mut requested_page = None;
         if view.total > PAGE_SIZE {
             ui.horizontal(|ui| {
-                let previous = ui.add_enabled(view.offset > 0, egui::Button::new(crate::i18n::tr("Previous page")));
-                register(ui, "ignoredFaces:previous", previous.rect);
-                if previous.clicked() {
+                let previous = Button::new(crate::i18n::tr("Previous page")).enabled(view.offset > 0);
+                if review_button(ui, "ignoredFaces:previous", previous) {
                     requested_page = Some(view.offset.saturating_sub(PAGE_SIZE));
                 }
                 ui.label(format!("{} {} / {}", crate::i18n::tr("Page"), view.offset / PAGE_SIZE + 1, view.total.div_ceil(PAGE_SIZE)));
-                let next = ui.add_enabled(view.offset.saturating_add(faces.len()) < view.total, egui::Button::new(crate::i18n::tr("Next page")));
-                register(ui, "ignoredFaces:next", next.rect);
-                if next.clicked() {
+                let next = Button::new(crate::i18n::tr("Next page")).enabled(view.offset.saturating_add(faces.len()) < view.total);
+                if review_button(ui, "ignoredFaces:next", next) {
                     requested_page = Some(view.offset.saturating_add(PAGE_SIZE));
                 }
             });
@@ -184,8 +187,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         let Some(face_key) = key(face) else { continue };
                         let (area, _) = ui.allocate_exact_size(vec2(edge, edge + 24.0), Sense::hover());
                         let image = Rect::from_min_size(area.min, vec2(edge, edge));
-                        let response = ui.interact(image, ui.scope_id().with(("ignored-face", face_key)), Sense::click());
-                        register(ui, format!("ignoredFaces:face:{index}"), image);
+                        let response = host::target(
+                            ui,
+                            ("ignored-face", face_key),
+                            image,
+                            host::Target::new(crate::i18n::tr("Ignored face")).selected(view.selected.contains(&face_key)),
+                        );
+                        if host::live(ui) {
+                            register_response(format!("ignoredFaces:face:{index}"), image, &response);
+                        }
                         if let Some(rect) = view.views.get(index).copied().flatten()
                             && let Some(job) = app.session.face_job(
                                 lightcraft_catalog::PhotoId(face_key.0),
@@ -215,7 +225,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         if selected {
                             super::grid::selection_ring(ui.painter(), &t, image, lightcraft_engine::SelectionState::Selected);
                         }
-                        crate::widgets::announce_selected(&response, crate::i18n::tr("Ignored face"), selected);
                         ui.painter().text(
                             pos2(area.left(), image.bottom() + 12.0),
                             egui::Align2::LEFT_CENTER,
