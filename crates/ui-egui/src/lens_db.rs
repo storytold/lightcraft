@@ -196,7 +196,8 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
             crate::i18n::tr("The lens database could not be downloaded. LightCraft tries again the next time it starts.").to_string()
         }
         None => match lens_refresh::no_profile_reason(p) {
-            Some(r) if p.meta.lens.trim().is_empty() => crate::i18n::tr(&r).to_string(),
+            // (a rendered image's reason names no lens either)
+            Some(r) if p.meta.lens.trim().is_empty() || r == lens_refresh::RENDERED_IMAGE => crate::i18n::tr(&r).to_string(),
             Some(_) => crate::i18n::tr_format!("No lens profile found for {}.", p.meta.lens.trim()),
             None => String::new(),
         },
@@ -216,7 +217,12 @@ mod tests {
         let mut p = (**app.session.catalog.photo(id).expect("the photo")).clone();
         p.meta.lens = "EF35mm f/1.4L II USM".into();
         p.embedded_lens = None;
+        p.kind = lightcraft_catalog::MediaKind::Raw;
         assert_eq!(super::readout(&app, &p), "No lens profile found for EF35mm f/1.4L II USM.");
+        // a JPEG or HEIF the camera made takes no profile: it doesn't say none was found for its lens
+        p.kind = lightcraft_catalog::MediaKind::Image;
+        assert_eq!(super::readout(&app, &p), lightcraft_engine::cmd::lens_refresh::RENDERED_IMAGE);
+        p.kind = lightcraft_catalog::MediaKind::Raw;
         p.meta.lens.clear();
         assert_eq!(super::readout(&app, &p), "This file names no lens.");
         p.embedded_lens = Some(Box::default());

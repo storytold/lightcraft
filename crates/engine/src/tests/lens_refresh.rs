@@ -142,6 +142,10 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(3)).as_deref(), Some("No lens profile found for 300mm F4."));
     assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(4)).as_deref(), Some("This file names no lens."));
     assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&p(1)), None);
+    // a rendered image (a camera JPEG or HEIF) is never "no profile found for" its lens
+    let mut jpeg = (*p(3)).clone();
+    jpeg.kind = lightcraft_catalog::MediaKind::Image;
+    assert_eq!(crate::cmd::lens_refresh::no_profile_reason(&jpeg).as_deref(), Some(crate::cmd::lens_refresh::RENDERED_IMAGE));
     // a result read from a file the photo no longer has (moved meanwhile) is dropped, for its virtual copies too
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));

@@ -110,10 +110,18 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     Ok(found)
 }
 
-/// Why a photo has no lens profile, in words for the Optics panel: `None` when it has one.
+/// What the Optics panel says of a rendered image's lens profile (see [`no_profile_reason`]).
+pub const RENDERED_IMAGE: &str = "Lens profiles apply to raw files only. Any correction the camera made is already in this image.";
+
+/// Why a photo has no lens profile, in words for the Optics panel: `None` when it has one. A rendered image (a JPEG,
+/// a HEIF) never takes one, whatever its lens: the camera made it, with any correction it applied already in the
+/// pixels, so "no profile found" would send the reader looking for a profile that could not be used.
 pub fn no_profile_reason(p: &Photo) -> Option<String> {
     if p.embedded_lens.is_some() {
         return None;
+    }
+    if p.kind == lightcraft_catalog::MediaKind::Image {
+        return Some(RENDERED_IMAGE.to_string());
     }
     let lens = p.meta.lens.trim();
     Some(if lens.is_empty() { "This file names no lens.".to_string() } else { format!("No lens profile found for {lens}.") })
