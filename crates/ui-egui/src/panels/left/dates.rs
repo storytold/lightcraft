@@ -147,7 +147,10 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // `rows::rows_in_view`). The rows in view are built, the rest stand as the space above and below them.
     let height = super::rows::row_height(ui, SALT);
     let (built, above, below) = super::rows::rows_in_view(ui, all.shown.len(), height, None);
-    let (left, top, width) = (ui.cursor().left(), ui.cursor().top(), ui.available_width());
+    let (left, top) = (ui.cursor().left(), ui.cursor().top());
+    // Deeper source trees may widen the shared scroll content. Date rows don't need that width:
+    // leave the extra room to the other trees rather than putting the date counts offscreen.
+    let width = ui.available_width().min((super::sections::visible_right(ui) - left).max(0.0));
     for (at, row) in all.shown.iter().enumerate().filter(|(at, _)| !built.contains(at)) {
         // a row left out keeps its name for the control channel, at where it would be
         let place = egui::Rect::from_min_size(egui::pos2(left, top + at as f32 * height), egui::vec2(width, height));
@@ -165,7 +168,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.add_space(below);
         return;
     }
-    let out = library_rows(ui, SALT, source.shown.len() as f32 * ROW_HEIGHT, |ui| {
+    let out = library_rows(ui, SALT, egui::vec2(width, source.shown.len() as f32 * ROW_HEIGHT), |ui| {
         let env = Env::of(ui);
         let style = StyleCx::of_env(ui.ctx(), &env);
         let mut columns = vec![ColumnSpec::new(NAME, "", ColumnWidth::fill(1.0))];

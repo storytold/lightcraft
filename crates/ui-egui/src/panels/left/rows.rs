@@ -900,7 +900,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
         let origin = ui.cursor().min;
         let width = ui.available_width();
         let rows_high = source.rows.len() as f32 * ROW_HEIGHT;
-        let out = library_rows(ui, salt, rows_high, draw).unwrap_or_default();
+        let out = library_rows(ui, salt, vec2(width, rows_high), draw).unwrap_or_default();
         if !measuring(ui)
             && let Some(at) = want.and_then(|want| source.rows.iter().position(|row| row.id.to_lowercase() == want))
         {
@@ -924,12 +924,12 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
 /// Install the Library density and row palette without creating another input or AX owner.
 /// Keep virtual-list spacers outside this container. SDK layers opened from the rows, such as
 /// their tooltips and drag ghosts, deliberately keep the row’s scoped style.
-pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, height: f32, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
+pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, mut draw: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
     let scope = library_row_scope(ui.ctx());
     let mut out = None;
     // Closing a scope to its measured child can clip the live list when scrolling exposes rows
     // beyond its last measurement. Reserve the actual built slots while the outer area scrolls.
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    let rect = Rect::from_min_size(ui.cursor().min, size);
     Stack::new().id_salt(("sidebar-row-theme", salt)).pad(Pad::None).theme(scope).show_at_taking_room(ui, rect, |ui, _| {
         let shown = draw(ui);
         if !measuring(ui) {

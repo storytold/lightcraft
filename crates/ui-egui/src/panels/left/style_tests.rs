@@ -90,3 +90,13 @@ fn library_sidebar_preserves_full_counts_when_selection_moves_and_styles_date_ro
     painted_count(&h, &a, SHORT);
     painted_count(&h, &b, LONG);
 }
+
+#[test]
+fn narrow_library_sidebar_keeps_date_count_ink_inside_the_viewport() {
+    let (h, _, _) = fixture(205.0);
+    let right = super::sidebar_visible_right(&h.view.ctx);
+    for (key, count) in [("date:2025", SHORT), ("date:2026", LONG)] {
+        let ink = painted_count(&h, key, count);
+        assert!(ink.right() <= right, "{count} ink {ink:?} exceeds the visible sidebar at {right}");
+    }
+}
