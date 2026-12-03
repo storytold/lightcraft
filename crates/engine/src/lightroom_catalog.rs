@@ -822,6 +822,14 @@ fn mapped_settings(
     Ok((partial, unknown))
 }
 
+/// The look a file import gives `p`: its import look when a default preset gave it one, else its built-in
+/// defaults. What an untouched catalog photo gets instead of settings it already has (its master's edits, or
+/// those of an earlier import that `updateExisting` replaces).
+fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    let fresh = lightcraft_develop::DevelopSettings { process: lightcraft_develop::DevelopSettings::default().process, ..p.camera_defaults() };
+    p.import_look.clone().unwrap_or_else(|| Arc::new(fresh))
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -1319,6 +1327,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            if src.untouched {
+                // an untouched copy has its master's import look, not the edits the master was given
+                p.develop = file_import_look(&p);
+                p.edited = None;
+            }
             p
         } else if let Some((duplicate, file)) =
             duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
@@ -1397,11 +1410,20 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             preserved += 1;
         }
+        if existing_id.is_some() && update_existing && src.untouched {
+            // the catalog's settings replace the photo's, and an untouched photo's are a file import's
+            p.develop = file_import_look(&p);
+            p.edited = None;
+        }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
             match crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(&p)) {
                 Ok(mut sc) => {
+                    // an untouched photo's packet states Lightroom's defaults: its metadata still applies
+                    if src.untouched {
+                        sc.develop = None;
+                    }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
                         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
