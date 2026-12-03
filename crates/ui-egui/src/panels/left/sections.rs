@@ -4,7 +4,8 @@ use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
 use super::rows::{
-    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, host_menu, measuring, rule, side_list, tree_label_lead,
+    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, host_menu, measuring, rule, side_list,
+    tree_label_lead,
 };
 use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json, pos2, register, vec2};
 
@@ -12,7 +13,7 @@ use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json
 pub(super) const SECTION_GAP: f32 = 10.0;
 
 /// Height of a section's header.
-const SECTION_HEADER: f32 = 34.0;
+pub(super) const SECTION_HEADER: f32 = 34.0;
 
 /// One sidebar section: the gap above it, its header, and (while it is open) the rows `body`
 /// draws. Every section goes through here, so they all fold, space and announce themselves alike.
@@ -237,7 +238,8 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     // the list takes the header but for the room the button keeps at the visible edge
     let edge = r.right().min(visible_right(ui));
     let room = if button.is_some() { header_button_rect(ui, r).width() } else { 0.0 };
-    let list = Rect::from_min_max(r.min, pos2((edge - room).max(r.left() + 40.0), r.bottom()));
+    let start = r.min + vec2(heading_gutter(ui), 0.0);
+    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), r.bottom()));
     let open = !app.ui.sidebar.is_collapsed(section);
     // (an album being dragged puts "Top Level" in the Albums header)
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());

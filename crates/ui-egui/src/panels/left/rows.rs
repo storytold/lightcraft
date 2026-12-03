@@ -225,6 +225,22 @@ pub(super) fn tree_label_lead(ctx: &egui::Context) -> f32 {
     StyleCx::with_root_scoped(ctx, &library_row_scope(ctx), |style| label_lead(style, true, true))
 }
 
+/// Align a Compact section disclosure with a Comfortable source-row disclosure, without changing
+/// the section’s text role, vertical target, or scoped palette.
+pub(super) fn heading_gutter(ui: &egui::Ui) -> f32 {
+    let center = |style: &StyleCx<'_>| {
+        let c = style.control();
+        c.pad_x + 0.5 * c.icon
+    };
+    let env = Env::of(ui);
+    let heading = center(&StyleCx::of_env(ui.ctx(), &env));
+    let list = StyleCx::with_root_scoped(ui.ctx(), &library_row_scope(ui.ctx()), center);
+    (list - heading).max(0.0)
+}
+
+/// The exact laid-out target, passed to the outer ScrollArea only once its children have drawn.
+pub(super) const REVEAL_RECT: &str = "left-reveal-rect";
+
 /// Width of a count column after SDK cell padding, in both font weights so navigating to a row
 /// never changes its count column. Measure only distinct values among the rows built this pass.
 pub(super) fn count_width(style: &StyleCx<'_>, texts: impl IntoIterator<Item = String>) -> f32 {
@@ -1022,7 +1038,7 @@ fn list_shown<E>(
             }
         }
         if want.is_some_and(|want| item.id.to_lowercase() == *want) {
-            ui.scroll_to_rect_animation(row.rect, None, egui::style::ScrollAnimation::none());
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(REVEAL_RECT), Some(row.rect)));
         }
         shown.push(SideShown { key: row.key.clone(), rect: row.rect, count: pinned.count });
     }
@@ -1035,7 +1051,9 @@ fn register_row(ui: &egui::Ui, item: &SideRow, rect: Rect, pinned: &Pinned, chos
     let id = &item.id;
     // what is visible of the row: a press on the centre of a row that reaches past the panel's edge
     // (the sidebar scrolls sideways) must land on the panel
-    let visible = rect.intersect(ui.clip_rect());
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.max.x.min(super::sections::visible_right(ui));
+    let visible = rect.intersect(clip);
     let visible = if visible.is_positive() { visible } else { rect };
     register(ui, format!("source:{id}"), visible);
     if chosen {

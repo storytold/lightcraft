@@ -52,7 +52,9 @@ fn painted_count(h: &Headless, key: &str, count: usize) -> egui::Rect {
         .painted_shapes()
         .into_iter()
         .find_map(|shape| match shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == expected && slot.expand(1.0).contains(text.visual_bounding_rect().center()) => {
+            egui::epaint::Shape::Text(text)
+                if !text.galley.elided && text.galley.text() == expected && slot.expand(1.0).contains(text.visual_bounding_rect().center()) =>
+            {
                 Some(text.visual_bounding_rect())
             }
             _ => None,
