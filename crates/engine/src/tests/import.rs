@@ -5017,7 +5017,7 @@ fn find_missing_does_not_guess_a_hashless_copys_sibling_by_name() {
     let mut impostor = bytes.clone();
     let at = impostor.len() - 20;
     impostor[at] ^= 0xff;
-    std::fs::write(&target, impostor).unwrap();
+    std::fs::write(&target, &impostor).unwrap();
     let mut candidates = find_candidates(&s.catalog);
     candidates.iter_mut().find(|c| c.id == copies[1]).unwrap().hash = None;
     let folder = dir.join("moved");
@@ -5034,6 +5034,10 @@ fn find_missing_does_not_guess_a_hashless_copys_sibling_by_name() {
     std::fs::write(&target, &bytes).unwrap();
     let plan = plan_find_missing(&find_candidates(&s.catalog), &folder.to_string_lossy()).unwrap();
     assert!(plan.found.iter().any(|f| f.id == copies[1] && f.by == MatchBy::Name), "{plan:?}");
+    std::fs::write(&target, &impostor).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert!(!result["found"].as_array().unwrap().iter().any(|f| f["id"] == copies[1].0), "the sibling's file changed after hashing: {result}");
+    std::fs::write(&target, &bytes).unwrap();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert!(result["found"].as_array().unwrap().iter().any(|f| f["id"] == copies[1].0), "the hash confirms sharing: {result}");
 }

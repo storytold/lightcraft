@@ -316,6 +316,21 @@ pub struct FoundFile {
     pub verified_name_hash: Option<String>,
 }
 
+impl FoundFile {
+    /// An original-based match follows its original's live location. A hash-based match
+    /// must still identify the current file before it can share another family member's path.
+    fn can_share(&self, photo: &Photo, hashes: &mut HashMap<String, Option<String>>) -> bool {
+        if self.by == MatchBy::Original {
+            return true;
+        }
+        let Some(expected) = stored_hash(photo) else { return false };
+        if self.by == MatchBy::Name && self.verified_name_hash.as_deref() != Some(expected) {
+            return false;
+        }
+        hashes.entry(self.to.clone()).or_insert_with(|| file_hash(&self.to)).as_deref() == Some(expected)
+    }
+}
+
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
 /// apart): skipped, never guessed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,6 +587,7 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
     // first, so an original must pass the same stale-path and ownership checks before its copies.
     plan.found.sort_by_key(|f| matches!(f.by, MatchBy::Original));
     let mut accepted_originals = HashMap::new();
+    let mut shared_hashes = HashMap::new();
     let mut found: Vec<FoundFile> = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -587,11 +603,13 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
             || (p.id != master
                 && (s.catalog.photo(master).and_then(|original| original.library_file()) == Some(f.to.as_str())
                     || accepted_originals.get(&master) == Some(&f.to)));
-        let may_share = f.by != MatchBy::Name || f.verified_name_hash.as_deref().is_some_and(|hash| stored_hash(p) == Some(hash));
-        let available = if may_share { owners.available(&f.to, master) } else { owners.unclaimed(&f.to) };
         let file_matches =
             std::fs::metadata(&f.to).is_ok_and(|m| m.is_file() && (f.by != MatchBy::Original || p.file_size == 0 || p.file_size == m.len()));
-        if !available || !original_still_matches || !file_matches {
+        if !file_matches
+            || !original_still_matches
+            || !owners.available(&f.to, master)
+            || (!owners.unclaimed(&f.to) && !f.can_share(p, &mut shared_hashes))
+        {
             missing = missing.saturating_add(1);
             continue;
         }
