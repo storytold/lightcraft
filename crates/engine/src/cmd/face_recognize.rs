@@ -4,8 +4,9 @@
 //! what teaches the suggestions). `faces.renamePerson` renames every in-library face of one person, or merges two
 //! people when asked.
 //!
-//! Everything here is a suggestion for the user to confirm; nothing is ever named automatically. All of it is
-//! catalog-only (no sidecar is written) and naming is undoable.
+//! Everything here is a suggestion for the user to confirm; nothing is ever named automatically. Suggestions stay
+//! in the library; a confirmed name reaches the photo's sidecar whenever it is written (`crate::sidecar`), and naming
+//! is undoable.
 
 use lightcraft_catalog::Op;
 use serde_json::{Value, json};
@@ -74,7 +75,6 @@ fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     s.commit(if name.is_some() { "Name Faces" } else { "Clear Face Names" }, Op::Batch { ops })?;
-    s.skip_auto_write = true;
     Ok(json!({"named": named, "photos": photos, "name": name}))
 }
 
@@ -89,13 +89,13 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
     apply_name(region, &name);
     s.commit(if name.is_some() { "Name Face" } else { "Clear Face Name" }, Op::SetMeta { id, meta: Box::new(meta) })?;
-    s.skip_auto_write = true;
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
 /// `faces.renamePerson {from, to, merge?}`: give every in-library face of `from` the exact name `to`, as one undo
 /// step. Names match the People view (trimmed, case-insensitive). A `to` that is already someone else is refused
-/// unless `merge` is set, and then the two people become one. The sidecar is not touched, and a refusal changes nothing.
+/// unless `merge` is set, and then the two people become one. With auto-write on, each changed original's sidecar is
+/// rewritten; a refusal changes nothing.
 fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.renamePerson";
     let from = match p.get("from") {
@@ -172,7 +172,6 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     s.commit(if other { "Merge People" } else { "Rename Person" }, Op::Batch { ops })?;
-    s.skip_auto_write = true;
     if s.filter.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key) {
         s.filter.person = Some(to.clone());
     }
@@ -391,7 +390,7 @@ mod imp {
             meta.regions.push(Region { rect: *rect, kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
         }
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
-            // regions are not written to XMP, so no sidecar may be rewritten for this
+            // unnamed detected boxes are not written to XMP, so no sidecar may be rewritten for this
             s.skip_auto_write = true;
         }
     }
@@ -1181,7 +1180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Faces",
             [],
             None,
-            "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
+            "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; with auto-write on, the sidecar of each changed original is rewritten (its `mwg-rs:Regions` and `Iptc4xmpExt:PersonInImage`)",
             super::always,
             name_faces
         ),
@@ -1199,7 +1198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Face",
             [],
             None,
-            "{id?, index, name} — name a face region (null or empty clears it); undoable; the sidecar is not touched",
+            "{id?, index, name} — name a face region (null or empty clears it); undoable; with auto-write on, the sidecar of each changed original is rewritten (its `mwg-rs:Regions` and `Iptc4xmpExt:PersonInImage`)",
             super::always,
             set_name
         ),
@@ -1208,7 +1207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Person",
             [],
             None,
-            "{from, to, merge?: bool} → {faces, photos, from, to, merged} — give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the sidecar is not touched",
+            "{from, to, merge?: bool} → {faces, photos, from, to, merged} — give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; with auto-write on, the sidecar of each changed original is rewritten (its `mwg-rs:Regions` and `Iptc4xmpExt:PersonInImage`)",
             super::always,
             rename_person
         ),

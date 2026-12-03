@@ -194,6 +194,9 @@ pub struct FileFacts {
     /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
     /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The orientation its size was made upright by ([`crate::media::ProbeInfo::upright_by`]): the catalog keeps it
+    /// (`Meta::file_orientation`) and face boxes are written and read back by it.
+    pub upright_by: Option<lightcraft_geom::Orientation>,
     /// Its XMP sidecar (or a raw's embedded XMP), which a file import merges into the record.
     pub sidecar: Option<crate::sidecar::SidecarData>,
 }

@@ -82,7 +82,12 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
-        let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
+        // face boxes go in by the raw's orientation, read from it for a photo catalogued before it was kept; none go in
+        // when it can't be told
+        let packet = match crate::sidecar::with_writing_orientation(&ph, path) {
+            Some(q) => crate::sidecar::sidecar_packet(&q, &s.catalog),
+            None => crate::sidecar::sidecar_packet_with(&ph, &s.catalog, false),
+        };
         match write_dng_for(s, path, packet) {
             Ok(out) => {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
