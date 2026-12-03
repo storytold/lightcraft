@@ -709,41 +709,45 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(first.unwrap_or_default())
         }),
-        cmd!("develop.autoFix", "Auto Fix", ["Photo"], Some("Alt+Shift+A"), "{ids?}", has_selection, |s, p| {
-            // Auto Settings plus the colour cast, in one undo step (#4856)
-            const C: &str = "develop.autoFix";
-            let ids = s.targets(p)?;
-            if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
-                return Err(bad(C, format!("no such photo: {}", id.0)));
-            }
-            let mut ops: Vec<Op> = Vec::new();
-            let (mut fixed, mut failed, mut skipped) = (0usize, None, 0usize);
-            for id in ids {
-                // a photo that can't be read (offline, no decoder) is left out, not the whole selection
-                let src = match s.source_now(id, SourceLevel::Thumb) {
-                    Ok(src) => src,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        skipped += 1;
-                        continue;
-                    }
-                };
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                let nd = lightcraft_pipeline::auto::auto_fix(&src, &info, &d);
-                fixed += 1;
-                if let Some(op) = s.develop_op(id, nd, "Auto Fix") {
-                    ops.push(op);
+        // (a call that names its photos needs no selection: they are checked by the command itself)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.autoFix", "Auto Fix", ["Photo"], Some("Alt+Shift+A"), "{ids?}", has_selection, |s, p| {
+                // Auto Settings plus the colour cast, in one undo step (#4856)
+                const C: &str = "develop.autoFix";
+                let ids = s.targets(p)?;
+                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                    return Err(bad(C, format!("no such photo: {}", id.0)));
                 }
-            }
-            if let (0, Some(e)) = (fixed, failed) {
-                return Err(bad(C, e));
-            }
-            if !ops.is_empty() {
-                s.commit("Auto Fix", Op::Batch { ops })?;
-            }
-            Ok(json!({"fixed": fixed, "skipped": skipped}))
-        }),
+                let mut ops: Vec<Op> = Vec::new();
+                let (mut fixed, mut failed, mut skipped) = (0usize, None, 0usize);
+                for id in ids {
+                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                    let src = match s.source_now(id, SourceLevel::Thumb) {
+                        Ok(src) => src,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    let info = s.source_info(id);
+                    let d = s.develop_of(id).unwrap_or_default();
+                    let nd = lightcraft_pipeline::auto::auto_fix(&src, &info, &d);
+                    fixed += 1;
+                    if let Some(op) = s.develop_op(id, nd, "Auto Fix") {
+                        ops.push(op);
+                    }
+                }
+                if let (0, Some(e)) = (fixed, failed) {
+                    return Err(bad(C, e));
+                }
+                if !ops.is_empty() {
+                    s.commit("Auto Fix", Op::Batch { ops })?;
+                }
+                Ok(json!({"fixed": fixed, "skipped": skipped}))
+            })
+        },
         cmd!(
             "develop.wb",
             "White Balance",

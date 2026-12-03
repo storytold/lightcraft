@@ -255,7 +255,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             .show(ui)
             .clicked()
         {
-            let _ = app.run("develop.autoFix", json!({}));
+            // (a second one while the first runs is refused: say so, as the white balance picker does)
+            if let Err(e) = app.run("develop.autoFix", json!({})) {
+                app.toast(ui.ctx(), e);
+            }
         }
     });
     if let Some(why) = &preview_only {
