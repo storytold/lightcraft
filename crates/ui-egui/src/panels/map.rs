@@ -1374,15 +1374,14 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
 
         let current = app.session.map.effective_source();
         let max_zoom = f64::from(current.max_zoom());
-        let mut chosen = None;
-        crate::widgets::combo_box("map_style_combo").selected_text(crate::i18n::tr(current.label())).show_ui(ui, |ui| {
-            // only the sources usable now: the Esri layers are not offered (docs/map.md)
-            for p in app.session.map.offered() {
-                if ui.selectable_label(p == current, crate::i18n::tr(p.label())).clicked() {
-                    chosen = Some(p.id().to_string());
-                }
-            }
-        });
+        // only the sources usable now: the Esri layers are not offered (docs/map.md)
+        let offered = app.session.map.offered();
+        let items: Vec<(usize, &str, &str)> = offered.iter().enumerate().map(|(i, p)| (i, p.label(), p.id())).collect();
+        let shown = offered.iter().position(|p| *p == current).unwrap_or(usize::MAX);
+        let chosen = crate::widgets::menu_dropdown(ui, "map:style", "Map Style", "", &items, shown)
+            .and_then(|i| offered.get(i))
+            .filter(|p| **p != current)
+            .map(|p| p.id().to_string());
         if let Some(id) = chosen
             && let Err(e) = app.run("map.tileSource", json!({"id": id}))
         {
