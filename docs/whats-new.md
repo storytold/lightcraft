@@ -2,19 +2,26 @@
 
 ## Unreleased
 
-### Colour mixer bands in new places, stronger at large amounts (process 17)
+### Colour mixer bands in new places, stronger at large amounts (process 18)
 - Each band of the colour mixer now covers different colours (a red-orange such as skin answers to Orange, Blue
   reaches further towards aqua and purple), and Hue, Saturation and Luminance act more strongly at large amounts
-  than at small ones. The mixer now works before the tone curves. This is part of rendering process 17: photos you
-  already edited keep their look until you choose Photo ▸ Update to Current Process. See
-  [The colour mixer](mixer-stage.md).
+  than at small ones. The mixer now works before Whites, as in Lightroom, where it used to come after it. This is part
+  of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [The colour mixer](mixer-stage.md).
 
-### Broader Whites and parametric curve, hue-preserving tone curves (process 17)
+### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
 - Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
   parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
   towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
-  This is rendering process 17: new photos (and Reset) get it, photos you already edited keep their look until you
+  This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
   choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Apple ProRAW tone chain fitted to Lightroom (process 17)
+- On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
+  Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
+  (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
+  Photo ▸ Update to Current Process.
+- A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Measure Lightroom's Whites and parametric curve on synthetic grey steps (process V9, docs/curve-stage.md).
+"""Measure Lightroom's Whites and parametric curve on synthetic grey steps (process V18, docs/curve-stage.md).
 
     python3 tools/lr_tone_charts.py charts OUT_DIR
         Writes linear DNG charts (48 grey steps plus colour patches) with the settings embedded as XMP:
         one neutral chart, Whites at +-25/50/100 and each parametric region at +-25/50/75/100 (default splits).
     (render every DNG through Camera Raw to a 16-bit Adobe RGB (1998) TIFF with the same file name)
-    python3 tools/lr_tone_charts.py fit RENDER_DIR OUT_RS
-        Reads the renders, fits LightCraft's model of each setting to them and writes the model's constants
+    python3 tools/lr_tone_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
+        Reads the renders (and the charts' `curve__manifest.json` from CHART_DIR, by default RENDER_DIR), fits LightCraft's model of each setting to them and writes the model's constants
         (`lightcraft_pipeline::curve_stage_model`). The measurements themselves are not written out.
 
 The charts are original test data generated here; nothing in them comes from Adobe. Only Camera Raw's output is
@@ -236,9 +236,10 @@ def fit_direction(amounts, deltas, sign):
     return best.x, float(np.sqrt((e ** 2).mean())), float(np.abs(e).max())
 
 
-def fit(render_dir, out_rs):
+def fit(render_dir, out_rs, chart_dir=None):
     """Fit the model to the Camera Raw renders in `render_dir` and write its constants to `out_rs`."""
-    patches = json.load(open(os.path.join(render_dir, "manifest.json")))["patches"]
+    # the manifest carries the tool's prefix, as its charts do, so another chart tool's in the same folder is left alone
+    patches = json.load(open(os.path.join(chart_dir or render_dir, "curve__manifest.json")))["patches"]
     tif = lambda n: os.path.join(render_dir, f"curve__{n}.tif")
     n0 = grey_levels(tif("neutral"), patches)
     rows = lambda names: [delta_table(n0, grey_levels(tif(n), patches)) for n in names]
@@ -277,16 +278,16 @@ def fit(render_dir, out_rs):
 
 
 def main():
-    """Command line: `charts OUT_DIR` or `fit RENDER_DIR OUT_RS`."""
+    """Command line: `charts OUT_DIR` or `fit RENDER_DIR OUT_RS [CHART_DIR]`."""
     if len(sys.argv) == 3 and sys.argv[1] == "charts":
         out = sys.argv[2]
         os.makedirs(out, exist_ok=True)
         img, patches = chart()
-        json.dump(dict(patches=patches), open(os.path.join(out, "manifest.json"), "w"))
+        json.dump(dict(patches=patches), open(os.path.join(out, "curve__manifest.json"), "w"))
         for name, settings in variants().items():
             write_dng(os.path.join(out, f"curve__{name}.dng"), img, xmp(**settings))
-    elif len(sys.argv) == 4 and sys.argv[1] == "fit":
-        fit(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "fit":
+        fit(*sys.argv[2:])
     else:
         sys.exit(__doc__)
 

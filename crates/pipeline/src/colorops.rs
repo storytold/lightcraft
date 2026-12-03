@@ -26,8 +26,8 @@ impl ColorOps {
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
             wheels[3] = global_wheel(wheels[3], s.process.process());
         }
-        // from process V17 the colour stage applies the mixer (`crate::mixer_stage`)
-        ops.mixer &= s.process.process() < Process::V17;
+        // from process V18 the colour stage applies the mixer (`crate::mixer_stage`)
+        ops.mixer &= s.process.process() < Process::V18;
         ColorOps(ops)
     }
 }
@@ -80,16 +80,16 @@ mod tests {
     }
 
     #[test]
-    fn v17_leaves_the_mixer_to_the_mixer_stage() {
-        // from V17 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
+    fn v18_leaves_the_mixer_to_the_mixer_stage() {
+        // from V18 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
         let mut s = DevelopSettings { process: Process::V7.version(), ..DevelopSettings::default() };
         s.mixer.blue.sat = -100.0;
         assert!(ColorOps::new(&s).mixer);
-        // V16 still applies the earlier mixer, and has no mixer stage
-        s.process = Process::V16.version();
+        // V17 still applies the earlier mixer, and has no mixer stage
+        s.process = Process::V17.version();
         assert!(ColorOps::new(&s).mixer);
         assert!(crate::mixer_stage::MixerStage::new(&s).is_none());
-        s.process = Process::V17.version();
+        s.process = Process::V18.version();
         assert!(!ColorOps::new(&s).mixer);
     }
 }
