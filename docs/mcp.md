@@ -160,6 +160,12 @@ export options) is preserved. Escaped tool panics return `isError: true`, and th
 serving; backend panics during resource reads or tool listing return an internal error.
 The headless backend owns its session directly, without a session mutex.
 
+`import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
+declare an `outputSchema`; each successful result carries a conforming `structuredContent` (the
+text block stays for older clients). The image tools return `{id?, width, height, path?}` as
+`structuredContent` next to the image. Other tools declare none: their result shape depends on the
+command or the backend (`export` answers differently with and without the desktop app).
+
 `lightcraft://document` and `lightcraft://commands` contain JSON matching `doc_inspect` and
 `command_list`. Existing resources remain available. Requests declaring MCP 2026-07-28 in
 per-request `_meta` receive `resultType: complete` and list/read cache hints; reads are not cached.
@@ -255,6 +261,14 @@ develop settings and history.
 | `lightcraft://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
 | `lightcraft://develop/active` | The active photo's develop settings (`develop.get`) |
 | `lightcraft://controls` | Every develop control with its current value (`develop.controls`) |
+
+`resources/templates/list` lists two templates that read any photo by id without changing the
+selection or the active photo; an unknown or non-numeric id is `-32002`:
+
+| URI template | Content |
+|---|---|
+| `lightcraft://photo/{id}` | Everything about that photo (`photo.inspect {id}`) |
+| `lightcraft://develop/{id}` | That photo's develop settings (`develop.get {id}`) |
 
 Read these resources again to poll current state; they are snapshots, and `initialize` advertises
 `resources.subscribe: false`. `lightcraft://photo/active` includes the photo's `id` and `develop`

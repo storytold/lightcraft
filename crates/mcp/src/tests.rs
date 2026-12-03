@@ -633,3 +633,128 @@ fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
     }
     assert!(bad.is_empty(), "non-string enums: {bad:?}");
 }
+
+/// Both templates are listed, and a photo that is not the active one reads by id without the
+/// selection moving; unknown and malformed ids are not found.
+#[test]
+fn resource_templates_read_any_photo_without_changing_the_selection() {
+    let hl = Headless::demo();
+    let ids: Vec<u64> = hl.session.visible_cloned().iter().map(|p| p.0).collect();
+    let mut s = Server::new(Box::new(hl));
+    let r = rpc(&mut s, 1, "resources/templates/list", json!({}));
+    let templates = r["result"]["resourceTemplates"].as_array().unwrap();
+    for prefix in ["lightcraft://photo/", "lightcraft://develop/"] {
+        let t = templates.iter().find(|t| t["uriTemplate"].as_str().is_some_and(|u| u.starts_with(prefix) && u.contains("{id}"))).unwrap();
+        for key in ["name", "title", "description"] {
+            assert!(!t[key].as_str().unwrap().is_empty(), "{t}");
+        }
+        assert_eq!(t["mimeType"], "application/json");
+    }
+    let select = rpc(&mut s, 2, "tools/call", json!({"name": "select_photos", "arguments": {"ids": [ids[0]]}}));
+    assert_eq!(select["result"]["isError"], false, "{select}");
+    let before = rpc(&mut s, 3, "resources/read", json!({"uri": "lightcraft://library"}));
+    let other = ids[1];
+    let read = |s: &mut Server, uri: &str| rpc(s, 4, "resources/read", json!({"uri": uri}));
+    let photo_uri = format!("lightcraft://photo/{other}");
+    let r = read(&mut s, &photo_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], photo_uri.as_str(), "{r}");
+    let photo: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(photo["id"], other);
+    assert_ne!(photo["id"], ids[0]);
+    let develop_uri = format!("lightcraft://develop/{other}");
+    let r = read(&mut s, &develop_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], develop_uri.as_str(), "{r}");
+    let develop: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(develop.is_object());
+    assert_eq!(before, read(&mut s, "lightcraft://library"), "reading by id leaves the selection alone");
+    // the literal URIs still read the active photo
+    let active: Value = serde_json::from_str(read(&mut s, "lightcraft://photo/active")["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(active["id"], ids[0]);
+    for uri in [
+        "lightcraft://photo/999999999",
+        "lightcraft://develop/999999999",
+        "lightcraft://photo/abc",
+        "lightcraft://photo/",
+        "lightcraft://photo/+1",
+        "lightcraft://photo/1/2",
+        "lightcraft://develop/-1",
+    ] {
+        assert_eq!(read(&mut s, uri)["error"]["code"], -32002, "{uri}");
+    }
+}
+
+/// Every top-level key of `schema.required` is in `value`, and each present key has the declared JSON type.
+fn conforms(schema: &Value, value: &Value) -> Result<(), String> {
+    let obj = value.as_object().ok_or("structuredContent is not an object")?;
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !obj.contains_key(key) {
+            return Err(format!("missing required `{key}`"));
+        }
+    }
+    for (key, prop) in schema["properties"].as_object().into_iter().flatten() {
+        let (Some(v), Some(ty)) = (obj.get(key), prop["type"].as_str()) else { continue };
+        let ok = match ty {
+            "object" => v.is_object(),
+            "array" => v.is_array(),
+            "string" => v.is_string(),
+            "boolean" => v.is_boolean(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "number" => v.is_number(),
+            other => return Err(format!("unchecked type {other}")),
+        };
+        if !ok {
+            return Err(format!("`{key}` is not a {ty}: {v}"));
+        }
+    }
+    Ok(())
+}
+
+/// A tool that declares `outputSchema` returns `structuredContent` that conforms to it.
+#[test]
+fn tools_with_an_output_schema_return_conforming_structured_content() {
+    let base = std::env::temp_dir().join(format!("lc-mcp-output-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[20, 3, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(base.join("a.png"), png).unwrap();
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let mut checked = Vec::new();
+    for t in list["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let Some(schema) = t.get("outputSchema") else { continue };
+        assert_eq!(schema["type"], "object", "{name}");
+        // (the screenshot tools need the desktop app, so they are not listed here)
+        let args = match name {
+            "render_preview" => json!({"max_side": 64}),
+            "render_photo" => json!({"size": 64}),
+            "set_develop" => json!({"values": {"light.exposure": 0.5}}),
+            "command_batch" => json!({"steps": [{"id": "catalog.stats"}]}),
+            "import" => json!({"paths": [base.join("a.png").to_string_lossy()]}),
+            other => panic!("{other} declares outputSchema: add a sample call"),
+        };
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": name, "arguments": args}));
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        conforms(schema, &r["result"]["structuredContent"]).unwrap_or_else(|e| panic!("{name}: {e}: {r}"));
+        checked.push(name.to_string());
+    }
+    assert!(checked.len() >= 4, "{checked:?}");
+    // a batch with failing steps is an error result that still conforms
+    let schema = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "command_batch").unwrap()["outputSchema"].clone();
+    let r = rpc(&mut s, 3, "tools/call", json!({"name": "command_batch", "arguments": {"steps": [{"id": "no.such"}]}}));
+    assert_eq!(r["result"]["isError"], true);
+    conforms(&schema, &r["result"]["structuredContent"]).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Image tools carry their metadata as `structuredContent` next to the image.
+#[test]
+fn render_preview_returns_structured_size() {
+    let mut s = server();
+    let r = rpc(&mut s, 1, "tools/call", json!({"name": "render_preview", "arguments": {"max_side": 64}}));
+    let sc = &r["result"]["structuredContent"];
+    let (w, h) = (sc["width"].as_u64().unwrap(), sc["height"].as_u64().unwrap());
+    assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
+    assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
+}

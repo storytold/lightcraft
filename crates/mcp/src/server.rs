@@ -24,7 +24,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
 const INSTRUCTIONS: &str = "LightCraft is a non-destructive photo library and raw developer (a Lightroom alternative). \
-Photos have integer ids; most editing acts on the *active* photo (`set_develop`, `crop` and `export` with an explicit photo id end the current edit interaction, replace the selection with that one photo and make it active; `get_develop` and `render_photo` do not change the selection). \
+Photos have integer ids; most editing acts on the *active* photo (`set_develop`, `crop` and `export` with an explicit photo id end the current edit interaction, replace the selection with that one photo and make it active; `get_develop` and `render_photo` do not change the selection; the resources `lightcraft://photo/{id}` and `lightcraft://develop/{id}` read any photo without changing it). \
 Typical loop: query_photos → select_photos (or pass id) → list_controls → set_develop {values: {\"light.exposure\": 0.5}} → \
 render_preview to look at the result → export. Positions (crop rects, mask points, brush strokes) are normalized image \
 coordinates 0..1 with the origin at the top-left. Every action is a command: command_list shows ids and parameter \
@@ -38,6 +38,9 @@ pub const PHOTOS_URI: &str = "lightcraft://photos";
 pub const PHOTO_URI: &str = "lightcraft://photo/active";
 pub const DEVELOP_URI: &str = "lightcraft://develop/active";
 pub const CONTROLS_URI: &str = "lightcraft://controls";
+/// Resource templates: any photo by id, without changing the selection.
+pub const PHOTO_TEMPLATE: &str = "lightcraft://photo/{id}";
+pub const DEVELOP_TEMPLATE: &str = "lightcraft://develop/{id}";
 
 /// An MCP server bound to one backend.
 pub struct Server {
@@ -59,6 +62,18 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 fn resource(uri: &str, name: &str, title: &str, description: &str) -> Value {
     json!({"uri": uri, "name": name, "title": title, "description": description, "mimeType": "application/json"})
+}
+
+fn resource_template(uri_template: &str, name: &str, title: &str, description: &str) -> Value {
+    json!({"uriTemplate": uri_template, "name": name, "title": title, "description": description, "mimeType": "application/json"})
+}
+
+/// A photo id in a resource URI: digits only (no sign, no extra path segments).
+fn photo_id(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 impl Server {
@@ -205,26 +220,40 @@ impl Server {
                 resource(DEVELOP_URI, "develop", "Develop settings", "The active photo's full develop settings JSON (develop.get)"),
                 resource(CONTROLS_URI, "controls", "Develop controls", "Every develop slider with id, range, default and current value (develop.controls)"),
             ]})),
-            "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+            "resources/templates/list" => Ok(json!({"resourceTemplates": [
+                resource_template(PHOTO_TEMPLATE, "photo", "Photo by id", "Everything about one photo, by id; the selection is unchanged (photo.inspect)"),
+                resource_template(DEVELOP_TEMPLATE, "develop-by-id", "Develop settings by id", "One photo's full develop settings JSON, by id; the selection is unchanged (develop.get)"),
+            ]})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing `uri`".to_string()))?;
-                let cmd = match uri {
-                    DOCUMENT_URI | COMMANDS_URI => "",
-                    LIBRARY_URI => "library.state",
-                    PHOTOS_URI => "catalog.query",
-                    PHOTO_URI => "photo.inspect",
-                    DEVELOP_URI => "develop.get",
-                    CONTROLS_URI => "develop.controls",
-                    _ => return Err((RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))),
+                // `lightcraft://photo/<id>` and `lightcraft://develop/<id>`: the command with `{id}` (no selection change)
+                let by_id = |prefix: &str, cmd: &'static str| Some((cmd, photo_id(uri.strip_prefix(prefix)?)?));
+                let (cmd, id) = match uri {
+                    DOCUMENT_URI | COMMANDS_URI => ("", None),
+                    LIBRARY_URI => ("library.state", None),
+                    PHOTOS_URI => ("catalog.query", None),
+                    PHOTO_URI => ("photo.inspect", None),
+                    DEVELOP_URI => ("develop.get", None),
+                    CONTROLS_URI => ("develop.controls", None),
+                    _ => match by_id("lightcraft://photo/", "photo.inspect").or_else(|| by_id("lightcraft://develop/", "develop.get")) {
+                        Some((cmd, id)) => (cmd, Some(id)),
+                        None => return Err((RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))),
+                    },
                 };
                 let v = self
                     .guarded(|b| match uri {
                         DOCUMENT_URI => doc_inspect(b),
                         COMMANDS_URI => b.call("engine.commands", json!({})),
-                        _ => b.call("engine.execute", json!({"command": cmd, "params": {}})),
+                        _ => b.call("engine.execute", json!({"command": cmd, "params": id.map_or(json!({}), |id| json!({"id": id}))})),
                     })
                     .and_then(|v| v)
-                    .map_err(|e| (INTERNAL_ERROR, e))?;
+                    .map_err(|e| {
+                        if id.is_some() && e.contains("no such photo") {
+                            (RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))
+                        } else {
+                            (INTERNAL_ERROR, e)
+                        }
+                    })?;
                 Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),

@@ -336,7 +336,56 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             ),
         ]);
     }
+    for t in &mut v {
+        if let Some(schema) = t["name"].as_str().and_then(output_schema) {
+            t["outputSchema"] = schema;
+        }
+    }
     v
+}
+
+/// `outputSchema` of the helpers whose successful result is always a JSON object (it is also their
+/// `structuredContent`). Keys that are not on every success path are not `required`; engine reports may
+/// carry more keys, so none of these forbid them.
+fn output_schema(name: &str) -> Option<Value> {
+    let image = || {
+        json!({"type": "object", "properties": {
+            "id": {"type": "integer", "description": "Photo id (render tools)"},
+            "width": {"type": "integer", "description": "Image width in pixels"},
+            "height": {"type": "integer", "description": "Image height in pixels"},
+            "path": {"type": "string", "description": "The file written, when `path` was given"},
+        }, "required": ["width", "height"]})
+    };
+    Some(match name {
+        "render_photo" | "render_preview" | "screenshot" | "ui_screenshot" => image(),
+        "set_develop" => json!({"type": "object", "properties": {
+            "ok": {"type": "boolean", "description": "Always true on success"},
+            "controls": {"type": "array", "description": "The resulting values of the touched sliders", "items": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "Control id"},
+                "value": {"type": ["number", "null"], "description": "Value now set"},
+            }, "required": ["id", "value"]}},
+        }, "required": ["ok", "controls"]}),
+        "command_batch" => json!({"type": "object", "properties": {
+            "completed": {"type": "integer", "description": "Steps that succeeded"},
+            "failed": {"type": "integer", "description": "Steps that failed"},
+            "results": {"type": "array", "description": "One entry per step run", "items": {"type": "object", "properties": {
+                "ok": {"type": "boolean"},
+                "result": {"description": "The command's result (when ok)"},
+                "error": {"type": "string", "description": "The error (when not ok)"},
+            }, "required": ["ok"]}},
+        }, "required": ["completed", "failed", "results"]}),
+        "import" => json!({"type": "object", "properties": {
+            "imported": {"type": "array", "items": {"type": "integer"}, "description": "Ids of the new photos"},
+            "duplicates": {"type": "array", "description": "Files the library already had", "items": {"type": "object"}},
+            "failed": {"type": "array", "description": "Files that could not be imported, with the error"},
+            "scanned": {"type": "integer", "description": "Files found after expanding folders"},
+            "sidecars": {"type": "integer", "description": "Photos whose settings came from an XMP sidecar"},
+            "skipped": {"type": "object", "description": "What the folder walk left out: {unreadable, unsupported}"},
+            "files": {"type": "integer", "description": "Files given to the import after expanding folders"},
+            "album": {"type": "integer", "description": "The album the photos were added to"},
+        }, "required": ["imported", "duplicates", "failed", "scanned", "sidecars", "skipped", "files"]}),
+        _ => return None,
+    })
 }
 
 /// MCP tool name of a command id (`develop.set` → `cmd_develop_set`).
@@ -529,7 +578,7 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     ToolResult {
         content: vec![json!({"type": "image", "data": base64_encode(&bytes), "mimeType": mime}), json!({"type": "text", "text": info.to_string()})],
         is_error: false,
-        structured: None,
+        structured: Some(info),
     }
 }
 
