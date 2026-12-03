@@ -291,6 +291,11 @@ fn env_disabled() -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 static GPU: std::sync::OnceLock<Result<ctx::Gpu, String>> = std::sync::OnceLock::new();
 
+/// A [`warm_up`] thread in flight. [`warm_up`] enters it before the thread exists, so
+/// [`wait_warm_up`] sees the warm-up from the moment [`warm_up`] returns.
+#[cfg(not(target_arch = "wasm32"))]
+static WARM_UP: exit::Gate = exit::Gate::new();
+
 /// Set while [`adopt_window_device`] is about to run or running: [`device`] and [`warm_up`] then
 /// don't create a device of their own (review of PR #1065: the settings' warm-up raced the
 /// adoption thread and could win, so the window's device went unused).
@@ -320,6 +325,13 @@ pub(crate) fn device() -> Option<&'static ctx::Gpu> {
     if WINDOW_PENDING.load(Ordering::Acquire) {
         return None;
     }
+    create_device()
+}
+
+/// Create the device (once; later calls return the first outcome), or `None` when creating it
+/// failed or the process is ending.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_device() -> Option<&'static ctx::Gpu> {
     // creating the device is a long call into the driver: not once the process is ending
     let _work = exit::enter()?;
     GPU.get_or_init(|| {
@@ -342,6 +354,57 @@ pub(crate) fn existing_device() -> Option<&'static ctx::Gpu> {
     GPU.get().and_then(|g| g.as_ref().ok())
 }
 
+/// For tests (hidden, like [`inject_fault`]): the render device and its queue, so a test that needs
+/// a device draws on this one instead of creating another. Creating another Vulkan instance while
+/// this device is in use on another thread crashes Vulkan loaders before 1.4.345
+/// (KhronosGroup/Vulkan-Loader#1863: `vkEnumeratePhysicalDevices` unloads drivers, and frees loader
+/// state, that a device call on another thread is walking).
+///
+/// Unlike a render, this creates the device while GPU rendering is turned off by the preference
+/// (which other tests switch: `app.gpu`), and waits while the window's device is being adopted. So
+/// `None` means no render device can exist in this process any more: the environment switches the
+/// GPU off, creating the device failed, or the process is ending. Only then may a test create a
+/// device of its own without racing this one.
+///
+/// What the caller does on the device is its own: [`wait_idle`] doesn't count it, and an error
+/// outside the caller's error scopes stops GPU rendering for the whole process.
+///
+/// When the process is ending ([`shutting_down`]) a test must not create a device of its own either:
+/// it would be created during teardown.
+///
+/// The wait for the window's device has a deadline (60 s): past it this panics rather than return
+/// `None`, which would let the test create a device that races the window's.
+///
+/// Never call this from the app: it overrides the switch that keeps the GPU off, including after a
+/// launch that crashed while creating the device (#136). So it exists only in this crate's tests and
+/// with the `test-support` feature, which only dev-dependencies turn on.
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+#[allow(clippy::panic, reason = "a window device that stays pending fails the test that waits for it")]
+pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    if env_disabled() {
+        return None;
+    }
+    // (the adoption clears it whatever the outcome, and the window's device may become this one;
+    // it creates a device and builds the kernels, which can take a while on a slow or busy machine)
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + WAIT;
+    while WINDOW_PENDING.load(Ordering::Acquire) && GPU.get().is_none() {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "gpu::shared_device: the window's device was still pending after {WAIT:?} \
+                 (set_window_device_pending(true) without an adoption or set_window_device_pending(false))"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let g = match GPU.get() {
+        Some(g) => g.as_ref().ok(),
+        None => create_device(),
+    };
+    g.map(|g| (g.device.clone(), g.queue.clone()))
+}
+
 /// Create the device and compile the kernels on a background thread now (once the window is up),
 /// so the first render doesn't wait ~0.3–0.4 s for it and the UI thread never does. Does nothing
 /// while GPU rendering is turned off. Repeated calls start one thread at most.
@@ -349,10 +412,16 @@ pub fn warm_up() {
     #[cfg(not(target_arch = "wasm32"))]
     if !env_disabled() && ENABLED.load(Ordering::SeqCst) && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
         static STARTED: AtomicBool = AtomicBool::new(false);
+        // In flight from here, before `STARTED` is set and before the thread exists: a host that ends
+        // the process right after any `warm_up` returns (this one, or a concurrent call that finds
+        // the thread starting) must find it with `wait_warm_up`. A closed gate starts nothing; a call
+        // that starts nothing drops its token again, and a failed spawn drops it with the closure.
+        let Some(in_flight) = WARM_UP.enter() else { return };
         if STARTED.swap(true, Ordering::SeqCst) {
             return;
         }
-        let spawned = std::thread::Builder::new().name("lc-gpu-init".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("lc-gpu-init".into()).spawn(move || {
+            let _in_flight = in_flight;
             loop {
                 let _ = device();
                 if GPU.get().is_some() || shutting_down() || env_disabled() {
@@ -384,6 +453,46 @@ pub fn ready() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         true
+    }
+}
+
+/// Wait up to `timeout` for a [`warm_up`] thread to finish (the device created, or given up).
+/// `true`: none is running. That thread loads the driver, and a process that ends meanwhile crashes
+/// inside it (issue #620): a host that ends the process without [`begin_shutdown`] and
+/// [`wait_idle`] (a test, a headless run) waits for it first.
+pub fn wait_warm_up(timeout: std::time::Duration) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        WARM_UP.wait_idle(timeout)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = timeout;
+        true
+    }
+}
+
+/// The guard [`hold_warm_up_for_test`] returns: the substitute warm-up, held until it is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct WarmUpHold(Option<exit::Work<'static>>);
+
+/// A substitute device warm-up in flight, held until the returned guard is dropped — the same
+/// gate the real [`warm_up`] enters, so a caller can prove a warm-up is pending and that a wait
+/// waits for it, without a GPU, a device or a race. Test support for one test,
+/// `tests::gpu_warm_up::dropping_the_app_waits_for_a_warm_up_that_is_in_flight` in
+/// lightcraft-ui-egui (a `#[cfg(test)]` helper here would not be visible to that crate's test
+/// build); not for production code — a real warm-up is started with [`warm_up`]. `None` only
+/// when the process is ending, when no warm-up can be in flight anyway.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn hold_warm_up_for_test() -> Option<impl Drop> {
+    WARM_UP.enter().map(|work| WarmUpHold(Some(work)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WarmUpHold {
+    fn drop(&mut self) {
+        drop(self.0.take());
     }
 }
 
