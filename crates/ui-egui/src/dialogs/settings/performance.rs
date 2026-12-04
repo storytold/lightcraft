@@ -312,18 +312,23 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         match r {
             Ok(v) => {
                 let failed = v["failed"].as_array().map_or(0, Vec::len);
-                let msg = match (existing, v["handled"].as_u64().unwrap_or(0)) {
-                    (_, 0) => "Smart previews folder changed".to_string(),
-                    ("move", n) => format!("Smart previews folder changed; moved {n}"),
-                    ("discard", n) => format!("Smart previews folder changed; deleted {n}"),
-                    _ => "Smart previews folder changed".to_string(),
-                };
+                let msg = smart_previews_moved(existing, v["handled"].as_u64().unwrap_or(0));
                 app.toast(ui.ctx(), if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
             }
             Err(e) => app.toast(ui.ctx(), e),
         }
     }
     hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the library."));
+}
+
+/// The toast after the smart previews folder changed, in the UI language: how many previews were
+/// moved or deleted (`existing` is the choice Existing previews made).
+fn smart_previews_moved(existing: &str, handled: u64) -> String {
+    match (existing, handled) {
+        ("move", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; moved {n}", n = n),
+        ("discard", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; deleted {n}", n = n),
+        _ => crate::i18n::tr("Smart previews folder changed").to_string(),
+    }
 }
 
 /// The cache size limit saved in the settings, as an option of its own when the list doesn't offer

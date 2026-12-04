@@ -296,7 +296,7 @@ impl Fixture {
     }
     fn checkbox(&self) -> &Node {
         // Native register() is only a hover probe. Resolve the actual published CheckBox node, not that probe.
-        let nodes = self.nodes.iter().filter(|n| n.role == "CheckBox" && n.name.as_deref() == Some(LABEL)).collect::<Vec<_>>();
+        let nodes = self.nodes.iter().filter(|n| n.role == "CheckBox" && n.name.as_deref() == Some(crate::i18n::tr(LABEL))).collect::<Vec<_>>();
         assert_eq!(nodes.len(), 1, "one actual named checkbox; trace={:#?}", self.trace);
         let n = nodes[0];
         assert!(n.bounds.is_some_and(|b| b.is_finite() && b.intersects(self.rect(KEY))), "actual owner has bounds");
@@ -379,9 +379,9 @@ impl Fixture {
         let n = self.checkbox();
         let r = self.rect(KEY);
         assert_eq!(n.checked, if self.flag() { "Some(True)" } else { "Some(False)" });
-        assert_eq!(n.description.as_deref(), Some(HELP));
+        assert_eq!(n.description.as_deref(), Some(crate::i18n::tr(HELP)));
         assert!(r.is_finite() && r.width() > 20.0 && r.height() > 10.0 && self.panel.expand(1.0).contains_rect(r));
-        let labels = self.texts.iter().filter(|t| t.text == LABEL).collect::<Vec<_>>();
+        let labels = self.texts.iter().filter(|t| t.text == crate::i18n::tr(LABEL)).collect::<Vec<_>>();
         assert_eq!(labels.len(), 1, "one full literal original label");
         assert!(labels[0].clip.expand(1.0).contains_rect(labels[0].rect));
         assert!(r.expand(1.0).contains_rect(labels[0].rect));
@@ -621,7 +621,7 @@ fn hdr_visualize_real_drawer_parent_changes_and_stale_inputs_match_native_withou
     let mut observed = vec![];
     for _ in 0..DRAWER_FRAMES {
         f.frame(vec![]);
-        let clip = f.texts.iter().find(|t| t.text == LABEL).map(|t| (t.rect, t.clip));
+        let clip = f.texts.iter().find(|t| t.text == crate::i18n::tr(LABEL)).map(|t| (t.rect, t.clip));
         observed.push((f.tick, f.has(KEY), clip));
         assert_eq!(f.state(), before, "animation itself never changes app or photo state");
     }
@@ -707,8 +707,8 @@ fn hdr_visualize_narrow_geometry_checked_owner_and_original_help_match_native() 
             f.frame(vec![]);
             assert_eq!(f.state(), before, "the original help is passive");
             let n = f.checkbox();
-            assert_eq!(n.description.as_deref(), Some(HELP));
-            let help_painted = f.texts.iter().any(|t| t.text == HELP);
+            assert_eq!(n.description.as_deref(), Some(crate::i18n::tr(HELP)));
+            let help_painted = f.texts.iter().any(|t| t.text == crate::i18n::tr(HELP));
             eprintln!(
                 "hdr-visualize help locale={locale:?} width={width} frame={} checkbox={} description={:?} help_painted={help_painted}",
                 f.tick, n.id, n.description
