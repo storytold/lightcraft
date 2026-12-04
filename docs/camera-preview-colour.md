@@ -45,6 +45,10 @@ least half a level in mean absolute brightness error on the 0–255 display scal
 If the original curve learned a shadow toe and the filtered curve falls back to midtones alone,
 the filtered curve must also match or improve the mean absolute brightness error on less-saturated
 dark pixels held out of both fits. Without any such pixels, the original curve keeps its measured toe.
+When a photo without a pooled camera profile falls back to a partial look, the engine also fits
+chroma for each candidate. If both complete looks pass the usual acceptance checks, the filtered
+one must match or reduce the squared error in gamma-encoded RGB on at least 32 less-saturated
+midtones held out of both tone and chroma training. Otherwise the original look is kept.
 Colour fitting keeps its original samples. The selection uses the less-saturated midtones even
 when a strongly coloured object is the subject. That object can render darker than in the camera JPEG.
 When two distinct curves are compared, `LIGHTCRAFT_PROFILE=1` reports the number of eligible

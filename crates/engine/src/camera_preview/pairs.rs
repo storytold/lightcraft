@@ -5,6 +5,9 @@ use super::tone::highlights;
 use super::tone::{HighlightCheck, ToneFit, highlights_hold};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, Rgb32f, ToneMap, luminance_2020};
 
+/// Fewest independent less-saturated midtones used to select a filtered fit.
+const MIN_TONE_HOLDOUTS: usize = 32;
+
 /// A fit must cut the held-out squared error to below this share of the fallback's.
 pub(super) const MIN_IMPROVEMENT: f64 = 0.7;
 
@@ -135,6 +138,19 @@ pub(super) fn fit_tone_with_shadows(
     dark_midtones: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
+    fit_tone_choices(fit, pairs, sensor, reference, edge_limit, dark_midtones, colour).map(|(selected, _)| selected)
+}
+
+/// The selected curve and, only when filtering replaced it, the original curve.
+fn fit_tone_choices(
+    fit: ToneFit,
+    pairs: &[([f64; 3], [f64; 3])],
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    dark_midtones: bool,
+    colour: impl Fn([f64; 3]) -> [f64; 3],
+) -> Option<(CameraTone, Option<CameraTone>)> {
     let sample = |input, output, held| ToneSample {
         scene: luma(colour(input).map(|v| v.max(0.0))),
         jpeg: luma(output),
@@ -183,11 +199,11 @@ pub(super) fn fit_tone_with_shadows(
     // The camera JPEG can brighten a strongly coloured area such as the LED wall in #4898.
     // Linear Rec.2020 HSV saturation above 0.9 also includes some display oranges.
     if !midtones.iter().chain(&eligible).any(|p| p.saturated) {
-        return Some(original);
+        return Some((original, None));
     }
-    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, true) else { return Some(original) };
+    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, true) else { return Some((original, None)) };
     if filtered == original {
-        return Some(original);
+        return Some((original, None));
     }
 
     // Choose the curve on less-saturated midtones both fits held out. DNG midtones include
@@ -212,7 +228,7 @@ pub(super) fn fit_tone_with_shadows(
     let (before, after, held) = group_errors[0];
     // Require a mean improvement of half a display code, the rounding half-step of an 8-bit JPEG.
     let to_codes = 255.0 / held.max(1) as f64;
-    let midtones_improve = held >= 32 && before * to_codes - after * to_codes >= 0.5;
+    let midtones_improve = held >= MIN_TONE_HOLDOUTS && before * to_codes - after * to_codes >= 0.5;
     // A midtone-only replacement for a measured toe must also preserve the observed shadows.
     let use_filtered = if midtones_improve && original_has_toe && !filtered_has_toe {
         let mut gain = 0.0;
@@ -237,7 +253,7 @@ pub(super) fn fit_tone_with_shadows(
             }
         }
     }
-    Some(if use_filtered { filtered } else { original })
+    Some(if use_filtered { (filtered, Some(original)) } else { (original, None) })
 }
 
 /// Fit the midtones and select the wider curve only when its toe helps held-out dark pixels.
@@ -567,11 +583,11 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// and in gamma-encoded display values, and when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]). There is no limit on its own error: it only has to be clearly
 /// closer to the camera JPEG than what the photo would get otherwise.
-pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights))
+pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, unprofiled: bool) -> Option<CameraLook> {
+    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, unprofiled))
 }
 
-fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck) -> Option<CameraLook> {
+fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck, unprofiled: bool) -> Option<CameraLook> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let related = rank_correlation(&pairs);
@@ -589,9 +605,59 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
         })),
         None => Mat3::IDENTITY,
     };
-    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
+    let (selected, original) = fit_tone_choices(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
+    let finish = |tone| finish_partial(matrix, tone, &pairs, &bright, edge_limit, highlights);
+    let selected = finish(selected);
+    if !unprofiled {
+        return selected;
+    }
+    let Some(original) = original else { return selected };
+    let Some(original) = finish(original) else { return selected };
+    let Some(selected) = selected else { return Some(original) };
+    // A partial look is admitted by its colour and tone together. A better tone alone can
+    // still give worse colours after fitting chroma, particularly with an identity matrix.
+    let old_map = ToneMap::camera(&original.tone, 0.0, 0.0, 0.0);
+    let new_map = ToneMap::camera(&selected.tone, 0.0, 0.0, 0.0);
+    let mut midtone_index = 0;
+    let (mut before, mut after, mut held) = (0.0, 0.0, 0);
+    // Every midtone is in bright. Match the independent splits used to train tone/matrix
+    // and chroma: a midtone held by only one fit may have trained the other.
+    for (bright_index, (input, target)) in bright.iter().enumerate() {
+        if !colour_pair(input.map(|v| v as f32), target.map(|v| v as f32)) {
+            continue;
+        }
+        let shared = midtone_index % 3 == 0 && bright_index % 3 == 0;
+        midtone_index += 1;
+        if !shared || hue_saturation(*target).is_some_and(|(_, saturation)| saturation > 0.9) {
+            continue;
+        }
+        let scene = matrix.apply(*input);
+        let error = |map: &ToneMap| {
+            displayed(scene, map).into_iter().zip(target).map(|(v, t)| (v.max(0.0).powf(1.0 / 2.2) - t.powf(1.0 / 2.2)).powi(2)).sum::<f64>()
+        };
+        before += error(&old_map);
+        after += error(&new_map);
+        held += 1;
+    }
+    let filtered = held >= MIN_TONE_HOLDOUTS && after <= before;
+    if lightcraft_pipeline::profiling() {
+        eprintln!(
+            "[profile] partial camera look: {held} shared less-saturated RGB holdouts, display squared error {before:.5} -> {after:.5}, filtered {filtered}"
+        );
+    }
+    Some(if filtered { selected } else { original })
+}
+
+fn finish_partial(
+    matrix: Mat3,
+    tone: CameraTone,
+    pairs: &Pairs,
+    bright: &Pairs,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+) -> Option<CameraLook> {
     let mut look = CameraLook { matrix, tone, hue_sat: None };
-    if let Some(tone) = fit_chroma(&bright, &look) {
+    if let Some(tone) = fit_chroma(bright, &look) {
         look.tone = tone;
     }
     let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));

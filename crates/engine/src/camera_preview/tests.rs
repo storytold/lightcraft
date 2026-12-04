@@ -3263,7 +3263,7 @@ fn partial_look_only_when_clearly_better_than_the_neutral_fallback() {
     let mut reference = sensor.clone();
     reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
     let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-    assert!(fit_partial(&sensor, &reference, &check).is_none(), "no clear gain over the fallback");
+    assert!(fit_partial(&sensor, &reference, &check, true).is_none(), "no clear gain over the fallback");
     // an unrelated picture
     for (i, p) in reference.data.iter_mut().enumerate() {
         *p = [0.05 + (i % 7) as f32 * 0.07, 0.05 + (i % 19) as f32 * 0.02, 0.05 + (i % 29) as f32 * 0.01];
@@ -4550,6 +4550,49 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
         if shown == 1.0 {
             let unframed = measure(&reference, None);
             assert!(unframed < 0.9, "without the framing the gains are taken at the wrong places: {unframed}");
+        }
+    }
+}
+
+#[test]
+fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
+    // The camera renders the wall brighter than the subject. Changing only the subject's
+    // colour keeps both tone candidates, but can change which completed look is closer.
+    for (subject, colour_matches) in [([1.0, 0.7, 0.55], true), ([1.0, 0.2, 0.3], false)] {
+        let wall = |i: usize| i * 17 % 10 < 7;
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        for (i, (x, t)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            let y = 0.012 + 0.12 * ((i * 7919) % 6143) as f32 / 6143.0;
+            let source = if wall(i) { [1.0, 0.12, 0.55] } else { [1.0, 0.7, 0.55] };
+            let target = if wall(i) { [1.0, 0.04, 0.45] } else { subject };
+            *x = source.map(|c| c * y / luminance_2020(source));
+            let out = (0.017 + y * 1.6) * if wall(i) { 1.2 } else { 1.0 };
+            *t = target.map(|c| c * out / luminance_2020(target));
+        }
+        let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+        let filtered = fit_partial(&sensor, &reference, &check, false).unwrap();
+        let selected = fit_partial(&sensor, &reference, &check, true).unwrap();
+        if colour_matches {
+            assert_eq!(selected.tone, filtered.tone, "keep the useful filtered subject tone");
+        } else {
+            // Every pixel is eligible for both training lists, so every third is held out of both.
+            let error = |look: &CameraLook| {
+                let map = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+                sensor
+                    .data
+                    .iter()
+                    .zip(&reference.data)
+                    .enumerate()
+                    .step_by(3)
+                    .filter(|(i, _)| !wall(*i))
+                    .map(|(_, (x, t))| {
+                        let p = displayed(look.matrix.apply(x.map(f64::from)), &map);
+                        p.into_iter().zip(t).map(|(v, t)| (v.max(0.0).powf(1.0 / 2.2) - f64::from(*t).powf(1.0 / 2.2)).powi(2)).sum::<f64>()
+                    })
+                    .sum::<f64>()
+            };
+            assert!(error(&selected) < error(&filtered), "the filtered curve worsens subject colour after fitting chroma");
         }
     }
 }
