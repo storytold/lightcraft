@@ -56,29 +56,24 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         Some(f) => PathBuf::from(f),
         None => main_worktree(root)?,
     })?;
-    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    if same(&seed, root) {
-        return Err(format!("warm: {} is the seed checkout itself; refresh its builds with `cargo xtask warm --seed`", root.display()));
-    }
     let seed_target = seed.join("target");
+    let dest = target_dir(root);
+    // Check paths and destination state under the same lock as the replacement.
+    let t = Instant::now();
+    let _slot = crate::ci_lock::acquire(root, &format!("cargo xtask warm (from {})", seed.display()))?;
+    validate_destination(root, &seed, &dest)?;
+    let ours = listed_files(root)?;
+    validate_protected(root, &dest, &ours)?;
+    validate_existing_target(&dest)?;
     if !has_workspace_builds(&seed_target) {
         return Err(format!("warm: {} has no workspace builds; run `cargo xtask warm --seed` in {}", seed_target.display(), seed.display()));
     }
-    let dest = target_dir(root);
     if has_workspace_builds(&dest) && !force {
         return Err(format!("warm: {} already has workspace builds; --force replaces them", dest.display()));
     }
-
-    // Everything that can fail runs before the clone replaces `dest`, so a failure keeps the old one.
-    let t = Instant::now();
-    // Held for the rest of the warm: a `ci` run in the seed (or anywhere) writes artifacts, so
-    // they mustn't be copied half-written, and a `ci` in this worktree mustn't start building on
-    // the clone before `stamp_times` has given the changed files the current time.
-    let _slot = crate::ci_lock::acquire(root, &format!("cargo xtask warm (from {})", seed.display()))?;
     // the state the comparison below sees, recorded once the clone is in place
     let seed_state = SeedState::read(&seed)?;
     let packages = crate::ci_quick::packages(root, &crate::metadata()?);
-    let ours = listed_files(root)?;
     let theirs = listed_files(&seed)?;
     let mut differ: BTreeSet<&str> = ours.symmetric_difference(&theirs).map(String::as_str).collect();
     for path in ours.intersection(&theirs) {
@@ -90,10 +85,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let compared = t.elapsed();
 
     let t = Instant::now();
-    clone_dir(&seed_target, &dest)?;
-    eprintln!("cloned {} → {} in {:.1} s", seed_target.display(), dest.display(), t.elapsed().as_secs_f64());
-
-    let t = Instant::now();
+    let original_times: Vec<_> =
+        ours.iter().filter_map(|path| std::fs::metadata(root.join(path)).ok()?.modified().ok().map(|time| (path, time))).collect();
     let dirty = |path: &str| differ.contains(path) || crate::ci_quick::owner(path, &packages).is_some_and(|o| rebuilt.contains(o));
     let stamps = stamp_times(root, &seed, &ours, dirty);
     if let Some((n, first)) = &stamps.unsynced {
@@ -101,10 +94,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         eprintln!("warning: {n} unchanged files keep their own timestamps (first: {first}); their packages may rebuild");
     }
     if let Some((n, first)) = &stamps.unstamped {
-        return Err(format!(
-            "warm: could not give {n} changed files the current time (first: {first}); an older time could make a stale \
-             build look fresh. Fix that and run `cargo xtask warm --force` again"
-        ));
+        let error =
+            format!("warm: could not give {n} changed files the current time (first: {first}); an older time could make a stale build look fresh");
+        return Err(restore_times(root, &original_times).err().map_or(error.clone(), |restore| format!("{error}; {restore}")));
     }
     eprintln!(
         "{} unchanged files take the seed's timestamps ({} differ; {:.1} s)",
@@ -112,6 +104,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         differ.len(),
         (compared + t.elapsed()).as_secs_f64()
     );
+    let t = Instant::now();
+    if let Err(error) = clone_dir(&seed_target, &dest) {
+        return Err(restore_times(root, &original_times).err().map_or(error.clone(), |restore| format!("{error}; {restore}")));
+    }
+    eprintln!("cloned {} → {} in {:.1} s", seed_target.display(), dest.display(), t.elapsed().as_secs_f64());
+
     let record = dest.join(RECORD);
     if let Err(e) = std::fs::write(&record, seed_state.record(&seed)) {
         eprintln!("warning: {}: {e}; `cargo xtask ci` can't tell when the seed moves", record.display());
@@ -131,6 +129,95 @@ fn target_dir(root: &Path) -> PathBuf {
         Some(d) => root.join(d),
         None => root.join("target"),
     }
+}
+
+/// Resolve an existing prefix (including symlinks) before appending missing components.
+fn resolved_path(path: &Path) -> Result<PathBuf, String> {
+    let mut prefix = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !prefix.exists() {
+                    return Err(format!("warm: dangling symlink {}", prefix.display()));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("warm: inspect {}: {error}", prefix.display())),
+        }
+        let name = prefix.file_name().ok_or_else(|| format!("warm: invalid destination {}", path.display()))?;
+        tail.push(name.to_os_string());
+        if !prefix.pop() {
+            return Err(format!("warm: invalid destination {}", path.display()));
+        }
+    }
+    let mut resolved = absolute(&prefix)?;
+    for component in tail.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+fn validate_destination(root: &Path, seed: &Path, dest: &Path) -> Result<(), String> {
+    let root = absolute(root)?;
+    let seed = absolute(seed)?;
+    let dest = resolved_path(dest)?;
+    if dest.starts_with(&seed) || seed.starts_with(&dest) || root.starts_with(&dest) {
+        return Err(format!("warm: unsafe destination {} overlaps a checkout", dest.display()));
+    }
+    Ok(())
+}
+
+/// A target may not replace tracked inputs or Git's worktree/common metadata.
+fn validate_protected(root: &Path, dest: &Path, tracked: &BTreeSet<String>) -> Result<(), String> {
+    let root = absolute(root)?;
+    let dest = resolved_path(dest)?;
+    let mut protected = vec![root.join(".git")];
+    for flag in ["--absolute-git-dir", "--git-common-dir"] {
+        let output = Command::new("git").arg("rev-parse").arg(flag).current_dir(&root).output().map_err(|e| format!("warm: git {flag}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("warm: cannot locate git metadata ({flag})"));
+        }
+        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        protected.push(if path.is_absolute() { path } else { root.join(path) });
+    }
+    for path in protected {
+        let path = resolved_path(&path)?;
+        if dest.starts_with(&path) || path.starts_with(&dest) {
+            return Err(format!("warm: destination {} overlaps repository metadata", dest.display()));
+        }
+    }
+    for path in tracked {
+        let path = resolved_path(&root.join(path))?;
+        if path.starts_with(&dest) || dest.starts_with(&path) {
+            return Err(format!("warm: destination {} overlaps tracked source {path:?}", dest.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Only an empty directory or a Cargo-marked target may be replaced, even with --force.
+fn validate_existing_target(dest: &Path) -> Result<(), String> {
+    let metadata = match std::fs::symlink_metadata(dest) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("warm: inspect {}: {error}", dest.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("warm: destination {} is not a real directory", dest.display()));
+    }
+    let mut entries = std::fs::read_dir(dest).map_err(|e| format!("warm: inspect {}: {e}", dest.display()))?;
+    if entries.next().transpose().map_err(|e| format!("warm: inspect {}: {e}", dest.display()))?.is_none() {
+        return Ok(());
+    }
+    let marker = dest.join("CACHEDIR.TAG");
+    let valid = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && std::fs::read(&marker).is_ok_and(|data| data.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"));
+    if !valid {
+        return Err(format!("warm: refusing nonempty destination {} without a Cargo cache marker", dest.display()));
+    }
+    Ok(())
 }
 
 /// `path` resolved to an absolute path (symlinks and `..` too), so it still names the same
@@ -255,7 +342,9 @@ fn has_workspace_builds(target: &Path) -> bool {
 fn clone_dir(from: &Path, to: &Path) -> Result<(), String> {
     let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "target".into());
     let tmp = to.with_file_name(format!("{name}.warm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    if tmp.exists() {
+        return Err(format!("warm: temporary path {} already exists", tmp.display()));
+    }
     let mut c = if cfg!(target_os = "macos") {
         let mut c = Command::new("cp");
         c.arg("-c");
@@ -279,11 +368,28 @@ fn clone_dir(from: &Path, to: &Path) -> Result<(), String> {
         ));
     }
     let old = to.with_file_name(format!("{name}.old-{}", std::process::id()));
-    if to.exists() {
-        std::fs::rename(to, &old).map_err(|e| format!("warm: move {} aside: {e}", to.display()))?;
+    install_clone(&tmp, to, &old)
+}
+
+/// Swap a prepared clone in, restoring the old target if installation fails.
+fn install_clone(tmp: &Path, to: &Path, old: &Path) -> Result<(), String> {
+    if old.exists() {
+        return Err(format!("warm: backup {} already exists", old.display()));
     }
-    std::fs::rename(&tmp, to).map_err(|e| format!("warm: {}: {e}", to.display()))?;
-    let _ = std::fs::remove_dir_all(&old);
+    let had_old = to.exists();
+    if had_old {
+        std::fs::rename(to, old).map_err(|e| format!("warm: move {} aside: {e}", to.display()))?;
+    }
+    if let Err(error) = std::fs::rename(tmp, to) {
+        if had_old {
+            std::fs::rename(old, to).map_err(|restore| format!("warm: install {}: {error}; restore {}: {restore}", to.display(), old.display()))?;
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+        return Err(format!("warm: install {}: {error}", to.display()));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(old);
+    }
     Ok(())
 }
 
@@ -338,6 +444,20 @@ fn stamp_times(root: &Path, seed: &Path, files: &BTreeSet<String>, dirty: impl F
         }
     }
     stamps
+}
+
+fn restore_times(root: &Path, original: &[(&String, std::time::SystemTime)]) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for (path, time) in original {
+        if set_mtime(&root.join(path), *time).is_err() {
+            failures.push(path.as_str());
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("warm: could not restore {} source timestamps (first: {}); existing outputs may be stale", failures.len(), failures[0]))
+    }
 }
 
 fn copy_mtime(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -476,6 +596,84 @@ mod tests {
         assert!(std::fs::metadata(root.join("dirty")).unwrap().modified().unwrap() > old);
         assert_eq!(stamps.unsynced, Some((1, "no-seed".to_owned())));
         assert_eq!(stamps.unstamped, Some((2, "gone".to_owned())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonempty_destination_requires_a_cargo_marker() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-target-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_existing_target(&dir).is_ok());
+        std::fs::write(dir.join("data"), b"not a target").unwrap();
+        assert!(validate_existing_target(&dir).is_err());
+        std::fs::write(dir.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        assert!(validate_existing_target(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracked_sources_and_git_metadata_are_not_targets() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-protected-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/example")).unwrap();
+        if !Command::new("git").args(["init", "-q"]).current_dir(&dir).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        std::fs::write(dir.join("crates/example/lib.rs"), b"source").unwrap();
+        let tracked = BTreeSet::from([String::from("crates/example/lib.rs")]);
+        assert!(validate_protected(&dir, &dir.join("crates"), &tracked).is_err());
+        assert!(validate_protected(&dir, &dir.join(".git"), &tracked).is_err());
+        assert!(validate_protected(&dir, &dir.join("target"), &tracked).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_destination_symlink_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-dangling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("target")).unwrap();
+        assert!(resolved_path(&dir.join("target")).is_err());
+        assert!(validate_existing_target(&dir.join("target")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_warm_can_restore_source_timestamps() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-restore-times-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = String::from("source");
+        std::fs::write(dir.join(&name), b"content").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        set_mtime(&dir.join(&name), old).unwrap();
+        set_mtime(&dir.join(&name), std::time::SystemTime::now()).unwrap();
+        restore_times(&dir, &[(&name, old)]).unwrap();
+        assert_eq!(std::fs::metadata(dir.join(&name)).unwrap().modified().unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_install_restores_previous_destination() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-rollback-{}", std::process::id()));
+        let (to, old, missing) = (dir.join("target"), dir.join("old"), dir.join("missing"));
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("keep"), b"original").unwrap();
+        assert!(install_clone(&missing, &to, &old).is_err());
+        assert_eq!(std::fs::read(to.join("keep")).unwrap(), b"original");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_must_not_overlap_a_checkout() {
+        let dir = std::env::temp_dir().join(format!("xtask-warm-paths-{}", std::process::id()));
+        let (root, seed) = (dir.join("work"), dir.join("seed"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(seed.join("target")).unwrap();
+        assert!(validate_destination(&root, &seed, &root).is_err());
+        assert!(validate_destination(&root, &seed, &dir).is_err());
+        assert!(validate_destination(&root, &seed, &seed.join("target")).is_err());
+        assert!(validate_destination(&root, &seed, &seed.join("other")).is_err());
+        assert!(validate_destination(&root, &seed, &root.join("target")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
