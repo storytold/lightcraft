@@ -136,7 +136,8 @@ impl MediaCache {
 
     fn trim_full(&mut self) {
         while self.full.len() > self.full_capacity {
-            let oldest = self.full.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
+            // the photo on screen keeps its original: one decoded in the background for the photo before can end after it
+            let oldest = self.full.iter().enumerate().min_by_key(|(_, e)| (Some(e.0) == self.on_screen, e.2)).map(|(i, _)| i).unwrap_or(0);
             self.full.remove(oldest);
         }
     }
@@ -163,22 +164,26 @@ impl MediaCache {
     /// Evict least recently used entries across the source caches and the rendered previews
     /// until they fit the budget. The newest preview-level source (the photo on screen, or the
     /// one just decoded) is never evicted here, nor is the original of the photo on screen
-    /// ([`Self::set_on_screen`]).
+    /// ([`Self::set_on_screen`]); while a photo is on screen, the originals of others go first.
     pub fn enforce_budget(&mut self) {
         // The on-screen original is never evicted here, so it does not count either: counted, a 64 MP original (760 MiB)
         // nearly fills the default share (768 MiB) alone and everything else went instead — the photo's preview and
         // thumbnail sources and the neighbours' were decoded again from the raw on every edit, zoom-out and step.
         let pinned: usize = self.full.iter().filter(|e| Some(e.0) == self.on_screen).map(|e| e.1.bytes()).sum();
         let mut held = self.held().saturating_sub(pinned);
+        // In Detail the original of a photo no longer shown goes first: at 64 MP it is ~0.8 GB, and by recency the
+        // previews of the photo now shown and of its neighbours went before it (each decoded from the raw again).
+        let others_first = self.on_screen.is_some();
         while held > self.budget {
             let newest_preview = self.previews.iter().map(|e| e.2).max();
+            // (order, which cache, tick)
             let candidates = [
-                self.thumbs.oldest_tick().map(|t| (t, 0)),
-                self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1)),
-                self.full.iter().filter(|e| Some(e.0) != self.on_screen).map(|e| e.2).min().map(|t| (t, 2)),
-                self.rendered.oldest_tick().map(|t| (t, 3)),
+                self.thumbs.oldest_tick().map(|t| (t, 0, t)),
+                self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1, t)),
+                self.full.iter().filter(|e| Some(e.0) != self.on_screen).map(|e| e.2).min().map(|t| (if others_first { 0 } else { t }, 2, t)),
+                self.rendered.oldest_tick().map(|t| (t, 3, t)),
             ];
-            let Some((tick, which)) = candidates.into_iter().flatten().min() else { break };
+            let Some((_, which, tick)) = candidates.into_iter().flatten().min() else { break };
             let freed = match which {
                 0 => self.thumbs.pop_oldest(),
                 1 => self.previews.iter().position(|e| e.2 == tick).map(|i| self.previews.remove(i).1.bytes()),

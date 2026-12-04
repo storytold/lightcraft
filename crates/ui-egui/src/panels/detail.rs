@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod original;
 mod retouch;
 mod window;
 
@@ -60,6 +61,11 @@ use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
 pub(crate) use look_ahead::{Prepare, look_ahead};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
+#[cfg(test)]
+pub(crate) use original::ORIGINAL_DWELL_SECS;
+pub(crate) use original::ORIGINAL_SLOT;
+pub use original::OriginalPrefetch;
+use original::{decode_original_when_idle, decoding_original, original_wanted};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
 pub(crate) use window::overlay_supports_window;
@@ -272,6 +278,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let prepare = prepare_ahead(app);
         look_ahead(app, id, want.max(8), !crop_tool, prepare);
     }
+    // …and once all that is done and the photo has had a look, its original, if a zoom would need it
+    let wanted = original_wanted(app, id, native_long, &plan, interacting);
+    decode_original_when_idle(app, ui.ctx(), id, native, wanted, crop_tool);
     let show_before = app.ui.before_after == BeforeAfter::Original || ui.input(|i| i.key_down(egui::Key::Backslash));
     // (the Before render waits for a settled photo like the loupe's own)
     if !settling && (split || show_before || split_view) {
@@ -379,7 +388,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let nav = navigator(app, ui, canvas, img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
     // a magnified frame under its window): say so once that has lasted a moment
-    let coming = render_coming(app, shown, &windows, ViewMode { split, show_before, split_view });
+    let coming = render_coming(app, shown, &windows, ViewMode { split, show_before, split_view }, &window_ctx);
     let keys =
         [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore].map(|s| app.renderer.textures.get(&s).filter(|t| t.photo == id).map(|t| t.key));
     let rendering = ui.ctx().data_mut(|d| rendering_overdue(d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), None), keys, coming, now));
@@ -745,8 +754,9 @@ fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, img_rect: Rect, line: Po
 }
 
 /// Whether the render on its way is not what is on screen (a stand-in, the last render after an
-/// edit, a magnified frame under its window).
-fn render_coming(app: &LightcraftApp, shown: &str, windows: &[(WindowView, crate::region::RegionView)], mode: ViewMode) -> bool {
+/// edit, a magnified frame under its window, also while the window waits for the original decoding
+/// in the background).
+fn render_coming(app: &LightcraftApp, shown: &str, windows: &[(WindowView, crate::region::RegionView)], mode: ViewMode, c: &WindowCtx) -> bool {
     let whole: &[Slot] = if mode.show_before && !mode.split {
         &[Slot::Before]
     } else if mode.split || mode.split_view {
@@ -754,8 +764,9 @@ fn render_coming(app: &LightcraftApp, shown: &str, windows: &[(WindowView, crate
     } else {
         &[Slot::Main]
     };
+    let original = c.frame_edge.is_some() && decoding_original(app, c.id);
     !matches!(shown, "none" | "hover")
-        && whole.iter().chain(windows.iter().map(|(v, _)| &v.slot)).any(|s| app.renderer.is_pending(*s) && !app.renderer.retrying(*s))
+        && (original || whole.iter().chain(windows.iter().map(|(v, _)| &v.slot)).any(|s| app.renderer.is_pending(*s) && !app.renderer.retrying(*s)))
 }
 
 /// What the active tool needs to know about the loupe.

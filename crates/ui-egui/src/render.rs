@@ -43,7 +43,8 @@ pub enum Slot {
     /// that is on screen, drawn over it (see [`crate::region`] and `panels::compare`).
     CompareRegion(u8),
     /// Background preparation of a neighbouring photo (no texture: its decoded source and view
-    /// render are cached by the engine). 0 = next, 1 = previous.
+    /// render are cached by the engine), by its place in the view, and of the open photo's
+    /// original for a zoom (`panels::detail::ORIGINAL_SLOT`).
     Prefetch(u8),
     /// The loupe's stand-in for a photo the user is likely to step to next (the camera JPEG of an
     /// unedited raw, or a cached render), made ahead in the direction of travel so a step shows it
@@ -972,6 +973,12 @@ impl Renderer {
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
         self.prefetched.get(&slot) == Some(&key)
+    }
+
+    /// Let the next [`Self::prefetch`] for `slot` run even with the key of the last one (what that one
+    /// prepared is gone).
+    pub fn forget_prefetch(&mut self, slot: Slot) {
+        self.prefetched.remove(&slot);
     }
 
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have
