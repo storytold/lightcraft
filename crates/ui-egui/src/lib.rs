@@ -155,6 +155,8 @@ pub struct LightcraftApp {
     pub caches: Caches,
     pub session: Session,
     pub ui: UiState,
+    /// Last percentage chosen by a manual zoom in the Detail loupe, shared across photos this session.
+    last_detail_zoom: Option<f32>,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,

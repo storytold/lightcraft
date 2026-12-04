@@ -1389,17 +1389,15 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 /// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
+    if resp.clicked() || resp.double_clicked() {
+        if (app.ui.zoom == Zoom::Fit || resp.double_clicked() || !zoomed)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
             let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
             let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
             app.ui.pan = (u, v);
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
-        app.ui.zoom_anim = true;
-    } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
-        app.ui.zoom_anim = true;
+        app.toggle_zoom();
     }
     if zoomed && resp.dragged() {
         pan_image(app, canvas, img, resp.drag_delta());
