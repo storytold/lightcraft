@@ -2,7 +2,7 @@
 //! work (queue, cancel, status, pump, clear). The machinery they drive is [`crate::denoise`].
 //!
 //! Models live in the folder the host provides (`Session::denoise.models_dir`): one subfolder per model with
-//! `model.onnx`, `denoise-model.json` (its manifest) and `installed.json` (what the user accepted and the file's hash),
+//! `model.onnx` (`model.ckpt` for a checkpoint), `denoise-model.json` (its manifest) and `installed.json` (what the user accepted and the file's hash),
 //! plus `settings.json` beside them. Model files, archives and manifests are hostile input: sizes are capped, ids are
 //! validated before they become folder names, and nothing outside a model's own folder is ever touched.
 
@@ -13,7 +13,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_denoise::archive;
 use lightcraft_denoise::hash::sha256_file;
 use lightcraft_denoise::known::{self, Known};
-use lightcraft_denoise::manifest::{self, DenoiserManifest, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES};
+use lightcraft_denoise::manifest::{self, DenoiserManifest, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES, ModelFormat};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -125,6 +125,7 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
         && let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES)
     {
         let m = manifest::parse(&bytes).map_err(|e| bad(c, format!("{}: {e}", sibling.display())))?;
+        local_format(&m, c)?;
         if m.id == lightcraft_denoise::builtin::ID {
             return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
         }
@@ -134,6 +135,19 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
         c,
         "LightCraft does not know this file. A denoise model is an .onnx file with a denoise-model.json beside it that says how to use it \
          (see docs/denoise.md), or an archive LightCraft can fetch itself (`denoise.models.download`)",
+    ))
+}
+
+/// A model chosen as a local file is an ONNX network: its `.onnx` is what the file pickers and `inspect` ask for. Other
+/// formats (the nonlocal match-filter checkpoint) come only from the catalog's download, whose file LightCraft knows.
+fn local_format(m: &DenoiserManifest, c: &str) -> Result<()> {
+    if m.format == ModelFormat::Onnx {
+        return Ok(());
+    }
+    Err(bad(
+        c,
+        "this denoise-model.json describes a model that is not ONNX: a local model must be an .onnx file. Models in other \
+         formats are installed from LightCraft's own list (`denoise.models.download`)",
     ))
 }
 
@@ -161,12 +175,17 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
         ));
     }
     let home = dir.join(&m.id);
-    if home.join("model.onnx").exists() {
+    let file = m.format.file_name();
+    // one installation of an id at a time, in every process sharing this folder: held from the check below through the
+    // clean-up, which is dropped first, so a failed installation never deletes the files of one that finished meanwhile
+    let _lock = InstallLock::take(dir, &m.id).map_err(|e| bad(c, e))?;
+    // an id is taken whatever its format: a folder never holds two models, and the clean-up below never meets another's
+    if occupied(&home) {
         return Err(bad(c, "that model is already installed; remove it before installing a replacement"));
     }
     std::fs::create_dir_all(&home).map_err(|e| fail("could not create the model's folder", e))?;
     let mut cleanup = InstallCleanup { home: home.clone(), armed: true };
-    let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
+    let (part, final_path) = (home.join(format!("{file}.part")), home.join(file));
     let _ = std::fs::remove_file(&part);
     let placed: Result<()> = match ident.entry {
         Some(entry) => {
@@ -196,7 +215,9 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
         }
     };
     // An installed id is immutable: installing again must never destroy a usable model.
-    if final_path.exists() {
+    if occupied(&home) {
+        // another installation finished first: its files are not this one's to clean up
+        cleanup.armed = false;
         let _ = std::fs::remove_file(&part);
         return Err(bad(c, "that model is already installed; remove it before installing a replacement"));
     }
@@ -215,6 +236,44 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     Ok((json!({"installed": row(&m, known::find(&m.id).and_then(|k| host_of(&k)), true, false, &accepted), "model": m.id}), model))
 }
 
+/// Whether a model of any format is installed in `home`.
+fn occupied(home: &Path) -> bool {
+    [ModelFormat::Onnx, ModelFormat::NonlocalMatchFilter].iter().any(|f| home.join(f.file_name()).exists())
+}
+
+/// Held while one installation of a model id runs, across sessions and processes: an exclusive operating-system lock
+/// (`File::try_lock`) on `.<id>.installing` beside the model's folder, as `lensfun_download`'s `DirLock` does. The
+/// system lets go of it when the file closes, however the process ends; the empty file stays, so that a second process
+/// never locks a new file of the same name while the first still holds the old one.
+struct InstallLock {
+    file: std::fs::File,
+}
+
+impl InstallLock {
+    fn take(dir: &Path, id: &str) -> std::result::Result<InstallLock, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let path = dir.join(format!(".{id}.installing"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(InstallLock { file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err("that model is being installed (in another LightCraft window)".into()),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("could not lock {}: {e}", path.display())),
+        }
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Removes only files created for this new installation, including on a worker panic.
 struct InstallCleanup {
     home: PathBuf,
@@ -223,7 +282,7 @@ struct InstallCleanup {
 impl Drop for InstallCleanup {
     fn drop(&mut self) {
         if self.armed {
-            for name in ["model.onnx.part", "model.onnx", "denoise-model.json", "installed.json"] {
+            for name in ["model.onnx.part", "model.onnx", "model.ckpt.part", "model.ckpt", "denoise-model.json", "installed.json"] {
                 let _ = std::fs::remove_file(self.home.join(name));
             }
             let _ = std::fs::remove_dir(&self.home);
@@ -336,9 +395,10 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     };
     let m = manifest::parse(&bytes).map_err(|e| bad(C, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
+    local_format(&m, C)?;
     let dir = models_dir(s, C)?;
     Ok(json!({"kind": "model", "domain": "denoise", "path": path, "fileName": src.file_name().map(|n| n.to_string_lossy()), "model": m,
-        "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": dir.join(&m.id).join("model.onnx").is_file()}))
+        "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": occupied(&dir.join(&m.id))}))
 }
 
 /// What an error says, without the command it came from (for a line shown to the user).

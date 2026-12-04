@@ -173,6 +173,50 @@ RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`.
 RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
 See `DenoiserManifest` for the validated JSON schema.
 
+### Nonlocal Match-Filter (experimental)
+
+The `nlmf-model` Cargo feature, a product-policy switch like `rawnind-model`, offers a second
+download: the raw model of Sánchez-Beeckman and Buades, "Learned Nonlocal Feature Matching and
+Filtering for RAW Image Denoising" (arXiv 2604.17453, 2026), with 25 / 15 / 9 neighbours
+(`rawnoise_25_15_9nbr.ckpt`, release v1.0.0 of `github.com/MIA-UIB/nonlocal-matchfilter`, 184 MB,
+15.3 M parameters). The repository is MIT and states no separate terms for the weights. They were
+trained on clean images curated from SID, ELD, SIDD, RawNIND, CRVD, ReCRVD and a Nikon set, with
+modelled sensor noise, and some of those datasets have terms of their own. So the catalog records
+commercial use as **unknown**, and the user is told so before downloading.
+
+The file is a PyTorch checkpoint, not ONNX (its nonlocal block samples learned offsets, which the
+ONNX subset cannot express). `lightcraft_denoise::torch` reads its tensors without running its
+pickle, and `lightcraft_denoise::nlmf` is our own description of the network, written from the
+paper and the shapes of the published weights. The manifest says `"format": "nonlocalMatchFilter"`,
+and the installed file is `model.ckpt`. It installs only from the catalog's download: the local file paths
+(`denoise.models.inspect`, and `denoise.models.install` with an `.onnx` and its `denoise-model.json`) take ONNX models
+and refuse a manifest that declares another format.
+
+It is a raw-to-raw denoiser. Each tile's four planes go in with a map of the noise's standard
+deviation, `sqrt(a·v + b)`, from the photo's own measured noise (the built-in denoiser's
+estimate). The four cleaned planes come back and the built-in demosaic makes camera RGB from them.
+Tiles are 128 cells with a 16-cell overlap and no gain correction. A wider overlap was tested and is not worth
+its cost: with 48 cells a synthetic noisy mosaic came out just as close to the truth, 2.7 times slower.
+
+It runs on the graphics card (`lightcraft_gpu::nlmf`) when there is one: the same network from the same weights, the
+dense convolutions on the denoise networks' matrix-product kernel and five small kernels for the rest. The card is
+checked against the processor on a tile when it is first used and must agree to 1e-3 and be faster; a tile it fails
+runs on the processor. On an RTX 3050 laptop card a 128-cell tile takes about 160 ms (the processor about 1.3 to
+1.9 s), so a 20 MP ISO 3200 photo takes about 85 s, against 15 minutes on the processor.
+
+On the processor alone a 128-cell tile is about
+97 G multiply-adds, about 1.2 to 1.5 s on an i7-12700H laptop processor, so a 20 MP photo takes about ten
+minutes. The three 800 × 800 matrix products of each full-resolution block are most of it, and they already run near
+the processor's limit (about 140 G multiply-adds a second there).
+
+Limits: it cannot be served to other computers (`denoise-serve`), and it is Bayer only. To check the
+weights:
+
+```
+LC_NLMF_CKPT=<rawnoise_25_15_9nbr.ckpt> cargo test --release -p lightcraft-denoise --features runtime --lib nlmf -- --ignored --nocapture
+LC_NLMF_CKPT=<rawnoise_25_15_9nbr.ckpt> cargo test --release -p lightcraft-gpu --features denoise --lib nlmf -- --ignored --nocapture
+```
+
 ## Photos, previews and exports
 
 Original RAW files stay untouched. A cleaned picture is cached under

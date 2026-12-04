@@ -210,9 +210,16 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     }
     let decoded = began.elapsed();
     let model = loaded(spec)?;
-    // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
-    let scratch =
-        model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
+    // a model told this photo's noise sets up its runner (and its card) first: it says how much memory a tile needs. Setting
+    // a card up runs a check tile on the processor, so that has a permit of its own, given back before the photo's
+    let photo = {
+        let _setup = crate::memory::work_gate().acquire(model.bytes_per_tile());
+        model.for_photo(&mosaic.data, mosaic.width, mosaic.height, spec.run_on)
+    };
+    // Packed input, returned RGB and the preceding group's RGB overlap while tiles run; the runner chosen for this photo
+    // says what one of its tiles needs
+    let per_tile = photo.as_ref().map_or_else(|| model.bytes_per_tile(), |p| p.2);
+    let scratch = per_tile.saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
     let (_, budget) = crate::memory::work_gate().usage();
     let parallel = spec.parallel.clamp(1, 4).min((budget / scratch.max(1)).max(1));
     let _held = crate::memory::work_gate().acquire(mosaic.data.len().saturating_mul(20).saturating_add(scratch.saturating_mul(parallel)));
@@ -220,7 +227,14 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
-    let (runner, parallel) = model.runner(spec.run_on, parallel);
+    // a model that splits each tile across threads runs few tiles at once, on the threads the pace allows
+    let (runner, parallel, threads) = match &photo {
+        Some((r, at_once, _)) => (r.as_ref(), parallel.min(*at_once), spec.parallel.max(1)),
+        None => {
+            let (r, p) = model.runner(spec.run_on, parallel);
+            (r, p, p.max(1))
+        }
+    };
     let params = Params {
         tile: spec.manifest.tile as usize,
         overlap: spec.manifest.overlap as usize,
@@ -237,7 +251,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     let ctl = Control { cancel: progress.map(|p| &p.cancel), progress: Some(&report) };
     // the tiles run on threads of their own, so a busy window's renders keep theirs
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(params.parallel)
+        .num_threads(threads)
         .stack_size(STACK)
         .thread_name(|i| format!("denoise-{i}"))
         .build()
