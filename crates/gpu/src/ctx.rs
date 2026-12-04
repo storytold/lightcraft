@@ -30,7 +30,7 @@ const MODULES: &[Module] = &[
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
-        entries: &["box_h", "box_v", "minmax", "median_h", "median_v"],
+        entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
     },
     Module {
         src: include_str!("wgsl/gauss.wgsl"),
@@ -198,10 +198,11 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // Only the median kernels (`blur.wgsl`, `med_tile`) use workgroup memory, and they
-            // load every element they read before the barrier, so wgpu's default zeroing is not
-            // needed. On DX12 it is written out as one assignment per element, which made FXC take
-            // about 87 s over these kernels at every start of a release build.
+            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
+            // workgroup memory, and they write every element they read before the barrier, so
+            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
+            // element, which made FXC take about 87 s over these kernels at every start of a
+            // release build.
             compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
@@ -431,6 +432,8 @@ fn constants() -> String {
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
     s += &format!("const TONE_MIN_GAIN: f32 = {:?};\n", 2f32.powf(LUT_MIN_EV));
+    use lightcraft_pipeline::proraw::{LR_KNOT_STEP, LR_KNOT0, LR_KNOTS};
+    s += &format!("const LR_K0: f32 = {LR_KNOT0:?};\nconst LR_KSTEP: f32 = {LR_KNOT_STEP:?};\nconst LR_KN: u32 = {LR_KNOTS}u;\n");
     let b = lightcraft_pipeline::geometry::BLANK;
     s += &format!("const BLANK_R: f32 = {:?};\nconst BLANK_G: f32 = {:?};\nconst BLANK_B: f32 = {:?};\n", b[0], b[1], b[2]);
     s += &format!(
