@@ -148,18 +148,22 @@ fn preferences_persist_with_the_library() {
 fn the_face_region_frame_persists_with_the_library() {
     use lightcraft_meta::RegionFrame;
     let lib = temp_dir("region-frame");
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
-    let r = s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
-    assert_eq!(r["regionFrame"], "stored");
-    assert!(s.execute("library.xmpPreferences", &json!({"regionFrame": "sideways"})).is_err());
-    assert_eq!(s.xmp.region_frame, RegionFrame::Stored, "a refused value changes nothing");
-    s.close_library().unwrap();
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    assert_eq!(s.xmp.region_frame, RegionFrame::Stored);
-    s.close_library().unwrap();
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
+        let r = s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+        assert_eq!(r["regionFrame"], "stored");
+        assert!(s.execute("library.xmpPreferences", &json!({"regionFrame": "sideways"})).is_err());
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored, "a refused value changes nothing");
+        s.close_library().unwrap();
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored);
+        s.close_library().unwrap();
+    }
     std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true}}"#).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
