@@ -137,12 +137,17 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
     }
 }
 
-/// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for
-/// Illuminant A and D65 (Fujifilm RAF) comes with no points: the points between them are worked out here.
+/// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for two
+/// lights comes with no points: the points between them are worked out here. The lights are Illuminant A and D65
+/// (Fujifilm RAF) unless the file names others (Panasonic and Leica RW2/RWL: 3200 K studio tungsten and D55).
 fn kelvin_presets(k: &craft_raw::kelvin::KelvinPresets) -> Option<crate::kelvin_presets::KelvinPresets> {
-    match k.neutral_pair() {
-        Some([a, d65]) => crate::kelvin_presets::KelvinPresets::from_neutral_pair(a, d65),
-        None => crate::kelvin_presets::KelvinPresets::new(k.points().iter().copied()),
+    use crate::kelvin_presets::KelvinPresets;
+    match (k.neutral_pair(), k.neutral_lights()) {
+        (Some([warm, cool]), Some(lights)) => {
+            KelvinPresets::from_neutral_lights(lights.map(|[x, y]| Xy::new(x, y)), [warm, cool])
+        }
+        (Some([a, d65]), None) => KelvinPresets::from_neutral_pair(a, d65),
+        (None, _) => KelvinPresets::new(k.points().iter().copied()),
     }
 }
 
@@ -244,6 +249,27 @@ mod tests {
         let c = color(craft_raw::ColorData { kelvin_presets: pair, ..Default::default() });
         assert_eq!(c.kelvin_presets, crate::kelvin_presets::KelvinPresets::from_neutral_pair(A, D65));
         assert!(c.kelvin_presets.is_some());
+    }
+
+    /// A Panasonic/Leica RW2 records its whites for the 3200 K studio tungsten lamp and D55, not A and D65: those
+    /// lights reach LightCraft's scale, so each white reads at its own light's temperature.
+    #[test]
+    fn a_two_light_rw2_pair_keeps_its_lights() {
+        const TUNGSTEN_3200: [f64; 2] = [0.423_181_806_762_695_35, 0.399_077_685_165_656_9];
+        const D55: [f64; 2] = [0.33242, 0.34743];
+        let (warm, cool) = ([1.30, 1.0, 2.60], [2.05, 1.0, 1.55]);
+        let presets = craft_raw::kelvin::KelvinPresets::from_neutral_lights([TUNGSTEN_3200, D55], warm, cool);
+        assert_eq!(presets.as_ref().and_then(|k| k.neutral_lights()), Some([TUNGSTEN_3200, D55]));
+        let c = color(craft_raw::ColorData { kelvin_presets: presets, ..Default::default() });
+        let lights = [Xy::new(TUNGSTEN_3200[0], TUNGSTEN_3200[1]), Xy::new(D55[0], D55[1])];
+        let k = c.kelvin_presets.expect("a two-light pair gives a Kelvin scale");
+        assert_eq!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_lights(lights, [warm, cool]).as_ref());
+        assert_ne!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_pair(warm, cool).as_ref());
+        for (m, light) in [(warm, lights[0]), (cool, lights[1])] {
+            let want = lightcraft_color::cct::xy_to_temp_tint(light).0;
+            let (got, _) = k.temp_tint(m).expect("a recorded white reads back");
+            assert!((got - want).abs() < 1.0, "{m:?} reads {got} K, its light is {want} K");
+        }
     }
 
     #[test]

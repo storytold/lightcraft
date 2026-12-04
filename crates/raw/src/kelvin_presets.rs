@@ -137,10 +137,21 @@ const MODELS: &[(&str, &str)] = &[
 const FUJI_MODELS: &[&str] = &["X-T20", "X-T2", "X-Pro2", "X-E3", "X-H1", "X100F"];
 
 /// Brands whose every body of a format that stores its presets is covered, with the models that do not store them.
-/// Sony: the SR2 private data in ARW (all of 369 bodies' files in the corpus carry it but the DSC-R1's); Panasonic
-/// and Leica: the RW2 white balance table (all of 132 models carry it). A covered model whose file lacks the presets
-/// reads as D65 (about 6500 K) instead of relative, so only formats whose files nearly always carry them are here.
-const BRANDS: &[(&str, &[&str])] = &[("SONY", &["DSC-R1"]), ("PANASONIC", &[]), ("LEICA", &[]), ("PENTAX", &["K-3 Mark III Monochrome"])];
+/// A covered model whose file lacks the presets reads as D65 (about 6500 K) instead of relative, so only formats
+/// whose files nearly always carry them are here. Counted over 9,439 Sony, Panasonic, Leica and Pentax raws (the
+/// reporter samples, CC0 raw.pixls.us, the held-out raw.pixls.us NC set and a private library), header decode:
+/// - Sony ARW: 622 of 674 files carry the SR2 presets. The other 52 are lossless-compressed ARWs stored as linear
+///   RGB (YCbCr tiles), for which craft-raw reads no presets; those bodies' other files carry them. The DSC-R1 (SR2)
+///   has none.
+/// - Panasonic RW2 and Leica RWL: all 8,535 files carry the white balance table.
+/// - Pentax PEF: every body from the K10D on carries `KelvinWB_*`; the 2003–2006 bodies before it and the K-3 Mark
+///   III Monochrome do not.
+const BRANDS: &[(&str, &[&str])] = &[
+    ("SONY", &["DSC-R1"]),
+    ("PANASONIC", &[]),
+    ("LEICA", &[]),
+    ("PENTAX", &["*ist D", "*ist DS", "*ist DS2", "*ist DL", "*ist DL2", "K100D", "K100D Super", "K110D", "K-3 Mark III Monochrome"]),
+];
 
 /// Whether a raw of this Exif make and model is edited in Kelvin through its presets (when it has no colour
 /// matrices of its own or measured: see [`crate::spectral::find`], which comes first), from the file's presets or
@@ -177,8 +188,17 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
 /// [`covers`] for make and model joined by a space, as the catalog keeps them (`"SONY ILCA-99M2"`).
 pub fn covers_camera(camera: &str) -> bool {
     let words: Vec<&str> = camera.split_whitespace().collect();
+    // a skipped model ends the string: no split may cover it ("PENTAX *ist" + "DS" would read as a PENTAX body "DS")
+    let skipped = BRANDS.iter().any(|(b, skip)| {
+        skip.iter().any(|s| {
+            let n = s.split_whitespace().count();
+            words.len() > n
+                && words[words.len() - n..].join(" ").eq_ignore_ascii_case(s)
+                && words[..words.len() - n].iter().any(|w| w.eq_ignore_ascii_case(b))
+        })
+    });
     // the make can be several words ("NIKON CORPORATION"), so try every split, as `spectral::find_camera` does
-    (1..words.len()).any(|i| covers(Some(&words[..i].join(" ")), &words[i..].join(" "))) || covers(None, camera)
+    !skipped && ((1..words.len()).any(|i| covers(Some(&words[..i].join(" ")), &words[i..].join(" "))) || covers(None, camera))
 }
 
 /// Most points a curve keeps (Canon writes about seven at a stated temperature, Sony five).
@@ -561,6 +581,7 @@ mod tests {
             "Canon EOS DIGITAL REBEL XSi",
             "RICOH PENTAX K-1 Mark II",
             "PENTAX K-7",
+            "PENTAX K10D",
         ] {
             assert!(covers_camera(c), "{c}");
         }
@@ -574,9 +595,17 @@ mod tests {
             "SONY",
             "Canon Canon PowerShot G1 X Mark II",
             "NIKON PowerShot G1 X Mark III",
+            "PENTAX *ist DS",
+            "PENTAX K100D Super",
+            "RICOH PENTAX K-3 Mark III Monochrome",
+            "PENTAX K-3 Mark III Monochrome",
+            "PENTAX Corporation PENTAX K110D",
         ] {
             assert!(!covers_camera(c), "{c}");
         }
         assert!(covers(Some("SONY"), "ILCA-99M2") && covers(None, "ILCA-99M2") && !covers(Some("NIKON CORPORATION"), "ILCA-99M2"));
+        // the Pentax bodies before the K10D write no Kelvin presets, so they stay relative
+        assert!(!covers(Some("PENTAX Corporation"), "PENTAX *ist DS") && !covers(Some("PENTAX Corporation"), "PENTAX K110D"));
+        assert!(covers(Some("PENTAX Corporation"), "PENTAX K10D"));
     }
 }
