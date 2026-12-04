@@ -3,6 +3,25 @@ use super::*;
 mod settings_keyboard_contract;
 
 #[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
+#[test]
 fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
@@ -84,6 +103,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: false,
             control: None,
             seed_demo: true,
+            skip_update_check: false,
         })
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -106,6 +126,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: true,
             control: None,
             seed_demo: false,
+            skip_update_check: false,
         })
     );
 }

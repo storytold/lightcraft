@@ -47,6 +47,10 @@ pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
     command_tools: bool,
+    /// The last `tools/list` could not include the command tools (the backend was unreachable).
+    commands_unlisted: bool,
+    /// Notifications queued for the client, drained by [`Self::take_notifications`].
+    outbox: Vec<String>,
     wire: Option<progress::Wire>,
     current: Option<(Value, Option<Value>)>,
     suppress: Arc<AtomicBool>,
@@ -78,7 +82,16 @@ fn photo_id(s: &str) -> Option<u64> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, command_tools: true, wire: None, current: None, suppress: Arc::new(AtomicBool::new(false)) }
+        Self {
+            backend,
+            initialized: false,
+            command_tools: true,
+            commands_unlisted: false,
+            outbox: Vec::new(),
+            wire: None,
+            current: None,
+            suppress: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
@@ -103,6 +116,13 @@ impl Server {
     /// For a process serving stdin, use [`Self::serve_stdio`] instead.
     pub fn serve(&mut self, input: impl BufRead + Send, output: impl Write + Send) -> std::io::Result<()> {
         self.serve_wire(input, output)
+    }
+
+    /// Drain the notifications the server queued while handling requests (currently
+    /// `notifications/tools/list_changed`, once the command tools become listable). Send each line
+    /// to the client after the reply that [`Self::handle_line`] returned; [`Self::serve`] does this itself.
+    pub fn take_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbox)
     }
 
     /// Handle one line; returns the reply line (None for notifications and blank lines).
@@ -154,6 +174,9 @@ impl Server {
         self.suppress.store(false, Ordering::Relaxed);
         let result = self.request(method, &params);
         self.current = None;
+        if matches!(method, "tools/call" | "resources/read") {
+            self.announce_commands_when_listable();
+        }
         if self.suppress.swap(false, Ordering::Relaxed) {
             return None;
         }
@@ -181,7 +204,7 @@ impl Server {
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
                 Ok(json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
                     "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
                 }))
@@ -189,7 +212,8 @@ impl Server {
             "ping" => Ok(json!({})),
             "tools/list" => {
                 let command_tools = self.command_tools;
-                let tools = self.guarded(|b| tool_definitions(b, command_tools)).map_err(|e| (INTERNAL_ERROR, e))?;
+                let (tools, unlisted) = self.guarded(|b| tool_definitions(b, command_tools)).map_err(|e| (INTERNAL_ERROR, e))?;
+                self.note_unlisted(unlisted);
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => {
@@ -262,6 +286,27 @@ impl Server {
 }
 
 impl Server {
+    /// Remember whether `tools/list` lacked the command tools. The reason goes to stderr once per failure state.
+    fn note_unlisted(&mut self, unlisted: Option<String>) {
+        if let Some(reason) = &unlisted
+            && !self.commands_unlisted
+        {
+            eprintln!("lightcraft-cli mcp: command tools could not be listed ({reason}); will announce them when LightCraft is reachable");
+        }
+        self.commands_unlisted = unlisted.is_some();
+    }
+
+    /// After a failed command listing, probe the backend; once it answers, queue `tools/list_changed` (once).
+    fn announce_commands_when_listable(&mut self) {
+        if !self.commands_unlisted {
+            return;
+        }
+        if matches!(self.guarded(|b| b.call("engine.commands", json!({}))), Ok(Ok(Value::Array(_)))) {
+            self.commands_unlisted = false;
+            self.outbox.push(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string());
+        }
+    }
+
     /// Escaped backend panics become errors; subsequent requests can keep using the session.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut dyn Backend) -> T) -> Result<T, String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self.backend.as_mut()))).map_err(|p| {
