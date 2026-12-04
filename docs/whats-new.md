@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Zoom to 1600 %
+- The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
+  menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
+  (issue #2652).
+
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,
