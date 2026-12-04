@@ -89,7 +89,7 @@ impl Rig {
     fn pressed(&mut self, events: Vec<egui::Event>) -> (Vec<String>, Vec<(&'static str, Value)>) {
         let app = &mut self.app;
         let mut found = None;
-        let mut out = self.ctx.run_ui(Self::raw(events), |ui| found = Some(super::pressed_commands(app, ui.ctx())));
+        let mut out = self.ctx.run_ui(Self::raw(events), |ui| found = Some(super::pressed_commands(app, ui.ctx(), Vec::new())));
         out.textures_delta.clear();
         let (fire, aliased, _h_press) = found.unwrap();
         (fire, aliased)
@@ -153,6 +153,25 @@ fn menu_keys(app: &LightcraftApp, command: &str) -> Vec<Option<String>> {
     let mut out = Vec::new();
     for (_, nodes) in crate::menubar::menu_bar(app) {
         walk(&nodes, command, &mut out);
+    }
+    out
+}
+
+/// The command and params of every menu row that shows the shortcut `sc`: what the native menu bar stores for the row and
+/// runs when its accelerator is pressed or the row is clicked.
+fn menu_rows_with_key(app: &LightcraftApp, sc: &str) -> Vec<(String, Value)> {
+    fn walk(nodes: &[MenuNode], sc: &str, out: &mut Vec<(String, Value)>) {
+        for node in nodes {
+            match node {
+                MenuNode::Item { id, params, shortcut, .. } if shortcut.as_deref() == Some(sc) => out.push((id.clone(), params.clone())),
+                MenuNode::Submenu { children, .. } => walk(children, sc, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (_, nodes) in crate::menubar::menu_bar(app) {
+        walk(&nodes, sc, &mut out);
     }
     out
 }
@@ -408,6 +427,26 @@ fn the_menus_rating_and_label_rows_show_the_keys_they_have() {
     super::assign(&mut rig.app.ui.settings.keymap, "photo.labelBlue", None).unwrap();
     assert_eq!(menu_keys(&rig.app, "photo.rate"), some(&["0", "1", "2", "F3", "4", "5"]));
     assert_eq!(menu_keys(&rig.app, "photo.label"), [Some("6"), Some("7"), Some("Alt+8"), None, None].map(|k| k.map(str::to_string)));
+}
+
+/// On macOS a ⌘ or function key given to a rating or label reaches the app through the native menu bar, which runs the
+/// row that shows the key with the row's own params (`NativeMenu::update` hands them to `run_native_command`). The row
+/// that shows a moved key sets that key's rating or label, not another row's.
+#[test]
+fn a_moved_key_runs_its_own_rating_or_label_from_the_native_menu() {
+    for (n, (id, _, _)) in COMMANDS.iter().enumerate() {
+        let mut rig = Rig::new();
+        // start from another rating, so clearing and every rating change something
+        let start = if n == 5 { 1 } else { 5 };
+        rig.app.run(&format!("photo.rate{start}"), json!({})).unwrap();
+        let sc = format!("Cmd+F{}", n + 1);
+        rig.assign(id, &sc);
+        let rows = menu_rows_with_key(&rig.app, &sc);
+        assert_eq!(rows.len(), 1, "{id}: one menu row shows {sc}");
+        let (command, params) = rows.into_iter().next().unwrap();
+        assert_eq!(crate::menubar::run_native_command(&mut rig.app, &command, params), crate::menubar::NativeCommand::Run);
+        assert!(did(&rig, n), "{id}: the {sc} row set what {id} sets");
+    }
 }
 
 #[test]
