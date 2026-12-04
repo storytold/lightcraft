@@ -263,6 +263,25 @@ fn reading_metadata_leaves_the_sidecar_alone_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The open-time keyword repair runs outside a command, so it writes the repaired photos' sidecars itself
+/// when automatic XMP writing is on (CodeRabbit on #2922): another app reading the sidecar sees one keyword a line.
+#[test]
+fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("split-keywords-autowrite");
+    write_png(&src.join("frame.png"), 6);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["Bride\r\nGroom".into()];
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.split_multiline_keywords(), 1);
+    let xmp = std::fs::read_to_string(src.join("frame.xmp")).expect("the sidecar is written");
+    assert!(xmp.contains(">Bride<") && xmp.contains(">Groom<") && !xmp.contains("Bride\r") && !xmp.contains("Bride\n"), "{xmp}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Issue #934, the round trip the write-back broke: after a read with auto-write on, another app
 /// changes `crs:Exposure2012` from 0.5 to 1.2 (keeping the rest of the file), and the next read
 /// takes 1.2.
@@ -624,6 +643,25 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar that says nothing beside a photo whose file states an orientation isn't one the import counts: the
+/// file's orientation goes to a sidecar that said something, not into an empty one (#2674, #2589).
+#[test]
+fn an_empty_sidecar_beside_a_turned_photo_is_not_counted() {
+    let src = temp_dir("regions-empty-sidecar");
+    let file = src.join("p.jpg");
+    write_turned_jpeg(&file, None);
+    std::fs::write(
+        src.join("p.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["sidecars"], 0, "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1753,6 +1791,116 @@ fn gps_typed_in_is_saved_to_xmp() {
     assert!(s.execute("photo.setMeta", &json!({"gps": "north pole-ish"})).is_err());
     s.execute("photo.setMeta", &json!({"gps": null})).unwrap();
     assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+}
+
+/// Geotagging from the map (`photo.setGps`, `photo.removeGps`) writes the position to the sidecar
+/// as EXIF GPS in XMP; removing it, or undoing the geotag, removes it from the sidecar (before,
+/// the old position stayed there: GPS was replaced only by a new value). Ported from PR #810.
+#[test]
+fn map_geotag_writes_gps_to_the_sidecar_and_removing_or_undoing_takes_it_out() {
+    let src = temp_dir("geotag");
+    let lib = temp_dir("geotag-lib");
+    write_png(&src.join("g.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": -33.8568, "lon": 151.2153})).unwrap();
+    let g = gps_in(&sidecar).expect("GPS written to the sidecar");
+    assert!((g.latitude + 33.8568).abs() < 1e-5 && (g.longitude - 151.2153).abs() < 1e-5, "{g:?}");
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(sidecar.is_file());
+    assert!(gps_in(&sidecar).is_none(), "removed from the sidecar");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(gps_in(&sidecar).is_some_and(|g| (g.latitude + 33.8568).abs() < 1e-5), "undo writes it back");
+    // undoing the geotag itself takes the position out of the sidecar again
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+    assert!(gps_in(&sidecar).is_none(), "an undone geotag leaves no GPS in the sidecar");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A position cleared with automatic writing off still leaves the sidecar when it is saved after
+/// the library was closed and opened again: which photos' GPS is LightCraft's is kept with the
+/// library (`prefs.json` `gpsOwned`), not only for the session.
+#[test]
+fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
+    let src = temp_dir("geotag-reopen");
+    let lib = temp_dir("geotag-reopen-lib");
+    write_png(&src.join("g.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 45.0, "lon": 6.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some());
+    // cleared, not written (automatic writing is off), and the library closed
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some(), "not written yet");
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.gps_edited.contains(&id), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_none(), "the cleared position leaves the sidecar");
+    drop(s);
+    // a damaged entry costs only itself
+    let prefs = lib.join("prefs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    v["gpsOwned"] = json!(["x", -1, 1e300, id.0, 987_654_321]);
+    std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.gps_edited.iter().copied().collect::<Vec<_>>(), vec![id], "only this library's photos");
+    assert!(s.take_library_warnings().is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
+/// sidecar is rewritten; and photo ids are per library, so a geotag in one library doesn't make
+/// the same id's photo in the next one claim its sidecar's GPS. Ported from PR #810.
+#[test]
+fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
+    let src_a = temp_dir("geotag-a");
+    let src_b = temp_dir("geotag-b");
+    let (lib_a, lib_b) = (temp_dir("geotag-lib-a"), temp_dir("geotag-lib-b"));
+    write_png(&src_a.join("a.png"), 3);
+    write_png(&src_b.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib_a, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_a.to_string_lossy()]})).unwrap();
+    let id_a = only(&s);
+    s.execute("photo.setGps", &json!({"ids": [id_a.0], "lat": 10.0, "lon": 20.0})).unwrap();
+    s.open_library(&lib_b, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_b.to_string_lossy()]})).unwrap();
+    let id_b = only(&s);
+    assert_eq!(id_a, id_b, "the test needs the same id in both libraries");
+    assert!(s.catalog.photo(id_b).unwrap().meta.gps.is_none());
+    // another app put a position in the new photo's sidecar
+    let foreign = lightcraft_meta::Metadata {
+        gps: Some(lightcraft_meta::Gps { latitude: -33.8568, longitude: 151.2153, altitude: None }),
+        ..Default::default()
+    };
+    let sidecar = src_b.join("b.xmp");
+    std::fs::write(&sidecar, lightcraft_meta::write_xmp(&foreign, None)).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id_b.0], "rating": 3})).unwrap();
+    let back = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(back.metadata.rating, Some(3), "the sidecar was written");
+    let g = back.metadata.gps.expect("the other app's GPS stays");
+    assert!((g.latitude + 33.8568).abs() < 1e-5, "{g:?}");
+    for d in [src_a, src_b, lib_a, lib_b] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// DNG export compression: lossless, zip and none all decode; none is the biggest.
