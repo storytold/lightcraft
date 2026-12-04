@@ -2381,7 +2381,10 @@ fn the_selection_bar_spans_the_row() {
     let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
     assert!(row.height() + 0.5 >= toggle.height(), "revealed row {row:?}, disclosure {toggle:?}");
     let (clip, pinned) = h.view.ctx.data(|d| {
-        (d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")), d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten())
+        (
+            d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")),
+            d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten(),
+        )
     });
     let clip = clip.expect("the sidebar scroll viewport was drawn");
     let visible_top = pinned.map_or(clip.top(), |header| clip.top().max(header.bottom()));
