@@ -16,7 +16,7 @@ photo's own tone instead: the file's DNG tone curve, or else the curve fitted to
 
 - **The base curve is a different one.** Lightroom's default curve lifts the midtones more and rolls off into white
   later than a typical camera JPEG's. On 5 held-out Panasonic Lumix DC-S9 raws with the Adobe Standard profile, the
-  unedited V8 render is off by 5.03 in lightness (RMS, OkLab × 100), and brighter by 2.41 on average.
+  unedited V17 render is off by 5.03 in lightness (RMS, OkLab × 100), and brighter by 2.41 on average.
 - **It is applied to luminance, not to the channels.** V17 scales all three channels by the curve's change in
   luminance. Lightroom applies the curve to the largest and the smallest channel in linear ProPhoto RGB, and the
   middle channel keeps its relative position between them. On the 327 colour patches of the neutral chart this rule
