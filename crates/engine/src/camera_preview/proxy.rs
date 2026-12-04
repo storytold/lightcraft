@@ -1,7 +1,7 @@
 use super::colour::{PROFILE_PROXY, PROXY, file_local_look};
 use super::hue_sat::fit_hue_sat;
 use super::look_fit::{
-    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, apply_vignetting, clip_mask, correct_vignetting, database_vignetting,
+    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, apply_vignetting, clip_mask, correct_vignetting, database_vignetting, sensor_clip,
     vignetting_amount_from_gains, without_clipped,
 };
 use super::mono::monochrome;
@@ -152,7 +152,7 @@ pub(super) fn framed_proxies<'a>(
     // Fixed, bounded proxy: the selected look cannot depend on thumbnail/export resolution.
     let k = (crop.width.max(crop.height).div_ceil(edge as usize).max(2)).div_ceil(2) * 2;
     let mut sensor = sensor_proxy(raw, k, edge as usize)?;
-    let mut clipped = clip_mask(&sensor);
+    let mut clipped = clip_mask(&sensor, sensor_clip(raw));
     let mut frame = ProxyFrame::new(raw.orientation);
     let embedded = match profile {
         ProxyLens::PerFile(lens) | ProxyLens::Pooled(lens) => lens,
@@ -908,7 +908,7 @@ pub(super) fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &
 }
 
 pub(super) fn sensor_proxy(raw: &RawImage, k: usize, edge: usize) -> Option<Rgb32f> {
-    Some(match raw.develop_binned(k, SENSOR_CLIP).ok()? {
+    Some(match raw.develop_binned(k, sensor_clip(raw)).ok()? {
         Some(sensor) => sensor,
         // Lens opcodes cannot be applied to a binned mosaic: they are defined at full resolution.
         None if (raw.cpp == 3 && raw.cfa.is_none()) || (raw.format == RawFormat::Dng && !raw.opcodes.list3.is_empty()) => {

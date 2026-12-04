@@ -7,7 +7,9 @@
 //! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
 //!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
-//!   ([`crate::kelvin_builtin`]).
+//!   ([`crate::kelvin_builtin`]);
+//! - a CR3 whose white level `craft-raw` raised above Canon's stated one records how far
+//!   ([`ColorData::white_extension_ev`]).
 
 use craft_tiff::{Tiff, tags as t};
 use lightcraft_color::Xy;
@@ -21,8 +23,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
     let mut img = if mode == Mode::Full || estimate_wb {
         let raw = craft_raw::decode(bytes)?;
+        let extension = white_extension(bytes, &raw);
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
-        image(raw, metadata)
+        let mut img = image(raw, metadata);
+        img.color.white_extension_ev = extension;
+        img
     } else {
         let info = craft_raw::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
@@ -36,6 +41,18 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     }
     finish(&mut img);
     Ok(img)
+}
+
+/// How far `craft-raw` raised a CR3's white level above the one Canon states (see `docs/cr3.md` → White level), in
+/// stops: it adds that to a full decode's baseline exposure, which the header probe, seeing no samples, leaves out.
+/// 0 for every other format, and when the probe fails.
+fn white_extension(bytes: &[u8], raw: &craft_raw::RawImage) -> f64 {
+    if raw.format != RawFormat::Cr3 {
+        return 0.0;
+    }
+    let Ok(stated) = craft_raw::probe_info(bytes) else { return 0.0 };
+    let ev = raw.color.baseline_exposure - stated.color.baseline_exposure;
+    if ev.is_finite() && ev > 0.0 { ev } else { 0.0 }
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
@@ -131,6 +148,7 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         as_shot_neutral: c.as_shot_neutral,
         as_shot_white_xy: c.as_shot_white_xy.map(|[x, y]| Xy::new(x, y)),
         baseline_exposure: c.baseline_exposure,
+        white_extension_ev: 0.0,
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
