@@ -29,11 +29,13 @@ All algorithms are our own implementations from published papers (cited in the m
 Panorama and HDR panorama results include `used` (source photo IDs, in source order),
 `omitted` (`{id, path, reason: "notRegistered"}`), and `pairs`. Each pair has `a` and `b`
 (source photo ID arrays), `matches`, `inliers` (null if no fit was returned), and `status`:
-`insufficientMatches`, `noModel`, `rejected`, or `accepted`. HDR panorama expands each
-stitched bracket to all of its source photos. The result keeps the first 1,024 pairs in
-input order. `pairsTruncated` is true when there are more pairs. All pairs are still
-verified, and the `used` and `omitted` lists cover every source photo. A preview and a full
-merge can use different photos because they run at different resolutions.
+`insufficientMatches`, `noModel`, `rejected`, `accepted`, or `notShortlisted` (with more
+than seven photos, a pair is only verified in full when it is among either photo's six best
+candidates or consecutive in input order; `matches` then counts a quick coarse comparison).
+HDR panorama expands each stitched bracket to all of its source photos. The result keeps the
+first 1,024 pairs in input order. `pairsTruncated` is true when there are more pairs. The
+`used` and `omitted` lists cover every source photo. A preview and a full merge can use
+different photos because they run at different resolutions.
 
 The preview lists omitted filenames and the included count. The completion message uses
 the final merge's count. When the final merge omits photos, a Photo Merge Result dialog lists
