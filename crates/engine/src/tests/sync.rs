@@ -757,3 +757,57 @@ fn removing_missing_photos_takes_them_out_of_their_stacks() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.stack_of(b).is_some(), "one undo step puts b back in its stack");
 }
+
+#[test]
+fn a_scan_for_missing_photos_probes_only_files_the_size_of_a_missing_one() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = Scratch::new("lite");
+    let mut s = library(&dir);
+    let scan_for_missing = |s: &mut Session| {
+        let input = crate::sync::SyncInput::new(s, &dir.path("trip"), false).unwrap().for_missing();
+        let progress = crate::sync::SyncProgress::default();
+        let c = crate::sync::scan_with(input, &progress);
+        (c, progress.files.total.load(Relaxed), progress.files_listed.load(Relaxed))
+    };
+    // (a file of a size no photo has)
+    std::fs::write(dir.path("trip/notes.jpg"), vec![7u8; 5]).unwrap();
+    let (c, probed, listed) = scan_for_missing(&mut s);
+    assert!(c.missing.is_empty() && probed == 0 && listed > probed, "nothing is missing: no file is probed ({probed} of {listed})");
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let (c, probed, listed) = scan_for_missing(&mut s);
+    assert_eq!(c.missing.len(), 1);
+    assert!(probed < listed, "only a file of the missing photo's size is probed ({probed} of {listed})");
+}
+
+#[test]
+fn removing_only_what_is_missing_leaves_a_photo_whose_file_moved_inside_the_folder() {
+    let dir = Scratch::new("removemoved");
+    let mut s = library(&dir);
+    std::fs::create_dir_all(dir.path("trip/later")).unwrap();
+    std::fs::rename(dir.path("trip/day1/b.png"), dir.path("trip/later/b.png")).unwrap();
+    std::fs::remove_file(dir.path("trip/a.png")).unwrap();
+    let r =
+        s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "relinkMoved": false, "removeMissing": true})).unwrap();
+    assert_eq!((r["removed"].as_u64(), r["relinked"].as_u64()), (Some(1), Some(0)), "{r}");
+    let b = s.catalog.photos().find(|p| p.file_name == "b.png").unwrap();
+    assert!(b.in_library(), "the moved photo is still in the library");
+}
+
+#[test]
+fn a_missing_photo_with_no_size_on_record_makes_the_scan_probe_nothing() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = Scratch::new("nosize");
+    let mut s = library(&dir);
+    std::fs::write(dir.path("trip/notes.jpg"), vec![7u8; 5]).unwrap();
+    let id = s.catalog.alloc_photo_id();
+    // (as a photo taken over from a Lightroom catalog: no size, no hash)
+    let p = Photo::new(id, Source::File { path: dir.path("trip/gone.png") }, "gone.png", "PNG", 24, 16, "2026-01-01T10:00:00");
+    assert_eq!(p.file_size, 0);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let input = crate::sync::SyncInput::new(&mut s, &dir.path("trip"), false).unwrap().for_missing();
+    let progress = crate::sync::SyncProgress::default();
+    let c = crate::sync::scan_with(input, &progress);
+    assert_eq!(c.missing.len(), 1);
+    assert_eq!(progress.files.total.load(Relaxed), 0, "no file can be where that photo went");
+}
