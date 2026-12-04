@@ -161,6 +161,8 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// The search words ([`Filter::tokens`]).
     tokens: Vec<String>,
+    /// [`Filter::lens`] lower-cased, once per pass rather than once per photo.
+    lens: Option<String>,
     /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
     whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
@@ -197,6 +199,18 @@ fn unquote(s: &str) -> &str {
     s.strip_prefix('"').map_or(s, |inner| inner.strip_suffix('"').unwrap_or(inner))
 }
 
+/// `hay.to_lowercase().contains(needle)` for a lower-cased `needle`, without allocating when both are
+/// ASCII: ASCII lower-cases byte for byte, so a window of `hay` matches when it equals `needle`
+/// ignoring ASCII case. Other text goes through the Unicode tables (a letter's case can change its
+/// length, and some non-ASCII letters fold to ASCII, such as the Kelvin sign to `k`).
+pub(crate) fn contains_lowered(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle)
+}
+
 /// Whether the word `t` (lower-cased) is in `p`, as a field of it or as plain text.
 fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
     // a token that starts with a quote is a phrase, even with a colon in it
@@ -231,15 +245,15 @@ fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
             "iso" => p.meta.iso.is_some_and(|i| cmp(i as f64, val)),
             "f" | "aperture" => p.meta.aperture.is_some_and(|a| cmp32(a, val)),
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
-            "camera" => p.meta.camera.to_lowercase().contains(val),
-            "lens" => p.meta.lens.to_lowercase().contains(val),
+            "camera" => contains_lowered(&p.meta.camera, val),
+            "lens" => contains_lowered(&p.meta.lens, val),
             "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
             "person" | "who" => has_person(p, val),
             "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
             "edited" => (val == "true" || val == "yes") == p.is_edited(),
             "date" => p.captured.as_deref().is_some_and(|c| c.get(..val.len()).is_some_and(|h| h.eq_ignore_ascii_case(val))),
             "copy" | "virtual" => (val == "true" || val == "yes") == p.copy_of.is_some(),
-            "name" | "file" => p.file_name.to_lowercase().contains(val),
+            "name" | "file" => contains_lowered(&p.file_name, val),
             // Not a known field: the colon is part of a plain word ("10:30", "Re:"), its value unquoted
             // (`re:"a b"` is the text `re:a b`).
             _ if val.len() != quoted.len() => hay.contains(&format!("{field}:{val}")),
@@ -400,13 +414,24 @@ impl Filter {
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         // one photo: its rules are tested as written (ordering them would cost more than it saves)
-        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, tokens: self.tokens(), whole: false, rules: None })
+        self.matches_in(
+            p,
+            cat,
+            &Prepared { root: self.library_root(), only: None, tokens: self.tokens(), lens: self.lens_lowered(), whole: false, rules: None },
+        )
     }
 
     /// [`Filter::prepare`] for testing one photo at a time, with what each needs worked out once
     /// (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        Prepared { root: self.library_root(), only: None, tokens: self.tokens(), whole: false, rules: self.ordered_rules(cat) }
+        Prepared {
+            root: self.library_root(),
+            only: None,
+            tokens: self.tokens(),
+            lens: self.lens_lowered(),
+            whole: false,
+            rules: self.ordered_rules(cat),
+        }
     }
 
     /// The rule set to test, cheapest rule first: once per prepared filter, not per photo. `None`
@@ -427,9 +452,15 @@ impl Filter {
             root: self.library_root(),
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
             tokens: self.tokens(),
+            lens: self.lens_lowered(),
             whole: true,
             rules: self.ordered_rules(cat),
         }
+    }
+
+    /// [`Filter::lens`] lower-cased (once per pass, see [`Prepared`]).
+    fn lens_lowered(&self) -> Option<String> {
+        self.lens.as_deref().map(str::to_lowercase)
     }
 
     /// The search words ([`search_tokens`]), lower-cased (as `str::to_lowercase` does, once per query, not once per photo).
@@ -524,8 +555,8 @@ impl Filter {
         {
             return false;
         }
-        if let Some(l) = &self.lens
-            && !p.meta.lens.to_lowercase().contains(&l.to_lowercase())
+        if let Some(l) = &prepared.lens
+            && !contains_lowered(&p.meta.lens, l)
         {
             return false;
         }
