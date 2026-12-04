@@ -203,3 +203,26 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     assert_eq!(only_plain.asked.load(std::sync::atomic::Ordering::Relaxed), 0, "every answer came from the listing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a missing photo and an unknown file of its size, when the scan is cancelled while it
+/// looks for the missing photos' files, then no file is asked about and none is handed on.
+#[test]
+fn a_cancelled_scan_for_missing_photos_asks_the_disk_about_no_file() {
+    use std::sync::atomic::AtomicBool;
+    let dir = std::env::temp_dir().join(format!("lc-sync-cancel-sizes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let moved = dir.join("moved.jpg").to_string_lossy().to_string();
+    std::fs::write(&moved, b"12345").unwrap();
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut gone =
+        Photo::new(id, Source::File { path: dir.join("gone.jpg").to_string_lossy().to_string() }, "gone.jpg", "JPEG", 6, 4, "2020-01-01T00:00:00");
+    gone.file_size = 5;
+    c.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+    let photos = vec![(Arc::clone(c.photo(id).unwrap()), owner(SidecarNaming::Stem))];
+    let ask = |cancel: bool| same_size_as_missing(vec![moved.clone()], &photos, &[Check::Missing], &AtomicBool::new(cancel));
+    assert_eq!(ask(false).first(), Some(&moved), "uncancelled, the file of that size is kept");
+    assert!(ask(true).is_empty(), "cancelled, nothing is asked about");
+    let _ = std::fs::remove_dir_all(&dir);
+}
