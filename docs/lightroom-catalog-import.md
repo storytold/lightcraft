@@ -109,7 +109,12 @@ Optional history, keyword and collection tables that exceed limits are skipped w
 required photo tables still report errors. Unrelated unsupported schemas are ignored. A needed
 WITHOUT ROWID or virtual table produces an explicit error, handled as a warning when optional.
 
-Develop settings reuse the existing XMP/preset mapper. Supported sliders, curves and supported
+Develop settings reuse the existing XMP/preset mapper. A photo Lightroom marks untouched
+(`hasDevelopAdjustmentsEx` = -1) imports with the settings a file import gives it; its catalog settings are only
+archived, since an older version's untouched defaults would otherwise read as edits. Lightroom doesn't count a crop as a develop adjustment, so such a photo still takes its catalog crop (and only that), which marks it edited when the crop changes its frame. The same holds for the
+develop settings in its catalog XMP (the packet's metadata still applies) and for an untouched virtual copy,
+which gets its master's import look rather than the master's edits. Re-imported with `updateExisting`, a photo
+already in the library that Lightroom marks untouched goes back to that look too, in its own rendering process. Like an edited photo's catalog settings, this replaces develop settings changed in LightCraft since the earlier import. Supported sliders, curves and supported
 mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
 models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
 fields are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
