@@ -430,13 +430,13 @@ fn constants() -> String {
     {
         use lightcraft_pipeline::hs_range as hr;
         s += &format!(
-            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_AMP_MAX: f32 = {:?};\n",
+            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_SPAN_MAX: f32 = {:?};\n",
             hr::H_AMP,
             hr::H_SPAN,
             hr::H_POW,
             hr::H_REACH,
-            hr::H_AMP_RANGE.0,
-            hr::H_AMP_RANGE.1
+            hr::H_AMP_MIN,
+            hr::H_SPAN_MAX
         );
     }
     s += &format!(

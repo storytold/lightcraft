@@ -22,14 +22,17 @@ Region size barely matters: the response follows the frame's range, not how much
 ## What V18 does
 
 1. **The frame's range.** The base layer's 2nd and 99th percentile in log₂ luminance (`FrameRange`), plus exposure.
+   Values 14 stops or more below middle grey stay out: no sensor records them as tone, so they are a black border or
+   a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
    thumbnail, a preview and an export of one photo share it. The proxy goes through the same stages as the render
    before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
    then the white balance.
 2. **Highlights** adds `amount × a × smooth(low, 2.8, base)` to the base layer's log luminance (`FrameRange::highlights`):
-   - `span` is the range's width in stops, at least 0.1.
-   - The strength is `a = 0.7 × (span / 5)^2.4`, clamped to 0.2…8.
+   - `span` is the range's width in stops, from 0.1 to 8. The fit's photos spanned 4.2 to 7.5 stops; a wider frame
+     gets the strength of an 8-stop one instead of an extrapolation.
+   - The strength is `a = 0.7 × (span / 5)^2.4`, at least 0.2 (at most about 2.2, at 8 stops).
    - It reaches down to `low = −1 − 0.8 × max(span − 5, 0)` stops.
 3. **Shadows**, local Whites, Blacks, Contrast, Clarity and Texture are V17's.
 
@@ -72,7 +75,7 @@ Three presets get worse: Muted (tone 4.92 → 5.35, colour 0.72 → 0.85), Sunse
 - The percentiles come from a 384 px proxy, so a frame whose range is set by a few tiny highlights can read a
   slightly different range than the full image would.
 - The formula is a fit, not a measurement of Lightroom's operator: its shape matches on these photos, its constants
-  may not hold for very wide or very narrow ranges (the strength is clamped).
+  may not hold for very wide or very narrow ranges (the span is capped at 8 stops and the strength floored at 0.2).
 
 ## Revision history
 
@@ -82,3 +85,4 @@ Three presets get worse: Muted (tone 4.92 → 5.35, colour 0.72 → 0.85), Sunse
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | The range is measured after the camera's local tone map; ProRAW's global Highlights stays in its chain (review on #4100 and #4103) |
+| 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
