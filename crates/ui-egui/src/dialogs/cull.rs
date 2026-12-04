@@ -122,7 +122,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg:
     let scope = if n > 1 {
         crate::i18n::tr_format!("the {n} selected photos", n = n)
     } else {
-        crate::i18n::tr_format!("the {} photos in view", app.session.visible_cloned().len())
+        crate::i18n::tr_format!("the {} photos in view", app.session.visible().len())
     };
     let kind = crate::theme::current(ui.ctx()).unwrap_or_else(|| app.ui.settings.theme(app.system_theme(ui.ctx())));
     let mode = if kind.is_dark() { craft::theme::Mode::Dark } else { craft::theme::Mode::Light };
