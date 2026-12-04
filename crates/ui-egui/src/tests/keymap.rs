@@ -747,7 +747,8 @@ fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
     key(&mut h, "F6", false);
     assert_eq!(label(&h), Some(ColorLabel::Red));
     // given Alt+6, the sixth keyword's key, the label takes it from the keyword set
-    // (set by command: the editor can't record an Alt+digit, the runtime reads one as Alt-code entry there)
+    // (set by command: on Windows and Linux the editor can't record an Alt+digit, the runtime reads one as Alt-code
+    // entry there, #5115)
     h.app.run("app.setShortcut", json!({"id": "photo.labelRed", "shortcut": "Alt+6"})).unwrap();
     h.app.run("photo.label", json!({"label": "blue"})).unwrap();
     press(&mut h, "6", &["alt"]);
