@@ -266,13 +266,15 @@ fn layout_labels(
                 (None, Some((n, _))) if is_face && !dragging => Some(n.clone()),
                 _ => None,
             };
-            let galley = p.layout_no_wrap(text, t.font(13.0), color);
+            // a name wider than the view is cut short with …, so the label (and a guess's ✓) stays in view; the ✓
+            // still gives the whole name
+            let extra = vec2(if confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
+            let galley = crate::widgets::one_line(p, &text, t.font(13.0), color, clip.width() - pad.x * 2.0 - extra.x);
             // an invitation comes and goes with the pointer: it is placed after the names, clear of them all, and
             // never moves one
             if invitation {
                 return Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None, confirm });
             }
-            let extra = vec2(if confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
             let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0 + extra, clip, &placed, caret);
             placed.push(rect);
             Some(Label { galley, color, fill_alpha, invitation, rect, caret, confirm })
