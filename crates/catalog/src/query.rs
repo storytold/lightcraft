@@ -568,6 +568,13 @@ pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
+/// The key [`cmp_name`] orders by, built once for a sort of many photos: comparing two of these as
+/// `str`s (UTF-8 byte order is code-point order) gives exactly `cmp_name`'s result. Not
+/// `str::to_lowercase`, which maps a final sigma differently and would change the order.
+pub fn name_key(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -587,7 +594,17 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        v.sort_by(|a, b| sort.order(a, b));
+        if sort.key == SortKey::FileName {
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            // The lower-cased name is built once per photo, not twice per comparison.
+            v.sort_by_cached_key(|p| (name_key(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
+        } else {
+            v.sort_by(|a, b| sort.order(a, b));
+        }
         v.into_iter().map(|p| p.id).collect()
     }
 
@@ -846,5 +863,64 @@ pub fn merged_kind(file_name: &str) -> Option<&'static str> {
         Some("panorama")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod name_key_tests {
+    use super::*;
+
+    const NAMES: [&str; 15] = [
+        "IMG_0001.dng",
+        "img_0001.DNG",
+        "img_0002.dng",
+        "Ärger.jpg",
+        "ärger.jpg",
+        "Zoë.png",
+        "İstanbul.jpg",
+        "istanbul.jpg",
+        "ΣΑΣ.jpg",
+        "σας.jpg",
+        "ς.jpg",
+        "",
+        "a b",
+        "a_b",
+        "日本.jpg",
+    ];
+
+    #[test]
+    fn name_key_orders_like_cmp_name() {
+        for a in NAMES {
+            for b in NAMES {
+                assert_eq!(name_key(a).cmp(&name_key(b)), cmp_name(a, b), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    /// The `FileName` branch of `query_keeping` against `Sort::order`'s rule for that key
+    /// (`cmp_name`, then id, reversed when descending), with duplicate names to exercise the id tie-break.
+    #[test]
+    fn cached_key_sort_matches_comparator_sort() {
+        let mut items: Vec<(&str, u64)> = Vec::new();
+        for (i, &name) in NAMES.iter().enumerate() {
+            items.push((name, (i as u64) * 2 + 1));
+            // a second photo with the same name and a lower id
+            items.push((name, (i as u64) * 2));
+        }
+        for ascending in [true, false] {
+            let mut expected = items.clone();
+            expected.sort_by(|a, b| {
+                let o = cmp_name(a.0, b.0).then(a.1.cmp(&b.1));
+                if ascending { o } else { o.reverse() }
+            });
+
+            let mut actual = items.clone();
+            actual.sort_by_cached_key(|(name, id)| (name_key(name), *id));
+            if !ascending {
+                actual.reverse();
+            }
+
+            assert_eq!(actual, expected, "ascending = {ascending}");
+        }
     }
 }
