@@ -130,7 +130,8 @@ pub enum Process {
     /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
-    /// `docs/curve-stage.md`).
+    /// `docs/curve-stage.md`). Global Shadows takes its amount linearly again, without V13's easing
+    /// (`lightcraft_pipeline::finish::tone_slider`, `docs/hs-range.md`).
     V18,
 }
 

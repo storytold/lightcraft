@@ -148,6 +148,21 @@ fn combine(sliders: &[(usize, f32)]) -> Option<Box<[f32; TABLE_LEN]>> {
     Some(t)
 }
 
+/// How much each band (red … magenta) acts on OkLCh hue `h` (radians), 0 to 1: the bands' shape in [`response`]
+/// (a centre and a width on each side). The targeted adjustment tool shares a drag out by it, so it moves the bands
+/// that render that colour.
+pub fn band_weights(h: f32) -> [f32; 8] {
+    let h = f64::from(h).to_degrees();
+    std::array::from_fn(|band| {
+        let Some([centre, left, right]) = m::BANDS.get(band) else {
+            return 0.0;
+        };
+        let d = (h - centre + 180.0).rem_euclid(360.0) - 180.0;
+        let z = d / (if d < 0.0 { *left } else { *right }).exp();
+        (-0.5 * z * z).exp() as f32
+    })
+}
+
 /// Position of `x` between the three levels `keys`: (lower, upper, weight of the upper), clamped.
 fn level(keys: &[f32; 3], x: f32) -> (usize, usize, f32) {
     if x <= keys[0] {
@@ -294,6 +309,20 @@ mod tests {
         for (band, [centre, ..]) in m::BANDS.iter().enumerate() {
             let at = |h: f64| response(band * 3 + 1, 1, 1.0, 0.09, 0.75, h).abs();
             assert!(at(*centre) > 5.0 * at(centre + 180.0), "band {band}: {} vs {}", at(*centre), at(centre + 180.0));
+        }
+    }
+
+    #[test]
+    fn band_weights_peak_at_each_band_and_follow_its_shape() {
+        // a skin tone (OkLCh hue about 50) lies in Orange, not Red
+        let skin = band_weights(50f32.to_radians());
+        let top = skin.iter().copied().fold(0.0f32, f32::max);
+        assert_eq!(skin[1], top, "{skin:?}");
+        assert!(skin[0] < 0.5 * top, "{skin:?}");
+        // every band weighs most at its own centre
+        for (band, [centre, ..]) in m::BANDS.iter().enumerate() {
+            let w = band_weights((*centre as f32).to_radians());
+            assert!((w[band] - 1.0).abs() < 1e-4 && w.iter().all(|v| *v <= w[band]), "{band}: {w:?}");
         }
     }
 

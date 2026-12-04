@@ -320,7 +320,50 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
 /// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: the camera's local tone mapping when it is on, then the white balance (as `lin_cpu`).
+///
+/// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
+/// white balance and the local tone map), so the renders of one slider drag measure it once (review on #4100).
 pub(crate) fn frame_range(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+) -> Option<crate::hs_range::FrameRange> {
+    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Option<usize>);
+    type Entry = (Key, Option<crate::hs_range::FrameRange>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let ppl = frame.px_per_long(proxy_w);
+    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| Arc::as_ptr(lt) as usize);
+    let key: Key = (
+        crate::optics::fingerprint(src),
+        frame.clone(),
+        proxy_w,
+        proxy_h,
+        s.process.process(),
+        tone_base_detail(s, ppl),
+        base_keeps_gaps(s),
+        wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
+        local_tone,
+    );
+    if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
+        return e.1;
+    }
+    let range = frame_range_uncached(src, info, s, frame, proxy_w, proxy_h);
+    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.push((key, range));
+    if c.len() > FRAME_RANGES_KEPT {
+        c.remove(0);
+    }
+    range
+}
+
+/// How many frame ranges [`frame_range`] keeps (a few bytes each).
+const FRAME_RANGES_KEPT: usize = 16;
+
+/// [`frame_range`], measured.
+fn frame_range_uncached(
     src: &Rgb32f,
     info: &SourceInfo,
     s: &DevelopSettings,
@@ -445,5 +488,33 @@ mod tests {
         // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
         assert!(on.hi - off.hi > 1.0, "{off:?} -> {on:?}");
         assert!(on.hi - off.hi > on.lo - off.lo, "{off:?} -> {on:?}");
+    }
+
+    /// The cached frame range is always the one the settings would measure: a white balance or crop change measures
+    /// again, an exposure change (which the range does not depend on) reuses it.
+    #[test]
+    fn the_cached_range_follows_what_it_depends_on() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let src = Rgb32f::from_fn(192, 128, |x, y| {
+            let t = 0.01 + 0.4 * ((x * 7 + y * 5) % 192) as f32 / 192.0;
+            [t, t * 0.8, t * 0.5]
+        });
+        let info = SourceInfo { raw: true, ..Default::default() };
+        let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        let mut variants = vec![base.clone()];
+        for change in [
+            (|s: &mut DevelopSettings| s.light.exposure = 1.5) as fn(&mut DevelopSettings),
+            |s| s.wb.temp = 3200.0,
+            |s| s.wb.tint = 40.0,
+            |s| s.crop.flip_h = true,
+        ] {
+            let mut s = base.clone();
+            change(&mut s);
+            variants.push(s);
+        }
+        for s in variants.iter().chain(variants.iter()) {
+            let frame = crate::frame_for(&src, &info, s, true);
+            assert_eq!(frame_range(&src, &info, s, &frame, 96, 64), frame_range_uncached(&src, &info, s, &frame, 96, 64));
+        }
     }
 }

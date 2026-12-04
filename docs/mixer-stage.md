@@ -137,3 +137,4 @@ A band-shaped model of Calibration (the mixer's form) cost the whole series 0.06
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-04 | patch | Calibration applies its matrix directly instead of a table sampled at lightness 0.55 to 0.92, which gave dark saturated colours the lightness change of 0.55 (review on #4103) |
+| 2026-12-04 | patch | The targeted Hue / Saturation / Luminance tool shares a drag out by V18's band shapes (`mixer_stage::band_weights`) under V18 (review on #4081) |
