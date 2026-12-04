@@ -111,7 +111,7 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 |---|---|---|
 | 2026-11-10 | minor | Process V18: measured Whites and parametric curve, hue-preserving master curve |
 | 2026-11-11 | minor | The Edit panel's parametric graph draws and drags the measured regions under V18 |
-| 2026-12-02 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-11-24 | minor | Whites and the regions are a fitted model instead of measured tables |
+| 2026-12-02 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | Refine Saturation restores the colour after Whites, so Whites alone and Whites with a curve agree (review on #4099) |
