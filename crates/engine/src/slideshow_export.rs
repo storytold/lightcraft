@@ -409,9 +409,14 @@ impl PartFile {
         Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
     }
 
-    pub(crate) fn commit(mut self, guard: &OriginalGuard) -> Result<(), String> {
+    pub(crate) fn commit(self, guard: &OriginalGuard) -> Result<(), String> {
+        self.commit_by(guard, &|from, to| std::fs::rename(from, to))
+    }
+
+    /// [`PartFile::commit`] through `rename`, which a test can make fail.
+    pub(crate) fn commit_by(mut self, guard: &OriginalGuard, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
         guard.check(&self.target)?;
-        std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
+        rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
     }
@@ -423,6 +428,70 @@ impl Drop for PartFile {
             let _ = std::fs::remove_file(&self.part);
         }
     }
+}
+
+/// `<file>.prev`: where a file that [`commit_all`] replaces waits until every file has its name.
+fn prev_name(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".prev");
+    target.with_file_name(name)
+}
+
+/// Gives every staged file its name, or none of them (a numbered set: print's or a slideshow's
+/// JPEG files, #4676 review). Every target is checked before the first
+/// rename (an original, a folder by that name, or something already at its `.prev` name refuses
+/// the export with nothing changed). A file already at a target is moved to `<file>.prev` before
+/// its new file takes the name, and those are removed once all have theirs. A rename that fails
+/// part way takes back the files already named and puts every moved file back, so the folder is
+/// as it was; if that also fails, the error says which file is left where.
+pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    for part in &parts {
+        guard.check(&part.target)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&part.target) {
+            if meta.is_dir() {
+                return Err(format!("{}: a folder has this name", part.target.display()));
+            }
+            let prev = prev_name(&part.target);
+            if std::fs::symlink_metadata(&prev).is_ok() {
+                return Err(format!("{}: in the way of keeping the file this export replaces; move or delete it", prev.display()));
+            }
+        }
+    }
+    // each file named so far, and whether a file it replaced waits at its `.prev` name
+    let mut named: Vec<(PathBuf, bool)> = Vec::with_capacity(parts.len());
+    let mut failure = None;
+    for part in parts {
+        let target = part.target.clone();
+        let kept = std::fs::symlink_metadata(&target).is_ok();
+        if kept && let Err(e) = rename(&target, &prev_name(&target)) {
+            failure = Some(format!("{}: {e}", target.display()));
+            break;
+        }
+        if let Err(mut e) = part.commit_by(guard, rename) {
+            // the new file never took the name: only the moved one goes back
+            if kept && let Err(back) = rename(&prev_name(&target), &target) {
+                e.push_str(&format!("; and {} could not be put back: {back}", target.display()));
+            }
+            failure = Some(e);
+            break;
+        }
+        named.push((target, kept));
+    }
+    let Some(mut error) = failure else {
+        for (target, kept) in named {
+            if kept {
+                let _ = std::fs::remove_file(prev_name(&target));
+            }
+        }
+        return Ok(());
+    };
+    for (target, kept) in named.into_iter().rev() {
+        let back = std::fs::remove_file(&target).and_then(|()| if kept { rename(&prev_name(&target), &target) } else { Ok(()) });
+        if let Err(e) = back {
+            error.push_str(&format!("; and {} could not be put back: {e}", target.display()));
+        }
+    }
+    Err(error)
 }
 
 /// Blend `a` → `b` at `k` (0 = a, 1 = b), or through `colour` (out to it, then in from it).
@@ -582,10 +651,8 @@ impl Prepared {
             return Err("no slide could be rendered".into());
         }
         let files: Vec<String> = parts.iter().map(|p| p.target.to_string_lossy().to_string()).collect();
-        // all written: now they take their names (a failure here removes the rest)
-        for part in parts {
-            part.commit(&self.guard)?;
-        }
+        // all written: now they take their names together, or none does
+        commit_all(parts, &self.guard, &|from, to| std::fs::rename(from, to))?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);
         out["files"] = json!(files);

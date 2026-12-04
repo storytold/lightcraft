@@ -7,7 +7,7 @@ use super::{MAX_JOB_PAGES, PageRaster, PrintJob};
 use crate::originals::OriginalGuard;
 use crate::print_color::PrintColorJob;
 use crate::print_pdf::ImageData;
-use crate::slideshow_export::{PartFile, file_name_prefix};
+use crate::slideshow_export::{PartFile, commit_all, file_name_prefix};
 use lightcraft_color::transfer::encode_srgb8;
 use lightcraft_color::{REC2020, SRGB};
 use lightcraft_pipeline::OutputSpace;
@@ -81,9 +81,9 @@ pub fn jpeg_name(name: Option<&str>, folder: &str) -> Result<String, String> {
 
 /// Writes `pages` as JPEG files `<name>-001.jpg`, `<name>-002.jpg`… in `folder` (#4675), each in
 /// the job's colour target at its JPEG quality, with the profile and resolution embedded. Every
-/// file is written as `.part` first and they take their names together once all are written: a
-/// failure while writing, or `cancelled`, leaves no file behind, and a failure while renaming
-/// removes the rest. `guard` keeps an original from being replaced.
+/// file is written as `.part` first and they take their names together once all are written
+/// ([`commit_all`]): a failure, or `cancelled`, leaves no file of this print behind and every
+/// file it would have replaced as it was. `guard` keeps an original from being replaced.
 /// → the files written and their total bytes.
 pub fn write_jpegs(
     pages: &[PageRaster],
@@ -121,9 +121,7 @@ pub fn write_jpegs(
         return Err("Print cancelled".into());
     }
     let files = parts.iter().map(|p| p.target.to_string_lossy().into_owned()).collect();
-    for part in parts {
-        part.commit(guard)?;
-    }
+    commit_all(parts, guard, &|from, to| std::fs::rename(from, to))?;
     Ok((files, bytes))
 }
 
@@ -246,6 +244,89 @@ mod tests {
         assert_eq!(jpeg_name(None, "/tmp/Proofs").unwrap(), "Proofs");
         assert_eq!(jpeg_name(None, "/tmp/a:b").unwrap(), "Print");
         assert_eq!(jpeg_name(None, "/").unwrap(), "Print");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pages take their names together (#4676 review): a print that fails at any rename, or
+    /// that a target refuses, leaves none of its files and every file it would replace as it was.
+    #[test]
+    fn a_print_that_fails_while_naming_leaves_the_folder_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = OriginalGuard::default();
+        let names: Vec<String> = (1..=3).map(|i| format!("Proofs-00{i}.jpg")).collect();
+        let listing = || {
+            let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let reset = || {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() { std::fs::remove_dir_all(&path).unwrap() } else { std::fs::remove_file(&path).unwrap() }
+            }
+            std::fs::write(dir.join(&names[0]), b"old 1").unwrap();
+            std::fs::write(dir.join(&names[1]), b"old 2").unwrap();
+        };
+        let staged = || {
+            names
+                .iter()
+                .map(|n| {
+                    let (part, mut f) = PartFile::new(&dir.join(n), &guard).unwrap();
+                    f.write_all(b"new").unwrap();
+                    part
+                })
+                .collect::<Vec<_>>()
+        };
+        let as_it_was = |why: &str| {
+            assert_eq!(listing(), [names[0].as_str(), names[1].as_str()], "{why}");
+            assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1", "{why}");
+            assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), b"old 2", "{why}");
+        };
+        // a rename that fails once at each step: moving a file aside, or a page taking its name
+        for fails_at in ["Proofs-002.jpg.prev", "Proofs-002.jpg", "Proofs-003.jpg"] {
+            reset();
+            let failed = std::cell::Cell::new(false);
+            let rename = |from: &Path, to: &Path| {
+                if !failed.get() && to.file_name().is_some_and(|n| n == fails_at) {
+                    failed.set(true);
+                    return Err(std::io::Error::other("refused"));
+                }
+                std::fs::rename(from, to)
+            };
+            let err = commit_all(staged(), &guard, &rename).unwrap_err();
+            assert!(err.contains("refused") && !err.contains("put back"), "{fails_at}: {err}");
+            as_it_was(fails_at);
+        }
+        // a name that refuses every rename: the error says which file could not go back, and
+        // what it held waits at its `.prev` name
+        reset();
+        let rename = |from: &Path, to: &Path| {
+            if to.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
+        };
+        let err = commit_all(staged(), &guard, &rename).unwrap_err();
+        assert!(err.contains("Proofs-002.jpg could not be put back"), "{err}");
+        assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
+        assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1");
+        // refused before any rename: a folder by a page's name, or something at a `.prev` name
+        reset();
+        std::fs::create_dir(dir.join(&names[2])).unwrap();
+        let err = commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap_err();
+        assert!(err.contains("a folder has this name"), "{err}");
+        std::fs::remove_dir(dir.join(&names[2])).unwrap();
+        as_it_was("a folder");
+        std::fs::write(dir.join("Proofs-002.jpg.prev"), b"mine").unwrap();
+        let err = commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"mine");
+        std::fs::remove_file(dir.join("Proofs-002.jpg.prev")).unwrap();
+        as_it_was("a .prev in the way");
+        // done: the replaced files are gone, and only the three pages are left
+        reset();
+        commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap();
+        assert_eq!(listing(), names);
+        assert!(names.iter().all(|n| std::fs::read(dir.join(n)).unwrap() == b"new"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
