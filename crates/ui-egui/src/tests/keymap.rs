@@ -737,15 +737,21 @@ fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
     let id = h.app.session.active().expect("the demo has an active photo");
     let label = |h: &Headless| h.app.session.catalog.photo(id).unwrap().label;
     record(&mut h, "photo.labelRed", "photo.labelRed");
-    press(&mut h, "6", &["alt"]);
-    h.step();
-    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.labelRed"), Some("Alt+6"));
+    key(&mut h, "F6", false);
+    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.labelRed"), Some("F6"));
     close_editor(&mut h);
-    // Alt+6 labels (and takes the key from the sixth keyword); the 6 is free
+    // F6 labels; the 6 is free
     h.app.run("photo.label", json!({"label": "blue"})).unwrap();
     key(&mut h, "6", false);
     assert_eq!(label(&h), Some(ColorLabel::Blue));
+    key(&mut h, "F6", false);
+    assert_eq!(label(&h), Some(ColorLabel::Red));
+    // given Alt+6, the sixth keyword's key, the label takes it from the keyword set
+    // (set by command: the editor can't record an Alt+digit, the runtime reads one as Alt-code entry there)
+    h.app.run("app.setShortcut", json!({"id": "photo.labelRed", "shortcut": "Alt+6"})).unwrap();
+    h.app.run("photo.label", json!({"label": "blue"})).unwrap();
     press(&mut h, "6", &["alt"]);
+    h.step();
     assert_eq!(label(&h), Some(ColorLabel::Red));
 }
 
