@@ -24,9 +24,14 @@ impl Deref for LightOps {
 /// Whether `s` renders `info` with the V4 operators (except Apple ProRAW in process V17, whose
 /// Contrast and Blacks run inside [`crate::proraw`]).
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    // a raw on the fitted default curve (process V18) has a camera curve too, even when no tone was fitted to its JPEG
-    let camera_curve = info.camera_tone.is_some() || crate::default_tone::for_source(s, info).is_some();
-    crate::proraw::active(s, info).is_none() && craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve)
+    crate::proraw::active(s, info).is_none()
+        && craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info))
+}
+
+/// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
+/// tone was fitted to its JPEG. [`applies`] and [`LightOps::new`] must agree on it.
+fn camera_curve(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    info.camera_tone.is_some() || crate::default_tone::for_source(s, info).is_some()
 }
 
 impl LightOps {
@@ -34,7 +39,7 @@ impl LightOps {
         if crate::proraw::active(s, info).is_some() {
             return None;
         }
-        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, info.camera_tone.is_some()).map(LightOps)
+        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)).map(LightOps)
     }
 }
 
