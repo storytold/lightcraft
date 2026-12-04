@@ -130,7 +130,7 @@ impl DiskCache {
     }
 
     /// Whether the folder may be changed now: there is no gate, or it says so.
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         self.gate.get().is_none_or(|g| g())
     }
 
@@ -396,7 +396,7 @@ impl DiskCache {
         entries.flatten().all(|e| {
             let name = e.file_name();
             let Some(name) = name.to_str() else { return false };
-            if name == TAG || name == TIDIED || dropping(name) {
+            if name == TAG || name == TIDIED || name == crate::revisions::FILE || dropping(name) {
                 return true;
             }
             // (a shard that is a symlink or junction leads somewhere else: not only the cache's)

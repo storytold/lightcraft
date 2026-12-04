@@ -48,6 +48,18 @@ pub use source::{
     face_edge, thumb_bucket,
 };
 
+/// Latest successful replacement per proxy file, shared by every virtual copy and preview worker.
+pub(crate) type ProxyRefreshes = Arc<std::sync::Mutex<HashMap<std::path::PathBuf, u64>>>;
+
+/// Virtual copies share the original's proxy and therefore its rendered-cache revision.
+pub(crate) fn proxy_scope(p: &Photo) -> Hash128 {
+    Hasher128::new().str(&content_key(p)).finish()
+}
+
+fn with_proxy_revision(key: Hash128, revision: u64) -> Hash128 {
+    if revision == 0 { key } else { Hasher128::new().str("proxy-revision").u64((key.0 >> 64) as u64).u64(key.0 as u64).u64(revision).finish() }
+}
+
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
@@ -81,6 +93,8 @@ pub struct MediaCache {
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,
+    /// Invalidates old proxy decodes without giving workers ownership of the media cache.
+    pub(crate) proxy_refreshes: ProxyRefreshes,
     /// Which photos have a cached denoised picture, and how to read it.
     pub denoise: DenoiseIndex,
     /// Imported camera profiles by id ([`crate::cmd::dcp_profiles`]), handed to the decoder of photos using them.
