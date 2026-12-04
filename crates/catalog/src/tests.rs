@@ -1328,3 +1328,27 @@ fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
     c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
     assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
 }
+
+/// A rule the check accepts with a Lightroom label name (`label is Rot`) picks the photos with that
+/// colour, and `isNot` leaves them out, as with the English name.
+#[test]
+fn a_label_rule_with_a_lightroom_name_matches_its_colour() {
+    let mut c = Catalog::new();
+    let mut add = |label: Option<ColorLabel>| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "p.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.label = label;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let red = add(Some(ColorLabel::Red));
+    let blue = add(Some(ColorLabel::Blue));
+    let none = add(None);
+    let matched = |c: &Catalog, op: &str| {
+        let rules: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "label", "op": op, "value": "Rot"}]})).unwrap();
+        assert!(rules.check(c).is_empty(), "{:?}", rules.check(c));
+        c.photos().filter(|p| rules.matches(p, c)).map(|p| p.id).collect::<Vec<_>>()
+    };
+    assert_eq!(matched(&c, "is"), vec![red]);
+    assert_eq!(matched(&c, "isNot"), vec![blue, none]);
+}
