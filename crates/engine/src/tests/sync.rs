@@ -839,7 +839,15 @@ fn relinking_without_importing_still_finds_a_photo_whose_file_moved() {
     std::fs::write(dir.path("trip/notes.jpg"), vec![7u8; 5]).unwrap();
     std::fs::create_dir_all(dir.path("trip/later")).unwrap();
     std::fs::rename(dir.path("trip/day1/b.png"), dir.path("trip/later/b.png")).unwrap();
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (seen, probe) = (probed.clone(), s.media.file_probe.clone().unwrap());
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        seen.lock().unwrap().push(path.to_string());
+        probe(path)
+    }));
     let r =
         s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "relinkMoved": true, "removeMissing": true})).unwrap();
     assert_eq!((r["relinked"].as_u64(), r["removed"].as_u64(), r["imported"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+    let probed = probed.lock().unwrap();
+    assert!(!probed.iter().any(|p| p.ends_with("notes.jpg")), "a file of no missing photo's size is not read: {probed:?}");
 }
