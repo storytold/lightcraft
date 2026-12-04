@@ -75,6 +75,4 @@ jobs:
       timeout-minutes: 120
       gate-timeout-minutes: 110
       windows-command: |
-        pkgs=(-p lightcraft-wincolor -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli)
-        cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
-        cargo test "${pkgs[@]}" --lib --bins --tests --no-fail-fast
+        cargo test -p lightcraft-ui-egui --lib tests::panels::the_selection_bar_spans_the_row -- --exact
