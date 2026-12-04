@@ -1,5 +1,5 @@
 // Camera colour matrices fitted to our own photographs of a ColorChecker Classic (post-November-2014 formulation),
-// for cameras with no published spectral sensitivities. Kept by hand: each row's capture, fit and checks are in
+// for cameras with no published spectral sensitivities. Kept by hand: each fitted row's capture, fit and checks are in
 // clean-room/crw/10-chart-calibration.md (scripts local-only). Reference colours: X-Rite's published L*a*b* (D50) for
 // the chart, as packaged by colour-science (BSD-3-Clause). No number comes from Adobe or from a GPL raw decoder.
 use super::Camera;

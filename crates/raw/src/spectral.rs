@@ -26,7 +26,7 @@ pub struct Camera {
     pub make: &'static str,
     pub model: &'static str,
     /// DNG `CalibrationIlluminant` codes of the two matrices: Standard Illuminant A (17) and D65 (21) for the spectral
-    /// table, A and D50 (23) for a chart-measured camera.
+    /// table, A and D50 (23) for a camera fitted to our own chart captures.
     pub illuminant: [u16; 2],
     /// XYZ → camera under the two illuminants (`ColorMatrix1/2`).
     pub color_matrix: [Mat3; 2],
@@ -186,6 +186,23 @@ mod tests {
         // GFX100S II is not in the table, so its raws never get step 4's measured matrices
         // and fall back to step 5's neutral camera-RGB-approximately-sRGB.
         assert_eq!(find(Some("FUJIFILM"), "GFX100S II").map(|c| c.model), Some("GFX 100"),);
+    }
+
+    #[test]
+    fn d750_has_no_chart_matrices_and_falls_back() {
+        // A D750 row must not reuse the D850's matrices: until real D750 captures are fitted,
+        // the camera must have no matrices and fall back to the neutral camera-RGB model.
+        assert!(chart::CAMERAS.iter().all(|c| c.model != "D750"), "chart_table.rs has no D750 row");
+        let found = find(Some("NIKON CORPORATION"), "NIKON D750");
+        assert!(found.is_none(), "D750 has no measured colour matrices");
+        assert_eq!(find_camera("NIKON CORPORATION NIKON D750"), None);
+        assert_eq!(find(None, "NIKON D750"), None);
+        let mut color = ColorData::default();
+        if let Some(cam) = found {
+            cam.fill(&mut color);
+        }
+        let t = crate::color::camera_transform_of(&color, lightcraft_color::D65);
+        assert!(t.matrix_is_fallback, "D750 colour is the neutral camera-RGB fallback");
     }
 
     #[test]
