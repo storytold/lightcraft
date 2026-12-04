@@ -332,9 +332,10 @@ fn same_size_as_missing(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<String> {
     let missing = || photos.iter().zip(checks).filter(|(_, c)| **c == Check::Missing).map(|((p, _), _)| p);
-    let known: std::collections::HashSet<&str> =
-        photos.iter().zip(checks).filter(|(_, c)| **c != Check::Missing).filter_map(|((p, _), _)| p.library_file()).collect();
-    let files = files.into_iter().filter(|f| !known.contains(f.as_str()));
+    // (compared as paths, as `library_files` does, so `a//b.jpg` and `a/b.jpg` are the same file)
+    let known: std::collections::HashSet<&Path> =
+        photos.iter().zip(checks).filter(|(_, c)| **c != Check::Missing).filter_map(|((p, _), _)| p.library_file()).map(Path::new).collect();
+    let files = files.into_iter().filter(|f| !known.contains(Path::new(f)));
     if missing().any(|p| p.file_size == 0 && p.content_hash.is_some()) {
         return files.collect();
     }

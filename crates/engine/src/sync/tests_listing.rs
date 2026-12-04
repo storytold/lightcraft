@@ -226,3 +226,29 @@ fn a_cancelled_scan_for_missing_photos_asks_the_disk_about_no_file() {
     assert!(ask(true).is_empty(), "cancelled, nothing is asked about");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a present photo whose library path is spelled with a doubled separator, when the files
+/// of the folder are filtered for those of a missing photo's size, then its file is left out
+/// without being asked about (as `library_files` takes both spellings for one path).
+#[test]
+fn a_present_photo_is_known_by_its_path_however_the_separators_are_spelled() {
+    use std::sync::atomic::AtomicBool;
+    let dir = std::env::temp_dir().join(format!("lc-sync-known-spelling-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let walked = dir.join("here.jpg").to_string_lossy().to_string();
+    std::fs::write(&walked, b"12345").unwrap();
+    let mut c = Catalog::new();
+    let mut add = |path: String, name: &str| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path }, name, "JPEG", 6, 4, "2020-01-01T00:00:00");
+        p.file_size = 5;
+        c.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let (gone, here) = (add(dir.join("gone.jpg").to_string_lossy().to_string(), "gone.jpg"), add(format!("{}//here.jpg", dir.display()), "here.jpg"));
+    let photos: Vec<_> = [gone, here].iter().map(|id| (Arc::clone(c.photo(*id).unwrap()), owner(SidecarNaming::Stem))).collect();
+    let kept = same_size_as_missing(vec![walked], &photos, &[Check::Missing, Check::Nothing], &AtomicBool::new(false));
+    assert!(kept.is_empty(), "the present photo's file is not a candidate: {kept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
