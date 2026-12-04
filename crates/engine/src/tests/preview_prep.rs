@@ -68,31 +68,37 @@ fn a_built_thumbnail_serves_smaller_cells_without_the_original() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// wanikhawar on #4923: the imported photos' thumbnail build follows the Library row's switch, as the
+/// whole view's build does: switched off, the running build stops, and photos imported while it
+/// is off are not built later when it is switched back on.
 #[test]
-fn building_raw_thumbnails_can_use_the_camera_preview_without_decoding_the_source() {
-    let root = temp_dir("raw-thumbnails");
-    let file = root.join("photo.cr3");
-    std::fs::write(&file, crate::files::tests::cr3_with_preview(640, 480)).unwrap();
-    let mut s = Session::new().with_fs();
-    s.open_library(root.join("lib"), false).unwrap();
-    let imported = s.execute("library.import", &json!({"paths": [file]})).unwrap();
-    let id = PhotoId(imported["imported"][0].as_u64().unwrap());
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = attempts.clone();
-    s.media.reduced_loader = None;
-    s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
-        count.fetch_add(1, Ordering::Relaxed);
-        Err("source unavailable".into())
-    }));
+fn switching_off_background_preparation_stops_the_imported_thumbnail_build() {
+    let (mut s, root, ids) = library("prep-import-off", 3);
+    let mode = crate::prep::Mode::Library;
+    let on = s.prep_settings();
+    let mut off = on;
+    off.library.previews = false;
+    // the build's lanes wait at their foreground check until released below
+    let hold = crate::prep::TestHold::new();
+    s.prepare_imported_thumbnails(&ids_json(&ids));
+    s.prep_tick(mode, None, false);
+    let b = s.preview_build.clone().expect("the imported photos' thumbnails are built with no photo opened");
+    assert!(b.running());
+    s.set_prep_settings(off, true).unwrap();
+    s.prep_tick(mode, None, false);
+    let stopped = b.cancel.load(Ordering::Relaxed);
+    drop(hold);
+    assert!(stopped, "switched off: the imported photos' build is stopped");
+    assert!(wait_finished(&b), "a cancelled build stops");
 
-    let result = s.execute("library.buildPreviews", &json!({"ids": [id.0], "size": "thumbnail", "wait": true})).unwrap();
-    assert_eq!(result["done"], 1, "{result}");
-    assert_eq!(result["failed"], 0, "{result}");
-    assert_eq!(attempts.load(Ordering::Relaxed), 0);
-    let job = s.thumb_job(id, 128).unwrap();
-    let quick = s.quick_thumb_job(&job).unwrap().run();
-    assert_eq!(quick.quick, Some(QuickSource::Cached));
-    assert!(quick.rendered.is_ok());
+    s.prepare_imported_thumbnails(&ids_json(&ids));
+    s.prep_tick(mode, None, false);
+    s.set_prep_settings(on, true).unwrap();
+    s.prep_tick(mode, None, false);
+    assert!(
+        s.preview_build.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &b)),
+        "photos imported while it was off are not built once it is back on"
+    );
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }

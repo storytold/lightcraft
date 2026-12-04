@@ -373,12 +373,6 @@ impl RenderJob {
         if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
             && (only.check)(std::path::Path::new(path))
         {
-            if let Some((cache, _)) = &self.cache
-                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
-            {
-                let histogram = Histogram::of_srgb8(&image);
-                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None }), ..self.failed(String::new()) };
-            }
             return self.failed(ONLINE_ONLY.to_string());
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
