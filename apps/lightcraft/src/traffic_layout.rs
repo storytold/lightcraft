@@ -1,6 +1,7 @@
 //! The arithmetic behind `crate::traffic_lights`: where the title-bar container and the window's
-//! close, minimize and zoom buttons go so the buttons sit in the middle of the top bar. It is plain
-//! numbers, so it is built and tested on every platform; only the AppKit calls are macOS-only.
+//! close, minimize and zoom buttons go so the buttons sit in the middle of the top bar. Only macOS
+//! calls it, so release builds include it there alone; it is plain numbers, so its tests build and
+//! run on every platform.
 
 /// Frames, in points, that put the buttons' centre at the middle of a `bar_h` tall bar.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -48,8 +48,8 @@ mod reduce_motion;
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
-// plain arithmetic, built and tested everywhere; only macOS calls it
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// plain arithmetic: only macOS calls it, and its tests build and run on every platform
+#[cfg(any(target_os = "macos", test))]
 mod traffic_layout;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
