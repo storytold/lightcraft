@@ -168,7 +168,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             crate::widgets::register_response("presetMenu:import", import.response.rect, &import.response);
                         }
                         if import.ran {
-                            let _ = app.run("file.importPresets", json!({}));
+                            let _ = app.run("file.importPresets", json!({"from": "panel"}));
                         }
                     }
                     let any_user = app.session.presets.iter().any(|p| !p.builtin);
