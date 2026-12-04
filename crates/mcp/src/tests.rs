@@ -383,7 +383,7 @@ fn command_tools_run_commands() {
 #[test]
 fn command_tool_hints_follow_read_only() {
     let mut b = Headless::demo();
-    let tools = tool_definitions(&mut b, true);
+    let (tools, _) = tool_definitions(&mut b, true);
     let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
     let read = hints(&command_tool_name("catalog.query"));
     assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
