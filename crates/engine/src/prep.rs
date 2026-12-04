@@ -454,10 +454,12 @@ impl Session {
                 self.prep.steps = self.prep.steps.saturating_add(1);
             }
         }
-        let busy = self.preview_build.as_ref().is_some_and(|b| b.running());
+        // a build that runs, or one waiting in line for the previews lane: the plan's row would hold that lane (the
+        // one waiting would wait for the whole plan, then the plan's build be refused for it), so the plan gives way
+        let busy = self.preview_build.as_ref().is_some_and(|b| b.running()) || self.activity.lane_waiting(crate::activity::Lane::Previews);
         if self.prep.plan.is_some() {
             if busy {
-                // a build that was asked for began: this one starts over once it is done
+                // a build that was asked for began, or waits to: this one starts over once it is done
                 self.drop_plan();
             } else {
                 // (in the grid too: a plan goes on to its build as a build that runs goes on, its row advancing; a

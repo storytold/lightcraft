@@ -1093,6 +1093,43 @@ fn a_view_changed_in_the_grid_ends_the_plan_and_its_row() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Independent review of #3936: a build asked for with `queue` waits behind the one that runs. When that one ends,
+/// the preparation's tick (before the app starts what waits) must not begin a plan: its row holds the previews lane,
+/// so the waiting build would wait for the whole plan, which is then refused for the line anyway. The plan gives
+/// way to the line, and the waiting build starts as soon as the lane is free.
+#[test]
+fn a_build_waiting_in_line_starts_before_the_preparation_plans() {
+    let (mut s, root, ids) = library("prep-plan-queue", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    s.prep.slice = Some(2);
+    // a build that runs, its row holding the lane
+    let first = std::sync::Arc::new(crate::cmd::previews::PreviewBuild::default());
+    s.preview_build = Some(first.clone());
+    let row = s.activity.start("previews", "Building previews", crate::activity::Cancel::Yes);
+    let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids[..2]), "edge": 256, "queue": true})).unwrap();
+    assert!(r["queued"].as_u64().is_some(), "it waits behind the running build: {r}");
+    // the build ends (finished first, then its row goes), and the user steps through the loupe
+    first.finished.store(true, Ordering::Release);
+    drop(row);
+    s.prep_tick(mode, None, false);
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let running: Vec<_> = prep_rows(&s).into_iter().filter(|t| !t.waiting).collect();
+    assert!(!s.prep_planning() && running.is_empty(), "no plan holds the lane: {running:?}");
+    // what waits starts (the app does this later in the same frame)
+    s.start_waiting();
+    assert!(!s.activity.lane_waiting(crate::activity::Lane::Previews), "nothing waits any more");
+    let b = s.preview_build.clone().expect("a build");
+    assert!(!std::sync::Arc::ptr_eq(&b, &first) && !b.background, "the build that waited is the one that started");
+    drop(hold);
+    assert!(wait_finished(&b), "it ends");
+    assert_eq!(b.total, 2, "the photos it was asked for");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A tick with the loupe open over a view that did not change neither copies the visible list nor
 /// hashes it again: a frame asks every time, and a view of millions made every frame cost seconds.
 #[test]
