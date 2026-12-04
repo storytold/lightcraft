@@ -1081,12 +1081,14 @@ impl Session {
         rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
-        if let Some(f) = on_disk {
-            cmd::browse::folder_on_disk(&f.from, &f.to).map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?;
-        }
-        let undo_folder = || {
-            if let Some(f) = on_disk {
-                let _ = cmd::browse::folder_on_disk(&f.to, &f.from);
+        // (a move to another drive keeps its originals until the step is settled: dropped unsettled, both stay)
+        let mut change = match on_disk {
+            Some(f) => Some(cmd::browse::folder_on_disk(&f.from, &f.to).map_err(|e| EngineError::Other(format!("can't move the folder back: {e}")))?),
+            None => None,
+        };
+        let mut undo_folder = || {
+            if let Some(c) = change.take() {
+                let _ = c.revert();
             }
         };
         let moves = self.file_moves(op);
@@ -1104,6 +1106,9 @@ impl Session {
         }
         match self.apply_catalog(op.clone()) {
             Ok(inv) => {
+                if let Some(c) = change.take() {
+                    c.finish();
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
