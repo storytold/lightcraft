@@ -115,27 +115,38 @@ fn album_name(session: &crate::Session) -> Option<String> {
 /// up: [`Self::advance`] works while its `more` callback says to, then gives the thread back.
 /// The library's originals ([`crate::originals::OriginalGuard`]) are indexed in slices first, then
 /// the photos are prepared in order, so the items and the first error are those of
-/// [`prepare_batch`] on the library as it is when each photo's turn comes.
+/// [`prepare_batch`] on the library as it is when each photo's turn comes. The library can change
+/// between slices: each slice first protects the file of every photo pointed at another file, or
+/// added, since the last one, so the batch never writes over an original it points at by then.
 pub struct BatchPrep {
     ids: Vec<lightcraft_catalog::PhotoId>,
-    phase: PrepPhase,
     items: Vec<PreparedExport>,
     /// The time and the album viewed when the export started: the whole batch goes to one subfolder.
     now: Option<chrono::NaiveDateTime>,
     album: Option<String>,
-}
-
-enum PrepPhase {
-    /// Indexing the originals; resumes after the photo given.
-    Guard(crate::originals::OriginalGuard, Option<lightcraft_catalog::PhotoId>),
-    Photos(std::sync::Arc<crate::originals::OriginalGuard>),
+    /// The library's originals, handed to the photos by [`Self::into_items`].
+    guard: crate::originals::OriginalGuard,
+    /// Indexing the originals, resuming after the photo given; `None` once every photo is in.
+    indexing: Option<Option<lightcraft_catalog::PhotoId>>,
+    /// The catalog's revision when `guard` last caught up with it.
+    seen: u64,
+    /// What the prepared photos carry until [`Self::into_items`] gives them `guard`.
+    pending: std::sync::Arc<crate::originals::OriginalGuard>,
 }
 
 impl BatchPrep {
     /// Start preparing `ids`, exported from `session` as it is now (its album and the time name the subfolder).
     pub fn new(session: &crate::Session, ids: Vec<lightcraft_catalog::PhotoId>) -> Self {
-        let items = Vec::with_capacity(ids.len());
-        Self { ids, phase: PrepPhase::Guard(Default::default(), None), items, now: super::place::local_now(), album: album_name(session) }
+        Self {
+            items: Vec::with_capacity(ids.len()),
+            ids,
+            now: super::place::local_now(),
+            album: album_name(session),
+            guard: Default::default(),
+            indexing: Some(None),
+            seen: session.catalog.revision,
+            pending: Default::default(),
+        }
     }
 
     /// Photos in the batch.
@@ -152,17 +163,15 @@ impl BatchPrep {
     /// while `more()`. `Ok(true)` once every photo is prepared ([`Self::into_items`]); the first
     /// photo that can't be exported is an error, as in [`prepare_batch`].
     pub fn advance(&mut self, session: &mut crate::Session, o: &ExportOptions, more: &mut dyn FnMut() -> bool) -> Result<bool, String> {
-        if let PrepPhase::Guard(guard, after) = &mut self.phase {
-            if let Some(last) = guard.extend(&session.catalog, *after, more) {
-                *after = Some(last);
+        self.catch_up(&session.catalog);
+        if let Some(after) = self.indexing {
+            self.indexing = self.guard.extend(&session.catalog, after, more).map(Some);
+            if self.indexing.is_some() {
                 return Ok(false);
             }
-            let guard = std::mem::take(guard);
-            self.phase = PrepPhase::Photos(std::sync::Arc::new(guard));
         }
-        let PrepPhase::Photos(guard) = &self.phase else { return Ok(false) };
         while let Some(&id) = self.ids.get(self.items.len()) {
-            self.items.push(prepare_guarded(session, id, o, self.items.len() + 1, guard.clone(), self.now, self.album.as_deref())?);
+            self.items.push(prepare_guarded(session, id, o, self.items.len() + 1, self.pending.clone(), self.now, self.album.as_deref())?);
             if !more() {
                 break;
             }
@@ -170,8 +179,39 @@ impl BatchPrep {
         Ok(self.items.len() == self.ids.len())
     }
 
+    /// Protect the files of the photos relinked, renamed or added since the last slice (the walk
+    /// over the library has not seen them as they are now). When the catalog no longer knows what
+    /// changed, the library is indexed again; the files protected so far stay protected.
+    fn catch_up(&mut self, catalog: &lightcraft_catalog::Catalog) {
+        use lightcraft_catalog::{Aspects, Source};
+        if catalog.revision == self.seen {
+            return;
+        }
+        match catalog.photos_changed_since(self.seen, Aspects::FILE.with(Aspects::PRESENCE)) {
+            Some(changed) => {
+                for id in changed {
+                    // (one the walk has still to reach is indexed as it is then)
+                    if matches!(self.indexing, Some(after) if after.is_none_or(|a| id > a)) {
+                        continue;
+                    }
+                    if let Some(p) = catalog.photo(id)
+                        && let Source::File { path } = &p.source
+                    {
+                        self.guard.add(std::path::Path::new(path), &p.file_name);
+                    }
+                }
+            }
+            None => self.indexing = Some(None),
+        }
+        self.seen = catalog.revision;
+    }
+
     /// The prepared photos, in batch order.
-    pub fn into_items(self) -> Vec<PreparedExport> {
+    pub fn into_items(mut self) -> Vec<PreparedExport> {
+        let guard = std::sync::Arc::new(self.guard);
+        for item in &mut self.items {
+            item.guard = guard.clone();
+        }
         self.items
     }
 }

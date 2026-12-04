@@ -1767,3 +1767,55 @@ fn a_batch_is_prepared_a_step_at_a_time() {
     };
     assert_eq!((e.as_str(), prep.prepared()), ("no such photo", 2));
 }
+
+// A photo of the batch pointed at another file (Relink) between two slices of preparing: the batch
+// still never writes over the file it points at now, whichever slice the relink falls between (while
+// the originals are indexed, after that photo was indexed, or while the photos are prepared), and the
+// relink doesn't stop the batch
+#[test]
+fn a_photo_relinked_while_its_batch_is_prepared_keeps_its_new_original_protected() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = std::env::temp_dir().join(format!("lc-prep-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = encode_with_metadata(&test_image(), &ExportOptions { format: ExportFormat::Png, ..Default::default() }, None).unwrap();
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    let moved = ids[1];
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
+    let mut steps = 1;
+    let mut prep = BatchPrep::new(&s, ids.clone());
+    while !prep.advance(&mut s, &o, &mut || false).unwrap() {
+        steps += 1;
+        assert!(steps < 10_000, "the batch gets prepared");
+    }
+    // relink after each step but the last one
+    for k in 1..steps {
+        let mut prep = BatchPrep::new(&s, ids.clone());
+        let mut step = 0;
+        let mut relinked = None;
+        while !prep.advance(&mut s, &o, &mut || false).unwrap() {
+            step += 1;
+            if step == k {
+                let name = format!("moved-{k}.png");
+                let path = dir.join(&name);
+                std::fs::write(&path, &png).unwrap();
+                let source = Source::File { path: path.to_string_lossy().to_string() };
+                s.catalog.apply(Op::Relink { id: moved, file_name: name, source, format: None }).unwrap();
+                relinked = Some(path);
+            }
+        }
+        let items = prep.into_items();
+        assert_eq!(items.len(), 3, "a relink doesn't stop the batch");
+        let path = relinked.unwrap();
+        for item in &items {
+            assert!(
+                item.guard.check(&path).is_err(),
+                "relinked after step {k} of {steps}: {} can be written over by the export of {:?}",
+                path.display(),
+                item.photo
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
