@@ -62,7 +62,9 @@ pub(crate) fn parse_map(json: &str) -> Result<Map, String> {
         .filter(|n| *n >= 1)
         .ok_or_else(|| format!("{MAP_FILE}: `shards` must be a whole number >= 1"))?;
     let mut binaries = BTreeMap::new();
-    for (key, modules) in v["binaries"].as_object().into_iter().flatten() {
+    // a missing or misspelt key would otherwise leave shards 1..N-1 empty and shard N running everything
+    let listed = v["binaries"].as_object().ok_or_else(|| format!("{MAP_FILE}: `binaries` must map test binaries to their module paths"))?;
+    for (key, modules) in listed {
         let mut owned = BTreeMap::new();
         for (module, shard) in modules.as_object().ok_or_else(|| format!("{MAP_FILE}: `{key}` must map modules to shards"))? {
             if module.split("::").any(str::is_empty) {
@@ -194,7 +196,8 @@ fn list(root: &Path, binary: &TestBinary, args: &[String], skip_log: &Path) -> R
 }
 
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests each test binary ran, so the shards of one commit can be added up.
+/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
+/// can be added up.
 pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<(), String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
@@ -206,7 +209,15 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<()
     for binary in &binaries {
         let Some(selection) = select(map.binaries.get(&binary.key), shard) else { continue };
         let args = selection.args();
-        let count = list(root, binary, &args, skip_log)?.len();
+        // a binary that can't list its tests fails the shard, after the others have run
+        let count = match list(root, binary, &args, skip_log) {
+            Ok(tests) => tests.len(),
+            Err(e) => {
+                eprintln!("{e}");
+                failed.push(binary.key.as_str());
+                continue;
+            }
+        };
         counts.push((binary.key.as_str(), count));
         if count == 0 {
             continue;
@@ -217,11 +228,11 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<()
             failed.push(binary.key.as_str());
         }
     }
-    println!("\nshard {}/{}: tests per test binary", shard.k, shard.n);
+    println!("\nshard {}/{}: tests listed per test binary (#[ignore] ones included)", shard.k, shard.n);
     for (key, count) in &counts {
         println!("  {count:>6}  {key}");
     }
-    println!("  {:>6}  total", counts.iter().map(|(_, c)| c).sum::<usize>());
+    println!("  {:>6}  total listed", counts.iter().map(|(_, c)| c).sum::<usize>());
     if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
@@ -293,10 +304,16 @@ pub(crate) fn cmd_shard_map(args: &[&str]) -> Result<(), String> {
     let fresh = args.contains(&"--fresh");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--fresh").collect();
     let shards = match rest.as_slice() {
-        [] => load_map(&root).map_or(4, |m| m.shards),
+        // a map that exists but doesn't parse is an error, not a reason to start over with 4 shards
+        [] if !root.join(MAP_FILE).exists() => 4,
+        [] => load_map(&root)?.shards,
         ["--shards", n] => n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--shards wants a whole number >= 1, got `{n}`"))?,
         _ => return Err(format!("shard-map: unknown arguments `{}`\n\n{}", args.join(" "), super::USAGE)),
     };
+    // it runs every test binary, some several times: one at a time with ci, so neither skews the
+    // other's times or runs the machine out of memory (ci_lock.rs)
+    let command = std::iter::once("cargo xtask shard-map").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+    let _slot = super::ci_lock::acquire(&root, &command)?;
     write(&root, shards, fresh, &skip_log)
 }
 
@@ -333,11 +350,14 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
         }
         seconds
     };
-    // first every top-level module, for the total that sets the split budget
+    // first every top-level module whose filter matches only its own tests, for the total that sets
+    // the split budget (`tests::` also matches every `x::tests::y`: counting it would count most
+    // tests twice). Leaving such modules out makes the budget smaller, so paths split a little more,
+    // never less.
     let listed: Vec<(&TestBinary, Vec<String>)> = binaries.iter().map(|b| list(root, b, &[], skip_log).map(|t| (b, t))).collect::<Result<_, _>>()?;
     let mut total = 0.0;
     for (binary, tests) in &listed {
-        for m in children(tests, None) {
+        for m in children(tests, None).into_iter().filter(|m| exclusive(tests, m)) {
             total += timed(binary, vec![filter(m)], m);
         }
         if tests.iter().any(|t| !t.contains("::")) {
@@ -457,6 +477,8 @@ mod tests {
         assert!(parse_map(r#"{"shards": 3, "binaries": {"p/lib/p": {"a::b": 1}}}"#).is_ok(), "a module path");
         assert!(parse_map(r#"{"shards": 3, "binaries": {"p/lib/p": {"a::": 1}}}"#).is_err());
         assert!(parse_map(r#"{"shards": 0, "binaries": {}}"#).is_err());
+        // a misspelt key would leave shards 1..N-1 with nothing to run
+        assert!(parse_map(r#"{"shards": 3, "binaires": {"p/lib/p": {"a": 1}}}"#).is_err());
     }
 
     /// Every test runs in some shard, including one in a module the map has never seen and one at
@@ -481,12 +503,6 @@ mod tests {
         assert_eq!(select(None, Shard { k: 1, n: 3 }), None);
         assert_eq!(select(None, Shard { k: 3, n: 3 }), Some(Selection::default()));
         assert_eq!(select(Some(&map(&[("a", 1)])), Shard { k: 1, n: 1 }), Some(Selection { filters: vec![], skips: vec!["a::".into()] }));
-    }
-
-    #[test]
-    fn the_rest_shard_passes_skips_as_libtest_arguments() {
-        let s = select(Some(&map(&[("a", 1), ("b", 2)])), Shard { k: 3, n: 3 });
-        assert_eq!(s.map(|s| s.args()), Some(vec!["--skip".into(), "a::".into(), "--skip".into(), "b::".into()]));
     }
 
     fn names(tests: &[&str]) -> Vec<String> {

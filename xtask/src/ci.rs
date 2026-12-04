@@ -188,6 +188,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if (lint || shard.is_some()) && parts > 1 {
         return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
     }
+    if shard.is_some() && nextest() {
+        eprintln!(
+            "note: --shard runs the tests under cargo test (a shard owns module paths, not nextest partitions): LIGHTCRAFT_NEXTEST=1 is ignored"
+        );
+    }
     let root = root();
     let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     // held until ci returns: one run at a time per machine (ci_lock.rs)
