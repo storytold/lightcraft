@@ -128,6 +128,44 @@ fn a_click_outside_closes_the_dialog_when_settings_allow_it() {
     assert!(h.app.ui.dialog.is_none(), "the next click on the backdrop does");
 }
 
+/// A drag that starts on the confirm button, travels past egui's click distance and comes back is not a click, even
+/// when the press and the release both land on the button in one pass: the footer must not confirm it. A host's
+/// one-pass click (press and release on the button, no travel between) still confirms.
+#[test]
+fn a_drag_that_ends_back_on_the_confirm_button_does_not_confirm() {
+    let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
+    let active = h.app.session.active().unwrap();
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [active.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.key", json!({"key": "delete"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let asking = Some(crate::state::Dialog::ConfirmDelete { count: 1 });
+    assert_eq!(h.app.ui.dialog, asking, "Delete asks before moving photos to Recently Deleted");
+    let ok = h.app.widgets.iter().find(|(id, _)| id == "button:dialogOk").map(|(_, rect)| *rect).expect("the Delete button");
+    let at = ok.center();
+    let away = egui::pos2(at.x, at.y - 60.0);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    // one pass: press on Delete, drag well past egui's click distance and back, release on Delete
+    h.events.extend([
+        egui::Event::PointerMoved(at),
+        press(at, true),
+        egui::Event::PointerMoved(away),
+        egui::Event::PointerMoved(at),
+        press(at, false),
+    ]);
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.dialog, asking, "a drag that ends back on Delete is not a click");
+    assert!(!h.app.session.catalog.photo(active).unwrap().deleted, "the photo stays in the library");
+    // the host's one-pass click still confirms
+    h.events.extend([press(at, true), press(at, false)]);
+    h.step();
+    h.step();
+    assert!(h.app.session.catalog.photo(active).unwrap().deleted, "a click moves it to Recently Deleted");
+}
+
 /// With a dropdown open in the dialog, a click on the backdrop only closes the dropdown, even when
 /// it arrives pressed and released in one frame (the dropdown closes while the dialog is drawn).
 #[test]
@@ -140,13 +178,14 @@ fn a_click_outside_an_open_dropdown_keeps_the_dialog() {
     let r = h.request("ui.clickWidget", json!({"id": "combo:exportPreset"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the preset dropdown is open");
+    // (the dropdown is a framework menu above the framework dialog)
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "the preset dropdown is open");
     let at = egui::pos2(10.0, 990.0);
     let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.events.extend([egui::Event::PointerMoved(at), press(true), press(false)]);
     h.step();
     h.step();
-    assert!(!egui::Popup::is_any_open(&h.view.ctx), "the click closes the dropdown");
+    assert!(!crate::dialogs::popup_open(&h.view.ctx), "the click closes the dropdown");
     assert!(h.app.ui.dialog.is_some(), "but not the dialog");
 }
 
@@ -159,34 +198,52 @@ fn export_subfolder_variable_dropdown() {
     let r = h.request("ui.clickWidget", json!({"id": "combo:exportSubfolderTags"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the subfolder tags dropdown is open");
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "the subfolder tags dropdown is open");
 
-    // Inspect AccessKit nodes to verify ComboBox role and localized accessible name
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    ctx.enable_accesskit();
-    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
-    let mut out = ctx.run_ui(raw, |ui| {
-        let c = crate::widgets::combo_box("exportSubfolderTags").width(90.0).selected_text(crate::i18n::tr("Insert…")).show_ui(ui, |_| {});
-        crate::widgets::name_combo(&c.response, crate::i18n::tr("Insert variable"));
-    });
+    // Read the production Export dialog's tree, not an unrelated legacy combo fixture.
+    h.view.ctx.enable_accesskit();
+    let ctx = h.view.ctx.clone();
+    // This inspection pass does not advance the harness clock; the next step uses this same time.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))),
+        time: Some(h.time()),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| h.app.ui(ui));
     out.textures_delta.clear();
     let update = out.platform_output.accesskit_update.expect("AccessKit update produced");
     let has_combo = update.nodes.iter().any(|(_, n)| format!("{:?}", n.role()) == "ComboBox" && n.label().unwrap_or_default() == "Insert variable");
-    assert!(has_combo, "ComboBox has localized accessible name 'Insert variable'");
+    assert!(has_combo, "production ComboBox has localized accessible name 'Insert variable'");
+
+    // Escape dismisses only the picker; Enter then chooses its first variable.
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), T)["ok"], true);
+    h.step();
+    h.step();
+    assert!(!crate::dialogs::popup_open(&h.view.ctx));
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. })));
+    let r = h.request("ui.clickWidget", json!({"id": "combo:exportSubfolderTags"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(crate::dialogs::popup_open(&h.view.ctx));
+    assert_eq!(h.request("ui.key", json!({"key": "Enter"}), T)["ok"], true);
+    h.step();
+    h.step();
+    let Some(crate::state::Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export dialog remains open") };
+    assert!(opts.subfolder.contains("{album}"), "Enter inserts the first variable through the production picker");
 
     // Test text insertion and cursor behavior for subfolder field
     let subfolder_id = crate::text_field::id("field:exportSubfolder");
+    let text_part = crate::text_field::text_id(subfolder_id);
     let mut text = String::from("prefix_suffix");
     // Place cursor at index 7 (after "prefix_")
     let mut state = egui::text_edit::TextEditState::default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(7))));
-    state.store(&h.view.ctx, subfolder_id);
+    state.store(&h.view.ctx, text_part);
 
     // Insert {date} at non-terminal cursor
     crate::import::insert_at_cursor(&h.view.ctx, subfolder_id, &mut text, "{date}");
     assert_eq!(text, "prefix_{date}suffix");
-    let loaded = egui::text_edit::TextEditState::load(&h.view.ctx, subfolder_id).unwrap();
+    let loaded = egui::text_edit::TextEditState::load(&h.view.ctx, text_part).unwrap();
     assert_eq!(loaded.cursor.char_range().unwrap().primary.index.0, 7 + "{date}".chars().count());
 
     // Replace selected range with {album}
@@ -194,10 +251,10 @@ fn export_subfolder_variable_dropdown() {
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(7), egui::text::CCursor::new(7 + "{date}".chars().count()))));
-    state.store(&h.view.ctx, subfolder_id);
+    state.store(&h.view.ctx, text_part);
     crate::import::insert_at_cursor(&h.view.ctx, subfolder_id, &mut text, "{album}");
     assert_eq!(text, "prefix_{album}suffix");
-    let loaded = egui::text_edit::TextEditState::load(&h.view.ctx, subfolder_id).unwrap();
+    let loaded = egui::text_edit::TextEditState::load(&h.view.ctx, text_part).unwrap();
     assert_eq!(loaded.cursor.char_range().unwrap().primary.index.0, 7 + "{album}".chars().count());
 
     // Replace selection with {hour}
@@ -205,7 +262,7 @@ fn export_subfolder_variable_dropdown() {
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(7), egui::text::CCursor::new(7 + "{album}".chars().count()))));
-    state.store(&h.view.ctx, subfolder_id);
+    state.store(&h.view.ctx, text_part);
     crate::import::insert_at_cursor(&h.view.ctx, subfolder_id, &mut text, "{hour}");
     assert_eq!(text, "prefix_{hour}suffix");
 }
@@ -216,10 +273,11 @@ fn modal_dialogs_close_background_menus() {
     let r = h.request("ui.clickWidget", json!({"id": "menu:Photo"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(egui::Popup::is_any_open(&h.view.ctx));
+    // (the menu bar's menus are framework popups)
+    assert!(crate::dialogs::popup_open(&h.view.ctx));
     h.app.run("dialog.copySettings", json!({})).unwrap();
     h.step();
-    assert!(!egui::Popup::is_any_open(&h.view.ctx), "background menus cannot remain above the modal window");
+    assert!(!crate::dialogs::popup_open(&h.view.ctx), "background menus cannot remain above the modal window");
 }
 
 /// The Create Preset name box is a `dialog_field` registered under `field:presetName`: Esc
