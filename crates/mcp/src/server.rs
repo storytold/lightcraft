@@ -66,7 +66,8 @@ impl Server {
         Self { backend, initialized: false, command_tools: true, wire: None, current: None, suppress: Arc::new(AtomicBool::new(false)) }
     }
 
-    /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
+    /// Whether `tools/list` includes one `cmd_*` tool per registered command (the library default is true;
+    /// `lightcraft-cli mcp` turns it off unless given `--command-tools`).
     /// Off, every command stays reachable through `run_command`.
     pub fn with_command_tools(mut self, on: bool) -> Self {
         self.command_tools = on;

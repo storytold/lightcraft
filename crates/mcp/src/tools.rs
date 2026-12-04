@@ -82,7 +82,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_list",
             "List commands",
-            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id is also callable as tool `cmd_<id with . replaced by _>` or via command_run.",
+            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id runs through command_run, and is also a tool `cmd_<id with . replaced by _>` when the server lists command tools.",
             json!({
                 "filter": {"type": "string", "description": "Only commands whose id or label contains this text (case-insensitive)"},
                 "enabled_only": {"type": "boolean", "description": "Only commands that are enabled now"}
@@ -127,7 +127,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id is also callable as tool `cmd_<id with . replaced by _>` or via run_command.",
+            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id runs through run_command, and is also a tool `cmd_<id with . replaced by _>` when the server lists command tools.",
             json!({"filter": {"type": "string", "description": "Only commands whose id or label contains this text (case-insensitive)"}}),
             &[],
         ),
@@ -202,7 +202,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "apply_preset",
             "Apply preset",
-            "Apply a develop preset (ids from cmd_presets_list) to the selection or `ids`, at `amount` percent (0..200, default 100).",
+            "Apply a develop preset (ids from the presets.list command) to the selection or `ids`, at `amount` percent (0..200, default 100).",
             json!({"preset": {"type": "string", "description": "Preset id"}, "amount": {"type": "number"}, "ids": ids_schema("Photo ids (default: selection)")}),
             &["preset"],
         ),

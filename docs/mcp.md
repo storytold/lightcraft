@@ -20,7 +20,8 @@ is open in one program at a time (`catalog.lock` in the library folder): while t
 it open, `--library` on the same folder fails with "This library is already open in LightCraft
 (process N …)" — use connect mode to work with the running app instead;
 `--demo` starts the headless session with the procedurally generated demo library;
-`--compact` lists only the helper tools (see below). In connect mode the server starts even when
+`--command-tools` also lists one tool per command (see below; by default only the helper tools are
+listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
 A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
 idle-close notice came back in its place (the app closed the idle connection without reading it; see
@@ -131,7 +132,7 @@ During development you can also point the client at `cargo run --release -p ligh
 ## Shared core tools
 
 These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
-They are listed in both full and compact mode; existing documented helpers remain listed too.
+They are listed with or without `--command-tools`; existing documented helpers remain listed too.
 There are no hidden compatibility aliases.
 
 | Tool | Arguments | Result |
@@ -178,7 +179,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
-| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
+| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
 | `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
@@ -205,13 +206,14 @@ In headless mode these return a tool error explaining how to start the app.
 
 ### One tool per command
 
-Everything is a command in LightCraft, so `tools/list` also contains one tool per entry of the
-command registry (engine commands, plus the app's UI commands such as `view.detail` when
+Everything is a command in LightCraft. With `--command-tools`, `tools/list` also contains one tool per
+entry of the command registry (engine commands, plus the app's UI commands such as `view.detail` when
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `list_commands`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `run_command`
-still reaches every command.
+JSON params (documented in each tool's description and by `list_commands`). They are off by default:
+there are several hundred, more than some MCP clients accept, and their descriptions take a large
+part of an agent's context. Without them, `command_run {id, params}` runs the same commands and
+`command_list` documents their params; `cmd_x_y` below is the same as `command_run {id: "x.y"}`.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
 zoom to fill, stroke border, cast shadow, backdrop colour, colour wash, background image; saved with

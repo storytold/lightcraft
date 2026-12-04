@@ -214,7 +214,10 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let init = rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc(2, "tools/list", json!({}));
-    assert!(tools["result"]["tools"].as_array().unwrap().len() > 50);
+    // By default only the helper tools are listed; commands run through `command_run`.
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    assert!(names.contains(&"command_run") && names.contains(&"command_list"), "{names:?}");
     let base = tmp("base.png");
     let bright = tmp("bright.png");
     let r = rpc(3, "tools/call", json!({"name": "render_photo", "arguments": {"path": base.to_str().unwrap()}}));

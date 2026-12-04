@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--connect [ADDR]] [--demo] [--command-tools] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -52,7 +52,8 @@ USAGE:
         --connect [ADDR]  drive a running app instead (`lightcraft --control 7980`; default 127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
-        --compact         list only the helper tools (every command stays reachable via run_command)
+        --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
+        --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
       Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng by extension) with the
       same encoder as the app's Export dialog. Options:
@@ -350,7 +351,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
     let mut demo = false;
     let mut library: Option<String> = None;
-    let mut compact = false;
+    let mut command_tools = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -372,7 +373,8 @@ fn mcp(args: &[String]) -> Result<(), String> {
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--headless" => connect = None,
             "--demo" => demo = true,
-            "--compact" => compact = true,
+            "--command-tools" => command_tools = true,
+            "--compact" => command_tools = false,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
             f => files.push(f.to_string()),
@@ -416,7 +418,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(!compact);
+    let mut server = Server::new(backend).with_command_tools(command_tools);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
