@@ -414,6 +414,12 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
                 }
             }
         });
+        // a face the detector missed: a box to move onto it and name
+        if craft::ui::menu::MenuItem::new(crate::i18n::tr("Add Face Box")).show(ui).ran
+            && let Err(e) = app.run("photo.addFaceBox", json!({}))
+        {
+            app.toast(ui.ctx(), e);
+        }
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
