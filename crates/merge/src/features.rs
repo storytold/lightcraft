@@ -94,6 +94,18 @@ pub fn detect(img: &Plane, max: usize) -> Features {
     f
 }
 
+/// Indices of the `max` most evenly spread of `points`, by the same suppression as [`detect`].
+/// [`detect`] returns its points in that order only when it had more candidates than it keeps
+/// (otherwise strongest first), so a caller that wants a spread subset of any [`Features`] asks
+/// here instead of taking a prefix.
+pub(crate) fn spread_subset(points: &[Keypoint], max: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    let strength = |i: usize| points.get(i).map_or(f32::NEG_INFINITY, |p| p.strength);
+    order.sort_by(|&a, &b| strength(b).total_cmp(&strength(a)).then(a.cmp(&b)));
+    let sorted: Vec<Keypoint> = order.iter().filter_map(|&i| points.get(i).copied()).collect();
+    anms(&sorted, max).into_iter().filter_map(|k| order.get(k).copied()).collect()
+}
+
 fn gradients(p: &Plane) -> (Plane, Plane) {
     let (w, h) = (p.width, p.height);
     let gx = Plane::from_fn(w, h, |x, y| (p.get_clamped(x as isize + 1, y as isize) - p.get_clamped(x as isize - 1, y as isize)) * 0.5);
