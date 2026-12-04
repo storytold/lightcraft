@@ -1,0 +1,58 @@
+# Glow
+
+Effects > Glow adds non-destructive light scattering. Raise Glow above zero to enable the
+style selector and advanced controls. Double-click a slider to reset it, or reset Effects.
+
+- **Bloom** diffuses extracted highlights into their surroundings.
+- **Diffusion** also scatters a quarter of the underlying image, for softer, luminous shadows.
+- **Halation** adds a red-orange halo outside bright sources, leaving their cores intact.
+- **Motion** trails highlight light in one direction.
+- **Streak** trails it in opposite directions along the same axis.
+
+Amount (0–100) controls strength. Range (0–100) broadens the contributing tones from bright
+highlights towards midtones. Spread controls the radius relative to the image's long edge.
+Warmth (−100–100) changes the scattered light's red/blue balance. Motion and Streak additionally
+expose Direction (−180–180°, 0° horizontal, 90° downwards) and Softness (0–100).
+
+The implementation is original Rust code with its own kernels and response curves.
+
+## Rendering and storage
+
+`effects.glow` is saved with develop settings, history, presets, copy/paste, versions and the
+LightCraft payload in sidecars. Styles serialize as `bloom`, `diffusion`, `halation`, `motion`,
+`streak`. Numeric controls use `effects.glow.amount`, `.range`, `.spread`, `.warmth`, `.direction`,
+`.softness` through `develop.set`; use `develop.merge` for the style.
+
+Glow runs after denoise/Lens Blur and before tone mapping on linear Rec.2020 radiance. Highlights
+are extracted before Exposure, so Range selects tones of the scene, and an Exposure edit scales the
+scattered light with the image without computing it again. It preserves HDR headroom and supports every output
+depth. Amount zero and the Effects eye off bypass the operator. Default Glow settings are omitted
+from serialized settings, preserving old settings hashes. Reset/copy uses explicit defaults.
+The Glow light key (`glow::key`) covers the Glow settings.
+
+A grid with at most 768 pixels per edge area-averages extracted radiance so small lamps survive
+reduction. Fractional box radii approximate Gaussian scattering without slider dead zones.
+A causal exponential filter follows the selected angle for Motion; Streak averages the forward
+and reverse filters. Each directional pass is linear in the grid size, without repeated point
+stamps or edge replication. Scattering reads zero radiance outside the frame.
+A peak-aware perceptual highlight knee retains saturated emitters. Glow runs on the CPU only: the GPU renderer performs a readback and
+upload when Glow is enabled. Zoom-window renders of frames up to 2.5 MP
+render the whole frame and crop it (exact). A window of a larger frame adds the light field of the
+whole frame instead: the field is computed once for the view and reused by every window
+(`pipeline::glow_field`). Its seed is thresholded on the frame's full-resolution radiance, read in 1024 px
+tiles through every stage before Glow (white balance, tone, defringe, spot removal, the whole frame's red-eye
+corrections, noise reduction with the whole frame's colour-noise model, lens blur). Each tile is processed on a
+copy grown by what noise reduction and lens blur read, then only its own pixels are averaged into Glow's grid of
+at most 768 px per edge, so every pixel counts once and an isolated 1-2 px lamp keeps its halo as in a
+whole-frame render. The first window of a large frame therefore reads all of its pixels
+once; later windows reuse the cached field. All windows share one field, so tiles never seam; measured against
+the same crop of the full render the 8-bit difference is at most 3 levels (bright lamps and a 2 px lamp on a
+2.8 MP frame). Whole-frame renders are unchanged.
+
+Limitations: global effect only; no local-mask Glow, no Adobe `crs:Glow*` interoperability, and no
+measured equivalence with other products or interactive-performance guarantee. The first window
+of a large frame cannot be cancelled while its light field is computed. Large previews may take
+longer with directional styles. Existing source files remain untouched.
+
+Tests cover identity/disabled behavior, light spread, halo color, directional symmetry,
+Range/Warmth/Direction, cache invalidation, deep export, window cropping and settings persistence.
