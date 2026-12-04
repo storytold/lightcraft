@@ -1425,6 +1425,12 @@ mod tests {
         // a third, with both places by its box taken, still finds room
         let (third, _) = place_label(b, size, clip, &[first, second], 5.0);
         assert!(!third.intersects(first) && !third.intersects(second));
+        // at the bottom of the view, the third goes over the others rather than out of view
+        let low = Rect::from_min_max(pos2(400.0, 755.0), pos2(500.0, 767.0));
+        let (one, _) = place_label(low, size, clip, &[], 5.0);
+        let (two, _) = place_label(low, size, clip, &[one], 5.0);
+        let (three, _) = place_label(low, size, clip, &[one, two], 5.0);
+        assert!(clip.contains_rect(three) && !three.intersects(one) && !three.intersects(two), "{three:?}");
     }
 
     /// The camera JPEG goes only where the window render will: a window of the left half of the
