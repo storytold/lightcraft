@@ -85,3 +85,53 @@ fn a_rule_edit_counts_for_its_own_rules() {
     assert_eq!(matching(&h), 0);
     assert_eq!(h.app.caches.rules_count.ui_thread_scans, 0);
 }
+
+/// Open the Smart Rules dialog for a new album without waiting for its count, and run a frame.
+fn open_without_settling(h: &mut Headless) {
+    let rx = h.send("engine.execute", json!({"command": "dialog.smartAlbum", "params": {"name": "Live"}})).expect("the control channel is open");
+    h.step();
+    assert_eq!(rx.try_recv().map(|r| r["ok"].clone()).ok(), Some(json!(true)), "the dialog opened in that frame");
+    h.step();
+}
+
+/// The polite live regions of the last frame, with their text.
+fn live_regions(h: &Headless) -> Vec<(egui::accesskit::NodeId, String)> {
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    tree.nodes
+        .iter()
+        .filter(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite))
+        .map(|(id, n)| (*id, n.label().or(n.value()).unwrap_or_default().to_string()))
+        .collect()
+}
+
+/// A screen reader hears the count arrive: the line reads "Counting…" while the first count runs, then the count,
+/// on one live node.
+#[test]
+fn the_count_line_is_one_live_region_that_reads_counting_then_the_count() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    h.app.caches.rules_count.slow = Some(Duration::from_millis(1500));
+    open_without_settling(&mut h);
+    let counting = live_regions(&h);
+    let Some((node, _)) = counting.iter().find(|(_, text)| text == "Counting…") else { panic!("no live \"Counting…\": {counting:?}") };
+    assert!(h.step_until(T, |h| h.app.caches.rules_count.last().is_some()), "the count arrives");
+    h.step();
+    let all = matching(&h);
+    let counted = live_regions(&h);
+    let sentence = format!("{all} photo{} match", if all == 1 { "" } else { "s" });
+    assert!(
+        counted.iter().any(|(id, text)| id == node && text.starts_with(&sentence)),
+        "the same live node reads the count {sentence:?}: {counted:?}"
+    );
+}
+
+/// A count that fails says so in the dialog, not only in the log.
+#[test]
+fn a_failed_count_says_so() {
+    let mut h = demo();
+    (h.app.caches.rules_count.no_thread, h.app.caches.rules_count.fails) = (true, true);
+    open_without_settling(&mut h);
+    let text = h.painted_text();
+    assert!(text.iter().any(|t| t == "Couldn't count the photos"), "the failure is shown: {text:?}");
+    assert!(!text.iter().any(|t| t == "Counting…"));
+}

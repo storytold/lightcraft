@@ -1373,19 +1373,21 @@ fn reserve_row(ui: &mut egui::Ui, style: egui::TextStyle) {
     ui.allocate_space(egui::vec2(1.0, height));
 }
 
-/// A live count line: `text` of the count, or "Counting…" before the first one is made; below it, "updating…" while the
-/// catalog has changed under the count shown, until the next one is made. (Both rows stay when there is nothing to
-/// say, so the dialog doesn't change height as counts come and go.)
+/// A live count line: `text` of the count, "Counting…" before the first one is made, or a caution when the count
+/// failed; below it, "updating…" while the catalog has changed under the count shown, until the next one is made. The
+/// count and "Counting…" are one polite live region, so a screen reader hears the count arrive; "updating…" is not,
+/// or it would be read out on every change the library makes. (Both rows stay when there is nothing to say, so the
+/// dialog doesn't change height as counts come and go.)
 fn count_line(ui: &mut egui::Ui, t: &Tokens, count: crate::caches::Count, text: impl FnOnce(usize) -> String) {
-    match count.n {
-        Some(n) => {
-            ui.label(egui::RichText::new(text(n)).color(t.text_dim));
-        }
-        None if count.updating => {
-            ui.label(egui::RichText::new(crate::i18n::tr("Counting…")).color(t.text_dim));
-        }
-        // (a count that failed has said so in the log)
-        None => reserve_row(ui, egui::TextStyle::Body),
+    let line = match count.n {
+        Some(n) => egui::RichText::new(text(n)).color(t.text_dim),
+        None if count.updating => egui::RichText::new(crate::i18n::tr("Counting…")).color(t.text_dim),
+        // (the log has the reason)
+        None => egui::RichText::new(crate::i18n::tr("Couldn't count the photos")).color(t.caution),
+    };
+    let status = ui.push_id("smartCountStatus", |ui| ui.label(line)).inner;
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        crate::widgets::announce_live(&status);
     }
     if count.n.is_some() && count.updating {
         let row = ui.label(egui::RichText::new(crate::i18n::tr("updating…")).small().italics().color(t.text_dim));
