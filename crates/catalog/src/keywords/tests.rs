@@ -318,6 +318,57 @@ fn purging_takes_unused_keywords_off_the_list() {
     assert_eq!(tree_paths(&c.keyword_tree()), [("travel".to_string(), 1), ("travel|italy".to_string(), 1)]);
 }
 
+/// `is_under` answers as the folding comparison does, whether both paths are ASCII (compared
+/// byte by byte) or not (a letter's case can change its length, and the Kelvin sign folds to `k`).
+#[test]
+fn is_under_matches_the_folding_comparison() {
+    fn reference(k: &str, parent: &str) -> bool {
+        let (k, p) = (k.to_lowercase(), parent.to_lowercase());
+        k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
+    }
+    let pairs = [
+        ("Travel", "travel"),
+        ("TRAVEL|Italy", "travel"),
+        ("travelling", "travel"),
+        ("trav", "travel"),
+        ("travel", ""),
+        ("|x", ""),
+        ("", ""),
+        ("k|x", "\u{212A}"),
+        ("\u{212A}|x", "K"),
+        ("STRAẞE|nord", "straße"),
+        ("ßa", "ẞA"),
+        ("a|b|c", "a|b"),
+        ("a|bc", "a|b"),
+    ];
+    for (k, p) in pairs {
+        assert_eq!(is_under(k, p), reference(k, p), "{k:?} under {p:?}");
+    }
+    assert!(is_under("TRAVEL|Italy", "travel"));
+    assert!(is_under("k|x", "\u{212A}"));
+    assert!(is_under("\u{212A}|x", "K"));
+    assert!(!is_under("travelling", "travel"));
+    assert!(!is_under("trav", "travel"));
+}
+
+/// Purging matches keywords whatever their case and keeps the upper levels of a keyword a photo
+/// carries, also where a letter's case changes its length.
+#[test]
+fn purging_keeps_the_levels_of_used_keywords_whatever_the_case() {
+    let deep = format!("Deep|{}", (0..200).map(|i| format!("l{i}")).collect::<Vec<_>>().join("|"));
+    let (mut c, _) = lib(&[&["Travel|ITALY"], &["straße|nord"], &[deep.as_str()]]);
+    for path in ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "travel|spain", "Straße|süd", "deep", "DEEP|L0|L1", "deep|other"] {
+        c.apply(Op::SetKeyword { path: path.into(), info: Some(KeywordInfo::default()) }).unwrap();
+    }
+    let op = c.purge_unused_keywords_ops();
+    c.apply(op).unwrap();
+    let mut left: Vec<String> = listed(&c).into_iter().map(|(p, _)| p).collect();
+    left.sort();
+    let mut want: Vec<String> = ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "deep", "DEEP|L0|L1"].map(String::from).to_vec();
+    want.sort();
+    assert_eq!(left, want);
+}
+
 /// Renaming matches names whatever their case, also where a letter's case changes its length
 /// (ẞ is three bytes, ß two): the levels below are kept whole, never cut mid-letter.
 #[test]
