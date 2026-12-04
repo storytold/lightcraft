@@ -258,6 +258,12 @@ fn load_bytes_now(
         let proraw =
             (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
         let local_tone = local_tone(&raw);
+        // From process V18 a profile without a tone curve of its own (Adobe Standard) renders with the fitted
+        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`).
+        let default_tone = dcp.filter(|p| p.color.profile.tone_curve.is_none()).map(|_| {
+            let m = &raw.metadata;
+            lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
+        });
         let (temp, tint) = scale.as_shot(xy);
         return Ok((
             img,
@@ -271,6 +277,7 @@ fn load_bytes_now(
                 legacy_relative_wb: scale.legacy_relative,
                 camera_color,
                 camera_tone,
+                default_tone,
                 mattes,
                 local_tone,
                 proraw,

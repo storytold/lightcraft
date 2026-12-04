@@ -117,6 +117,11 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
+    /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
+    /// them today and an offline photo renders on its stored camera tone (`docs/default-tone.md`); recorded so a
+    /// preview built with the profile can carry it without a format change.
+    #[serde(default)]
+    default_tone: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
     /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
     #[serde(default, deserialize_with = "lenient_proraw")]
@@ -239,6 +244,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            default_tone: i.default_tone,
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
         };
@@ -287,6 +293,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
+        default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),

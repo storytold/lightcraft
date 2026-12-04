@@ -2,6 +2,7 @@
 
 use std::ops::Deref;
 
+use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
 use lightcraft_develop::{Calibration, DevelopSettings, Process};
 
 pub use craft_develop::colorops::{
@@ -10,13 +11,17 @@ pub use craft_develop::colorops::{
 
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
 #[derive(Clone, Debug)]
-pub struct ColorOps(pub craft_develop::colorops::ColorOps);
+pub struct ColorOps {
+    pub ops: craft_develop::colorops::ColorOps,
+    /// Process V18's Colour Grading from its fitted model (`ops.grading` is `None` from V18 on).
+    pub measured_grading: Option<crate::grading_stage::GradingStage>,
+}
 
 impl Deref for ColorOps {
     type Target = craft_develop::colorops::ColorOps;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ops
     }
 }
 
@@ -26,7 +31,28 @@ impl ColorOps {
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
             wheels[3] = global_wheel(wheels[3], s.process.process());
         }
-        ColorOps(ops)
+        // from process V18 the colour stage applies the mixer (`crate::mixer_stage`)
+        ops.mixer &= s.process.process() < Process::V18;
+        // and Colour Grading from its fitted model (`crate::grading_stage`), last, as the earlier grading
+        if s.process.process() >= Process::V18 {
+            ops.grading = None;
+        }
+        ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.ops.is_identity() && self.measured_grading.is_none()
+    }
+
+    /// The colour tools on linear Rec.2020, then V18's Colour Grading on OkLab. `local_sat` (−1..1) and `local_hue`
+    /// (radians) come from masks.
+    #[inline]
+    pub fn apply(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
+        let out = self.ops.apply(rgb, local_sat, local_hue);
+        match &self.measured_grading {
+            Some(g) => oklab_to_2020(g.apply(oklab_from_2020(out))),
+            None => out,
+        }
     }
 }
 
@@ -75,5 +101,19 @@ mod tests {
         assert!(v13.0.abs() < v10.0.abs() && v13.1.abs() < v10.1.abs(), "V13's Global wheel tints less: {v13:?} {v10:?}");
         assert_eq!((v13.0.signum(), v13.1.signum(), v13.2), (v10.0.signum(), v10.1.signum(), v10.2), "same hue, same luminance");
         assert_eq!(tint(Process::V10, false), tint(Process::V13, false), "the shadows wheel is unchanged");
+    }
+
+    #[test]
+    fn v18_leaves_the_mixer_to_the_mixer_stage() {
+        // from V18 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
+        let mut s = DevelopSettings { process: Process::V7.version(), ..DevelopSettings::default() };
+        s.mixer.blue.sat = -100.0;
+        assert!(ColorOps::new(&s).mixer);
+        // V17 still applies the earlier mixer, and has no mixer stage
+        s.process = Process::V17.version();
+        assert!(ColorOps::new(&s).mixer);
+        assert!(crate::mixer_stage::MixerStage::new(&s).is_none());
+        s.process = Process::V18.version();
+        assert!(!ColorOps::new(&s).mixer);
     }
 }

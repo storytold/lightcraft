@@ -3,7 +3,7 @@
 //! The normal renderer is unchanged. A small, separate render shares its spatial stages and
 //! per-pixel code, stopping before the selected curve and everything that follows it.
 
-use lightcraft_develop::{DevelopSettings, ToneCurve};
+use lightcraft_develop::{DevelopSettings, Process, ToneCurve};
 use lightcraft_raster::{Histogram, Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -107,7 +107,12 @@ pub(crate) fn finish(
     if let Some(display) = &request.display {
         fp.for_display(display, request.proof);
     }
-    fp.curves = crate::finish::curve_luts(&input.predecessors(&settings.curve));
+    // only the predecessors, wherever the process applies its curves (encoded output, or V18's curve stage)
+    let predecessors = DevelopSettings { curve: input.predecessors(&settings.curve), ..settings.clone() };
+    fp.curves = if settings.process.process() < Process::V18 { crate::finish::curve_luts(&predecessors.curve) } else { None };
+    fp.curve_stage = crate::finish::curve_stage_for(&predecessors, fp.proraw.is_some());
+    // V18's curves read sRGB-encoded linear ProPhoto after the tone map: sample there, not after the colour tools
+    fp.sample_at_curve_stage = settings.process.process() >= Process::V18;
     fp.refine_sat = 1.0;
     // the samples, and the 8-bit pixels as `finish` dithers them at the same place in the output
     let samples = crate::finish::finish_with(p, &fp, false, true, |x, y, e| {
@@ -115,7 +120,8 @@ pub(crate) fn finish(
         (e, [crate::finish::enc(e[0], d), crate::finish::enc(e[1], d), crate::finish::enc(e[2], d), 255])
     });
     let (samples, data): (Vec<[f32; 3]>, Vec<[u8; 4]>) = samples.into_iter().unzip();
-    let histogram = of_encoded(&samples, fp.out_luma);
+    let weights = if fp.sample_at_curve_stage { crate::light_v3::PRO_Y } else { fp.out_luma };
+    let histogram = of_encoded(&samples, weights);
     let image = Rgba8 { width: w, height: h, data };
     Rendered { image, histogram, deep: None }
 }
