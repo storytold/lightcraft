@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn only_v8_with_grading_gets_the_stage() {
+    fn only_v18_with_grading_gets_the_stage() {
         assert!(GradingStage::new(&v18()).is_none());
         let mut s = v18();
         s.grading.shadows.hue = 200.0;
