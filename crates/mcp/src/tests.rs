@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -330,6 +330,18 @@ fn command_tools_run_commands() {
 }
 
 #[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let tools = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
+}
+
+#[test]
 fn set_develop_values_and_settings() {
     let mut b = Headless::demo();
     let first = b.session.visible_cloned()[0];
@@ -632,4 +644,58 @@ fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
         }
     }
     assert!(bad.is_empty(), "non-string enums: {bad:?}");
+}
+
+/// A wrong type or a missing required argument is an error naming the argument, not a silent default.
+#[test]
+fn helper_arguments_are_checked_for_type_and_required_keys() {
+    use crate::tools::check_args;
+    let rejected = [
+        ("render_photo", json!({"size": "800"}), "size"),
+        ("set_develop", json!({"values": {"light.exposure": "0.5"}}), "light.exposure"),
+        ("select_photos", json!({"ids": 3}), "ids"),
+        ("select_photos", json!({"ids": ["a"]}), "ids[0]"),
+        ("render_photo", json!({"size": 800.5}), "size"),
+        ("render_photo", json!({"size": 800.0}), "size"),
+        ("import", json!({"paths": "/a.jpg"}), "paths"),
+        ("apply_preset", json!({}), "preset"),
+        ("apply_preset", Value::Null, "preset"),
+        ("crop", json!({"rect": [0, 0, 1]}), "rect"),
+        ("command_batch", json!({"steps": [{"params": {}}]}), "steps[0].id"),
+        ("command_run", json!({"id": null}), "id"),
+    ];
+    for (tool, args, arg) in rejected {
+        let e = check_args(tool, &args).expect_err(&format!("{tool} {args} should be rejected"));
+        assert!(e.contains(arg) && e.contains(tool), "{tool} {args}: {e}");
+    }
+    let accepted = [
+        ("render_photo", json!({"size": 800})),
+        ("set_develop", json!({"values": {"light.exposure": 0.5}})),
+        ("select_photos", json!({"ids": [1, 2]})),
+        ("apply_preset", json!({"preset": "p", "amount": 50})),
+        ("command_list", Value::Null),
+        // handlers read a null optional argument as "not given"
+        ("command_run", json!({"id": "catalog.stats", "params": null})),
+        ("render_preview", json!({"id": null, "max_side": 512})),
+        ("command_batch", json!({"steps": [{"id": "catalog.stats", "params": null}]})),
+        // generated command tools are not checked here
+        ("cmd_photo_rate", json!({"rating": "four"})),
+    ];
+    for (tool, args) in accepted {
+        assert_eq!(check_args(tool, &args), Ok(()), "{tool} {args}");
+    }
+    // a non-object stays an error, and so does a misspelled key
+    assert!(check_args("render_photo", &json!(3)).is_err());
+    assert!(check_args("render_photo", &json!({"sizee": 1})).unwrap_err().contains("sizee"));
+}
+
+/// A schema whose `required` names a key it does not declare could never be satisfied.
+#[test]
+fn every_required_helper_argument_is_declared() {
+    for t in crate::tools::helper_tools(true) {
+        let schema = &t["inputSchema"];
+        for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            assert!(schema["properties"].get(k).is_some(), "{}: required `{k}` is not a property", t["name"]);
+        }
+    }
 }

@@ -147,8 +147,12 @@ Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect`
 `screenshot`, `list_commands`, `run_command` and `render_photo` keep their documented arguments.
 Ports and connect mode are unchanged.
 
-Every listed tool has a title and all four MCP hints. Generated command tools are conservatively
-marked as edits. `export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
+Every listed tool has a title and all four MCP hints. Generated command tools are marked as edits
+unless the engine reports `read_only: true` in `engine.commands`. UI-only commands omit the field
+and are treated as edits. A read-only command itself makes no edit; internal caches may refresh,
+and a call can still advance work already queued by the app, such as retrying an earlier save.
+Generated read-only commands are marked read-only, idempotent and non-destructive.
+`export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
 `destructiveHint: true`: their caller-supplied output paths can replace existing files, even
 when a path is optional. The image-only `render_preview` and `ui_screenshot` remain read-only
 and non-destructive. These annotations are client hints, not a file-access sandbox.

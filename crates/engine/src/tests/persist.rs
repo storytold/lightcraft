@@ -217,6 +217,74 @@ fn a_preset_that_cannot_be_written_counts_as_unsaved_until_it_is() {
     assert!(String::from_utf8_lossy(&stored(&files)).contains("Mine"));
 }
 
+/// A prefs.json write that failed (here: which photos' GPS is LightCraft's) is retried by the next
+/// save, though nothing was added to it since.
+#[test]
+fn a_failed_prefs_write_is_retried_until_it_lands() {
+    let files = Flaky::default();
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let id = s.selection.active.unwrap();
+    let owned = |f: &Flaky| -> Vec<serde_json::Value> {
+        let prefs = f.files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+        serde_json::from_slice::<serde_json::Value>(&prefs).ok().and_then(|v| v["gpsOwned"].as_array().cloned()).unwrap_or_default()
+    };
+    files.set_failing(true);
+    s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).unwrap();
+    assert!(owned(&files).is_empty(), "the write failed");
+    // meanwhile it counts as unsaved (the quit prompt asks, a backup refuses)
+    let (n, why) = s.unsaved().expect("prefs.json unsaved");
+    assert!(n >= 1 && why.starts_with("prefs:"), "{n} {why}");
+    files.set_failing(false);
+    // any later save writes it (the set didn't change)
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(owned(&files), vec![json!(id.0)]);
+    assert!(s.unsaved().is_none(), "written");
+}
+
+/// Closing the library while prefs.json can't be written is an error even though the catalog
+/// snapshot landed: what it holds (which photos' GPS is LightCraft's) would be lost when another
+/// library opens, so a switch stops and keeps this one open.
+#[test]
+fn closing_with_prefs_unwritten_is_an_error_until_they_land() {
+    let files = Flaky::default();
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let id = s.selection.active.unwrap();
+    files.set_failing(true);
+    s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).unwrap();
+    let e = s.close_library().expect_err("prefs.json unwritten");
+    assert!(e.to_string().contains("prefs"), "{e}");
+    assert!(s.gps_edited.contains(&id), "the ownership is still held in memory");
+    files.set_failing(false);
+    s.close_library().unwrap();
+    let prefs = files.files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
+    assert_eq!(v["gpsOwned"], json!([id.0]), "written on the close that could");
+}
+
+/// A preference change whose prefs.json write failed is taken back, so nothing is left unsaved:
+/// the failure isn't reported as pending (a quit would ask about a change that never happened).
+#[test]
+fn a_preference_taken_back_after_a_failed_write_leaves_nothing_unsaved() {
+    let files = Flaky::default();
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let was = s.hold_view;
+    files.set_failing(true);
+    assert!(s.execute("library.holdView", &json!({"on": !was})).is_err());
+    assert_eq!(s.hold_view, was, "not kept");
+    assert_eq!(s.unsaved(), None, "nothing changed, so nothing is unsaved");
+    // a failure already pending stays pending
+    s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).unwrap();
+    assert!(s.unsaved().is_some_and(|(_, why)| why.starts_with("prefs:")));
+    assert!(s.execute("library.holdView", &json!({"on": !was})).is_err());
+    assert!(s.unsaved().is_some_and(|(_, why)| why.starts_with("prefs:")), "the GPS ownership is still unsaved");
+}
+
 /// Given a library saved by an earlier version, when it is opened, then the person is told once
 /// that it was upgraded and where the library as it was is kept (the files are theirs to
 /// delete), and `library.info` lists it; a library that was not upgraded says nothing.
@@ -526,4 +594,96 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
     assert_eq!(ops.last(), Some(&fix));
+}
+
+fn open_files(files: &Flaky) -> Session {
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    s
+}
+
+/// A saved location whose `locations.json` write failed stays pending: it counts as unsaved, is
+/// retried by the next save, and closing the library refuses until it lands.
+#[test]
+fn a_failed_locations_write_is_pending_until_it_lands() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    files.set_failing(true);
+    let l = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 2.0, "private": true})).unwrap();
+    assert!(l["notSaved"].is_string(), "{l}");
+    let (_, why) = s.unsaved().expect("locations.json unsaved");
+    assert!(why.contains("saved locations"), "{why}");
+    assert!(s.close_library().is_err(), "closing would lose it");
+    files.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert!(s.unsaved().is_none(), "written by the next save");
+    let saved = files.files.files.lock().unwrap().get("locations.json").cloned().unwrap_or_default();
+    assert!(String::from_utf8_lossy(&saved).contains("Home"));
+    s.close_library().unwrap();
+}
+
+/// Opening another library while this one's prefs.json or locations.json can't be written fails,
+/// and this library stays open with what it holds.
+#[test]
+fn opening_another_library_over_unsaved_settings_fails_and_keeps_this_one() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    let id = s.selection.active.unwrap();
+    files.set_failing(true);
+    s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).unwrap();
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    let e = s.open_library_in(other, false).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.gps_edited.contains(&id), "this library's ownership is still held");
+    files.set_failing(false);
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(other, false).unwrap();
+    let prefs = files.files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    assert!(String::from_utf8_lossy(&prefs).contains(&id.0.to_string()), "written before the switch");
+}
+
+/// GPS ownership is written only once the GPS change itself is on disk: with the catalog log
+/// failing, a crash leaves no ownership for a position the catalog doesn't have.
+#[test]
+fn gps_ownership_waits_for_the_catalog_change() {
+    let store = Flaky { appends_only: true, ..Default::default() };
+    let files = MemStore::new();
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    store.set_failing(true);
+    assert!(s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).is_err(), "the change isn't on disk");
+    let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    let owned = serde_json::from_slice::<serde_json::Value>(&prefs).ok().and_then(|v| v["gpsOwned"].as_array().cloned()).unwrap_or_default();
+    assert!(owned.is_empty(), "no ownership on disk before the change: {owned:?}");
+    // another preference saved meanwhile doesn't write it either
+    s.save_prefs().unwrap();
+    let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    let owned = serde_json::from_slice::<serde_json::Value>(&prefs).ok().and_then(|v| v["gpsOwned"].as_array().cloned()).unwrap_or_default();
+    assert!(owned.is_empty(), "not by another preferences save: {owned:?}");
+    // the log comes back: both land, the change first
+    store.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    let owned = serde_json::from_slice::<serde_json::Value>(&prefs).ok().and_then(|v| v["gpsOwned"].as_array().cloned()).unwrap_or_default();
+    assert_eq!(owned.len(), 1, "written once the change is");
+}
+
+/// GPS ownership still due when the library closes (the log couldn't be appended) is written once
+/// the closing snapshot holds the change, not dropped.
+#[test]
+fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
+    let store = Flaky { appends_only: true, ..Default::default() };
+    let files = MemStore::new();
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let id = s.selection.active.unwrap();
+    store.set_failing(true);
+    assert!(s.execute("photo.setGps", &json!({"lat": 1.0, "lon": 2.0})).is_err());
+    s.close_library().unwrap();
+    let prefs = files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
+    assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
 }
