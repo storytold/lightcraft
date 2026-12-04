@@ -6,13 +6,14 @@ use super::*;
 #[test]
 fn languages_switch_persist_and_keep_user_values() {
     use crate::control::{ControlRequest, Outcome};
-    let languages: [(Locale, &str, &[&str], &str); 8] = [
+    let languages: [(Locale, &str, &[&str], &str); 9] = [
         (Locale::Cs, "czech", &["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"], "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“"),
         (Locale::Id, "indonesian", &["id", "id-ID", "id_ID.UTF-8", "id-Latn-ID"], ""),
         (Locale::Sv, "swedish", &["sv", "sv-SE", "sv_SE.UTF-8", "sv-FI"], "åäöÅÄÖé”’"),
         (Locale::Uk, "ukrainian", &["uk", "uk-UA", "uk_UA.UTF-8", "uk-Cyrl-UA"], ""),
         (Locale::Ka, "georgian", &["ka", "ka-GE", "ka_GE.UTF-8"], ""),
         (Locale::It, "italian", &["it", "it-IT", "it_IT.UTF-8", "it-Latn-IT", "it-CH"], ""),
+        (Locale::Lt, "lithuanian", &["lt", "lt-LT", "lt_LT.UTF-8", "lt-Latn-LT"], "ąčęėįšųūžĄČĘĖĮŠŲŪŽ„“"),
         (Locale::Fi, "finnish", &["fi", "fi-FI", "fi_FI.UTF-8", "fi-Latn-FI"], ""),
         (Locale::Vi, "vietnamese", &["vi", "vi-VN", "vi_VN", "vi_VN.UTF-8"], ""),
     ];
@@ -188,6 +189,9 @@ fn locale_tags_normalize() {
     assert_eq!(Locale::parse_tag("zh-Hant-TW"), Some(Locale::ZhHant));
     assert_eq!(Locale::parse_tag("zh-CN"), Some(Locale::ZhHans));
     assert_eq!(Locale::parse_tag("ja_JP.UTF-8"), Some(Locale::Ja));
+    assert_eq!(Locale::parse_tag("lt"), Some(Locale::Lt));
+    assert_eq!(Locale::parse_tag("lt-LT"), Some(Locale::Lt));
+    assert_eq!(Locale::parse_tag("lt_LT.UTF-8"), Some(Locale::Lt));
     assert_eq!(Locale::parse_tag("pt-br"), Some(Locale::PtBr));
     assert_eq!(Locale::parse_tag("pt-BR"), Some(Locale::PtBr));
     assert_eq!(Locale::parse_tag("pt_BR.UTF-8"), Some(Locale::PtBr));
@@ -686,6 +690,7 @@ fn language_commands_cover_every_language() {
         ("app.language.polish", Locale::Pl),
         ("app.language.czech", Locale::Cs),
         ("app.language.italian", Locale::It),
+        ("app.language.lithuanian", Locale::Lt),
         ("app.language.georgian", Locale::Ka),
         ("app.language.swedish", Locale::Sv),
         ("app.language.finnish", Locale::Fi),
