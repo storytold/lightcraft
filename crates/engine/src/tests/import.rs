@@ -4351,7 +4351,7 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
 
 /// A rating set on the camera comes through a HEIF's import as a JPEG's does (#5075). The file's metadata reaches
 /// the import as one XMP packet (`ProbeInfo::xmp`: the XMP item, or one made from an Exif rating), which the import
-/// read only for raws and the other rendered formats; this HEIF carries its rating as Exif `Rating`.
+/// used to read only for raws and a fixed list of rendered formats; this HEIF carries its rating as Exif `Rating`.
 #[test]
 fn import_preserves_a_heifs_embedded_rating() {
     use craft_heif::testdata::{Spec, build};
