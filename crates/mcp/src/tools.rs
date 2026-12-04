@@ -78,6 +78,18 @@ fn ids_schema(what: &str) -> Value {
 /// The hand-written helper tools. UI tools are included only when a desktop app is attached.
 pub fn helper_tools(has_ui: bool) -> Vec<Value> {
     let photo_id = json!({"type": "integer", "description": "Photo id (default: the active photo). Makes that photo active first."});
+    // its own `json!`: nested inside the export schema it would pass the macro's recursion limit
+    let rights_schema = json!({
+        "type": "object",
+        "description": "Rights metadata written into the exported files instead of the photos' own values; the library is not changed. A field left out keeps the photo's value, an empty text leaves it out of the file.",
+        "properties": {
+            "creator": {"type": "string"},
+            "copyright": {"type": "string"},
+            "copyrightStatus": {"type": "string", "enum": ["unknown", "copyrighted", "publicDomain"]},
+            "usageTerms": {"type": "string"},
+            "copyrightUrl": {"type": "string"}
+        }
+    });
     let mut v = vec![
         tool(
             "command_list",
@@ -263,17 +275,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                 "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                 "removeLocation": {"type": "boolean"},
-                "rights": {
-                    "type": "object",
-                    "description": "Rights metadata written into the exported files instead of the photos' own values; the library is not changed. A field left out keeps the photo's value, an empty text leaves it out of the file.",
-                    "properties": {
-                        "creator": {"type": "string"},
-                        "copyright": {"type": "string"},
-                        "copyrightStatus": {"type": "string", "enum": ["unknown", "copyrighted", "publicDomain"]},
-                        "usageTerms": {"type": "string"},
-                        "copyrightUrl": {"type": "string"}
-                    }
-                },
+                "rights": rights_schema,
                 "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                 // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)
                 "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},

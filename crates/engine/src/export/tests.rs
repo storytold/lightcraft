@@ -366,7 +366,7 @@ fn rights_override_replaces_rights_in_the_file_only() {
         ..Default::default()
     };
     for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
-        let o = ExportOptions { metadata: policy, rights: Some(rights.clone()), ..Default::default() };
+        let o = ExportOptions { metadata: policy, rights: Some(Box::new(rights.clone())), ..Default::default() };
         let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
         let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
         let back = lightcraft_meta::extract(&jpg);
@@ -378,7 +378,7 @@ fn rights_override_replaces_rights_in_the_file_only() {
     }
     assert_eq!(p.meta, before, "the catalogue record is not changed");
     // no `metadata` to embed: nothing to override
-    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(rights), ..Default::default() };
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(Box::new(rights)), ..Default::default() };
     assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
 }
 

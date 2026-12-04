@@ -90,7 +90,7 @@ pub struct ExportOptions {
     pub remove_location: bool,
     /// Rights metadata written into the exported files in place of the photo's own (issue #5067); the
     /// catalogue and the sidecar are not changed. `None` = the photo's values.
-    pub rights: Option<RightsOverride>,
+    pub rights: Option<Box<RightsOverride>>,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL
