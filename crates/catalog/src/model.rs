@@ -680,8 +680,8 @@ impl Photo {
             _ => None,
         }
     }
-    /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers and Remove Hot
-    /// Pixels aside.
+    /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers aside.
+    /// Without an import look, Remove Hot Pixels is set aside too: such a photo doesn't record which default it had.
     pub fn is_edited(&self) -> bool {
         let mut defaults = self.import_defaults();
         // As Shot reads the source's current WB; stored numbers can predate a decoder update.
@@ -689,8 +689,11 @@ impl Photo {
             defaults.wb = self.develop.wb;
         }
         // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
-        // (#4255); a photo without an import look doesn't record which it had, so neither is an edit.
-        defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
+        // (#4255). A photo without an import look doesn't record which it had, so neither is an edit;
+        // an import look records the box, so a change to it is one.
+        if self.import_look.is_none() {
+            defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
+        }
         !self.develop.matches_default_look(defaults) && !self.develop.is_unedited()
     }
     /// Capture time if known, else import time (sort key).
@@ -789,6 +792,21 @@ mod edited_tests {
             p.develop = Arc::new(edited);
             assert!(p.is_edited(), "{what}: an edit still is one");
         }
+    }
+
+    /// A default preset's import look records the box, so switching only it is still an edit there.
+    #[test]
+    fn remove_hot_pixels_against_an_import_look_is_an_edit() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.arw", "ARW", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        let mut look = p.camera_defaults();
+        look.light.exposure = 0.25;
+        p.import_look = Some(Arc::new(look.clone()));
+        p.develop = Arc::new(look.clone());
+        assert!(!p.is_edited(), "the preset's look is as imported");
+        look.detail.nr_outliers = !look.detail.nr_outliers;
+        p.develop = Arc::new(look);
+        assert!(p.is_edited(), "switching Remove Hot Pixels against the preset's look is an edit");
     }
 
     #[test]

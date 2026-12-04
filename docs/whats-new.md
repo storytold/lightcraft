@@ -230,7 +230,8 @@
   lose the edited badge in the grid and filmstrip, the Edited filter and smart albums with a Has Edits rule leave
   them out, leaving one no longer saves an automatic version, and lens data read later (Reload from Disk, a lens
   database update) turns their lens correction on, as for other unedited raws. The box doesn't count either way:
-  switching only Remove Hot Pixels on or off isn't an edit.
+  switching only Remove Hot Pixels on or off isn't an edit, unless the raw was imported with a default preset, which
+  records the box.
 
 ### Raising Exposure keeps raw highlights (process 5)
 - Raising Exposure on a raw no longer turns the brightest tones the sensor recorded white (issue #1632). The tone
