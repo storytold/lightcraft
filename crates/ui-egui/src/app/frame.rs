@@ -483,7 +483,10 @@ impl LightcraftApp {
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         if self.ui.fullscreen {
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on black. `compare::prepare` doesn't run here, so the photo shown is
+            // set here: the original kept is its own, not the one of the photo shown when the full screen opened
+            let shown = if self.ui.slideshow.is_some() { None } else { self.session.active() };
+            self.session.media.set_on_screen(shown);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });

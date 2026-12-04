@@ -257,6 +257,23 @@ fn the_on_screen_original_does_not_evict_the_other_sources() {
     }
 }
 
+// Given the original of the photo shown until now (decoded in the background after the neighbours' previews), when
+// the next photo is shown and the budget can't hold everything, that original goes, not the previews (by recency
+// the new photo's own preview went first and was decoded from the raw again)
+#[test]
+fn the_original_of_the_photo_left_goes_before_the_previews() {
+    let img = |w: usize| Arc::new(Rgb32f::new(w, w));
+    let mut m = MediaCache::default();
+    m.set_budget(20 << 20);
+    m.set_on_screen(Some(PhotoId(1)));
+    m.insert(PhotoId(2), SourceLevel::Preview, img(500)); // the neighbours, prefetched
+    m.insert(PhotoId(3), SourceLevel::Preview, img(500));
+    m.insert(PhotoId(1), SourceLevel::Full, img(1500)); // 27 MB, kept while on screen
+    m.set_on_screen(Some(PhotoId(2)));
+    assert!(!m.has_source(PhotoId(1), SourceLevel::Full));
+    assert!(m.has_source(PhotoId(2), SourceLevel::Preview) && m.has_source(PhotoId(3), SourceLevel::Preview));
+}
+
 // A 64 MP original (797 MB as linear float) is bigger than the default cache share (768 MiB):
 // evicted on insert, every pan of a zoomed view decoded the raw again. The original of the photo
 // on screen stays, whatever is decoded after it (prefetched neighbours), until another is shown.
@@ -276,6 +293,19 @@ fn the_original_on_screen_stays_even_over_budget() {
     m.set_on_screen(Some(PhotoId(2)));
     assert!(!m.has_source(PhotoId(1), SourceLevel::Full));
     assert!(m.held() <= 20 * mb, "{}", m.held());
+}
+
+// Given the original of the photo on screen, when the original of the photo before it arrives after it (its
+// background decode can't stop) and only one original is kept, then the late one goes, not the one on screen
+#[test]
+fn a_late_original_does_not_evict_the_one_on_screen() {
+    let img = |w: usize| Arc::new(Rgb32f::new(w, w));
+    let mut m = MediaCache::default();
+    m.set_on_screen(Some(PhotoId(2)));
+    m.insert(PhotoId(2), SourceLevel::Full, img(100));
+    m.insert(PhotoId(1), SourceLevel::Full, img(100));
+    assert!(m.has_source(PhotoId(2), SourceLevel::Full));
+    assert!(!m.has_source(PhotoId(1), SourceLevel::Full));
 }
 
 #[test]

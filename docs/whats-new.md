@@ -9,6 +9,10 @@
 
 ## Unreleased
 
+### Stepping on from a zoomed 64 MP photo
+- Moving to the next photo after zooming into a high-resolution raw no longer decodes the previews of the photo you
+  move to and of its neighbours again. The kept original of the photo you left now goes first when memory is short.
+
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,

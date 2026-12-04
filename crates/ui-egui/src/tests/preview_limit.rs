@@ -1225,6 +1225,27 @@ mod in_the_loupe {
         assert_eq!(h.app.session.memory_report().full_source.bytes, 0, "the grid needs no original");
     }
 
+    // Given a zoomed photo whose original is kept, when the full-screen preview (it draws the photo without the view:
+    // `compare::prepare` doesn't run) steps to the next photo and zooms it to 1:1, then the original kept is the one
+    // of the photo shown, not the one of the photo left (each pan would decode the raw again)
+    #[test]
+    fn the_full_screen_preview_keeps_the_original_of_the_photo_it_shows() {
+        let (_fx, mut h, _) = detail();
+        let first = h.app.session.active().expect("a photo is open");
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        assert!(h.app.session.media.has_source(first, SourceLevel::Full), "zoomed, its original is kept");
+        h.request("engine.execute", json!({"command": "view.fullScreenPreview"}), T);
+        h.request("engine.execute", json!({"command": "library.next"}), T);
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        assert!(h.app.ui.fullscreen);
+        let next = h.app.session.active().expect("a photo is open");
+        assert_ne!(next, first);
+        assert!(h.app.region_view.is_some_and(|w| w.photo == next), "the next photo is zoomed");
+        assert!(h.app.session.media.has_source(next, SourceLevel::Full), "its original is kept");
+    }
+
     /// The meshes the last frame drew with `slot`'s texture: (paint order, clip rect, bounds).
     fn drawn(h: &Headless, slot: Slot) -> Vec<(usize, egui::Rect, egui::Rect)> {
         let Some(tex) = h.app.renderer.textures.get(&slot) else { return vec![] };
