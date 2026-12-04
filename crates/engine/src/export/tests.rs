@@ -1742,12 +1742,16 @@ fn a_batch_is_prepared_a_step_at_a_time() {
     let mut prep = BatchPrep::new(&s, ids.clone());
     assert_eq!((prep.total(), prep.prepared()), (5, 0));
     let mut calls = 0;
-    while !prep.advance(&mut s, &o, &mut || false).unwrap() {
+    loop {
+        let before = prep.prepared();
+        let done = prep.advance(&mut s, &o, &mut || false).unwrap();
         calls += 1;
-        assert!(prep.prepared() <= calls, "a stopped call prepares at most one photo");
+        assert!(prep.prepared() <= before + 1, "call {calls}, told to stop, prepared {} photos", prep.prepared() - before);
+        if done {
+            break;
+        }
         assert!(calls < 10_000, "the batch gets prepared");
     }
-    assert!(calls >= 5, "five photos took {calls} calls");
     let got: Vec<_> = prep.into_items().iter().map(|i| (i.photo, i.file_name.clone())).collect();
     assert_eq!(got, whole);
     // told to go on, one call does it all
