@@ -3,12 +3,17 @@ pub use craft_metadata::focus::{HEADER_PREFIX, MAX_HEADER_BYTES, camera_supporte
 
 pub struct HeaderRead {
     pub focus: Option<FocusPoint>,
+    /// The drive mode and frame number within a press of the shutter (`lightcraft_meta::sequence`).
+    pub sequence: Option<crate::CaptureSequence>,
     pub bytes_read: u64,
 }
 
 pub fn read_header(len: u64, read_at: &mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>) -> std::io::Result<HeaderRead> {
-    craft_metadata::focus::read_header(len, read_at)
-        .map(|r| HeaderRead { focus: r.focus.map(crate::convert::focus_from_craft), bytes_read: r.bytes_read })
+    craft_metadata::focus::read_header(len, read_at).map(|r| HeaderRead {
+        focus: r.focus.map(crate::convert::focus_from_craft),
+        sequence: r.sequence,
+        bytes_read: r.bytes_read,
+    })
 }
 use serde::{Deserialize, Serialize};
 

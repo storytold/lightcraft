@@ -15,10 +15,87 @@ const BURST_GAP: f64 = 10.0;
 const SAME: f64 = 0.93;
 /// The longest `burstGap` accepted: a day.
 const MAX_GAP: f64 = 86_400.0;
+/// The longest time between two frames of one press of the shutter that is still taken as one press: frames numbered
+/// one after the other further apart than this are judged by the time gap and similarity instead. (On the a7 V files
+/// of issue #5050, frames of one press were at most 11 s apart, at night.)
+const MAX_PRESS_GAP_MS: i64 = 60_000;
+
+/// What `photo.analyze` does with the frame numbers a camera records within one press of the shutter
+/// (`shutterPresses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presses {
+    /// Frames of one press are one burst, whatever the time gap or how alike they look; separate presses still join
+    /// by the time gap and similarity (the default).
+    Join,
+    /// As `Join`, and each press is its own burst: a new press never joins the previous one.
+    Split,
+    /// The frame numbers are not used: time gap and similarity alone.
+    Ignore,
+}
+
+impl Presses {
+    /// `shutterPresses` of `photo.analyze`, refused before anything is measured when it is not one of the three.
+    fn param(p: &Value) -> Result<Presses> {
+        match p.get("shutterPresses") {
+            None | Some(Value::Null) => Ok(Presses::Join),
+            Some(Value::String(v)) if v == "join" => Ok(Presses::Join),
+            Some(Value::String(v)) if v == "split" => Ok(Presses::Split),
+            Some(Value::String(v)) if v == "ignore" => Ok(Presses::Ignore),
+            Some(_) => Err(super::bad("photo.analyze", "`shutterPresses` must be \"join\", \"split\" or \"ignore\"")),
+        }
+    }
+
+    /// Whether two neighbours in capture order are one burst: `alike` is the time-and-look rule's answer, `a` and `b`
+    /// their press frames with their capture times in milliseconds.
+    fn joins(self, a: Option<(u32, Option<i64>)>, b: Option<(u32, Option<i64>)>, alike: bool) -> bool {
+        let link = match (a, b) {
+            (Some((fa, ta)), Some((fb, tb))) if self != Presses::Ignore => {
+                press_link(Some(fa), Some(fb), ta.zip(tb).map(|(x, y)| y.saturating_sub(x)))
+            }
+            _ => Press::Unknown,
+        };
+        match (link, self) {
+            (Press::Same, _) => true,
+            (Press::New, Presses::Split) => false,
+            _ => alike,
+        }
+    }
+}
+
+/// What the frame numbers of two photos next to each other in capture order say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    /// The second is the next frame of the first's press.
+    Same,
+    /// The second starts a new press.
+    New,
+    /// They don't say (a photo without one, the same frame twice as in a raw + HIF pair, or frames missing between).
+    Unknown,
+}
+
+/// What two photos' press frames ([`lightcraft_meta::CaptureSequence::press_frame`]) say, `a` before `b`, `gap_ms`
+/// milliseconds apart (as precise as their capture times). Two first frames taken at the same moment may be one frame
+/// in two files (raw + HIF), so they don't say.
+fn press_link(a: Option<u32>, b: Option<u32>, gap_ms: Option<i64>) -> Press {
+    let (Some(a), Some(b)) = (a, b) else { return Press::Unknown };
+    if a.checked_add(1) == Some(b) && gap_ms.is_some_and(|g| (0..=MAX_PRESS_GAP_MS).contains(&g)) {
+        Press::Same
+    } else if b == 1 && (a != 1 || gap_ms.is_none_or(|g| g != 0)) {
+        Press::New
+    } else {
+        Press::Unknown
+    }
+}
 
 fn secs(iso: &str) -> Option<i64> {
     let d = lightcraft_meta::DateTime::parse_iso(iso)?;
     Some(d.unix_seconds())
+}
+
+/// The capture time in milliseconds, with the fraction of a second the file states.
+fn millis(iso: &str) -> Option<i64> {
+    let d = lightcraft_meta::DateTime::parse_iso(iso)?;
+    Some(d.unix_seconds().saturating_mul(1000).saturating_add(i64::from(d.millis)))
 }
 
 fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
@@ -29,6 +106,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let reject_below = p.get("rejectBelow").and_then(Value::as_f64).map(|v| v as f32);
     let pick_best = p.get("pickBest").and_then(Value::as_bool).unwrap_or(false);
     let (gap, same) = burst_params(p)?;
+    let presses = Presses::param(p)?;
     let flag_param = |key: &str| -> Result<bool> {
         match p.get(key) {
             None | Some(Value::Null) => Ok(false),
@@ -38,14 +116,17 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let stack_groups = flag_param("stackGroups")?;
     let reset = flag_param("resetBursts")?;
     // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
-    let mut rows: Vec<(PhotoId, Option<i64>, f32, f32, [f32; 64])> = Vec::new();
+    let mut rows: Vec<(PhotoId, Option<i64>, f32, f32, [f32; 64], Option<(u32, Option<i64>)>)> = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
         match s.source_now(id, crate::media::SourceLevel::Thumb) {
             Ok(src) => {
-                let t = s.catalog.photo(id).and_then(|p| p.captured.as_deref().and_then(secs));
+                let ph = s.catalog.photo(id);
+                let t = ph.and_then(|p| p.captured.as_deref().and_then(secs));
+                let frame = ph.and_then(|p| p.meta.capture_sequence).and_then(|q| q.press_frame());
+                let frame = frame.map(|f| (f, ph.and_then(|p| p.captured.as_deref().and_then(millis))));
                 use lightcraft_pipeline::cull;
-                rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src)));
+                rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src), frame));
             }
             Err(e) => failed.push(json!([id.0, e])),
         }
@@ -61,11 +142,18 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let regrouped: std::collections::HashSet<PhotoId> = auto.iter().map(|i| rows[*i].0).collect();
     let mut next = s.catalog.photos().filter(|p| !regrouped.contains(&p.id)).filter_map(|p| p.analysis.and_then(|a| a.group)).max().unwrap_or(0) + 1;
     let mut group_of: Vec<Option<u32>> = vec![None; rows.len()];
+    // links the frame numbers made (today's rule alone would not) and broke (it would have)
+    let (mut press_joined, mut press_split) = (0u64, 0u64);
     for w in auto.windows(2) {
         let (i, j) = (w[0], w[1]);
         let (a, b) = (&rows[i], &rows[j]);
-        let close = matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap);
-        if close && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same {
+        let seconds = a.1.zip(b.1).map(|(x, y)| y.saturating_sub(x));
+        let close = seconds.is_some_and(|d| d.unsigned_abs() as f64 <= gap);
+        let alike = close && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same;
+        let joined = presses.joins(a.5, b.5, alike);
+        press_joined += u64::from(joined && !alike);
+        press_split += u64::from(alike && !joined);
+        if joined {
             let g = *group_of[i].get_or_insert_with(|| {
                 next += 1;
                 next - 1
@@ -85,7 +173,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops = Vec::new();
     let (mut rejected, mut picked) = (0, 0);
     let mut out = Vec::new();
-    for (i, (id, _, sharp, clip, _)) in rows.iter().enumerate() {
+    for (i, (id, _, sharp, clip, _, _)) in rows.iter().enumerate() {
         let analysis = match kept[i] {
             Some(k) => Analysis { sharpness: *sharp, clipped: *clip, ..k },
             None => {
@@ -160,7 +248,10 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         keep_active_shown(s);
     }
     let kept = kept.iter().filter(|k| k.is_some()).count();
-    Ok(json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed}))
+    let presses = json!({"joined": press_joined, "split": press_split});
+    Ok(
+        json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed, "shutterPresses": presses}),
+    )
 }
 
 /// A photo now hidden inside a collapsed stack must not stay the active one: its stack's top
@@ -375,7 +466,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
+            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false), shutterPresses?: \"join\" | \"split\" | \"ignore\" (\"join\")} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`. Photos that carry the camera's frame number within one press of the shutter (Sony bodies in continuous drive) use it: with `join`, frames of one press are one burst whatever the gap or how alike they look, and separate presses join by the gap and similarity; `split` also keeps each press its own burst; `ignore` uses the gap and similarity alone. One undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed, shutterPresses: {joined, split}} (`shutterPresses`: neighbours the frame numbers joined, and kept apart, against the gap and similarity alone)",
             always,
             analyze
         ),
@@ -389,4 +480,29 @@ pub fn specs() -> Vec<CommandSpec> {
             move_to_burst
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PRESS_GAP_MS, Press, press_link};
+
+    /// The frame numbers say "same press" only for the next frame, and "new press" only for a first frame that can't be
+    /// the same frame in a second file: a raw + HIF pair carries one frame number twice, in the same second.
+    #[test]
+    fn frame_numbers_tell_presses_apart_only_when_they_can() {
+        assert_eq!(press_link(Some(3), Some(4), Some(0)), Press::Same);
+        assert_eq!(press_link(Some(4), Some(1), Some(0)), Press::New);
+        assert_eq!(press_link(Some(1), Some(1), Some(634)), Press::New, "two one-frame presses within a second");
+        // a raw and its HIF: the same frame twice
+        assert_eq!(press_link(Some(1), Some(1), Some(0)), Press::Unknown);
+        assert_eq!(press_link(Some(3), Some(3), Some(0)), Press::Unknown);
+        // frames missing between (deleted, or not among the photos culled), or a photo without one
+        assert_eq!(press_link(Some(2), Some(5), Some(1)), Press::Unknown);
+        assert_eq!(press_link(None, Some(2), Some(0)), Press::Unknown);
+        assert_eq!(press_link(Some(1), None, Some(0)), Press::Unknown);
+        // "the next frame" much later than any press lasts is not taken on trust
+        assert_eq!(press_link(Some(1), Some(2), Some(MAX_PRESS_GAP_MS)), Press::Same);
+        assert_eq!(press_link(Some(1), Some(2), Some(MAX_PRESS_GAP_MS + 1)), Press::Unknown);
+        assert_eq!(press_link(Some(1), Some(2), None), Press::Unknown);
+    }
 }
