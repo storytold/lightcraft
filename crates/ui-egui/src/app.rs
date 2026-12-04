@@ -128,6 +128,10 @@ impl LightcraftApp {
             image_rect: None,
             grid_scroll: None,
             film_scroll: None,
+            map_drawn: Default::default(),
+            map_points: Default::default(),
+            mini_map: None,
+            map_tracks: Default::default(),
             widgets: vec![],
             widget_hits: vec![],
             next_widgets: vec![],
@@ -160,7 +164,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
-            lightroom_result: None,
+            lightroom_queue: None,
+            lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
@@ -711,8 +716,9 @@ impl LightcraftApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise). A device warm-up still inside the driver can't be given
+    /// up on, so it is waited for past `timeout`, up to [`WARM_UP_EXIT_WAIT`]. `false`: a deadline
+    /// passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lightcraft_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
@@ -721,6 +727,13 @@ impl LightcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lightcraft_engine::gpu::wait_idle(timeout);
+        // The device warm-up is not a render that can be given up on: it can't be called off once
+        // it is inside the driver, and a process that ends meanwhile blocks in the Vulkan loader's
+        // teardown until it leaves, then crashes there (issue #620: a quit while a slow device
+        // start-up was still loading the driver). So it gets the time it needs, past `timeout`
+        // (bounded), as dropping the app gives it when the process ends without this.
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT) && idle;
         stopped && idle
     }
 
@@ -831,10 +844,15 @@ impl LightcraftApp {
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
         if !lightcraft_engine::gpu::shutting_down() {
-            let _ = lightcraft_engine::gpu::wait_warm_up(std::time::Duration::from_secs(30));
+            let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
         }
     }
 }
+
+/// How long ending the process waits for a device warm-up still inside the driver
+/// ([`LightcraftApp::shutdown`], and dropping the app without it).
+#[cfg(not(target_arch = "wasm32"))]
+const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
 pub(crate) fn detect_summary(v: &Value) -> String {
