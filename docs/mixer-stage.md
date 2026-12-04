@@ -115,3 +115,4 @@ error (OkLab × 100), all edit groups weighted equally. Lower is better.
 | 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-04 | patch | The targeted Hue / Saturation / Luminance tool shares a drag out by V18's band shapes (`mixer_stage::band_weights`) under V18 (review on #4081) |
