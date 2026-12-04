@@ -887,7 +887,7 @@ fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut D
         egui::RichText::new(crate::i18n::tr(if *check_eyes {
             "Uses the face detector and the eyelid landmark model (Settings → Faces). Eyes are measured, not recognised: glasses, deep shadow and faces turned away can fool it, and eyes it can't judge are left alone."
         } else {
-            "Bursts are judged by focus alone."
+            "Bursts are judged by focus, and by the eyes of an earlier eye check where there was one."
         }))
         .color(t.text_dim),
     );

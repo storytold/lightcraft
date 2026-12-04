@@ -567,14 +567,16 @@ pub fn offer_landmarks(app: &mut LightcraftApp) {
     offer_role(app, "landmarks");
 }
 
-/// The eyelid models not installed yet.
-fn missing_landmarks(app: &mut LightcraftApp) -> Vec<String> {
+/// The eyelid models LightCraft lists that are not installed yet, under the licence `licence` (a landmark model from the
+/// user's own catalog, or under other terms, is never fetched on another model's acceptance).
+fn missing_landmarks(app: &mut LightcraftApp, licence: &Value) -> Vec<String> {
     let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
     list["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|m| m["role"] == "landmarks" && m["installed"] != true)
+        .filter(|m| m["known"] == true && m["fromCatalog"] != true && m["licence"]["name"] == licence["name"])
         .filter_map(|m| m["id"].as_str().map(str::to_string))
         .collect()
 }
@@ -608,7 +610,7 @@ pub fn install(app: &mut LightcraftApp, path: &str, info: &Value, accepted: bool
             // the eye check needs both eyelid models, under one licence from one source: the terms just accepted
             // (the dialog says so) cover the other one too
             if info["model"]["role"] == "landmarks" {
-                for other in missing_landmarks(app).into_iter().filter(|o| o != id) {
+                for other in missing_landmarks(app, &info["model"]["licence"]).into_iter().filter(|o| o != id) {
                     if app.run("faces.models.download", json!({"id": other, "acknowledged": true})).is_ok() {
                         app.caches.faces_dl_watch.push(other);
                     }

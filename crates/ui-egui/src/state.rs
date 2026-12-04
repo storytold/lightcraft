@@ -182,6 +182,7 @@ pub struct UiState {
     #[serde(skip)]
     pub cull_stack: bool,
     /// Whether Assisted Culling checked eyes the last time it was confirmed (this session).
+    #[serde(skip)]
     pub cull_eyes: bool,
     /// "More" faces the user hid with ×, for this session: (photo, region index).
     #[serde(skip)]

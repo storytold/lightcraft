@@ -223,6 +223,14 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
     })
 }
 
+/// The op that forgets a photo's eye check when its pixels changed (a new file, or a raw now decoded instead of its
+/// embedded preview): culling keeps an eye score between runs, and one measured on other pixels would mislead it.
+fn stale_eyes_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
+    let analysis = ph.analysis.filter(|a| a.eyes.is_some())?;
+    (info.content_hash != ph.content_hash || info.preview_only != ph.preview_only)
+        .then_some(Op::SetAnalysis { id, analysis: Some(lightcraft_catalog::Analysis { eyes: None, ..analysis }) })
+}
+
 /// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
 fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
@@ -329,8 +337,13 @@ pub(crate) fn reload_ops(
     // camera fields the catalog lacks (e.g. a raw imported before its format was read) are filled in;
     // nothing already set is overwritten
     let meta_ops = fill_missing_meta(id, ph, info);
-    let mut mine: Vec<Op> =
-        content_op(id, ph, info.clone()).into_iter().chain(meta_ops).chain(lens_ops(id, ph, info)).chain(as_shot_wb_op(id, ph, info)).collect();
+    let mut mine: Vec<Op> = content_op(id, ph, info.clone())
+        .into_iter()
+        .chain(meta_ops)
+        .chain(lens_ops(id, ph, info))
+        .chain(as_shot_wb_op(id, ph, info))
+        .chain(stale_eyes_op(id, ph, info))
+        .collect();
     if !mine.is_empty() {
         ops.append(&mut mine);
         changed.push(id);
@@ -346,6 +359,7 @@ pub(crate) fn reload_ops(
             .chain(shutter_op)
             .chain(lens_ops(c.id, c, info))
             .chain(as_shot_wb_op(c.id, c, info))
+            .chain(stale_eyes_op(c.id, c, info))
             .collect();
         if !theirs.is_empty() {
             ops.extend(theirs);
@@ -573,6 +587,20 @@ mod tests {
             source: Default::default(),
         }
     }
+    /// A photo whose file changed forgets its eye check (culling would keep it between runs); an unchanged one keeps it.
+    #[test]
+    fn reload_forgets_the_eye_check_of_changed_pixels() {
+        let mut ph = old_rw2();
+        let eyes = Some(lightcraft_catalog::EyeScore { faces: 1, closed: 1, sharpness: Some(40.0) });
+        ph.analysis = Some(lightcraft_catalog::Analysis { sharpness: 50.0, eyes, ..Default::default() });
+        ph.content_hash = Some("old".into());
+        let same = crate::media::ProbeInfo { content_hash: ph.content_hash.clone(), ..Default::default() };
+        assert!(stale_eyes_op(ph.id, &ph, &same).is_none());
+        let changed = crate::media::ProbeInfo { content_hash: Some("new".into()), ..Default::default() };
+        let Some(Op::SetAnalysis { analysis: Some(a), .. }) = stale_eyes_op(ph.id, &ph, &changed) else { panic!() };
+        assert!(a.eyes.is_none() && a.sharpness == 50.0, "only the eye check goes: {a:?}");
+    }
+
     fn old_rw2() -> lightcraft_catalog::Photo {
         // as an older build catalogued it: no lens data, correction off
         lightcraft_catalog::Photo::new(

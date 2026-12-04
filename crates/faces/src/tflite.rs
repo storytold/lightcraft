@@ -293,6 +293,8 @@ pub fn load(bytes: &[u8]) -> Result<Graph> {
         let mut weight = |k: usize| -> Result<Vec<f32>> {
             let i = input(k)?;
             if let Some(v) = constants.get(&i) {
+                // each use is a copy of its own in the graph
+                take(v.len())?;
                 return Ok(v.clone());
             }
             let v = floats(tensor(i)?)?;

@@ -69,7 +69,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         eprintln!("eye-check: installed {} ({})", r["installed"]["name"], r["installed"]["licence"]["name"]);
     }
     let r = s.execute("library.import", &json!({"paths": files, "mode": "add"})).map_err(|e| e.to_string())?;
-    let ids: Vec<u64> = r["imported"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    // a photo that did not import would be missing from the report without a word: stop instead
+    let ids: Vec<u64> = crate::import_targets(&r)?.iter().filter_map(Value::as_u64).collect();
     eprintln!("eye-check: {} photos added; checking eyes…", ids.len());
     let t = Instant::now();
     let analysis = s.execute("photo.analyze", &json!({"ids": ids, "eyes": true})).map_err(|e| e.to_string())?;
@@ -84,9 +85,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     for p in analysis["photos"].as_array().into_iter().flatten() {
         let Some(id) = p["id"].as_u64() else { continue };
         let name = s.catalog.photo(PhotoId(id)).map(|ph| ph.file_name.clone()).unwrap_or_default();
+        let shown = escape(&name);
         let faces = p["eyes"]["faces"].as_array().cloned().unwrap_or_default();
         html.push_str(&format!(
-            "<div class=p><b>{name}</b> burst {} {} · frame focus {} · eye focus {} · {} face(s), {} closed, {} too small<br>\n",
+            "<div class=p><b>{shown}</b> burst {} {} · frame focus {} · eye focus {} · {} face(s), {} closed, {} too small<br>\n",
             p["group"],
             if p["best"].as_bool() == Some(true) { "<span class=best>BEST</span>" } else { "" },
             p["sharpness"],
@@ -103,7 +105,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         };
         for (k, f) in faces.iter().enumerate() {
-            let file = format!("{}-{k}.png", name.replace(['/', '\\', '.'], "_"));
+            // named by photo id, so two file names can never come to the same picture
+            let file = format!("{id}-{k}.png");
             if let Some(img) = &img {
                 match face_picture(img, f) {
                     Ok(png) => {
@@ -204,6 +207,21 @@ fn face_picture(img: &Rgb32f, f: &Value) -> Result<Vec<u8>, String> {
     }
     let image = lightcraft_codecs::encode::EncodeImage::new(w as u32, h as u32, 3, lightcraft_codecs::encode::Samples::U8(&rgb));
     lightcraft_codecs::encode::encode_png(&image, &lightcraft_codecs::encode::EncodeMeta::default()).map_err(|e| e.to_string())
+}
+
+/// `text` safe to put in HTML.
+fn escape(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+        out
+    })
 }
 
 /// sRGB encoding of a linear value (0..1).

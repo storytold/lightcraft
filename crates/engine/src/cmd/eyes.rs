@@ -236,7 +236,9 @@ pub(crate) fn check(s: &mut Session, id: PhotoId, models: &Models) -> Result<Pho
 }
 
 /// Sort key for a burst's best photo: fewer closed eyes first, then photos where eyes were judged,
-/// then focus (the eyes' when judged, else the frame's). Larger is better.
+/// then focus (the eyes' when judged, else the frame's). Larger is better. A face whose eyes were only
+/// unsure still had its eye focus measured, and that outranks a photo with frame focus alone: the two
+/// scales don't compare, and mixing them would let a sharp background beat sharp eyes.
 pub(crate) fn best_key(frame_sharpness: f32, eyes: Option<EyeScore>) -> (i32, bool, f32) {
     match eyes {
         Some(e) if e.faces > 0 => (-i32::from(e.closed), true, e.sharpness.unwrap_or(frame_sharpness)),
