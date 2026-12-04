@@ -229,7 +229,13 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(&mut meta.regions, drawn_on, o, (header.width, header.height));
+        lightcraft_meta::upright_regions(
+            &mut meta.regions,
+            lightcraft_meta::RegionFrame::Detect,
+            Some(drawn_on),
+            o,
+            Some((header.width, header.height)),
+        );
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),

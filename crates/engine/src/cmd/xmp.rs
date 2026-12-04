@@ -73,6 +73,13 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
             other => return Err(bad("library.xmpPreferences", format!("unknown naming `{other}` (stem|full)"))),
         };
     }
+    if let Some(f) = str_param(p, "regionFrame") {
+        s.xmp.region_frame = match f {
+            "detect" => lightcraft_meta::RegionFrame::Detect,
+            "stored" => lightcraft_meta::RegionFrame::Stored,
+            other => return Err(bad("library.xmpPreferences", format!("unknown regionFrame `{other}` (detect|stored)"))),
+        };
+    }
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         s.save_prefs()?;
     }
@@ -104,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "XMP Sidecar Preferences",
             [],
             None,
-            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp)} → current preferences (saved with the library)",
+            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile)} → current preferences (saved with the library)",
             always,
             prefs
         ),

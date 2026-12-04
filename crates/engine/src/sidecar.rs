@@ -59,6 +59,10 @@ pub struct XmpPrefs {
     /// Write the sidecar after every change to a photo's metadata or develop settings.
     pub auto_write: bool,
     pub naming: SidecarNaming,
+    /// Which frame face regions in files that don't say how the photo was turned (no `mwg-rs:Rotation`) are drawn on
+    /// ([`lightcraft_meta::RegionFrame`]). Read when a photo is imported or its metadata is read from the file; never
+    /// written.
+    pub region_frame: lightcraft_meta::RegionFrame,
 }
 
 /// The sidecar path for an original, by naming convention.
@@ -85,6 +89,8 @@ pub struct SidecarLookup {
     pub naming: SidecarNaming,
     /// False when another file with the same stem owns the stem sidecar.
     pub owns_stem: bool,
+    /// The library's [`XmpPrefs::region_frame`]: how a sidecar read for this photo reads its face regions.
+    pub region_frame: lightcraft_meta::RegionFrame,
 }
 
 impl SidecarLookup {
@@ -106,7 +112,7 @@ impl SidecarLookup {
 /// own its stem sidecar reads its own `<file>.xmp` (the name it writes) and never the packet of
 /// the sibling that owns the stem one.
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str) -> Option<PathBuf> {
-    SidecarLookup { naming, owns_stem: stems.owns(original) }.find(original)
+    SidecarLookup { naming, owns_stem: stems.owns(original), region_frame: Default::default() }.find(original)
 }
 
 /// The names `original`'s sidecar can have, in the order they are looked for: under `naming`,
@@ -164,6 +170,9 @@ pub struct SidecarData {
     /// sidecar's `tiff:Orientation`, or the file's own Exif orientation where the caller knows it. With both,
     /// [`merge_into`] puts boxes drawn on the photo as stored where the upright photo has them (#2674).
     pub regions_drawn_on: Option<(f64, f64)>,
+    /// The regions have no `mwg-rs:Rotation` and the library reads them as drawn on the photo as stored
+    /// ([`XmpPrefs::region_frame`]): then they turn with the orientation whether or not a size is stated.
+    pub stored_regions: bool,
     pub orientation: Option<lightcraft_meta::Orientation>,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
@@ -186,7 +195,14 @@ pub enum DevelopPatch {
 /// ([`crate::crs::Target`]: absolute Kelvin for raws with a measured illuminant, a shift from the
 /// as-shot white for everything developed relative to it).
 pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Result<SidecarData, String> {
+    parse_sidecar_with(xmp, target, lightcraft_meta::RegionFrame::Detect)
+}
+
+/// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
+pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
+    let hint = d.region_frame_hint();
+    let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
     let m = &d.metadata;
     let lc = |k: &str| d.properties.get(&format!("lc:{k}")).and_then(|v| v.first()).cloned();
     let mut out = SidecarData {
@@ -211,9 +227,10 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
         // `mwg-rs:Regions` byte for byte but never writes one) says nothing about regions, and the
         // photo's are kept.
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
-        regions_drawn_on: d.regions_drawn_on(),
+        regions_drawn_on: hint.flatten(),
+        stored_regions,
         // (only what the regions need: a packet that says nothing else still says nothing)
-        orientation: d.regions_drawn_on().and(m.orientation),
+        orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
         ..Default::default()
     };
@@ -345,9 +362,10 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     if let Some(r) = &sc.regions {
         m.regions = r.clone();
         // (the photo's size is the upright one)
-        if let (Some(drawn_on), Some(o)) = (sc.regions_drawn_on, sc.orientation) {
+        if let Some(o) = sc.orientation {
             let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
-            lightcraft_meta::upright_regions(&mut m.regions, drawn_on, o, stored);
+            let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
+            lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
     let develop = match &sc.develop {
@@ -439,6 +457,10 @@ impl SidecarData {
         }
         if other.regions.is_some() {
             self.regions = other.regions;
+            self.stored_regions = other.stored_regions;
+            if other.stored_regions {
+                self.regions_drawn_on = other.regions_drawn_on;
+            }
         }
         if other.captured.is_some() {
             self.captured = other.captured;
@@ -452,10 +474,11 @@ impl SidecarData {
     }
 
     /// Take the orientation of the photo file at `original` (LightCraft shows the photo turned by it, and the packet
-    /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`]).
-    /// Only then is the file read ([`file_orientation`]).
+    /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`])
+    /// or are read as drawn on the photo as stored ([`SidecarData::stored_regions`]). Only then is the file read
+    /// ([`file_orientation`]).
     pub fn with_file_orientation(self, original: &str) -> Self {
-        if self.regions_drawn_on.is_none() {
+        if self.regions_drawn_on.is_none() && !self.stored_regions {
             return self;
         }
         SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
@@ -1163,16 +1186,21 @@ impl ImportStems {
 /// How the sidecar of each of photos `ids` is named in library `cat`, whose naming is `naming`
 /// ([`Session::sidecar_namings`], for a thread that has the library and not the session).
 pub(crate) fn namings_in(cat: &lightcraft_catalog::Catalog, naming: SidecarNaming, ids: &[PhotoId]) -> Vec<SidecarNaming> {
-    lookups_in(cat, naming, ids).into_iter().map(|l| l.naming).collect()
+    lookups_in(cat, naming, Default::default(), ids).into_iter().map(|l| l.naming).collect()
 }
 
 /// [`namings_in`], with whether each photo may read the stem sidecar of its stem.
-pub(crate) fn lookups_in(cat: &lightcraft_catalog::Catalog, naming: SidecarNaming, ids: &[PhotoId]) -> Vec<SidecarLookup> {
+pub(crate) fn lookups_in(
+    cat: &lightcraft_catalog::Catalog,
+    naming: SidecarNaming,
+    region_frame: lightcraft_meta::RegionFrame,
+    ids: &[PhotoId],
+) -> Vec<SidecarLookup> {
     let owners = StemOwners::among(cat, ids);
     ids.iter()
         .map(|id| match cat.photo(*id) {
-            Some(p) => SidecarLookup { naming: owners.naming(p, naming), owns_stem: owners.owns(p) },
-            None => SidecarLookup { naming, owns_stem: true },
+            Some(p) => SidecarLookup { naming: owners.naming(p, naming), owns_stem: owners.owns(p), region_frame },
+            None => SidecarLookup { naming, owns_stem: true, region_frame },
         })
         .collect()
 }
@@ -1190,12 +1218,16 @@ impl Session {
 
     /// [`Session::sidecar_naming`] and the stem-sidecar ownership of photo `id`, for reading its sidecar.
     pub fn sidecar_lookup(&self, id: PhotoId) -> SidecarLookup {
-        lookups_in(&self.catalog, self.xmp.naming, &[id]).into_iter().next().unwrap_or(SidecarLookup { naming: self.xmp.naming, owns_stem: true })
+        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, &[id]).into_iter().next().unwrap_or(SidecarLookup {
+            naming: self.xmp.naming,
+            owns_stem: true,
+            region_frame: self.xmp.region_frame,
+        })
     }
 
     /// [`Session::sidecar_lookup`] for many photos, their stems' owners worked out once.
     pub fn sidecar_lookups(&self, ids: &[PhotoId]) -> Vec<SidecarLookup> {
-        lookups_in(&self.catalog, self.xmp.naming, ids)
+        lookups_in(&self.catalog, self.xmp.naming, self.xmp.region_frame, ids)
     }
 
     pub fn sidecar_naming(&self, id: PhotoId) -> SidecarNaming {
@@ -1263,7 +1295,8 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
-        let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {

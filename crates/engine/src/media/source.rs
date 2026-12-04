@@ -409,4 +409,26 @@ pub struct ProbeInfo {
     pub preview_only: Option<String>,
 }
 
+impl ProbeInfo {
+    /// Read the face regions again in the frame `frame` says ([`crate::sidecar::XmpPrefs::region_frame`]). A probe
+    /// reads them as [`lightcraft_meta::RegionFrame::Detect`] does, from the file alone; the library's setting is the session's, so
+    /// it is applied to what the probe found: the packet's boxes as written are turned once, by the file's
+    /// orientation, replacing the probe's. Nothing changes under `Detect`, with no regions, or when the packet's
+    /// regions say how the photo was turned (`mwg-rs:Rotation`).
+    pub fn reframe_regions(&mut self, frame: lightcraft_meta::RegionFrame) {
+        if frame == lightcraft_meta::RegionFrame::Detect || self.meta.regions.is_empty() {
+            return;
+        }
+        let Some(orientation) = self.orientation else { return };
+        let Some(xmp) = self.xmp.as_deref().and_then(|x| lightcraft_meta::parse_xmp(x).ok()) else { return };
+        let Some(drawn_on) = xmp.region_frame_hint() else { return };
+        if xmp.metadata.regions.is_empty() {
+            return;
+        }
+        let stored = if orientation.swaps_axes() { (self.height, self.width) } else { (self.width, self.height) };
+        self.meta.regions = xmp.metadata.regions;
+        lightcraft_meta::upright_regions(&mut self.meta.regions, frame, drawn_on, orientation, Some(stored));
+    }
+}
+
 pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync>;
