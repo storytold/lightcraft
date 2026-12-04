@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Filter for originals or virtual copies
+- The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
+  Originals only the photos they were made from and the others, and it combines with the type and the other filters,
+  so you can find the alternate edits of a shoot quickly (issue #5029).
+
 ### Filter for photos without a colour label
 - The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
   a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
