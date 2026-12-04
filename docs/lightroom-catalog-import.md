@@ -114,7 +114,7 @@ Develop settings reuse the existing XMP/preset mapper. A photo Lightroom marks u
 archived, since an older version's untouched defaults would otherwise read as edits. The same holds for the
 develop settings in its catalog XMP (the packet's metadata still applies) and for an untouched virtual copy,
 which gets its master's import look rather than the master's edits. Re-imported with `updateExisting`, a photo
-already in the library that Lightroom marks untouched goes back to that look too. Supported sliders, curves and supported
+already in the library that Lightroom marks untouched goes back to that look too, in its own rendering process. Like an edited photo's catalog settings, this replaces develop settings changed in LightCraft since the earlier import. Supported sliders, curves and supported
 mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
 models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
 fields are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on

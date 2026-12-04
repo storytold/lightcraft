@@ -249,6 +249,29 @@ fn update_existing_gives_an_untouched_photo_and_its_copy_their_file_import_look(
     s.close_library().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
+/// rendering process, and its new virtual copy takes its master's: going back to a file import's
+/// look is not a move to a newer process (review of #5062).
+#[test]
+fn update_existing_keeps_an_untouched_photos_own_process() {
+    let older = lightcraft_develop::ProcessVersion::V1;
+    assert_ne!(older, lightcraft_develop::ProcessVersion::LATEST);
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.develop = Arc::new(lightcraft_develop::DevelopSettings { process: older, ..(*p.develop).clone() });
+        p.edited = Some("before".into());
+    });
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(r["mapping"]["1"], id.0, "the catalog photo is the library's");
+    let master = s.catalog.photo(id).unwrap();
+    assert!(master.edited.is_none());
+    assert_eq!(master.develop.process, older);
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert!(copy.edited.is_none());
+    assert_eq!(copy.develop.process, older);
+}
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {
     let id = s.catalog.alloc_photo_id();

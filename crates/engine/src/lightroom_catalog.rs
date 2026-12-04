@@ -823,11 +823,10 @@ fn mapped_settings(
 }
 
 /// The look a file import gives `p`: its import look when a default preset gave it one, else its built-in
-/// defaults. What an untouched catalog photo gets instead of settings it already has (its master's edits, or
-/// those of an earlier import that `updateExisting` replaces).
+/// defaults, in the photo's own process. What an untouched catalog photo gets instead of settings it already
+/// has (its master's edits, or those of an earlier import that `updateExisting` replaces).
 fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
-    let fresh = lightcraft_develop::DevelopSettings { process: lightcraft_develop::DevelopSettings::default().process, ..p.camera_defaults() };
-    p.import_look.clone().unwrap_or_else(|| Arc::new(fresh))
+    Arc::new(p.import_defaults())
 }
 
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
