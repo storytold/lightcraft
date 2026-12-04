@@ -1,6 +1,18 @@
 # What's new in LightCraft
 
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
+
 ## Unreleased
+
+### Filter for originals or virtual copies
+- The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
+  Originals only the photos they were made from and the others, and it combines with the type and the other filters,
+  so you can find the alternate edits of a shoot quickly (issue #5029).
 
 ### Filter for photos without a colour label
 - The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
@@ -85,6 +97,12 @@
 - Edit Capture Time with several photos selected moves them all by the same amount, as before; tick "Give every
   selected photo this time" under Set date & time to give each of them exactly the time you type instead
   (issue #4205).
+
+### Import several Lightroom catalogs at once
+- File ▸ Import Lightroom Catalog… now takes several catalogs. The first asks where it goes, as before; the others are
+  imported after it, one by one, into the same library, so two catalogs end up in one library without starting each
+  import by hand. Each catalog's result is shown in turn. If an import is cancelled or fails, the rest of the batch is
+  not imported, and closing the destination window without importing drops it.
 
 ### Export subfolder variables
 - The Export dialog's Subfolder field now supports `{album}` (active album name sanitized for filesystem safety, empty outside an album view), `{date}` (batch export date in `YYYYMMDD`, local time), and `{hour}` (batch export time in `HHMM`, local time). An **Insert…** dropdown next to the field inserts tokens at the cursor. Tokens are stored in presets and expanded at export time, so the same preset produces dated subfolders on every use.
@@ -1343,6 +1361,13 @@
   could make it allocate gigabytes.
 
 ## 2026-10-16
+
+### Nikon D750, D780 and D90 colour profiles from one library
+- Raws from the Nikon D750, D780 and D90 now start from a built-in colour profile, made with
+  `lightcraft-cli calibrate` from about 300 photos per camera (about 100 for the D90, all shot with the Standard
+  Picture Control), with the camera's tone curve. Colours that one photo
+  shows only a little of, and shadows you push up, keep the camera's colour instead of whatever that photo's own fit
+  learned.
 
 ### Dark raws keep their camera's colour and tone
 - A raw whose camera JPEG is too dark (or too colourless) to fit a look to no longer drops its camera profile's
