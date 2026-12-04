@@ -379,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
