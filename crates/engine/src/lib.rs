@@ -1111,7 +1111,8 @@ impl Session {
     /// [`Self::set_develop`], with `carry` merged into the Auto Sync delta: settings that must
     /// reach the other selected photos even when this photo's own value did not change (the AI
     /// Denoise switch turning on carries its Amount).
-    pub(crate) fn set_develop_carrying(&mut self, id: PhotoId, settings: DevelopSettings, label: &str, carry: Option<&Value>) -> Result<()> {
+    pub(crate) fn set_develop_carrying(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, carry: Option<&Value>) -> Result<()> {
+        self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
