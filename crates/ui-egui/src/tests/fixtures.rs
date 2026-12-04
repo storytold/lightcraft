@@ -2,7 +2,7 @@
 //!
 //! The demo library generates 24 MP procedural scenes, which Nextest regenerates in every
 //! process. The library/lifecycle tests only need an active detail photo whose file really
-//! decodes, so this fixture writes 64×48 gradient PNGs and imports them as the only photos.
+//! decodes, so by default this fixture writes 64×48 gradient PNGs and imports them as the only photos.
 
 use std::path::PathBuf;
 
@@ -17,6 +17,7 @@ use crate::{LightcraftApp, Services};
 pub(crate) struct SyntheticLibrary {
     dir: PathBuf,
     photos: Vec<PathBuf>,
+    size: [usize; 2],
 }
 
 impl SyntheticLibrary {
@@ -27,6 +28,11 @@ impl SyntheticLibrary {
 
     /// A fresh folder for `tag`, with `n` distinct 64×48 gradient PNGs (`a.png`, `b.png`, …).
     pub(crate) fn with_photos(tag: &str, n: usize) -> SyntheticLibrary {
+        Self::with_dimensions(tag, n, [64, 48])
+    }
+
+    /// A file-backed gradient large enough for tests that exercise very narrow crops.
+    pub(crate) fn with_dimensions(tag: &str, n: usize, size: [usize; 2]) -> SyntheticLibrary {
         assert!((1..=26).contains(&n), "fixture photo names use a through z");
         let dir = std::env::temp_dir().join(format!("lc-ui-fixture-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -35,16 +41,16 @@ impl SyntheticLibrary {
         for i in 0..n {
             let name = format!("{}.png", char::from(b'a' + i as u8));
             let path = dir.join(name);
-            write_png(&path, |x, y| [((x * 3 + i * 17) % 256) as u8, ((y * 4 + i * 9) % 256) as u8, ((x + y + i) % 256) as u8, 255]);
+            write_png(&path, size, |x, y| [((x * 3 + i * 17) % 256) as u8, ((y * 4 + i * 9) % 256) as u8, ((x + y + i) % 256) as u8, 255]);
             photos.push(path);
         }
-        SyntheticLibrary { dir, photos }
+        SyntheticLibrary { dir, photos, size }
     }
 
     /// A fresh folder for `tag` whose one photo, `a.png` (64×48), has `pixel(x, y)` at `(x, y)`.
     pub(crate) fn with_image(tag: &str, pixel: impl Fn(usize, usize) -> [u8; 4]) -> SyntheticLibrary {
         let lib = SyntheticLibrary::new(tag);
-        write_png(&lib.photos[0], pixel);
+        write_png(&lib.photos[0], lib.size, pixel);
         lib
     }
 
@@ -62,8 +68,8 @@ impl SyntheticLibrary {
                 Source::File { path: path.to_string_lossy().into_owned() },
                 path.file_name().map_or("photo.png", |n| n.to_str().unwrap_or("photo.png")),
                 "PNG",
-                64,
-                48,
+                self.size[0] as u32,
+                self.size[1] as u32,
                 &captured,
             );
             photo.captured = Some(captured);
@@ -83,9 +89,8 @@ impl Drop for SyntheticLibrary {
     }
 }
 
-/// Write a 64×48 PNG (the size [`SyntheticLibrary::app`] records) with `pixel(x, y)` at `(x, y)`.
-fn write_png(path: &std::path::Path, pixel: impl Fn(usize, usize) -> [u8; 4]) {
-    let (w, h) = (64usize, 48usize);
+/// Write a `size` PNG (the size [`SyntheticLibrary::app`] records) with `pixel(x, y)` at `(x, y)`.
+fn write_png(path: &std::path::Path, [w, h]: [usize; 2], pixel: impl Fn(usize, usize) -> [u8; 4]) {
     let data: Vec<[u8; 4]> = (0..w * h).map(|p| pixel(p % w, p / w)).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
     let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();

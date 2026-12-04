@@ -112,8 +112,10 @@ after settings and library are saved): `gpu::begin_shutdown()` — from then on 
 `None`, no device is created, denoise tiles fail over and a render job gives up instead of rendering
 on the CPU — then the render pool stops (queued jobs dropped, running ones waited for) and
 `gpu::wait_idle` waits for GPU work on other threads (export, denoise, the device warm-up). One
-deadline of 2 s covers it all; past it the app quits anyway. A job pool that is dropped (headless
-hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
+deadline of 2 s covers it all; past it the app quits anyway — except for a device warm-up still
+loading the driver, which can't be given up on: `shutdown` waits for it (`gpu::wait_warm_up`) up to
+30 s more, since a process that ends meanwhile hangs in or crashes inside the Vulkan loader. A job
+pool that is dropped (headless hosts, tests) waits for its running jobs the same way (`JobPool::shutdown`, `crates/preview/src/pool.rs`),
 and a dropped `LightcraftApp` waits, bounded, for a device warm-up still loading the driver
 (`gpu::wait_warm_up`; the warm-up counts from the moment `gpu::warm_up` is called) unless `shutdown`
 already ran. Without that, a test process ending a few milliseconds after its first frame crashed or
@@ -214,7 +216,13 @@ walks the drive.
   settings, frame, output size, stage-cache keys), `Frame::sample_plan`, `local::{wb_matrix_for,
   nr_params, plane_sigmas, guided_fast_step, airlight_of}`, `finish::{FinishParams, mask_terms}`,
   `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, resample taps) and the OkLab
-  matrices are uploaded / generated into the WGSL prelude from the CPU values.
+  matrices are uploaded / generated into the WGSL prelude from the CPU values. On Apple ProRAW
+  from process V17 the tone map's Lightroom stages (`proraw::ToneStages`: base operator, Whites,
+  Blacks, profile curve, Contrast) are more tone tables in `aux`, and Highlights / Shadows
+  (`proraw::LrHs`) are their curves sampled on the `proraw::LR_KNOTS` grid in the parameter block:
+  both sides interpolate the same values. A windowed render's Highlights / Shadows neighbourhood
+  comes from the CPU (`local::context_window`, the whole frame at reduced size) and is uploaded as
+  the base plane.
 - Buffers, not textures: images are `array<f32>` with the CPU's interleaved layout (RGB, 1–3
   channels), so upload / readback are plain copies of `Rgb32f` / `Plane` / `Rgba8` data.
 - Kernels (`crates/gpu/src/wgsl/`): `geom` (orientation pixel map, bilinear through the
