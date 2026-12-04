@@ -322,7 +322,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let br = before_img;
         draw(Slot::Before, br, areas[0]);
         shown = draw(Slot::Main, img_rect, main_area);
-        split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
+        split_labels(&p, &canvas_text(app, &t), [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
         shown = draw(Slot::Before, img_rect, canvas);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
@@ -337,7 +337,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
-            none_message(app, &p, &t, canvas, id);
+            none_message(app, &p, &canvas_text(app, &t), canvas, id);
         }
     }
     // a wipe shows the Before whole-frame render on its side of the line…
@@ -394,7 +394,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, ui, &resp, id);
+    loupe_context_menu(app, ui, &resp, id, &shown_photos(split, [(img_rect, main_area), (before_img, areas[0])]));
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -403,10 +403,28 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
     crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::cell_description(app, photo)));
 }
 
-/// The loupe's right-click menu: zoom commands and the grid's photo menu.
-fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId) {
+/// Where the photos show: the After view, and in a side-by-side or top-bottom view the Before view
+/// too, each cut at its pane (zoomed in, a photo reaches past it).
+fn shown_photos(split: bool, [(after, after_pane), (before, before_pane)]: [(Rect, Rect); 2]) -> Vec<Rect> {
+    if split { vec![after.intersect(after_pane), before.intersect(before_pane)] } else { vec![after] }
+}
+
+/// The loupe's right-click menu: zoom commands and the grid's photo menu on the photo; around it,
+/// the Loupe Background colours (issue #4102).
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Rect]) {
     use craft::ui::contract::Show as _;
+    // where the right-click that opened the menu landed, kept while the menu stays open
+    let key = egui::Id::unique("loupe-menu-background");
+    if resp.secondary_clicked() {
+        let around = resp.interact_pointer_pos().is_some_and(|p| !photos.iter().any(|r| r.contains(p)));
+        resp.ctx.data_mut(|d| d.insert_temp(key, around));
+    }
+    let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        if around {
+            background_menu(app, ui);
+            return;
+        }
         craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
                 if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
@@ -417,6 +435,49 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
+}
+
+/// Text painted straight on the canvas (render messages, Before / After labels) in colours that read
+/// on the chosen Loupe Background. The theme colour keeps the theme's text, and so does soft
+/// proofing's paper-white surround, except in full screen, which shows the chosen colour instead.
+fn canvas_text(app: &LightcraftApp, t: &Tokens) -> Tokens {
+    let surround = app.ui.soft_proof && !app.ui.fullscreen;
+    let Some(bg) = app.ui.settings.loupe_background.color().filter(|_| !surround) else { return *t };
+    let (text, text_dim) = canvas_palette(bg);
+    Tokens { text, text_dim, ..*t }
+}
+
+/// Text and dim text for a fixed canvas colour, both at 4.5:1 or more (AGENTS.md rule 21): dark
+/// grays (`#0c0c0c`, `#262626`) where black reads better than white, light ones (`#eeeeee`,
+/// `#b4b4b4`) otherwise, each moved toward black or white only as far as 4.5:1 needs. Only Medium
+/// Gray (`#777777`) needs it: there only near-black reaches 4.5:1 (black 4.69:1, white 4.48:1), so
+/// text and dim text are almost the same.
+pub(crate) fn canvas_palette(bg: Color32) -> (Color32, Color32) {
+    use crate::widgets::button::contrast;
+    let dark = contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg);
+    let readable = |gray: u8| {
+        let mut v = gray;
+        while contrast(Color32::from_gray(v), bg) < 4.5 && v != 0 && v != 255 {
+            v = if dark { v - 1 } else { v + 1 };
+        }
+        Color32::from_gray(v)
+    };
+    if dark { (readable(0x0c), readable(0x26)) } else { (readable(0xee), readable(0xb4)) }
+}
+
+/// The right-click menu around the photo: the Loupe Background colours, the current one checked.
+fn background_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use crate::state::LoupeBackground;
+    use craft::ui::contract::Show as _;
+    let current = app.ui.settings.loupe_background;
+    for b in LoupeBackground::ALL {
+        if craft::ui::menu::MenuItem::new(crate::i18n::tr(b.label())).check(current == b).show(ui).ran {
+            let _ = app.run("view.loupeBackground", json!({"color": b.id()}));
+        }
+        if b == LoupeBackground::Theme {
+            craft::ui::display::Divider::horizontal().show(ui);
+        }
+    }
 }
 
 /// A fine grid while a transform (geometry) slider is dragged, to judge verticals.
