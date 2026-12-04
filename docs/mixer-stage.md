@@ -113,7 +113,7 @@ error (OkLab × 100), all edit groups weighted equally. Lower is better.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-10 | minor | Process V18: the colour mixer measured against Lightroom, before the tone curves |
+| 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-11-11 | patch | Colour Grading under V18 has its own measured stage, not the earlier operator |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
-| 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table |
