@@ -20,7 +20,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lr_tone_charts import ADOBE_TO_XYZ, H, W, write_dng, xmp  # noqa: E402
+from lr_tone_charts import ADOBE_TO_XYZ, H, W, read_render, write_dng, xmp  # noqa: E402
 
 CELL = 60
 BANDS = ("Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta")
@@ -75,10 +75,8 @@ def variants():
 # ---- table --------------------------------------------------------------------------------------------------
 
 def oklab_patches(path, patches):
-    """Mean colour of each in-gamut patch of a Camera Raw render, as OkLab."""
-    import tifffile
-    a = tifffile.imread(path).astype(np.float64)
-    a /= 65535.0 if a.max() > 255 else 255.0
+    """Mean colour of each in-gamut patch of a Camera Raw render, as OkLab (the render checked by `read_render`)."""
+    a = read_render(path)
     out = []
     for q in patches:
         rgb = a[q["y"] + 10:q["y"] + q["h"] - 10, q["x"] + 10:q["x"] + q["w"] - 10].reshape(-1, 3).mean(0)
