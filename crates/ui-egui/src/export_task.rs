@@ -116,7 +116,7 @@ pub fn start(
     guard.progress(0, total as u64);
     guard.detail(crate::i18n::tr("Preparing photos…"));
     let library = app.session.library_generation();
-    let preparing = Some(Preparing { library, batch: BatchPrep::new(ids), opts, to, after, write, tx, remember: Some(remember) });
+    let preparing = Some(Preparing { library, batch: BatchPrep::new(&app.session, ids), opts, to, after, write, tx, remember: Some(remember) });
     app.export = Some(ExportTask { total, progress, cancel, rx, guard, preparing });
     Ok(json!({"background": true, "total": total}))
 }

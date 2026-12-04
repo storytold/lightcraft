@@ -91,11 +91,7 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
-    prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
+    prepare_guarded(session, id, o, seq, guard, None, album_name(session).as_deref())
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
@@ -103,11 +99,16 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
-    let album_name = match session.source {
+    let album = album_name(session);
+    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album.as_deref())).collect()
+}
+
+/// The album being viewed, for the `{album}` token of a subfolder.
+fn album_name(session: &crate::Session) -> Option<String> {
+    match session.source {
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
         _ => None,
-    };
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    }
 }
 
 /// [`prepare_batch`] a few photos at a time, so a window can keep drawing while a big batch is set
@@ -119,6 +120,9 @@ pub struct BatchPrep {
     ids: Vec<lightcraft_catalog::PhotoId>,
     phase: PrepPhase,
     items: Vec<PreparedExport>,
+    /// The time and the album viewed when the export started: the whole batch goes to one subfolder.
+    now: Option<chrono::NaiveDateTime>,
+    album: Option<String>,
 }
 
 enum PrepPhase {
@@ -128,9 +132,10 @@ enum PrepPhase {
 }
 
 impl BatchPrep {
-    pub fn new(ids: Vec<lightcraft_catalog::PhotoId>) -> Self {
+    /// Start preparing `ids`, exported from `session` as it is now (its album and the time name the subfolder).
+    pub fn new(session: &crate::Session, ids: Vec<lightcraft_catalog::PhotoId>) -> Self {
         let items = Vec::with_capacity(ids.len());
-        Self { ids, phase: PrepPhase::Guard(Default::default(), None), items }
+        Self { ids, phase: PrepPhase::Guard(Default::default(), None), items, now: super::place::local_now(), album: album_name(session) }
     }
 
     /// Photos in the batch.
@@ -157,7 +162,7 @@ impl BatchPrep {
         }
         let PrepPhase::Photos(guard) = &self.phase else { return Ok(false) };
         while let Some(&id) = self.ids.get(self.items.len()) {
-            self.items.push(prepare_guarded(session, id, o, self.items.len() + 1, guard.clone())?);
+            self.items.push(prepare_guarded(session, id, o, self.items.len() + 1, guard.clone(), self.now, self.album.as_deref())?);
             if !more() {
                 break;
             }

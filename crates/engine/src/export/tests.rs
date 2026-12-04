@@ -1739,7 +1739,7 @@ fn a_batch_is_prepared_a_step_at_a_time() {
     let ids: Vec<_> = s.visible().iter().copied().take(5).collect();
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
     let whole: Vec<_> = prepare_batch(&mut s, &ids, &o).unwrap().iter().map(|i| (i.photo, i.file_name.clone())).collect();
-    let mut prep = BatchPrep::new(ids.clone());
+    let mut prep = BatchPrep::new(&s, ids.clone());
     assert_eq!((prep.total(), prep.prepared()), (5, 0));
     let mut calls = 0;
     while !prep.advance(&mut s, &o, &mut || false).unwrap() {
@@ -1751,13 +1751,13 @@ fn a_batch_is_prepared_a_step_at_a_time() {
     let got: Vec<_> = prep.into_items().iter().map(|i| (i.photo, i.file_name.clone())).collect();
     assert_eq!(got, whole);
     // told to go on, one call does it all
-    let mut prep = BatchPrep::new(ids.clone());
+    let mut prep = BatchPrep::new(&s, ids.clone());
     assert!(prep.advance(&mut s, &o, &mut || true).unwrap());
     assert_eq!(prep.prepared(), 5);
     // a photo that can't be prepared is the error, in its turn
     let mut bad = ids.clone();
     bad.insert(2, lightcraft_catalog::PhotoId(u64::MAX));
-    let mut prep = BatchPrep::new(bad);
+    let mut prep = BatchPrep::new(&s, bad);
     let e = loop {
         match prep.advance(&mut s, &o, &mut || true) {
             Ok(false) => continue,
