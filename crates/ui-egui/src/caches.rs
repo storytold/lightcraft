@@ -58,21 +58,22 @@ pub struct Count {
 }
 
 /// How many of a filter's counts may still be running after its filter changed (a count can't be stopped).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_LET_GO: usize = 2;
 
 /// How long a frame waits for a count it has just started: a small library is counted in well under this, and shows
 /// the count at once instead of a frame of "counting…" for each change.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 const QUICK: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// The longest a count of the same rules rests after one that took long: counts of a catalog that changes under them
 /// follow each other no closer than the last one took (at most this), so one core isn't counting for a whole import.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_REST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a count that waits for the worker gate (counts of rules since changed, still running) waits before it asks
 /// again: the repaint such a worker asks for as it ends can come before its thread has, and nothing else need repaint.
+#[cfg(not(target_arch = "wasm32"))]
 const GATE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a count was made of: the catalog revision, and the minute "in the last…" rules counted back from.
@@ -93,15 +94,16 @@ pub struct LiveCount {
     /// The last count to finish, with what it counted and when.
     done: Option<(u64, Stamp, usize)>,
     /// The count running now.
+    #[cfg(not(target_arch = "wasm32"))]
     job: Option<CountJob>,
     /// Counts of a filter that has since changed, still running: they end on their own, and new counts wait for
     /// them only when several are.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     let_go: Vec<std::thread::JoinHandle<()>>,
     /// The what and stamp of a count that failed (already logged): not tried again for the same catalog.
     failed: Option<(u64, Stamp)>,
     /// No count of the same rules starts before this: the last one's own duration after it ended.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     rest_until: Option<std::time::Instant>,
     /// The pass (of the `egui::Context`) of the last call that answered "updating" with no count running: a count is
     /// still to start (resting, or waiting for the gate). Headless settling waits for it while a dialog asks.
@@ -120,11 +122,12 @@ pub struct LiveCount {
     pub(crate) no_thread: bool,
 }
 
-/// What a count answers: how many, and how long it took.
+/// What a worker's count answers: how many, and how long it took.
+#[cfg(not(target_arch = "wasm32"))]
 type Counted = Result<(usize, std::time::Duration), String>;
 
 /// A count of every photo on a worker thread ([`LiveCount`]).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 struct CountJob {
     what: u64,
     stamp: Stamp,
@@ -144,8 +147,11 @@ impl LiveCount {
     /// dialog that was drawn in the last pass: a recount that rests or waits for the worker gate. Not while no
     /// dialog asks for it any more.
     pub(crate) fn running(&self, ctx: &egui::Context) -> bool {
-        self.job.as_ref().is_some_and(|job| !job.worker.is_finished())
-            || self.waiting.is_some_and(|pass| pass.saturating_add(1) >= ctx.cumulative_pass_nr())
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.job.as_ref().is_some_and(|job| !job.worker.is_finished()) {
+            return true;
+        }
+        self.waiting.is_some_and(|pass| pass.saturating_add(1) >= ctx.cumulative_pass_nr())
     }
 
     /// The count of `what` (the filter `filter` makes) in `cat`: the one made, or the one before while a new one
@@ -160,26 +166,37 @@ impl LiveCount {
         now: &str,
         ctx: &egui::Context,
     ) -> Count {
-        self.collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.collect(what);
         self.waiting = None;
         let stamp = Stamp { revision: cat.revision, minute: key_of(minute) };
-        // a count of other rules is no use now: let it go (it ends on its own)
-        if let Some(job) = self.job.take_if(|j| j.what != what) {
-            self.let_go.push(job.worker);
-        }
         let shown = self.done.filter(|(of, _, _)| *of == what);
         if let Some((_, at, n)) = shown
             && at == stamp
         {
             return Count { n: Some(n), updating: false };
         }
-        self.let_go.retain(|w| !w.is_finished());
         if self.failed == Some((what, stamp)) {
             return Count::default();
         }
-        let before = shown.map(|(_, _, n)| n);
+        self.recount(cat, what, stamp, filter, now, ctx)
+    }
+
+    /// A count of `what` as `cat` is now: started on a worker thread when it is free (new rules at once; the same rules
+    /// again, once the catalog has changed, after a rest), the count of it shown so far staying, marked, until it ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recount(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        what: u64,
+        stamp: Stamp,
+        filter: impl FnOnce() -> lightcraft_catalog::Filter,
+        now: &str,
+        ctx: &egui::Context,
+    ) -> Count {
+        let before = self.done.filter(|(of, _, _)| *of == what).map(|(_, _, n)| n);
+        self.let_go.retain(|w| !w.is_finished());
         if self.job.is_none() && self.let_go.len() < MAX_LET_GO {
-            // (new rules count at once; the same rules again, once the catalog has changed, after a rest)
             if before.is_some()
                 && let Some(rest) = self.rest()
             {
@@ -199,14 +216,29 @@ impl LiveCount {
         Count { n: before, updating: true }
     }
 
+    /// A count of `what` as `cat` is now, made here: there is no thread to be had on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    fn recount(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        what: u64,
+        stamp: Stamp,
+        filter: impl FnOnce() -> lightcraft_catalog::Filter,
+        now: &str,
+        _ctx: &egui::Context,
+    ) -> Count {
+        Count { n: self.count_here(cat, what, stamp, &filter(), now), updating: false }
+    }
+
     /// How much longer a count of the same rules waits, if it does.
+    #[cfg(not(target_arch = "wasm32"))]
     fn rest(&self) -> Option<std::time::Duration> {
-        // (none on wasm32, where `Instant::now` can't be asked)
         self.rest_until?.checked_duration_since(std::time::Instant::now())
     }
 
-    /// Start a count of every photo on a worker thread, and say how many if it ends at once; or, where there is no
-    /// thread to be had, count them here.
+    /// Start a count of every photo on a worker thread, and say how many if it ends at once; or, where no thread can
+    /// be had, count them here.
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
@@ -216,88 +248,112 @@ impl LiveCount {
         now: &str,
         ctx: &egui::Context,
     ) -> Option<usize> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // (the copy is of the photo pointers, not the photos: some milliseconds in a library of millions)
-            let (copy, ctx, now) = (cat.clone(), ctx.clone(), now.to_string());
-            #[cfg(test)]
-            let (slow, fails) = (self.slow, self.fails);
-            let (tx, done) = std::sync::mpsc::channel();
-            #[cfg(test)]
-            let no_thread = self.no_thread;
-            #[cfg(not(test))]
-            let no_thread = false;
-            let spawned = if no_thread {
-                Err(std::io::Error::other("no thread to spare"))
-            } else {
-                std::thread::Builder::new().name("lc-rules-count".into()).spawn({
-                    let filter = filter.clone();
-                    move || {
-                        let began = std::time::Instant::now();
-                        #[cfg(test)]
-                        if let Some(wait) = slow {
-                            std::thread::sleep(wait);
-                        }
-                        let counted = lightcraft_engine::guard::catch("Counting the photos a filter matches", || {
-                            lightcraft_catalog::rules::set_now(Some(now));
-                            copy.count(&filter)
-                        });
-                        #[cfg(test)]
-                        let counted = counted.and_then(|n| if fails { Err("the count fails".to_string()) } else { Ok(n) });
-                        let _ = tx.send(counted.map(|n| (n, began.elapsed())));
-                        ctx.request_repaint();
+        // (the copy shares the photos but still visits each one: about a tenth of a second per million photos, made
+        // once per count, and counts of a catalog that keeps changing rest between them)
+        let (copy, worker_ctx, worker_now) = (cat.clone(), ctx.clone(), now.to_string());
+        #[cfg(test)]
+        let (slow, fails) = (self.slow, self.fails);
+        let (tx, done) = std::sync::mpsc::channel();
+        #[cfg(test)]
+        let no_thread = self.no_thread;
+        #[cfg(not(test))]
+        let no_thread = false;
+        let spawned = if no_thread {
+            Err(std::io::Error::other("no thread to spare"))
+        } else {
+            std::thread::Builder::new().name("lc-rules-count".into()).spawn({
+                let filter = filter.clone();
+                move || {
+                    let began = std::time::Instant::now();
+                    #[cfg(test)]
+                    if let Some(wait) = slow {
+                        std::thread::sleep(wait);
                     }
-                })
-            };
-            match spawned {
-                Ok(worker) => {
-                    self.jobs += 1;
-                    return match done.recv_timeout(QUICK) {
-                        Ok(counted) => self.finish(what, stamp, counted),
-                        Err(_) => {
-                            self.job = Some(CountJob { what, stamp, done, worker });
-                            None
-                        }
-                    };
+                    let counted = lightcraft_engine::guard::catch("Counting the photos a filter matches", || {
+                        lightcraft_catalog::rules::set_now(Some(worker_now));
+                        copy.count(&filter)
+                    });
+                    #[cfg(test)]
+                    let counted = counted.and_then(|n| if fails { Err("the count fails".to_string()) } else { Ok(n) });
+                    let _ = tx.send(counted.map(|n| (n, began.elapsed())));
+                    worker_ctx.request_repaint();
                 }
-                Err(e) => log::warn!("photo count: can't start a thread ({e}); counting here"),
+            })
+        };
+        match spawned {
+            Ok(worker) => {
+                self.jobs += 1;
+                match done.recv_timeout(QUICK) {
+                    Ok(counted) => self.finish_worker(what, stamp, counted),
+                    Err(_) => {
+                        self.job = Some(CountJob { what, stamp, done, worker });
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("photo count: can't start a thread ({e}); counting here");
+                self.count_here(cat, what, stamp, &filter, now)
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
-        self.ui_thread_scans += 1;
-        lightcraft_catalog::rules::set_now(Some(now.to_string()));
-        let counted = lightcraft_engine::guard::catch("Counting the photos a filter matches", || cat.count(&filter));
-        #[cfg(test)]
-        let counted = counted.and_then(|n| if self.fails { Err("the count fails".to_string()) } else { Ok(n) });
-        self.finish(what, stamp, counted.map(|n| (n, std::time::Duration::ZERO)))
     }
 
-    /// Take the worker's count once it is done.
-    fn collect(&mut self) {
-        let Some(job) = &self.job else { return };
-        let counted = match job.done.try_recv() {
-            Ok(counted) => counted,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                log::error!("photo count: the count stopped without an answer");
-                Err("stopped without an answer".to_string())
+    /// Count the photos `filter` matches on this (the UI) thread, and say how many.
+    fn count_here(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        what: u64,
+        stamp: Stamp,
+        filter: &lightcraft_catalog::Filter,
+        now: &str,
+    ) -> Option<usize> {
+        self.ui_thread_scans += 1;
+        lightcraft_catalog::rules::set_now(Some(now.to_string()));
+        let counted = lightcraft_engine::guard::catch("Counting the photos a filter matches", || cat.count(filter));
+        #[cfg(test)]
+        let counted = counted.and_then(|n| if self.fails { Err("the count fails".to_string()) } else { Ok(n) });
+        self.finish(what, stamp, counted)
+    }
+
+    /// Take the worker's count once it is done, and let a count of other rules than `what` go (it ends on its own).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect(&mut self, what: u64) {
+        if let Some(job) = &self.job {
+            let counted = match job.done.try_recv() {
+                Ok(counted) => Some(counted),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    log::error!("photo count: the count stopped without an answer");
+                    Some(Err("stopped without an answer".to_string()))
+                }
+            };
+            if let Some(counted) = counted
+                && let Some(job) = self.job.take()
+            {
+                self.finish_worker(job.what, job.stamp, counted);
             }
-        };
-        let Some(job) = self.job.take() else { return };
-        self.finish(job.what, job.stamp, counted);
+        }
+        if let Some(job) = self.job.take_if(|j| j.what != what) {
+            self.let_go.push(job.worker);
+        }
+    }
+
+    /// A worker's count of `what` ended: as [`LiveCount::finish`], and the next count of the same rules rests as long
+    /// as this one took.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_worker(&mut self, what: u64, stamp: Stamp, counted: Counted) -> Option<usize> {
+        if let Ok((_, took)) = counted {
+            self.rest_until = Some(std::time::Instant::now() + took.min(MAX_REST));
+        }
+        self.finish(what, stamp, counted.map(|(n, _)| n))
     }
 
     /// A count of `what` ended: shown from now on, or (when it failed) not tried again for this catalog. Says how many.
-    fn finish(&mut self, what: u64, stamp: Stamp, counted: Counted) -> Option<usize> {
+    fn finish(&mut self, what: u64, stamp: Stamp, counted: Result<usize, String>) -> Option<usize> {
         match counted {
-            Ok((n, took)) => {
+            Ok(n) => {
                 self.failed = None;
                 self.done = Some((what, stamp, n));
-                // (only a count that ran on a thread took any time; on wasm32 there is none to ask the time of)
-                if !took.is_zero() {
-                    self.rest_until = Some(std::time::Instant::now() + took.min(MAX_REST));
-                }
                 Some(n)
             }
             Err(_) => {
