@@ -487,6 +487,8 @@ impl LightcraftApp {
             // set here: the original kept is its own, not the one of the photo shown when the full screen opened
             let shown = if self.ui.slideshow.is_some() { None } else { self.session.active() };
             self.session.media.set_on_screen(shown);
+            let decoding = self.renderer.is_pending(crate::render::Slot::Prefetch(panels::detail::ORIGINAL_SLOT));
+            self.original_prefetch.frame(shown, decoding);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
