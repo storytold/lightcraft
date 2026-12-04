@@ -23,7 +23,10 @@ fn harness(view: ViewMode, right: RightPanel) -> Harness<'static, LightcraftApp>
     if right == RightPanel::Remove {
         app.ui.tool = "remove".into();
     }
-    let mut builder = Harness::builder().with_size(vec2(1500.0, 950.0));
+    // the framework runtime routes keys and AccessKit actions; it installs before the first pass, as the app's host does
+    let mut builder = Harness::builder()
+        .with_size(vec2(1500.0, 950.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx));
     // text such as "▸" in the Reference view's hint has its glyph only in the craft-fonts faces (releases
     // always have them): without them it is drawn as a box, which this audit of names doesn't need
     if lightcraft_engine::CRAFT_FONTS.is_empty() {
@@ -80,6 +83,11 @@ fn audit(h: &Harness<'_, LightcraftApp>, place: &str) -> Vec<String> {
             continue;
         }
         count += 1;
+        // a node the framework hides is not presented: its text widget's egui node folds into the field's own node,
+        // which carries the name
+        if n.is_hidden() {
+            continue;
+        }
         let name = n.label().unwrap_or_default();
         let name = if name.trim().is_empty() { n.value().unwrap_or_default() } else { name };
         if name.trim().is_empty() {
@@ -290,7 +298,9 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     app.ui.right = RightPanel::Edit;
     app.ui.right_width = lightcraft_ui_egui::state::RIGHT_WIDTH.min;
     app.ui.open_sections = vec!["detail".into()];
-    let mut builder = Harness::builder().with_size(vec2(1000.0, 900.0));
+    let mut builder = Harness::builder()
+        .with_size(vec2(1000.0, 900.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx));
     if lightcraft_engine::CRAFT_FONTS.is_empty() {
         builder = builder.allow_missing_glyphs();
     }
@@ -311,16 +321,31 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     h.run_steps(4);
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").accesskit_node().data().is_expanded(), Some(true));
     let replacement = format!("{NAME} (2)");
+    let alias = format!("denoise:method:{ID}");
+    let (_, hit) = h.state().widget_hits.iter().find(|(name, _)| name == &alias).expect("the mounted replacement has its automation alias");
+    assert!(hit.interact_rect.is_positive(), "the alias targets the clickable popup row");
+    assert!(h.state().widget_hits.iter().any(|(name, _)| name == "denoise:method:builtin"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.is_focused());
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false));
+    assert!(!h.state().widget_hits.iter().any(|(name, _)| name == &alias), "a closing popup is no longer an automation target");
+    assert_eq!(h.state().session.develop_of(photos[0]).unwrap().enhance.denoise_model.as_ref().unwrap().version, "1");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
     let option = h.get_by_role_and_label(Role::ListBoxOption, &replacement);
     assert_eq!(option.accesskit_node().data().is_selected(), Some(false));
-    for _ in 0..3 {
-        if h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused() {
-            break;
-        }
-        h.key_press(egui::Key::ArrowDown);
-        h.run_steps(3);
-    }
-    assert!(h.get_by_role_and_label(Role::ListBoxOption, &replacement).is_focused());
+    // SDK Select keeps focus on its named anchor and routes the arrow to its list. The lead
+    // is announced as the combo's preview value, but it does not change the photo until Enter.
+    h.key_down(egui::Key::ArrowDown);
+    h.step();
+    h.key_up(egui::Key::ArrowDown);
+    h.run_steps(3);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
+    assert!(combo.is_focused());
+    assert_eq!(combo.value().as_deref(), Some(replacement.as_str()));
+    assert_eq!(h.state().session.develop_of(photos[0]).unwrap().enhance.denoise_model.as_ref().unwrap().version, "1");
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
     let combo = h.get_by_role_and_label(Role::ComboBox, "Denoise Method");
@@ -332,6 +357,23 @@ fn keyboard_can_replace_the_unavailable_denoiser_for_one_photo() {
     h.run_steps(4);
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Denoise Method").value().as_deref(), Some("Built-in"));
     assert!(h.state().session.develop_of(photos[1]).unwrap().enhance.denoise_model.is_none());
+
+    h.get_by_role_and_label(Role::ComboBox, "Denoise Method").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let (_, hit) = h.state().widget_hits.iter().find(|(name, _)| name == &alias).expect("the second photo has its own mounted option");
+    let at = hit.interact_rect.center();
+    assert_eq!(h.ctx.layer_id_at(at), Some(hit.layer_id), "the alias sits in the live popup, not the underlying panel");
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(4);
+    let pointer_pick = h.state().session.develop_of(photos[1]).unwrap();
+    assert_eq!(pointer_pick.enhance.denoise_model.as_ref().unwrap().version, "2");
+    assert!(!pointer_pick.enhance.denoise_enabled());
+    assert!(!h.state().widget_hits.iter().any(|(name, _)| name == &alias), "the pointer pick closes the option list");
     drop(h);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -378,40 +420,44 @@ fn canvas_handles_are_named_with_their_position() {
     assert!(h.root().children_recursive().any(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("New spot"))));
 }
 
-/// Tab walks each right panel from top to bottom (rows left to right): the order a sighted user
-/// reads it in. Each step down may not jump back up by more than a row.
+/// Tab walks each right panel from top to bottom, and can leave Crop at its last row.
 #[test]
 fn tab_walks_the_right_panels_top_to_bottom() {
     for right in [RightPanel::Edit, RightPanel::Crop, RightPanel::Remove, RightPanel::Masking] {
         let mut h = harness(ViewMode::Detail, right);
-        let panel_left = 1500.0 - h.state().ui.right_width - 10.0;
-        // the tool strip beside the panel is a column of its own, walked before it
-        let strip = h
-            .root()
-            .children_recursive()
-            .map(|n| n.accesskit_node())
-            .find(|n| n.label().as_deref() == Some("Edit") && n.description().as_deref() == Some("E"))
-            .and_then(|n| n.bounding_box())
-            .map(|b| b.x0 as f32)
-            .unwrap_or(f32::INFINITY);
+        let mut visited = std::collections::HashSet::new();
         let mut seen: Vec<(String, f32)> = Vec::new();
+        let mut left_crop = false;
         for _ in 0..120 {
             h.key_press(egui::Key::Tab);
             h.run_steps(1);
-            let Some(n) = h.root().children_recursive().map(|n| n.accesskit_node()).find(|n| n.is_focused()) else { continue };
-            let Some(b) = n.bounding_box() else { continue };
-            if (b.x0 as f32) < panel_left || (b.x0 as f32) >= strip - 1.0 {
+            let Some(focused) = h.root().children_recursive().find(|n| n.is_focused()) else { continue };
+            // Filmstrip cells can extend beyond their clip and into the same x range as Tools.
+            let in_tools = std::iter::successors(focused.parent(), |n| n.parent()).any(|n| {
+                let n = n.accesskit_node();
+                n.role() == Role::Complementary && n.label().as_deref() == Some("Tools")
+            });
+            if !in_tools {
+                left_crop |= seen.last().is_some_and(|(name, _)| name == "Offset Y");
                 continue;
             }
-            let name = n.label().unwrap_or_default();
-            if seen.iter().any(|(s, y)| *s == name && (*y - b.y0 as f32).abs() < 1.0) && !name.is_empty() {
+            let n = focused.accesskit_node();
+            let Some(b) = n.bounding_box() else { continue };
+            if !visited.insert(n.locate()) {
                 break;
             }
-            seen.push((name, b.y0 as f32));
+            seen.push((n.label().unwrap_or_default(), b.y0 as f32));
         }
         assert!(seen.len() > 3, "{right:?}: Tab reaches the panel: {seen:?}");
         for w in seen.windows(2) {
             assert!(w[1].1 >= w[0].1 - 30.0, "{right:?}: Tab jumps up from {:?} to {:?}\n{seen:?}", w[0], w[1]);
+        }
+        if right == RightPanel::Crop {
+            assert!(
+                seen.windows(4).any(|w| w.iter().map(|(name, _)| name.as_str()).eq(["Offset X value", "Offset X", "Offset Y value", "Offset Y"])),
+                "Crop: Tab walks both offset rows and their sliders in order: {seen:?}"
+            );
+            assert!(left_crop, "Crop: Tab leaves Tools after the last offset row: {seen:?}");
         }
     }
 }
@@ -422,7 +468,8 @@ fn tab_walks_the_right_panels_top_to_bottom() {
 fn a_slider_value_field_is_named_value_and_describes_how_to_use_it() {
     const INSTRUCTION: &str = "Click to type a value, drag to change it";
     let h = harness(ViewMode::Detail, RightPanel::Edit);
-    let buttons: Vec<_> = h.root().children_recursive().filter(|n| n.accesskit_node().role() == Role::Button).collect();
+    // the framework's value field is a spin button (a typed number), the old readout was a button
+    let buttons: Vec<_> = h.root().children_recursive().filter(|n| matches!(n.accesskit_node().role(), Role::Button | Role::SpinButton)).collect();
     let names: Vec<String> = buttons.iter().filter_map(|n| n.accesskit_node().label()).collect();
     let field = buttons
         .iter()

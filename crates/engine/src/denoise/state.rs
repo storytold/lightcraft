@@ -121,6 +121,9 @@ pub(crate) struct State {
     pub(super) reindexed: Option<(u64, web_time::Instant)>,
     pub(super) queue: VecDeque<PhotoId>,
     pub(super) running: Option<Running>,
+    /// Signals once the next worker's outcome is available to the frame pump.
+    #[cfg(test)]
+    pub(crate) next_outcome_ready: Option<std::sync::mpsc::Sender<()>>,
     pub(super) failed: HashMap<PhotoId, Failure>,
     /// Counts every change of what is ready, so the interface knows to draw again.
     pub generation: u64,
@@ -148,6 +151,8 @@ impl Default for State {
             reindexed: None,
             queue: VecDeque::new(),
             running: None,
+            #[cfg(test)]
+            next_outcome_ready: None,
             failed: HashMap::new(),
             generation: 0,
             made: 0,
