@@ -258,6 +258,12 @@ impl LightcraftApp {
         if ctx.current_pass_index() != 0 {
             return;
         }
+        // The main window has the keyboard: the second window does not, from this pass on. Its own
+        // pass (`second::show`) sets the flag after the shortcuts and the menu bar below run, so
+        // without this a zoom key or item in the pass that moved the keyboard here would act on it.
+        if ctx.input(|i| i.viewport().focused) == Some(true) {
+            self.second_focused = false;
+        }
         // A prompt owns the keyboard and focus. A notice may have been added by this frame's logic
         // after `raw_input_hook`; capture its Tab/Enter/Space/Escape and drop everything else
         // before any panel, focused control or shortcut reads the input. A new prompt gets a

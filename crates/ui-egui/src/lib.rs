@@ -340,6 +340,18 @@ pub struct LightcraftApp {
     pub(crate) compare_tiles: std::collections::HashMap<(u8, u64), region::RegionView>,
     /// Until when (s) a pinch or scroll in Compare / Reference holds the windows there are.
     pub(crate) compare_hold_until: f64,
+    /// The window render the second window asked for last, and its window renders by job key
+    /// (which texture shows what), as [`Self::compare_windows`] / `compare_tiles` are for Compare.
+    pub second_region: Option<region::RegionView>,
+    pub(crate) second_tiles: std::collections::HashMap<u64, region::RegionView>,
+    /// Until when (s) a pinch or scroll in the second window holds the window there is.
+    pub(crate) second_hold_until: f64,
+    /// Whether the second window, as a native window, has the keyboard: the menu bar's zoom items
+    /// (and on macOS their ⌘ shortcuts, which the menu bar takes before any window) then zoom it.
+    pub(crate) second_focused: bool,
+    /// The second window's photo area and pixels per point when it was last drawn, for
+    /// `view.secondZoom`'s steps (which work out Fit and Fill there for the photo shown now).
+    pub(crate) second_area: Option<(egui::Rect, f32)>,
     /// Survey tiles gliding to new cells, and the render slot each surveyed photo keeps.
     pub(crate) survey_motion: panels::compare::survey::SurveyMotion,
     /// Photo Merge dialog previews and background merges.

@@ -126,6 +126,7 @@ mod rules_reorder;
 mod sam_setup;
 mod scan_probes;
 mod scroll;
+mod second_window;
 mod slider_cancel;
 mod slider_reset;
 mod slideshow;

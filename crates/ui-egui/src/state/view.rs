@@ -345,6 +345,20 @@ impl LightsOut {
 /// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
 pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 
+/// The zooms Zoom In / Zoom Out step through (percent), in the loupe and the second window; the
+/// last is the most either zooms.
+pub const ZOOM_STEPS: [f32; 6] = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0];
+
+/// The zoom menu's entries (label, zoom), in the loupe's bottom bar and the second window's bar.
+pub const ZOOM_MENU: [(&str, Zoom); 6] = [
+    ("Fit", Zoom::Fit),
+    ("Fill", Zoom::Fill),
+    ("50%", Zoom::Percent(50.0)),
+    ("100%", Zoom::Percent(100.0)),
+    ("200%", Zoom::Percent(200.0)),
+    ("400%", Zoom::Percent(400.0)),
+];
+
 /// Grid thumbnail size (points): the bottom-bar slider's range, and the `=` / `-` keys' step
 /// (`view.thumbSizeUp` / `view.thumbSizeDown`), about a thirteenth of the range.
 pub const THUMB_SIZE_MIN: f32 = 90.0;

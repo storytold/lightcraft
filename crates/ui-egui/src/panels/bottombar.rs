@@ -310,14 +310,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         let mut zoom_pick = None;
         if !measuring(&child) {
             Menu::new(crate::i18n::tr("Zoom")).id_salt("zoom-menu").values().opened_by(&zr, Trigger::Click).show(&mut child, |ui, _| {
-                for (label, z) in [
-                    ("Fit", Zoom::Fit),
-                    ("Fill", Zoom::Fill),
-                    ("50%", Zoom::Percent(50.0)),
-                    ("100%", Zoom::Percent(100.0)),
-                    ("200%", Zoom::Percent(200.0)),
-                    ("400%", Zoom::Percent(400.0)),
-                ] {
+                for (label, z) in crate::state::ZOOM_MENU {
                     if value_row(ui, ("zoom", label), crate::i18n::tr(label), app.ui.zoom == z) {
                         zoom_pick = Some(z);
                     }
@@ -365,13 +358,13 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no
 /// automation names and runs no command.
-fn measuring(ui: &egui::Ui) -> bool {
+pub(crate) fn measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
 /// A dropdown face: the framework push button showing `text` and the menu chevron, published as
 /// `dropdown:<id>`. The caller hangs a framework menu from the returned response.
-fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
+pub(crate) fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
     let mut button = Button::new(text.to_owned())
         .id_salt(("bottom-dropdown", id))
         .variant(craft::theme::Variant::GHOST)
@@ -393,7 +386,7 @@ fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str) -> egui::Response {
 }
 
 /// One row of a value menu: radio-marked while `checked`, the lead when the menu opens. True when the row ran.
-fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
+pub(crate) fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
     let row = MenuItem::new(caption.replace('&', "&&")).id_salt(salt).entry_checked(checked);
     let row = if checked { row.default_stop() } else { row };
     let out = row.show(ui);

@@ -122,9 +122,9 @@ fn menu_text(sc: &str, mac: bool) -> String {
     crate::menubar::shortcut_text(sc, mac)
 }
 
-/// One editable command row: its label and id, a click-to-record shortcut button, and buttons
-/// that clear or restore it. The restore button is enabled when a saved binding exists or the
-/// declared default is currently yielded to another command.
+/// One editable command row: its label (with a hover note where its key does more) and id, a
+/// click-to-record shortcut button, and buttons that clear or restore it. The restore button is
+/// enabled when a saved binding exists or the declared default is currently yielded to another command.
 fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option<&str>, mac: bool) {
     // a declared key that yields to another command's saved key counts as changed: ↺ takes it back
     let changed = app.ui.settings.keymap.contains_key(b.id) || (sc.is_none() && b.default.is_some());
@@ -136,6 +136,10 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc:
     let hover = match b.id {
         "panel.presets" => format!("{} — {}", b.id, crate::i18n::tr("In Photo Grid and Square Grid: Flag as Pick and advance")),
         "view.softProof" => format!("{} — {}", b.id, crate::i18n::tr("In Photo Grid and Square Grid: expand or collapse the stack")),
+        // the loupe's zoom keys also zoom the second window (Window ▸ Second Window) while it has the keyboard
+        "view.zoomIn" | "view.zoomOut" | "view.zoomFit" | "view.zoom100" | "view.zoomToggle" => {
+            format!("{} — {}", b.id, crate::i18n::tr("Also works in the second window when it is in front"))
+        }
         _ => b.id.to_string(),
     };
     ui.label(name).on_hover_text(hover);
