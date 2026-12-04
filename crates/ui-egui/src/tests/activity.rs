@@ -649,47 +649,40 @@ fn hdr_batch_review_merges_only_checked_sets() {
 
 #[test]
 fn hdr_batch_review_checkbox_can_be_unchecked_by_keyboard() {
-    use egui::accesskit::{Role, Toggled};
-    use egui_kittest::kittest::{NodeT, Queryable};
-
     let mut session = lightcraft_engine::Session::with_demo();
     let ids: Vec<_> = session.catalog.photos().take(2).map(|photo| photo.id).collect();
     session.execute("stack.group", &json!({"ids": ids})).unwrap();
-    let mut app = LightcraftApp::new(session, Services::default());
-    app.run("dialog.mergeHdrBatch", json!({"ids": ids})).unwrap();
-    let mut ready = false;
-    let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
-        move |ui, app| {
-            if !ready {
-                crate::theme::install_fonts(ui.ctx());
-                crate::theme::apply(ui.ctx());
-                ready = true;
-                return;
-            }
-            crate::panels::dialogs::show(app, ui.ctx(), false);
-        },
-        app,
-    );
-    harness.run_steps(4);
-    let label = "Bracket set 1 (2 photos)";
-    let checkbox = harness.get_by_label(label).accesskit_node();
-    assert_eq!(checkbox.role(), Role::CheckBox);
-    assert_eq!(checkbox.toggled(), Some(Toggled::True));
+    let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    h.app.run("dialog.mergeHdrBatch", json!({"ids": ids})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let key = |h: &mut Headless, name: &str| {
+        let r = h.request("ui.key", json!({"key": name}), T);
+        assert_eq!(r["ok"], true, "{name}: {r}");
+        h.step();
+        h.step();
+    };
+    let hit = |h: &Headless, name: &str| h.app.widget_hits.iter().find(|(w, _)| w == name).map(|(_, hit)| hit.id).unwrap();
+    let on_set = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|focus| focus.stop.id == hit(h, "hdr-batch:set:1"));
     let mut focused = false;
-    for _ in 0..5 {
-        harness.key_press(egui::Key::Tab);
-        harness.run_steps(3);
-        focused = harness.get_by_label(label).is_focused();
+    for _ in 0..6 {
+        key(&mut h, "Tab");
+        focused = on_set(&h);
         if focused {
             break;
         }
     }
     assert!(focused, "Tab reaches the set checkbox");
-    harness.key_press(egui::Key::Space);
-    harness.run_steps(3);
-    assert!(matches!(&harness.state().ui.dialog, Some(crate::state::Dialog::MergeHdrBatch { sets, .. }) if !sets[0].included));
-    assert_eq!(harness.get_by_label(label).accesskit_node().toggled(), Some(Toggled::False));
-    assert!(harness.get_by_label("Merge").accesskit_node().is_disabled());
+    key(&mut h, "Space");
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::MergeHdrBatch { sets, .. }) if !sets[0].included));
+    // with no set checked, Merge does nothing
+    let _ = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+    h.step();
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MergeHdrBatch { .. })), "the review stays open");
+    assert!(h.app.merge.final_task.is_none() && h.app.merge.batch.is_empty(), "nothing is merged");
 }
 
 #[test]

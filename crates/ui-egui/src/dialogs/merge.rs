@@ -261,8 +261,12 @@ pub fn batch_body(app: &mut LightcraftApp, ui: &mut egui::Ui, sets: &mut [Review
         let number = index + 1;
         let count = set.photos.len();
         ui.push_id(number, |ui| {
-            let row = ui.checkbox(&mut set.included, tr_format!("Bracket set {number} ({count} photos)", number = number, count = count));
-            crate::widgets::register_response(format!("hdr-batch:set:{number}"), row.rect, &row);
+            let id = format!("hdr-batch:set:{number}");
+            let label = tr_format!("Bracket set {number} ({count} photos)", number = number, count = count);
+            let shown = Checkbox::new(Bind::bound(&mut set.included)).id_salt(&id).label(label).show(ui);
+            if !measuring(ui) {
+                crate::widgets::register_response(id, shown.response.interact_rect, &shown.response);
+            }
             ui.horizontal_wrapped(|ui| {
                 for &id in &set.photos {
                     batch_source(app, ui, id);
