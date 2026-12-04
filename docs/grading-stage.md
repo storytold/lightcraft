@@ -67,9 +67,9 @@ The earlier grading is off under V18 (`ColorOps::grading` is `None`). With Colou
 The charts are original test data. Every chart was rendered through Camera Raw to a 16-bit Adobe RGB (1998) TIFF.
 Only that output is measured, and nothing of Adobe's is copied or shipped.
 
-`tools/lr_grading_charts.py fit RENDER_DIR OUT_RS` reads each render's patches as OkLab, measures the following in
-memory, fits the model to it and writes only the model's constants, `grading_stage_model.rs`. No measurement is
-committed.
+`tools/lr_grading_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]` reads each render's patches as OkLab (the charts'
+`grade__manifest.json` from CHART_DIR, by default RENDER_DIR), measures the following in memory, fits the model to it
+and writes only the model's constants, `grading_stage_model.rs`. No measurement is committed.
 
 - The tints and profiles are fitted on the grey steps: the profile's shape is the mean tint size over the hues,
   and each tint is the least-squares scale of its grey-step change against that shape.
