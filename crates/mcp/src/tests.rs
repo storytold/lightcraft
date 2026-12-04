@@ -79,6 +79,57 @@ fn tools_list_has_helpers_and_every_command() {
     assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("cmd_")));
 }
 
+/// A backend whose first `engine.commands` call fails, as a `--connect` server does before the app runs.
+struct LateApp {
+    inner: Headless,
+    failed_once: bool,
+}
+
+impl Backend for LateApp {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "engine.commands" && !self.failed_once {
+            self.failed_once = true;
+            return Err("not reachable".into());
+        }
+        self.inner.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// #5041: a client that listed tools before the app was up is told when the command tools appear.
+#[test]
+fn command_tools_are_announced_once_the_app_is_reachable() {
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    ];
+    let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    let mut out = Vec::new();
+    let mut s = Server::new(Box::new(LateApp { inner: Headless::demo(), failed_once: false }));
+    s.serve(std::io::Cursor::new(input.into_bytes()), &mut out).unwrap();
+    let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let at = |pred: &dyn Fn(&Value) -> bool| out.iter().position(pred);
+    let reply = |id: u64| at(&|m| m["id"] == id).unwrap();
+    let changed: Vec<usize> = (0..out.len()).filter(|&i| out[i]["method"] == "notifications/tools/list_changed").collect();
+    let cmd_count =
+        |id: u64| out[reply(id)]["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("cmd_")).count();
+
+    assert_eq!(out[reply(1)]["result"]["capabilities"]["tools"]["listChanged"], true);
+    assert_eq!(cmd_count(2), 0);
+    assert_eq!(changed.len(), 1);
+    assert!(reply(3) < changed[0] && changed[0] < reply(4));
+    assert!(cmd_count(4) > cmd_count(2));
+    assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -332,7 +383,7 @@ fn command_tools_run_commands() {
 #[test]
 fn command_tool_hints_follow_read_only() {
     let mut b = Headless::demo();
-    let tools = tool_definitions(&mut b, true);
+    let (tools, _) = tool_definitions(&mut b, true);
     let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
     let read = hints(&command_tool_name("catalog.query"));
     assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));

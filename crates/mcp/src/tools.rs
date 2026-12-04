@@ -347,9 +347,14 @@ pub fn command_tool_name(id: &str) -> String {
 }
 
 /// One tool per command reported by the backend's `engine.commands`.
-pub fn command_tools(backend: &mut dyn Backend) -> Vec<Value> {
-    let Ok(Value::Array(cmds)) = backend.call("engine.commands", json!({})) else { return Vec::new() };
-    cmds.iter()
+/// `Err` when the command list could not be fetched (an app not reachable yet, a malformed reply).
+pub fn command_tools(backend: &mut dyn Backend) -> Result<Vec<Value>, String> {
+    let cmds = match backend.call("engine.commands", json!({}))? {
+        Value::Array(cmds) => cmds,
+        other => return Err(format!("engine.commands returned {} instead of a list", json_kind(&other))),
+    };
+    Ok(cmds
+        .iter()
         .filter_map(|c| {
             let id = c["id"].as_str()?;
             let label = c["label"].as_str().unwrap_or(id);
@@ -374,7 +379,18 @@ pub fn command_tools(backend: &mut dyn Backend) -> Vec<Value> {
                 "annotations": hints(label, read_only, read_only),
             }))
         })
-        .collect()
+        .collect())
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// The four MCP hints of a tool.
@@ -524,11 +540,16 @@ fn check_object(tool: &str, path: &str, schema: &Value, m: &Map<String, Value>) 
     Ok(())
 }
 
-/// All tools: helpers, plus the generated command tools when `with_commands`.
-pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> Vec<Value> {
+/// All tools: helpers, plus the generated command tools when `with_commands`. The second value is
+/// why the command tools are missing from the list, when `with_commands` but they could not be listed.
+pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<Value>, Option<String>) {
     let mut v = helper_tools(backend.has_ui());
+    let mut unlisted = None;
     if with_commands {
-        v.extend(command_tools(backend));
+        match command_tools(backend) {
+            Ok(commands) => v.extend(commands),
+            Err(e) => unlisted = Some(e),
+        }
     }
     for t in &mut v {
         if t.get("annotations").is_some() {
@@ -538,7 +559,7 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> Vec<V
         let title = t["title"].as_str().unwrap_or(&name).to_string();
         t["annotations"] = annotations(&name, &title);
     }
-    v
+    (v, unlisted)
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
