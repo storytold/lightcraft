@@ -12,9 +12,12 @@
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
-  view, a preview and an export of the same photo get the same result. Shadows is unchanged. This is part of
-  rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
-  See [Highlights relative to the frame's range](hs-range.md).
+  view, a preview and an export of the same photo get the same result. A black border or backdrop no longer makes it
+  overreach.
+- Shadows takes its full amount again: process 13 eased it off at large amounts, which on process 18's Lightroom
+  base curve left Shadows +50 and +100 too weak.
+- This is part of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to
+  Current Process. See [Highlights relative to the frame's range](hs-range.md).
 
 ### A default base curve for camera profiles without one (process 18)
 - A raw developed with an imported camera profile that has no tone curve of its own, such as Adobe Standard, now gets
