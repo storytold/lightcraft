@@ -119,7 +119,8 @@ fn handle_rects(rect: Rect) -> impl Iterator<Item = Rect> {
 
 /// Where a box's label of `size` goes: centred above the box, below it when there is no room above or another
 /// label is there, and else under the labels in the way (or over them, when under would leave the view), so no name
-/// covers another. With the label against the box, its caret's (tip, base) y.
+/// covers another. When there is no free place in view, it goes in view over the others. With the label against the
+/// box, its caret's (tip, base) y.
 pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Rect], caret: f32) -> (Rect, Option<(f32, f32)>) {
     let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
     let above = Rect::from_min_size(pos2(left, rect.top() - caret - size.y), size);
@@ -129,7 +130,7 @@ pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Re
     if fits_above && free(&above) {
         return (above, Some((rect.top() - 1.0, rect.top() - caret - 1.0)));
     }
-    if free(&below) && (below.bottom() <= clip.bottom() || !fits_above) {
+    if free(&below) && below.bottom() <= clip.bottom() {
         return (below, Some((rect.bottom() + 1.0, rect.bottom() + caret + 1.0)));
     }
     let start = if fits_above { above } else { below };
@@ -159,7 +160,9 @@ pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Re
     if inside(&up) && free(&up) {
         return (up, None);
     }
-    (down, None)
+    // no free place in view: in view anyway, over the others
+    let y = down.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top()));
+    (Rect::from_min_size(pos2(down.left(), y), size), None)
 }
 
 /// A box's label, laid out: what it says, where, and whether it is the invitation to name the face.

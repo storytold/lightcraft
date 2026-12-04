@@ -1431,6 +1431,10 @@ mod tests {
         let (two, _) = place_label(low, size, clip, &[one], 5.0);
         let (three, _) = place_label(low, size, clip, &[one, two], 5.0);
         assert!(clip.contains_rect(three) && !three.intersects(one) && !three.intersects(two), "{three:?}");
+        // a box as tall as the view has no room above or below it: its label still goes in view
+        let tall = Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 800.0));
+        let (label, _) = place_label(tall, size, clip, &[], 5.0);
+        assert!(clip.contains_rect(label), "{label:?}");
     }
 
     /// The camera JPEG goes only where the window render will: a window of the left half of the
