@@ -192,6 +192,16 @@ struct Label {
     invitation: bool,
     rect: Rect,
     caret: Option<(f32, f32)>,
+    /// A guess ("Ann?"): the name a ✓ at the label's end gives the face in one click.
+    confirm: Option<String>,
+}
+
+/// The width a guess's ✓ adds to its label.
+const CONFIRM_WIDTH: f32 = 22.0;
+
+/// Where a guess's ✓ sits: at the right end of its label.
+fn confirm_button(label: Rect, pad: egui::Vec2) -> Rect {
+    Rect::from_center_size(pos2(label.right() - pad.x - CONFIRM_WIDTH / 2.0 + 6.0, label.center().y), vec2(18.0, 18.0))
 }
 
 /// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
@@ -252,15 +262,20 @@ fn layout_labels(
                 (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), Color32::from_gray(150), 190, true),
                 _ => return None,
             };
+            let confirm = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
+                (None, Some((n, _))) if is_face && !dragging => Some(n.clone()),
+                _ => None,
+            };
             let galley = p.layout_no_wrap(text, t.font(13.0), color);
             // an invitation comes and goes with the pointer: it is placed after the names, clear of them all, and
             // never moves one
             if invitation {
-                return Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
+                return Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None, confirm });
             }
-            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
+            let extra = vec2(if confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
+            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0 + extra, clip, &placed, caret);
             placed.push(rect);
-            Some(Label { galley, color, fill_alpha, invitation, rect, caret })
+            Some(Label { galley, color, fill_alpha, invitation, rect, caret, confirm })
         })
         .collect();
     // An invitation shows only on hover, so a hidden one takes no room: each is clear of the names, and of the
@@ -384,7 +399,7 @@ pub(super) fn region_overlay(
                 edit = Some(RegionEdit::Remove(index));
             }
         }
-        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip }) = labels[index].clone() else { continue };
+        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, confirm }) = labels[index].clone() else { continue };
         let is_face = r.kind == lightcraft_meta::RegionKind::Face;
         let hint = hints.and_then(|h| h.by_index.get(&index));
         let hovered = pointer.is_some_and(|h| rect.expand(3.0).contains(h));
@@ -401,12 +416,28 @@ pub(super) fn region_overlay(
             p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
         }
         p.galley(label.min + pad, galley, color);
+        let check = confirm.as_ref().map(|_| confirm_button(label, pad));
         if is_face && live.is_none() {
-            // a click on the label opens the name box, filled with the name or the guess
-            let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
+            // a click on the label opens the name box, filled with the name or the guess (the ✓ is its own button)
+            let text_part = check.map_or(label, |c| Rect::from_min_max(label.min, pos2(c.left() - 2.0, label.bottom())));
+            let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, text_part);
             if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
                 *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
+            }
+        }
+        // a guess is confirmed in one click on its ✓
+        if let (Some(c), Some(who)) = (check, confirm) {
+            let says = crate::i18n::tr_format!("Name this face {name}", name = who.as_str());
+            let resp = Hit::new(&format!("regionConfirm:{index}"), says.clone()).show_at(ui, c);
+            let hot = resp.hovered() || resp.has_focus();
+            p.rect_filled(c, 3.0, if hot { Color32::from_rgb(52, 120, 220) } else { Color32::from_white_alpha(28) });
+            let mark = Stroke::new(1.8, if hot { Color32::WHITE } else { Color32::from_gray(215) });
+            let (m, k) = (c.center(), 4.0);
+            p.line_segment([m + vec2(-k, 0.0), m + vec2(-k * 0.3, k * 0.7)], mark);
+            p.line_segment([m + vec2(-k * 0.3, k * 0.7), m + vec2(k, -k * 0.8)], mark);
+            if resp.on_hover_text(says).clicked() {
+                edit = Some(RegionEdit::Name(index, who));
             }
         }
         if editing_this && let Some(e) = editing.as_mut() {

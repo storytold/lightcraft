@@ -744,6 +744,41 @@ fn a_small_or_covered_face_box_can_be_removed() {
     assert_eq!(names(&h), ["Big"]);
 }
 
+/// A guessed name ("Ann?") is confirmed in one click on the ✓ beside it, as one undo step.
+#[test]
+fn a_guessed_face_name_is_confirmed_in_one_click() {
+    use crate::dialogs::faces::{Hint, Hints};
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let id = h.app.session.active().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    }];
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.app.ui.face_boxes = true;
+    // recognition's guess for the face, as the background indexer would leave it (and no pump to turn it off)
+    let guess = Hint { suggestion: Some(("Ann".into(), 0.9)), candidates: vec![("Ann".into(), 0.9)] };
+    let hints = Hints { by_index: [(0, guess)].into_iter().collect() };
+    h.app.caches.faces_next_pump = f64::INFINITY;
+    h.app.caches.faces_active = true;
+    h.app.caches.face_hints = Some((id.0, h.app.session.catalog.revision, h.app.caches.faces_indexed, std::sync::Arc::new(hints)));
+    h.settle(SETTLE);
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.clickWidget", json!({"id": "regionConfirm:0"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(h.app.ui.name_edit.is_none(), "no name box is opened");
+}
+
 /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
 /// accepted, and a file LightCraft cannot use only says why.
 #[test]
