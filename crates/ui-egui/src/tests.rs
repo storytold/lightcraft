@@ -129,6 +129,7 @@ mod scroll;
 mod slider_cancel;
 mod slider_reset;
 mod slideshow;
+mod smart_count;
 mod solo_sections;
 mod space_hand;
 mod spot_stroke;
