@@ -6,6 +6,9 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
     let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    if app.ui.refuses_panel_toggle(p, exposed) {
+        return;
+    }
     let tool_before = app.ui.tool.clone();
     let on = app.ui.toggle_panel(p, exposed);
     // toggled off: the panel put back brings its own tool back (Masking's Brush, Remove's Heal or Clone)
@@ -1228,7 +1231,11 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "panel.presets" => {
-            app.ui.presets = !app.ui.presets || !crate::docking::exposed(app, crate::docking::Panel::Presets);
+            let closing = app.ui.presets && crate::docking::exposed(app, crate::docking::Panel::Presets);
+            if closing && app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked) {
+                return Some(Ok(Value::Null));
+            }
+            app.ui.presets = !closing;
             if app.ui.presets && app.ui.view != ViewMode::Detail {
                 app.ui.view = ViewMode::Detail;
             }
@@ -1250,6 +1257,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
+            if (app.ui.right != RightPanel::None || app.ui.presets) && app.ui.docking.as_ref().is_some_and(|ws| ws.locked) {
+                return Some(Err(crate::i18n::tr("Unlock the workspace to close panels").into()));
+            }
             app.ui.right = RightPanel::None;
             app.ui.presets = false;
             Ok(Value::Null)
