@@ -2368,14 +2368,72 @@ fn a_long_name_alone_does_not_make_the_sidebar_scroll() {
 #[test]
 fn the_selection_bar_spans_the_row() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
-    // (tall enough for the whole chain: Recently Deleted is above it now)
     let mut h = folders_app_sized(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0]);
-    click(&mut h, "source:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    let path = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    // The title and font metrics can put this deep row partly below the viewport. Exercise the
+    // real reveal/scroll path, then wait for its layout before the width and selection assertions.
+    h.app.ui.reveal_folder = Some(path.to_owned());
+    h.step();
+    h.step();
+    let row_id = format!("source:libfolder:{path}");
+    let row = widget(&h, &row_id);
+    let toggle = widget(&h, &format!("libraryFolderToggle:{path}"));
+    assert!(row.height() + 0.5 >= toggle.height(), "the revealed row is fully visible: row {row:?}, toggle {toggle:?}");
+    click(&mut h, &row_id);
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
+    assert!(
+        h.app
+            .session
+            .library_folder
+            .as_deref()
+            .is_some_and(|selected| { lightcraft_catalog::query::folder_key(selected) == lightcraft_catalog::query::folder_key(path) })
+    );
     let panel = widget(&h, "panel:left_panel");
     let bar = widget(&h, "highlight:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
     let all = widget(&h, "source:all");
     assert!(bar.left() >= panel.left() - 0.5, "the bar {bar:?} starts at the panel {panel:?}");
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
+}
+
+/// A visible edge fragment is a real click target, even when most of its row is below the viewport.
+#[test]
+fn a_partly_visible_folder_row_can_be_selected() {
+    let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
+    let path = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    let first = format!("{deep}/x/1.jpg");
+    let second = format!("{deep}/y/2.jpg");
+    let paths = [first.as_str(), second.as_str()];
+    let tall = folders_app_sized(&paths, [1400.0, 1200.0]);
+    let row_id = format!("source:libfolder:{path}");
+    let full = widget(&tall, "debug:folder-full-row");
+    let viewport = widget(&tall, "debug:left-scroll-viewport");
+    let height = 1200.0 - (viewport.bottom() - (full.top() + 5.0));
+    assert!(height > 500.0 && height < 1200.0, "unexpected setup: row {full:?}, viewport {viewport:?}");
+    let mut h = folders_app_sized(&paths, [1400.0, height]);
+    let row = widget(&h, &row_id);
+    let full = widget(&h, "debug:folder-full-row");
+    let viewport = widget(&h, "debug:left-scroll-viewport");
+    let list = widget(&h, "debug:folders-list-rect");
+    let list_interact = widget(&h, "debug:folders-list-interact");
+    let clip = widget(&h, "debug:folders-list-clip");
+    let probe = crate::control::widget_hit(&h.app, &row_id);
+    let root = crate::control::widget_hit(&h.app, "debug:folders-list-rect");
+    let at = row.center();
+    let layer = h.view.ctx.layer_id_at(at);
+    assert!(row.height() > 0.0 && row.height() < full.height() - 1.0, "not an edge row: row {row:?}, full {full:?}, viewport {viewport:?}");
+    let result = h.request("ui.clickWidget", json!({"id": row_id}), T);
+    h.step();
+    h.step();
+    let selected_by_widget = h.app.session.library_folder.clone();
+    // A coordinate click uses the same pointer events without the widget's delivery guard.
+    let raw = h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
+    h.step();
+    h.step();
+    let selected_by_coordinate = h.app.session.library_folder.clone();
+    assert!(
+        selected_by_widget.as_deref().is_some_and(|p| lightcraft_catalog::query::folder_key(p) == lightcraft_catalog::query::folder_key(path)),
+        "edge click failed: result={result:?}, raw={raw:?}, row={row:?}, full={full:?}, viewport={viewport:?}, list={list:?}, list_interact={list_interact:?}, clip={clip:?}, probe={probe:?}, root={root:?}, layer={layer:?}, widget_selection={selected_by_widget:?}, coordinate_selection={selected_by_coordinate:?}"
+    );
 }
 
 /// Select All in the loupe: every filmstrip cell of a selected photo is drawn selected, not just

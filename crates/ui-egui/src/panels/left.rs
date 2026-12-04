@@ -68,6 +68,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             drag_auto_scroll(app, ui);
             // where the visible part of the content starts (screen y), for the pinned header
             let view_top = ui.cursor().top() + viewport.min.y;
+            #[cfg(test)]
+            crate::widgets::register_geometry(ui.ctx(), "debug:left-scroll-viewport", viewport.translate(ui.cursor().min.to_vec2()));
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-view-top"), view_top));
             // rows are as wide as the deepest one asks (last frame), at least the panel; the sidebar
             // scrolls sideways when that exceeds the panel

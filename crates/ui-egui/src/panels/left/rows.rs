@@ -1024,6 +1024,15 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         }
         list_row(item, &pinned, tree, show_counts)
     });
+    #[cfg(test)]
+    if salt == "folders" {
+        crate::widgets::register_response("debug:folders-list-rect", out.response.rect, &out.response);
+        crate::widgets::register_geometry(ui.ctx(), "debug:folders-list-interact", out.response.interact_rect);
+        crate::widgets::register_geometry(ui.ctx(), "debug:folders-list-clip", ui.clip_rect());
+        if let Some(row) = out.shown.iter().find(|row| row.key == "libfolder:/a/b/c/d/e/f/g/h/i/j/k/l") {
+            crate::widgets::register_geometry(ui.ctx(), "debug:folder-full-row", row.rect);
+        }
+    }
     let live = !measuring(ui) && ui.is_enabled() && ui.is_visible() && out.response.enabled();
     if !live {
         return SideOut::default();
