@@ -1,6 +1,30 @@
 # What's new in LightCraft
 
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
+
 ## Unreleased
+
+### Filter for originals or virtual copies
+- The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
+  Originals only the photos they were made from and the others, and it combines with the type and the other filters,
+  so you can find the alternate edits of a shoot quickly (issue #5029).
+
+### Filter for photos without a colour label
+- The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
+  a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
+  culling (issue #5028).
+
+### Apple ProRAW tone chain fitted to Lightroom (process 17)
+- On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
+  Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
+  (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
+  Photo ▸ Update to Current Process.
+- A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
