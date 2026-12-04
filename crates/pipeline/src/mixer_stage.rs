@@ -11,7 +11,7 @@
 //! - All 24 mixer sliders act on the same input colour: their hue and lightness changes add and their chroma changes
 //!   multiply.
 //! - Calibration's 6 sliders are a fitted 3 × 3 matrix on linear ProPhoto RGB that keeps greys grey
-//!   ([`calibration_matrix`]), sampled into a table of the same form and applied in a pass of its own before the mixer.
+//!   ([`calibration_matrix`]), applied as that matrix (moved to linear Rec.2020) before the mixer.
 //! - The mixer acts before the tone curves.
 //!
 //! The stage runs after the tone map and Process V4's calibrated Contrast and Blacks, before the curve stage
@@ -48,8 +48,9 @@ pub struct MixerStage {
     pub chroma: [[f32; 3]; 3],
     /// OkLab lightness of the table's lightness levels ([`LIGHT`]).
     pub light: [f32; 3],
-    /// Calibration's red, green and blue primaries, applied first (`None`: all at 0).
-    pub calibration: Option<Box<[f32; TABLE_LEN]>>,
+    /// Calibration's red, green and blue primaries as one matrix on linear Rec.2020, applied first (`None`: all at
+    /// 0). Exact at every lightness and chroma, unlike a table sampled at [`LIGHT`].
+    pub calibration: Option<[[f32; 3]; 3]>,
     /// The mixer, applied to calibration's result (`None`: neutral).
     pub table: Option<Box<[f32; TABLE_LEN]>>,
 }
@@ -95,37 +96,20 @@ fn calibration_matrix(primaries: &[f64; CAL_SLIDERS]) -> [[f64; 3]; 3] {
     out
 }
 
-/// Calibration's matrix sampled into the stage's table: at every row's lightness and chroma and every hue bin, the hue
-/// shift (radians), chroma factor and lightness change the matrix gives that colour. `None` when every primary is 0.
-fn calibration_table(primaries: &[f64; CAL_SLIDERS]) -> Option<Box<[f32; TABLE_LEN]>> {
+/// Calibration's matrix moved to linear Rec.2020 (ProPhoto in, the matrix, Rec.2020 out). `None` when every primary
+/// is 0.
+fn calibration_2020(primaries: &[f64; CAL_SLIDERS]) -> Option<[[f32; 3]; 3]> {
     if primaries.iter().all(|v| *v == 0.0 || !v.is_finite()) {
         return None;
     }
     let cal = calibration_matrix(primaries);
     let (to, from) = crate::light_v3::prophoto_matrices();
-    let mul = |m: &[[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]) };
     let f = |m: &[[f32; 3]; 3]| -> [[f64; 3]; 3] { m.map(|r| r.map(f64::from)) };
-    let (to, from) = (f(&to), f(&from));
-    let mut t = Box::new([0.0f32; TABLE_LEN]);
-    for row in 0..ROWS {
-        let (li, ci) = (row / 3, row % 3);
-        let l = LIGHT.get(li).copied().unwrap_or(0.0);
-        let c = CHROMA.get(li).and_then(|r| r.get(ci)).copied().unwrap_or(0.0);
-        for bin in 0..HUES {
-            let h = (bin as f32 * (360.0 / HUES as f32)).to_radians();
-            let lin = oklab_to_2020(lch_to_lab([l, c, h])).map(f64::from);
-            let out = mul(&from, mul(&cal, mul(&to, lin))).map(|v| v.max(0.0) as f32);
-            let [l1, c1, h1] = lab_to_lch(oklab_from_2020(out));
-            let dh = (h1 - h + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            let values = [dh, if c > 0.0 { c1 / c } else { 1.0 }, l1 - l];
-            for (out, v) in values.into_iter().enumerate() {
-                if let Some(slot) = t.get_mut((row * OUTPUTS + out) * HUES + bin) {
-                    *slot = v;
-                }
-            }
-        }
-    }
-    Some(t)
+    let mul = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+    };
+    let m = mul(&f(&from), &mul(&cal, &f(&to)));
+    Some(m.map(|r| r.map(|v| v as f32)))
 }
 
 /// The combined table of `(slider, amount)` pairs: hue and lightness changes add, chroma changes multiply.
@@ -190,7 +174,7 @@ impl MixerStage {
                 *slot = v;
             }
         }
-        let (calibration, table) = (calibration_table(&primaries), combine(&sliders));
+        let (calibration, table) = (calibration_2020(&primaries), combine(&sliders));
         (calibration.is_some() || table.is_some()).then_some(MixerStage { chroma: CHROMA, light: LIGHT, calibration, table })
     }
 
@@ -227,15 +211,19 @@ impl MixerStage {
         std::array::from_fn(|k| a[k] * (1.0 - fl) + b[k] * fl)
     }
 
-    /// Calibration's primaries, then the colour mixer, on linear Rec.2020 (through OkLCh).
+    /// Calibration's primaries (their matrix, negative channels clipped), then the colour mixer (through OkLCh), on
+    /// linear Rec.2020.
     pub fn apply(&self, d: [f32; 3]) -> [f32; 3] {
-        let mut lch = lab_to_lch(oklab_from_2020(d));
-        for t in [self.calibration.as_deref(), self.table.as_deref()].into_iter().flatten() {
-            let [l, c, h] = lch;
-            let [dh, k, dl] = self.look_in(t, l, c, h);
-            lch = [(l + dl).max(0.0), c * k, h + dh];
-        }
-        oklab_to_2020(lch_to_lab(lch))
+        let d = match &self.calibration {
+            Some(m) => std::array::from_fn(|r| (m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2]).max(0.0)),
+            None => d,
+        };
+        let Some(t) = self.table.as_deref() else {
+            return d;
+        };
+        let [l, c, h] = lab_to_lch(oklab_from_2020(d));
+        let [dh, k, dl] = self.look_in(t, l, c, h);
+        oklab_to_2020(lch_to_lab([(l + dl).max(0.0), c * k, h + dh]))
     }
 }
 
@@ -296,7 +284,7 @@ mod tests {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{m:?}");
         }
         assert_eq!(calibration_matrix(&[0.0; CAL_SLIDERS]), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        assert!(calibration_table(&[0.0; CAL_SLIDERS]).is_none());
+        assert!(calibration_2020(&[0.0; CAL_SLIDERS]).is_none());
     }
 
     /// Each band acts around its own centre: a slider moves colours at its band's centre more than colours half the
@@ -346,6 +334,20 @@ mod tests {
         s.calibration.blue_sat = 60.0;
         s.disabled_sections.push("calibration".into());
         assert!(MixerStage::new(&s).is_none());
+    }
+
+    #[test]
+    fn calibration_acts_on_a_dark_colour_as_on_the_same_colour_brighter() {
+        let mut s = v18();
+        s.calibration.blue_sat = 80.0;
+        let stage = MixerStage::new(&s).expect("stage");
+        // a deep blue in the shadows (OkLab L about 0.14) and the same colour with 64 times the light (4× the L)
+        let bright = colour(0.56, 0.12, 265.0);
+        let dark = bright.map(|v| v / 64.0);
+        let ratio = |d: [f32; 3]| lch_of(stage.apply(d))[0] / lch_of(d)[0];
+        assert!((ratio(dark) - ratio(bright)).abs() < 1e-3, "{} {}", ratio(dark), ratio(bright));
+        let (hd, hb) = (hue_shift(dark, stage.apply(dark)), hue_shift(bright, stage.apply(bright)));
+        assert!((hd - hb).abs() < 0.1, "{hd} {hb}");
     }
 
     #[test]

@@ -30,9 +30,10 @@ fine colour charts:
 
 After the tone map and V4's calibrated Contrast and Blacks, before the curve stage ([curve-stage.md](curve-stage.md)):
 
-1. Convert linear Rec.2020 to OkLCh.
-2. Calibration's primaries first: their fitted matrix on linear ProPhoto RGB (below), sampled into a table of the
-   same form as the mixer's and looked up the same way. The mixer then acts on the colour Calibration made.
+1. Calibration's primaries first: their fitted matrix on linear ProPhoto RGB (below), moved to linear Rec.2020 and
+   applied as a matrix, negative channels clipped. Being linear, it acts on a dark colour as on the same colour
+   brighter. The mixer then acts on the colour Calibration made.
+2. Convert linear Rec.2020 to OkLCh.
 3. Look up the response of every mixer slider that is set, from the model (below), sampled once per render into a
    table: for the pixel's hue (72 bins of 5°), chroma and lightness, the hue shift, the relative chroma change and
    the lightness change. Hue is interpolated linearly. Chroma and lightness are interpolated bilinearly between three
@@ -129,9 +130,10 @@ A band-shaped model of Calibration (the mixer's form) cost the whole series 0.06
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-10 | minor | Process V18: the colour mixer measured against Lightroom, before the tone curves |
 | 2026-11-11 | minor | Calibration's primaries measured too, applied before the mixer |
 | 2026-11-11 | patch | Colour Grading under V18 has its own measured stage, not the earlier operator |
-| 2026-11-10 | minor | Process V18: the colour mixer measured against Lightroom, before the tone curves |
 | 2026-11-24 | minor | The mixer is a fitted model of 168 constants instead of a measured table; Calibration a fitted matrix |
-| 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
+| 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-04 | patch | Calibration applies its matrix directly instead of a table sampled at lightness 0.55 to 0.92, which gave dark saturated colours the lightness change of 0.55 (review on #4103) |

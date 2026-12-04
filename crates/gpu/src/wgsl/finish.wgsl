@@ -203,25 +203,30 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
     return r[0] * (1.0 - lb.f) + r[1] * lb.f;
 }
 
-// One pass of `MixerStage::apply` (calibration or the mixer) on OkLCh: the keys and table at `keys` in `aux`.
+// The mixer's pass of `MixerStage::apply` on OkLCh: the keys and table at `keys` in `aux`.
 fn mixer_pass(lch: vec3<f32>, keys: u32) -> vec3<f32> {
     let r = mstage_look(keys, lch.x, lch.y, lch.z);
     return vec3<f32>(max(lch.x + r.z, 0.0), lch.y * r.y, lch.z + r.x);
 }
 
-// `MixerStage::apply`: calibration's primaries (`cal`), then the mixer (`mix`), with one conversion to
-// OkLCh and back for both passes, as on the CPU.
-fn mixer_stage(d: vec3<f32>, cal: bool, mix: bool) -> vec3<f32> {
+// `MixerStage::apply`: calibration's primaries (`cal`: their matrix on linear Rec.2020, negative channels clipped),
+// then the mixer (`mix`) through OkLCh, as on the CPU.
+fn mixer_stage(d0: vec3<f32>, cal: bool, mix: bool) -> vec3<f32> {
+    var d = d0;
+    if (cal) {
+        let o = pu(F_MSTAGE_CAL_OFF);
+        let r0 = vec3<f32>(aux[o], aux[o + 1u], aux[o + 2u]);
+        let r1 = vec3<f32>(aux[o + 3u], aux[o + 4u], aux[o + 5u]);
+        let r2 = vec3<f32>(aux[o + 6u], aux[o + 7u], aux[o + 8u]);
+        d = max(vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d)), vec3<f32>(0.0));
+    }
+    if (!mix) {
+        return d;
+    }
     let lab = oklab(d);
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
-    var lch = vec3<f32>(lab.x, c, select(atan2(lab.z, lab.y), 0.0, c == 0.0));
-    if (cal) {
-        lch = mixer_pass(lch, pu(F_MSTAGE_CAL_OFF));
-    }
-    if (mix) {
-        lch = mixer_pass(lch, pu(F_MSTAGE_OFF));
-    }
+    let lch = mixer_pass(vec3<f32>(lab.x, c, select(atan2(lab.z, lab.y), 0.0, c == 0.0)), pu(F_MSTAGE_OFF));
     return oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
 }
 

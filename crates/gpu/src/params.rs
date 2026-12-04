@@ -329,12 +329,11 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: calibration's table, then the mixer's, each after the 9 chroma and 3 lightness keys
+    // process V18's mixer stage: calibration's matrix (9 values, row major), then the mixer's table after its 9 chroma
+    // and 3 lightness keys
     let mstage_cal_off = aux.len();
-    if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_deref().map(|t| (cs, t))) {
-        aux.extend(cs.chroma.iter().flatten());
-        aux.extend_from_slice(&cs.light);
-        aux.extend_from_slice(&t[..]);
+    if let Some(m) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_ref()) {
+        aux.extend(m.iter().flatten());
     }
     let mstage_off = aux.len();
     if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.table.as_deref().map(|t| (cs, t))) {
