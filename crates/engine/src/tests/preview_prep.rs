@@ -1043,6 +1043,56 @@ fn stopping_the_row_while_planning_ends_the_plan() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// @vangel76 on #3936: back in the grid while the photos are planned, the plan stopped where it was and its row stayed,
+/// a preparation that looked stuck for as long as the user stayed there. The plan carries on in the grid, as a build
+/// that runs does, and its build starts (in the same row).
+#[test]
+fn a_plan_left_for_the_grid_carries_on_to_its_build() {
+    let (mut s, root, ids) = library("prep-plan-grid", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    let row = prep_rows(&s).pop().expect("the plan's row");
+    let mut planned = s.prep.planned;
+    for _ in 0..30 {
+        // (the grid: no photo in the loupe)
+        s.prep_tick(mode, None, false);
+        if s.preview_build.is_some() {
+            break;
+        }
+        assert!(s.prep.planned > planned, "each grid frame plans more photos");
+        assert!(s.prep_planning(), "and asks for the next frame");
+        planned = s.prep.planned;
+    }
+    let b = s.preview_build.clone().expect("every photo planned in the grid: the build starts");
+    assert_eq!(b.total, 7);
+    let rows = prep_rows(&s);
+    assert_eq!(rows.len(), 1, "one row: {rows:?}");
+    assert_eq!(rows[0].id, row.id, "the plan's row carries on as the build's");
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A plan whose view changes while the grid is shown ends there, with its row, instead of waiting for the loupe.
+#[test]
+fn a_view_changed_in_the_grid_ends_the_plan_and_its_row() {
+    let (mut s, root, ids) = library("prep-plan-grid-view", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: ids[6] }).unwrap();
+    s.prep_tick(mode, None, false);
+    assert!(!s.prep_planning(), "nothing left to plan");
+    assert!(prep_rows(&s).is_empty(), "the plan's row ends with it: {:?}", prep_rows(&s));
+    assert!(s.preview_build.is_none(), "no build from the grid for a view not stepped through");
+    drop(hold);
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A tick with the loupe open over a view that did not change neither copies the visible list nor
 /// hashes it again: a frame asks every time, and a view of millions made every frame cost seconds.
 #[test]

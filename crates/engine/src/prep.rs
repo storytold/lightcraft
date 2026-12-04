@@ -426,11 +426,11 @@ impl Session {
             self.drop_plan();
             return;
         }
-        let Some(at) = at else {
+        if at.is_none() && self.prep.plan.is_none() {
             // (the grid: no photo to build from, and no frame wanted for it)
             self.prep.advancing = false;
             return;
-        };
+        }
         let (sig, ids) = self.view_signature(want.scope);
         if self.prep.plan.as_ref().is_some_and(|p| p.sig != sig || self.plan_outdated(p)) {
             // the view changed while its photos were being planned (or the library, its preview cache or what a
@@ -443,14 +443,16 @@ impl Session {
         if let Some(p) = self.prep.plan.as_mut() {
             p.revision = revision;
         }
-        if self.prep.steps_in != Some(sig) {
-            self.prep.steps_in = Some(sig);
-            self.prep.steps = 0;
-            self.prep.last_at = None;
-        }
-        if self.prep.last_at != Some(at) {
-            self.prep.last_at = Some(at);
-            self.prep.steps = self.prep.steps.saturating_add(1);
+        if let Some(at) = at {
+            if self.prep.steps_in != Some(sig) {
+                self.prep.steps_in = Some(sig);
+                self.prep.steps = 0;
+                self.prep.last_at = None;
+            }
+            if self.prep.last_at != Some(at) {
+                self.prep.last_at = Some(at);
+                self.prep.steps = self.prep.steps.saturating_add(1);
+            }
         }
         let busy = self.preview_build.as_ref().is_some_and(|b| b.running());
         if self.prep.plan.is_some() {
@@ -458,10 +460,13 @@ impl Session {
                 // a build that was asked for began: this one starts over once it is done
                 self.drop_plan();
             } else {
+                // (in the grid too: a plan goes on to its build as a build that runs goes on, its row advancing; a
+                // plan held there would show a preparation that never moves, @vangel76 on #3936)
                 self.advance_plan(at, backward);
             }
             return;
         }
+        let Some(at) = at else { return };
         if busy
             || self.prep.steps < STEPS_BEFORE_BUILD
             || self.prep.started_for == Some(sig)
@@ -477,7 +482,7 @@ impl Session {
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
         self.prep.plan = Some(Planning { sig, plan, cache, generation, revision });
-        self.advance_plan(at, backward);
+        self.advance_plan(Some(at), backward);
     }
 
     /// Whether the build's photos are still being planned: the app asks for another frame to go on.
@@ -563,8 +568,9 @@ impl Session {
         self.drop_plan();
     }
 
-    /// Plan one more slice of the build's photos; once all are planned, start the build.
-    fn advance_plan(&mut self, at: PhotoId, backward: bool) {
+    /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
+    /// loupe) when there is one.
+    fn advance_plan(&mut self, at: Option<PhotoId>, backward: bool) {
         let Some(Planning { sig, mut plan, cache, generation, revision }) = self.prep.plan.take() else { return };
         #[cfg(test)]
         let slice = self.prep.slice.unwrap_or(crate::cmd::previews::PLAN_SLICE);
@@ -585,7 +591,7 @@ impl Session {
                     force: false,
                     row: true,
                     wait: cfg!(target_arch = "wasm32"),
-                    from: Some((at, backward)),
+                    from: at.map(|at| (at, backward)),
                     #[cfg(test)]
                     gate: crate::cmd::previews::test_gate::take(),
                 };
