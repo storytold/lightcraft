@@ -1660,6 +1660,23 @@ mod tests {
     struct FakeTiles {
         urls: std::sync::Mutex<Vec<String>>,
         png: Vec<u8>,
+        blocked: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    struct BlockTiles<'a>(&'a FakeTiles);
+
+    impl Drop for BlockTiles<'_> {
+        fn drop(&mut self) {
+            *self.0.blocked.0.lock().unwrap() = false;
+            self.0.blocked.1.notify_all();
+        }
+    }
+
+    impl FakeTiles {
+        fn block(&self) -> BlockTiles<'_> {
+            *self.blocked.0.lock().unwrap() = true;
+            BlockTiles(self)
+        }
     }
 
     impl lightcraft_engine::map::Transport for FakeTiles {
@@ -1671,6 +1688,8 @@ mod tests {
             _cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<lightcraft_engine::map::HttpResponse, lightcraft_engine::map::TransportError> {
             self.urls.lock().unwrap().push(url.to_string());
+            let guard = self.blocked.0.lock().unwrap();
+            drop(self.blocked.1.wait_while(guard, |blocked| *blocked).unwrap());
             Ok(lightcraft_engine::map::HttpResponse { status: 200, headers: vec![], body: self.png.clone() })
         }
     }
@@ -1679,7 +1698,7 @@ mod tests {
         use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
         let data: Vec<u8> = (0..256 * 256).flat_map(|_| [10u8, 120, 200, 255]).collect();
         let png = encode_png(&EncodeImage::new(256, 256, 4, Samples::U8(&data)), &EncodeMeta::default()).unwrap();
-        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png })
+        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png, blocked: Default::default() })
     }
 
     /// A session whose map uses `id` (a custom source, so tests don't share textures) served by
@@ -1725,14 +1744,18 @@ mod tests {
         let fake = fake_tiles();
         let mut session = session_with_fake_tiles("ui-parent", fake.clone());
         let center = LatLon::new(48.8566, 2.3522).unwrap();
+        let blocked = fake.block();
         let first = draw_once(&mut session, center, 10.0);
         assert!(first.missing > 0 && first.tiles == 0, "{first:?}");
+        drop(blocked);
         wait_idle(&session);
         let loaded = draw_once(&mut session, center, 10.0);
         assert!(loaded.tiles > 0 && loaded.missing == 0, "{loaded:?}");
         // two zooms in: none of those tiles is loaded yet, but their zoom-10 ancestors are
+        let blocked = fake.block();
         let deeper = draw_once(&mut session, center, 12.0);
         assert!(deeper.from_parent > 0 && deeper.tiles == 0, "{deeper:?}");
+        drop(blocked);
         assert!(fake.urls.lock().unwrap().iter().all(|u| u.starts_with("https://tiles.test/")));
     }
 

@@ -1,0 +1,19 @@
+name: Map fixture diagnostic
+on:
+  push:
+    branches: [diagnostic/map-fixture]
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      timeout-minutes: 90
+      gate-timeout-minutes: 80
+      command: cargo test -p lightcraft-ui-egui tiles_are_drawn_from_the_service_and_missing_ones_from_an_ancestor
+      tools: ""
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libdbus-1-dev
