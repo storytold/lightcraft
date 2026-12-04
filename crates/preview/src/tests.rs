@@ -218,6 +218,49 @@ fn pool_priorities_dedupe_and_drop() {
 }
 
 #[test]
+fn queue_slots_and_priorities_are_indexed() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Copy, Clone, Eq)]
+    struct CountedSlot(u32);
+
+    impl std::hash::Hash for CountedSlot {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u32(self.0);
+        }
+    }
+
+    impl PartialEq for CountedSlot {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARISONS.with(|count| count.set(count.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    let mut pool = JobPool::new(0);
+    COMPARISONS.with(|count| count.set(0));
+    for id in 0..128 {
+        pool.submit(CountedSlot(id), 0, 1, Box::new(move || id));
+    }
+    pool.submit(CountedSlot(10), 1, 1, Box::new(|| 999));
+    let dropped = pool.reprioritize(|slot, priority| match slot.0 {
+        127 => None,
+        20 => Some(priority + 1),
+        _ => Some(priority),
+    });
+    assert_eq!(dropped.iter().map(|slot| slot.0).collect::<Vec<_>>(), [127]);
+    assert_eq!(pool.run_inline(128), 127);
+    let results: Vec<_> = std::iter::from_fn(|| pool.try_recv()).map(|done| done.result).collect();
+    assert_eq!(&results[..3], &[20, 999, 126]);
+    assert!(!results.contains(&10));
+    assert!(COMPARISONS.with(Cell::get) < 128 * 32, "the queue should not scan every pending slot for each submission");
+}
+
+#[test]
 fn pool_runs_inline() {
     // No workers: run_inline drains the queue on the caller's thread (the wasm path).
     let mut p: JobPool<u8, u8> = JobPool::new(0);
