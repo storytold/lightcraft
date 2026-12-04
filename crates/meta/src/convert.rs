@@ -76,6 +76,7 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         label: m.label,
         regions: m.regions.into_iter().map(region_from_craft).collect(),
         focus: m.focus.map(focus_from_craft),
+        fuji_recipe: m.fuji_recipe,
     }
 }
 
@@ -123,7 +124,7 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
         label: m.label.clone(),
         regions: m.regions.iter().map(region_to_craft).collect(),
         focus: m.focus.as_ref().map(focus_to_craft),
-        fuji_recipe: None,
+        fuji_recipe: m.fuji_recipe.clone(),
     }
 }
 
