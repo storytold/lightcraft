@@ -67,8 +67,8 @@ pub use scan::{
 #[cfg(test)]
 use scan::{library_files, library_hashes};
 pub use types::{
-    BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, Moved, OnDeleted, Organize, Skipped,
+    BackupCopy, Duplicate, DuplicateCounts, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning,
+    ImportWarningCode, Kept, Moved, OnDeleted, Organize, Skipped,
 };
 
 mod listed_folders;

@@ -1337,7 +1337,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.file_size = duplicate.file_size;
             p.duration = duplicate.duration;
             p.as_shot_wb = duplicate.as_shot_wb;
-            p.content_hash = duplicate.content_hash.clone();
+            p.content_hash = duplicate.content_hash.as_deref().map(crate::sync::base_hash).map(str::to_owned);
             p.embedded_lens = duplicate.embedded_lens.clone();
             p.preview_only = duplicate.preview_only.clone();
             p.preview_checked = duplicate.preview_checked.clone();
