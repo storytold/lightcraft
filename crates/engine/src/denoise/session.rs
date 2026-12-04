@@ -360,6 +360,8 @@ impl Session {
             let outcome: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
             let (key, product) = (spec.key.clone(), spec.product.clone());
             let (worker_progress, worker_outcome) = (progress.clone(), outcome.clone());
+            #[cfg(test)]
+            let outcome_ready = self.denoise.next_outcome_ready.take();
             let started = std::thread::Builder::new().name("denoise".into()).stack_size(STACK).spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_product(&spec, Some(&worker_progress))));
                 let o = match result {
@@ -370,6 +372,10 @@ impl Session {
                     Err(_) => Outcome::Failed("the denoiser stopped unexpectedly".into(), false),
                 };
                 *worker_outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
+                #[cfg(test)]
+                if let Some(ready) = outcome_ready {
+                    let _ = ready.send(());
+                }
             });
             match started {
                 Ok(_) => {

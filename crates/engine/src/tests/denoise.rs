@@ -1151,10 +1151,16 @@ fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+fn watch_next_denoise_outcome(s: &mut Session) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.denoise.next_outcome_ready = Some(tx);
+    rx
+}
+
 #[test]
 fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
+    let timeout = denoise_ready_timeout();
     let mut x = setup("per-photo-inflight", true);
     let id = photo(&x.s);
     set_amount(&mut x.s, 80.0);
@@ -1166,28 +1172,47 @@ fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     let runs = x.runs.clone();
     x.s.denoise.loader = Arc::new(move |_, _| {
         entered_tx.send(()).map_err(|e| e.to_string())?;
-        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
         Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
     });
+    let finished = watch_next_denoise_outcome(&mut x.s);
     x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
     x.s.execute("denoise.pump", &json!({"pace":"full"})).unwrap();
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let oldkey = x.s.denoise_running_product().unwrap().1;
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
     x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
     release_tx.send(()).unwrap();
-    for _ in 0..1000 {
-        x.s.denoise_pump(crate::denoise::Pace::Pause);
-        if x.s.denoise_running_json().is_null() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(x.s.denoise_running_json().is_null());
+    assert!(!lightcraft_denoise::product::is_current(&product, &oldkey), "cancellation during loading must prevent the old product write");
     assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     assert_eq!(x.s.denoise_made(), 0, "old model result cannot count as the new photo edit");
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
     x.s.undo_step().unwrap();
     assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changing_photo_pin_discards_a_finished_result_before_the_next_pump() {
+    let mut x = setup("per-photo-unpolled", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto":false})).unwrap();
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
+    finished.recv_timeout(denoise_ready_timeout()).expect("worker did not report its outcome");
+    assert!(lightcraft_denoise::product::is_current(&product, &oldkey), "the old model successfully wrote a real product");
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(x.s.denoise_running_json().is_null());
+    assert_eq!(x.s.denoise_made(), 0, "a completed result for the old model must be discarded");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
+    assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
