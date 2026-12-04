@@ -7,8 +7,9 @@
         saturations, at Luminance -100/-50/50/100, at Blending 0/25/75/100 and (not global) at Balance
         -100/-50/50/100; and two combinations used only as checks.
     (render every DNG through Camera Raw to an uncompressed 16-bit Adobe RGB (1998) TIFF with the same file name)
-    python3 tools/lr_grading_charts.py fit RENDER_DIR OUT_RS
-        Reads the renders, fits LightCraft's model of Colour Grading to them and writes the model's constants
+    python3 tools/lr_grading_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
+        Reads the renders (and the charts' `grade__manifest.json` from CHART_DIR, by default RENDER_DIR), fits
+        LightCraft's model of Colour Grading to them and writes the model's constants
         (`lightcraft_pipeline::grading_stage_model`). The measurements themselves are not written out.
 
 The charts are original test data generated here; nothing in them comes from Adobe. Only Camera Raw's output is
@@ -25,7 +26,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lr_tone_charts import ADOBE_TO_XYZ, chart, write_dng, xmp  # noqa: E402
+from lr_tone_charts import ADOBE_TO_XYZ, chart, read_render, write_dng, xmp  # noqa: E402
 
 WHEELS = {
     "shadows": ("SplitToningShadowHue", "SplitToningShadowSaturation", "ColorGradeShadowLum"),
@@ -83,13 +84,8 @@ def variants():
 # ---- tables -------------------------------------------------------------------------------------------------
 
 def oklab_patches(path, patches):
-    """Mean colour of every patch of a Camera Raw render, as OkLab."""
-    import tifffile
-    with tifffile.TiffFile(path) as t:
-        if t.pages[0].compression != 1:
-            raise SystemExit(f"{path}: expected an uncompressed TIFF (Camera Raw export: Compression None); a compressed one needs the imagecodecs package, which the tools do not install")
-        a = t.pages[0].asarray().astype(np.float64)
-    a /= 65535.0 if a.max() > 255 else 255.0
+    """Mean colour of every patch of a Camera Raw render, as OkLab (the render checked by `read_render`)."""
+    a = read_render(path)
     out = []
     for q in patches:
         rgb = a[q["y"] + 8:q["y"] + q["h"] - 8, q["x"] + 8:q["x"] + q["w"] - 8].reshape(-1, 3).mean(0)
@@ -98,10 +94,12 @@ def oklab_patches(path, patches):
     return np.array(out)
 
 
-def measure(render_dir):
-    """Measure the Camera Raw renders in `render_dir`: tints, profiles by Blending and by Balance, Luminance curves and
-    damping per wheel, as dictionaries (kept in memory, never written out)."""
-    patches = json.load(open(os.path.join(render_dir, "manifest.json")))["patches"]
+def measure(render_dir, chart_dir=None):
+    """Measure the Camera Raw renders in `render_dir` (the charts' manifest in `chart_dir`, by default `render_dir`):
+    tints, profiles by Blending and by Balance, Luminance curves and damping per wheel, as dictionaries (kept in
+    memory, never written out)."""
+    # the manifest carries the tool's prefix, as its charts do, so another chart tool's in the same folder is left alone
+    patches = json.load(open(os.path.join(chart_dir or render_dir, "grade__manifest.json")))["patches"]
     ok = np.array([p["ok"] for p in patches])
     grey = ok & np.array([p["kind"] == "grey" for p in patches])
     col = ok & np.array([p["kind"] == "colour" for p in patches])
@@ -286,10 +284,11 @@ def fit_damping(table):
     return multistart(lambda p: (damping_model(p, c, angle[None, :]) - table).ravel() * 100, [np.zeros(4)])
 
 
-def fit(render_dir, out_rs):
-    """Fit the model to the Camera Raw renders in `render_dir` and write its constants to `out_rs`."""
+def fit(render_dir, out_rs, chart_dir=None):
+    """Fit the model to the Camera Raw renders in `render_dir` (the charts' manifest in `chart_dir`) and write its
+    constants to `out_rs`."""
     from concurrent.futures import ProcessPoolExecutor
-    tint, pblend, pbal, lum, att = measure(render_dir)
+    tint, pblend, pbal, lum, att = measure(render_dir, chart_dir)
     names = list(WHEELS)
     light = np.linspace(0, 1, GRID)
     hue, sat = np.radians(np.array(HUES, float)), np.array(SATS) / 100
@@ -346,16 +345,16 @@ def fit(render_dir, out_rs):
 
 
 def main():
-    """Command line: `charts OUT_DIR` or `fit RENDER_DIR OUT_RS`."""
+    """Command line: `charts OUT_DIR` or `fit RENDER_DIR OUT_RS [CHART_DIR]`."""
     if len(sys.argv) == 3 and sys.argv[1] == "charts":
         out = sys.argv[2]
         os.makedirs(out, exist_ok=True)
         img, patches = chart()
-        json.dump(dict(patches=patches), open(os.path.join(out, "manifest.json"), "w"))
+        json.dump(dict(patches=patches), open(os.path.join(out, "grade__manifest.json"), "w"))
         for name, settings in variants().items():
             write_dng(os.path.join(out, f"grade__{name}.dng"), img, xmp(**settings))
-    elif len(sys.argv) == 4 and sys.argv[1] == "fit":
-        fit(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "fit":
+        fit(*sys.argv[2:])
     else:
         sys.exit(__doc__)
 
