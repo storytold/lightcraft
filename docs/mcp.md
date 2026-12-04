@@ -149,7 +149,8 @@ Ports and connect mode are unchanged.
 
 Every listed tool has a title and all four MCP hints. Generated command tools are conservatively
 marked as edits, except those of read-only commands (the engine's `read_only` flag in
-`engine.commands`: they change no session, catalog, settings, file, cache or clipboard state),
+`engine.commands`: they change no library data, settings, files or clipboard; internal caches
+may refresh),
 which are marked read-only, idempotent and non-destructive. `export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
 `destructiveHint: true`: their caller-supplied output paths can replace existing files, even
 when a path is optional. The image-only `render_preview` and `ui_screenshot` remain read-only

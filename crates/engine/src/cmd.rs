@@ -74,8 +74,9 @@ pub struct CommandSpec {
     /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
-    /// The command changes no state (no session, catalog, settings, file, cache, clipboard or
-    /// background-task change), so clients may run it without confirmation. Set by `cmd!(read …)`;
+    /// The command changes no library data, settings or files (no catalog, settings, file,
+    /// clipboard or background-task change), so clients may run it without confirmation. Internal
+    /// caches may refresh (the view cache, the device list). Set by `cmd!(read …)`;
     /// `journal: false` alone does not imply it.
     pub read_only: bool,
 }
