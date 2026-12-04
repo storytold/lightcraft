@@ -9,6 +9,9 @@
 
 ## Unreleased
 
+### macOS: the traffic lights are centred on the top bar
+- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
@@ -640,9 +643,6 @@
   about 18 ms to about 10 ms between a frame being handed to macOS and macOS compositing it, with the same 120 frames
   a second. On a Mac the window also holds one drawable less: its width × height × 4 bytes, 15–22 MB for a
   1200–1500-point-wide window on a Retina display.
-
-### macOS: the traffic lights are centred on the top bar
-- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
 
 ## 2026-10-24
 
