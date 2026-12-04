@@ -2380,6 +2380,12 @@ fn the_selection_bar_spans_the_row() {
     let row = widget(&h, &format!("source:libfolder:{chosen}"));
     let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
     assert!(row.height() + 0.5 >= toggle.height(), "revealed row {row:?}, disclosure {toggle:?}");
+    let (clip, pinned) = h.view.ctx.data(|d| {
+        (d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")), d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten())
+    });
+    let clip = clip.expect("the sidebar scroll viewport was drawn");
+    let visible_top = pinned.map_or(clip.top(), |header| clip.top().max(header.bottom()));
+    assert!(row.top() >= visible_top - 0.5 && row.bottom() <= clip.bottom() + 0.5, "row {row:?}, viewport {clip:?}, pinned header {pinned:?}");
     assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
     click(&mut h, &format!("source:libfolder:{chosen}"));
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
