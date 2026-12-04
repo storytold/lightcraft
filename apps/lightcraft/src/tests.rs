@@ -3,6 +3,25 @@ use super::*;
 mod settings_keyboard_contract;
 
 #[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
+#[test]
 fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
@@ -84,6 +103,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: false,
             control: None,
             seed_demo: true,
+            skip_update_check: false,
         })
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -106,6 +126,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: true,
             control: None,
             seed_demo: false,
+            skip_update_check: false,
         })
     );
 }
@@ -877,4 +898,101 @@ fn on_exit_removes_the_lock_owner_note() {
     assert!(!dir.join("catalog.lock.owner").exists(), "the owner note was left behind");
     assert!(lightcraft_engine::Session::new().open_library(&dir, false).is_ok(), "the library is still locked");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
+/// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
+/// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
+/// process-wide. (`shutdown`, not `on_exit`: this runs on macOS too, where `on_exit` ends the process.)
+#[test]
+fn quitting_waits_for_a_warm_up_past_the_exit_wait() {
+    if std::env::var_os("LIGHTCRAFT_TEST_QUIT_WARM_UP").is_some() {
+        let hold = lightcraft_engine::gpu::hold_warm_up_for_test().expect("the warm-up gate is open");
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let quitting = std::thread::spawn(move || {
+            // (built here: the app is not `Send`)
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            tx.send("quitting").unwrap();
+            // no time at all for renders: only the warm-up wait can hold this up
+            app.shutdown(std::time::Duration::ZERO);
+            tx.send("quit").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quitting");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "quitting returned while a warm-up was in flight"
+        );
+        drop(hold);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quit");
+        quitting.join().unwrap();
+        println!("quit after the warm-up");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::quitting_waits_for_a_warm_up_past_the_exit_wait", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_QUIT_WARM_UP", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("quit after the warm-up"), "the child didn't run the test: {stdout}");
+}
+
+/// The host reports an ordinary render still running at its deadline, but an idle shutdown is quiet.
+#[test]
+fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
+    use lightcraft_engine::media::SourceRef;
+    use lightcraft_ui_egui::render::Slot;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const TEST: &str = "tests::quit_warns_when_an_ordinary_render_outlasts_the_deadline";
+    const CHILD: &str = "LIGHTCRAFT_TEST_QUIT_RENDER_TIMEOUT";
+    if std::env::var_os(CHILD).is_some() {
+        // The app shutdown gate and logger are process-global. No driver is used: a real
+        // render-pool worker waits in its source loader and is released before this child returns.
+        logging::install().expect("logger in a fresh test child").no_file();
+        let mut session = Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let mut job = session.render_job(id, 32, 32, false, false).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        job.source = SourceRef::File {
+            path: "held-render-fixture".into(),
+            max_edge: 32,
+            loader: Some(Arc::new(move |_, _, _| {
+                entered_tx.send(()).unwrap();
+                // The sender also drops during unwinding, so a failed assertion won't strand the worker.
+                let _ = release_rx.lock().unwrap().recv();
+                Err("fixture render released".into())
+            })),
+            fallback: None,
+            denoise: None,
+            camera_profile: None,
+            outliers: false,
+            reduced: None,
+        };
+        app.renderer.request(Slot::Main, job, 1);
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the real render worker entered its loader");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        drop(release_tx);
+        assert!(app.renderer.shutdown(Duration::from_secs(30)), "released render drained");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .env("LIGHTCRAFT_GPU", "0")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .env("LIGHTCRAFT_LOG", "warn")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }

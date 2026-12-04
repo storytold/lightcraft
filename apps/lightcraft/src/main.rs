@@ -1,6 +1,6 @@
 //! LightCraft desktop app.
 //!
-//! Usage: `lightcraft [--library DIR | --memory] [--no-demo] [--control <port>] [files or folders…]`
+//! Usage: `lightcraft [--library DIR | --memory] [--no-demo] [--no-update-check] [--control <port>] [files or folders…]`
 //!
 //! The library (catalog, presets, thumbnail cache) lives in `--library DIR`, else
 //! `$LIGHTCRAFT_LIBRARY`, else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
@@ -239,9 +239,7 @@ impl eframe::App for App {
             log::error!("saving the library failed: {e}");
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
-        if !self.0.shutdown(EXIT_WAIT) {
-            log::warn!("quit: background work was still running after {EXIT_WAIT:?}");
-        }
+        stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
         // the library's lock here, saved or not (we leave either way). Elsewhere eframe drops the
@@ -271,6 +269,12 @@ impl eframe::App for App {
 /// How long quitting waits for renders that are running (issue #620). A GPU render takes well under
 /// a second; anything slower gives way to quitting.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time::Duration) {
+    if !app.shutdown(render_wait) {
+        log::warn!("quit: background work was still running past the exit wait ({render_wait:?}; longer for a GPU device start-up)");
+    }
+}
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
 /// startup view; Grid and Last keep the existing Photo Grid launch behavior.
@@ -398,6 +402,7 @@ struct AppOptions {
     library: Option<std::path::PathBuf>,
     seed_demo: bool,
     in_memory: bool,
+    skip_update_check: bool,
 }
 
 /// The app's own arguments: start with these options, or answer one of the two queries.
@@ -426,6 +431,7 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
             "--library" => options.library = args.next().map(std::path::PathBuf::from),
             "--no-demo" => options.seed_demo = false,
             "--memory" | "--demo" => options.in_memory = true,
+            "--no-update-check" => options.skip_update_check = true,
             "--" => {
                 options.files.extend(args.by_ref().cloned());
                 break;
@@ -460,8 +466,10 @@ fn main() -> eframe::Result {
         control_port_from("LIGHTCRAFT_CONTROL_PORT", std::env::var("LIGHTCRAFT_CONTROL_PORT").ok().filter(|v| !v.is_empty()))
     };
     // The selected profile's arguments (Stable's are the same ones the process was started with).
-    let (files, control, library_dir, seed_demo, in_memory) = match app_command(&args, nightly) {
-        Ok(AppCommand::Start(options)) => (options.files, options.control, options.library, options.seed_demo, options.in_memory),
+    let (files, control, library_dir, seed_demo, in_memory, skip_update_check) = match app_command(&args, nightly) {
+        Ok(AppCommand::Start(options)) => {
+            (options.files, options.control, options.library, options.seed_demo, options.in_memory, options.skip_update_check)
+        }
         Ok(AppCommand::Version) => {
             println!("lightcraft {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -610,13 +618,11 @@ fn main() -> eframe::Result {
                 hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
                 app.try_install_framework(&cc.egui_ctx)?;
-                // Nightly is updated by the Launcher, never by the app's own release feed.
-                if !nightly {
-                    app.set_startup_update_check(true);
-                }
                 if let Some(ui) = prefs {
                     app.ui = ui;
                 }
+                // Nightly uses the Launcher for updates. On Stable the flag overrides the loaded preference for this run.
+                app.set_startup_update_check(!nightly && !skip_update_check && app.ui.settings.check_for_updates_at_start);
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {
                     problem = Some(LibraryProblem::choose_later(&app.ui.settings));
