@@ -1123,6 +1123,23 @@ fn on_macos_the_exit_full_screen_row_is_shown_in_the_users_language() {
     assert_eq!(shown, crate::i18n::Locale::De.tr("Exit Full Screen"));
 }
 
+/// Given German, Then the window full-screen row's label goes through the translation system
+/// (`display_item_label`) like every other row, on every platform: its "Enter Full Screen" shows
+/// German's catalog entry. This is what the macOS Exit Full Screen label relies on too.
+#[test]
+fn the_window_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, "Enter Full Screen");
+    assert_ne!(shown, "Enter Full Screen", "the row's label is translated, not shown as its key");
+}
+
 /// Given the in-window menu of Windows and Linux, Then the row keeps its label, its ⇧Ctrl+F key
 /// and its check mark.
 #[cfg(not(target_os = "macos"))]

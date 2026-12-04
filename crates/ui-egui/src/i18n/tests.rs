@@ -1,5 +1,17 @@
 use super::*;
 
+/// Given the macOS window full-screen row, When the window is full screen, Then the label it shows
+/// ("Exit Full Screen", returned by `live_label` as a message key, named by no `tr("…")` literal)
+/// is one of the messages the translation-gaps report asks every language for.
+#[test]
+fn the_exit_full_screen_label_is_a_message_the_gaps_report_asks_for() {
+    assert!(
+        plain_messages().contains(crate::menus::menubar::EXIT_FULL_SCREEN),
+        "the gaps report never asks for {:?}",
+        crate::menus::menubar::EXIT_FULL_SCREEN
+    );
+}
+
 /// Each language through its menu command and the control channel's locale tags, saved by its
 /// code: built-in labels follow it, user values and ids don't, the window paints its text and
 /// the bundled fonts have its letters.
@@ -1376,6 +1388,8 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
     use lightcraft_catalog::rules;
     let mut labels: Vec<&str> = lightcraft_engine::command_specs().iter().map(|spec| spec.label).collect();
     labels.extend(crate::menus::ui_commands().map(|command| command.1).filter(|label| !Locale::ALL.iter().any(|locale| locale.name() == *label)));
+    // a menu row's label that follows the state, returned as a key by `live_label`
+    labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {

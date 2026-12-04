@@ -581,6 +581,11 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     }
 }
 
+/// The macOS window full-screen row's label while the window is full screen: a message key that
+/// [`live_label`] returns untranslated, like the row's own label, and [`display_item_label`]
+/// translates. No `tr("…")` literal names it, so the translation-gaps report lists it from here.
+pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
+
 /// Labels that follow the state ("Undo Exposure", "Delete 3 Photos").
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
@@ -595,7 +600,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
-        "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => "Exit Full Screen".into(),
+        "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => EXIT_FULL_SCREEN.into(),
         _ => label.to_string(),
     }
 }
