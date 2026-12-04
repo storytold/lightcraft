@@ -2370,7 +2370,26 @@ fn the_selection_bar_spans_the_row() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
     // (tall enough for the whole chain: Recently Deleted is above it now)
     let mut h = folders_app_sized(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0]);
-    click(&mut h, "source:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    let path = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    let row_id = format!("source:libfolder:{path}");
+    let toggle_id = format!("libraryFolderToggle:{path}");
+    let row = widget(&h, &row_id);
+    let panel_before = widget(&h, "panel:left_panel");
+    let toggle = h.app.widgets.iter().find(|(id, _)| id == &toggle_id).map(|(_, r)| *r);
+    click(&mut h, &row_id);
+    let pointer = h.view.ctx.input(|i| i.pointer.latest_pos());
+    assert!(
+        h.app.session.source == lightcraft_engine::LibrarySource::LibraryFolder
+            && h.app
+                .session
+                .library_folder
+                .as_deref()
+                .is_some_and(|selected| lightcraft_catalog::query::folder_key(selected) == lightcraft_catalog::query::folder_key(path)),
+        "folder click did not select {path}: row={row:?}, center={:?}, pointer={pointer:?}, disclosure={toggle:?}, panel={panel_before:?}, source={:?}, folder={:?}",
+        row.center(),
+        h.app.session.source,
+        h.app.session.library_folder,
+    );
     let panel = widget(&h, "panel:left_panel");
     let bar = widget(&h, "highlight:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
     let all = widget(&h, "source:all");
