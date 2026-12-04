@@ -482,11 +482,8 @@ fn undo_label(task: &ImportTask) -> String {
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     app.session.merge_undo(steps, &undo_label(&task));
-    if !task.browse
-        && !task.cancelled
-        && let Err(e) = app.session.prepare_imported_thumbnails(&task.added)
-    {
-        log::warn!("import: could not queue thumbnails: {e}");
+    if !task.browse && !task.cancelled {
+        app.session.prepare_imported_thumbnails(&task.added);
     }
     if task.auto || task.browse {
         quiet_finish(app, ctx, &task);

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::activity::{Cancel, Lane, Request, TaskGuard};
-use crate::media::{QuickJob, QuickSource, RenderJob, THUMB_SIZES};
+use crate::media::{RenderJob, THUMB_SIZES};
 use crate::{Result, Session};
 
 /// The long edge of a standard-sized preview.
@@ -477,21 +477,8 @@ pub(crate) mod test_gate {
     }
 }
 
-/// One photo's work in a build. A thumbnail of an unedited raw can use its camera preview.
-struct PhotoJobs {
-    id: u64,
-    renders: Vec<RenderJob>,
-    quick_thumbnail: Option<QuickJob>,
-}
-
-fn run_quick_thumbnail(job: QuickJob, render: &RenderJob) -> bool {
-    let Some((cache, key)) = &render.cache else { return false };
-    let result = job.run();
-    if result.quick == Some(QuickSource::Embedded) {
-        return result.rendered.is_ok_and(|r| cache.put_at(render.cache_generation, *key, Arc::new(r.image)));
-    }
-    result.rendered.is_ok() && cache.stored_dims(*key).is_some()
-}
+/// One photo's work in a build: its id and its render jobs ([`jobs_for`]).
+type PhotoJobs = (u64, Vec<RenderJob>);
 
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
@@ -512,18 +499,18 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
             };
-            let Some(PhotoJobs { id, renders, quick_thumbnail }) = next else { break };
+            let Some((id, photo_jobs)) = next else { break };
             // A cancel accepted while this lane waited for the queue (or for another lane's
             // photo) stops before this photo's first render; a cancelled photo is not counted.
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !force && already_built(&renders) {
+            if !force && already_built(&photo_jobs) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
-            } else if let Some((held, shared)) = Building::wait(id, &renders, &state.cancel) {
+            } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not
                 // for a forced build, which renders every photo itself)
-                if !force && shared && (held.is_none() || already_built(&renders)) {
+                if !force && shared && (held.is_none() || already_built(&photo_jobs)) {
                     state.shared.fetch_add(1, Ordering::Relaxed);
                     let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     if let Some(task) = task {
@@ -535,14 +522,8 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if let Some(gate) = &state.gate {
                     gate.enter();
                 }
-                let outcome = crate::guard::catch("building previews", || {
-                    if let (Some(quick), Some(render)) = (quick_thumbnail, renders.first()) {
-                        (!state.cancel.load(Ordering::Relaxed)).then(|| run_quick_thumbnail(quick, render))
-                    } else {
-                        run_photo_cancellable(renders, Some(&state.cancel), force)
-                    }
-                })
-                .unwrap_or(Some(false));
+                let outcome =
+                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -579,6 +560,14 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
 /// on this screen when that is more ([`Session::loupe_edge`]), so the loupe finds what was built.
 pub fn standard_edge(s: &Session) -> usize {
     STANDARD_EDGE.max(s.loupe_edge.min(8192))
+}
+
+/// A thumbnail build's job for one photo: its largest grid thumbnail, which serves the smaller cells too.
+fn thumbnail_jobs(s: &mut Session, id: lightcraft_catalog::PhotoId) -> Vec<RenderJob> {
+    if s.catalog.photo(id).is_none_or(|p| p.deleted) {
+        return Vec::new();
+    }
+    s.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1]).into_iter().collect()
 }
 
 fn build(s: &mut Session, p: &Value) -> Result<Value> {
@@ -629,35 +618,14 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;
     }
-    let jobs: Vec<PhotoJobs> = ids
-        .iter()
-        .map(|id| {
-            let renders = if thumbnails {
-                if s.catalog.photo(*id).is_some_and(|p| !p.deleted) {
-                    s.thumb_job(*id, THUMB_SIZES[THUMB_SIZES.len() - 1]).into_iter().collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                jobs_for(s, *id, edge)
-            };
-            let quick_thumbnail = if thumbnails && !force {
-                renders.first().and_then(|render| s.quick_thumb_job(render)).map(|mut quick| {
-                    // The result goes under the regular thumbnail key, so smaller cells can use it too.
-                    quick.embedded_cache = None;
-                    quick
-                })
-            } else {
-                None
-            };
-            PhotoJobs { id: id.0, renders, quick_thumbnail }
-        })
-        .filter(|j| !j.renders.is_empty())
-        .collect();
+    // (a thumbnail build renders each photo as the grid shows it, not the camera's own preview:
+    // that one has the camera's colour, and the grid's thumbnail would differ from the loupe's view)
+    let jobs: Vec<PhotoJobs> =
+        ids.iter().map(|id| (id.0, if thumbnails { thumbnail_jobs(s, *id) } else { jobs_for(s, *id, edge) })).filter(|j| !j.1.is_empty()).collect();
     // the background build stays the session's until this one has started (a worker that can't
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
-    let order = jobs.iter().map(|j| j.id).collect();
+    let order = jobs.iter().map(|j| j.0).collect();
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut build_state = PreviewBuild { total: jobs.len(), background, order, what, ..Default::default() };
     #[cfg(test)]
