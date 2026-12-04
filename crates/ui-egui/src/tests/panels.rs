@@ -2372,9 +2372,14 @@ fn the_selection_bar_spans_the_row() {
     let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
     let mut h = folders_app_with_services(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0], services);
     let chosen = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    // Reveal the row before measuring selection width; fonts can place it at the viewport edge.
+    h.app.ui.reveal_folder = Some(chosen.to_owned());
+    h.step();
+    h.step();
     let panel = widget(&h, "panel:left_panel");
     let row = widget(&h, &format!("source:libfolder:{chosen}"));
     let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
+    assert!(row.height() + 0.5 >= toggle.height(), "revealed row {row:?}, disclosure {toggle:?}");
     assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
     click(&mut h, &format!("source:libfolder:{chosen}"));
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");

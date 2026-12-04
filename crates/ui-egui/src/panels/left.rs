@@ -129,7 +129,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             // the folder Show in Folders went to: Folders is shown and opened, and so are the
             // folders above it, also when it was already the one shown and one was folded by hand…
-            if let Some(path) = app.ui.reveal_folder.take() {
+            if !rows::measuring(ui)
+                && ui.is_enabled()
+                && let Some(path) = app.ui.reveal_folder.take()
+            {
                 app.ui.sidebar.reveal(SidebarSection::Folders);
                 ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::unique(LIBFOLDER_REVEALED)));
                 // …and the sidebar scrolls to it
