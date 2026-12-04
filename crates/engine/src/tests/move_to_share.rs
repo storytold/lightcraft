@@ -11,6 +11,8 @@
 //!   so every photo points at its file and the step can run once the share answers.
 //! * Across devices (a share is another volume): the file is copied, checked and only then
 //!   removed; the copy goes to a hidden name and takes the photo's name only once complete.
+//! * A folder moved across devices (`folder.move`): the same, file by file, and Undo too; a link
+//!   inside it refuses the move and leaves nothing behind.
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -296,4 +298,184 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     std::fs::write(&to, b"other").unwrap();
     assert!(crate::rename::RealFs.copy_no_replace(&from, &to).is_err());
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
+}
+
+/// What `dir` holds, as (path relative to `dir`, contents) for its files, sorted; hidden names too.
+fn tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.push((p.strip_prefix(root).unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A folder moved to another device (a NAS on another drive) can't be renamed there: its files
+/// are copied, checked and only then removed, and Undo brings it back the same way.
+#[test]
+fn a_folder_moves_across_devices_and_back() {
+    let dir = Scratch::new("folder-devices");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/trip");
+    std::fs::create_dir_all(trip.join("day 2")).unwrap();
+    let body: String = (0..300_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), &body);
+    let b = add_file(&mut s, &dir.path("local/trip/day 2/b.jpg"), "B");
+    std::fs::write(trip.join("a.xmp"), b"sidecar").unwrap();
+    let before = tree(&trip);
+    let r = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    let moved = share.join("trip");
+    let (after, there, gone, linked) = (tree(&moved), tree(&share), !trip.exists(), file_of(&s, b) == moved.join("day 2/b.jpg").to_string_lossy());
+    let undone = r.is_ok() && s.execute("edit.undo", &json!({})).is_ok();
+    let (back, share_left) = (tree(&trip), tree(&share));
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_ok(), "moved across devices: {r:?}");
+    assert_eq!(after, before, "every file arrived whole");
+    assert_eq!(there.len(), before.len(), "nothing else (no hidden partial copy) on the share: {there:?}");
+    assert!(gone, "the original folder is gone");
+    assert!(linked, "the photos point at the moved files");
+    assert!(undone, "and back");
+    assert_eq!(back, before);
+    assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
+    assert!(share_left.is_empty(), "no copy left on the other device: {share_left:?}");
+}
+
+/// A link inside a folder moved to another device isn't copied as its target: the move is refused,
+/// the folder stays as it was and nothing is left on the other device.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_a_link_in_it_is_not_moved_across_devices() {
+    let dir = Scratch::new("folder-devices-link");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-folder-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let trip = dir.0.join("local/trip");
+    std::fs::create_dir_all(trip.join("sub")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    std::fs::write(dir.0.join("local/private.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(dir.0.join("local/private.txt"), trip.join("sub/z.xmp")).unwrap();
+    let before = tree(&trip);
+    let r = s.execute("folder.move", &json!({"path": trip.to_string_lossy(), "into": share.to_string_lossy()}));
+    let share_left = tree(&share);
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_err(), "refused: {r:?}");
+    assert_eq!(tree(&trip), before, "the folder is as it was");
+    assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
+    assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
+}
+
+/// A link to a folder moved to another device: the link can't go there, and copying through it would
+/// remove the files of the folder it points at. Refused, with the folder it points at untouched.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_folder_is_not_moved_across_devices_through_it() {
+    let dir = Scratch::new("folder-devices-link-source");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-link-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let target = dir.0.join("local/target");
+    std::fs::create_dir_all(&target).unwrap();
+    add_file(&mut s, &dir.path("local/target/a.jpg"), "A");
+    let link = dir.0.join("local/trip");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let before = tree(&target);
+    let r = s.execute("folder.move", &json!({"path": link.to_string_lossy(), "into": share.to_string_lossy()}));
+    let share_left = tree(&share);
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_err(), "refused: {r:?}");
+    assert_eq!(tree(&target), before, "the folder the link points at keeps its files");
+    assert!(std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()), "the link stays");
+    assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
+}
+
+/// Two photos in `local/trip` in one stack, and a catalog batch that the catalog can only take in part: the photo
+/// goes, then its stack, then an op fails, and putting the stack back needs the photo, which comes later.
+fn torn_folder_session(dir: &Scratch) -> (Session, Op) {
+    let mut s = Session::new();
+    std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    let b = add_file(&mut s, &dir.path("local/trip/b.jpg"), "B");
+    let stack = s.catalog.alloc_stack_id();
+    let group = lightcraft_catalog::Stack { id: stack, photos: vec![a, b], collapsed: false };
+    s.commit("Stack", Op::AddStack { stack: group }).unwrap();
+    let torn = Op::Batch { ops: vec![Op::RemovePhoto { id: a }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+    (s, torn)
+}
+
+/// A folder move to another device that the catalog takes only in part keeps the folder in both places (some photos
+/// point at the copy, the others at the originals). Its undo can't move the folder back onto the originals: it takes
+/// the catalog back and then removes the copy.
+#[test]
+fn a_partly_applied_folder_move_across_devices_can_be_undone() {
+    let dir = Scratch::new("folder-devices-partly");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-partly-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let (mut s, torn) = torn_folder_session(&dir);
+    let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
+    let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
+    let change = crate::cmd::browse::rename_folder_on_disk(&from, &to).unwrap();
+    let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true };
+    let e = s.commit_with_folder("Move Folder", torn, folder).unwrap_err();
+    crate::cmd::browse::keep_partly_applied(&mut s, change);
+    let both = std::path::Path::new(&from).is_dir() && std::path::Path::new(&to).is_dir();
+    let undone = s.execute("edit.undo", &json!({}));
+    let (after, copy_left) = ((s.catalog.to_snapshot(), tree(&dir.0.join("local/trip"))), std::path::Path::new(&to).exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(e, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })), "{e:?}");
+    assert!(both, "the originals and the copy both stay while the step is partly applied");
+    assert!(undone.is_ok(), "the undo isn't refused because the originals are still there: {undone:?}");
+    assert!(after == before, "the catalog and the folder are as they were");
+    assert!(!copy_left, "the copy is removed once the catalog is back");
+}
+
+/// An undo that copies a folder to another device and that the catalog takes only in part keeps the copy: some
+/// photos point at it. Taking back what is left of the step points them at the originals, and only then is the copy
+/// removed.
+#[test]
+fn a_partly_applied_undo_across_devices_keeps_the_copy_until_taken_back() {
+    let dir = Scratch::new("undo-devices-partly");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-undo-partly-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let (mut s, torn) = torn_folder_session(&dir);
+    let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
+    let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
+    let folder = Some(crate::FolderMove { from: from.clone(), to: to.clone(), on_disk: true });
+    s.undo.push(crate::UndoEntry {
+        label: "Move Folder".into(),
+        op: torn,
+        folder,
+        retry_inverse: Vec::new(),
+        retry_sidecars: Vec::new(),
+        copies: None,
+    });
+    let e = s.execute("edit.undo", &json!({}));
+    let kept = tree(&share.join("trip"));
+    let taken_back = s.execute("edit.redo", &json!({}));
+    let (after, copy_left) = ((s.catalog.to_snapshot(), tree(&dir.0.join("local/trip"))), share.join("trip").exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(e, Err(crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. }))), "{e:?}");
+    assert_eq!(kept, before.1, "the copy some photos point at stays");
+    assert!(taken_back.is_ok(), "{taken_back:?}");
+    assert!(after == before, "the catalog and the folder are as they were");
+    assert!(!copy_left, "the copy is removed once the photos point at the originals");
 }
