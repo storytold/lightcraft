@@ -1119,7 +1119,7 @@ fn remove_location_refuses_original_image_with_truncated_xmp_inventory() {
         packet.push_str(&format!("<{}/>", "z".repeat(n)));
     }
     packet.push_str(r#"<exif:GPSLatitude>37,46.494N</exif:GPSLatitude><exif:GPSLongitude>122,15.120W</exif:GPSLongitude></rdf:Description></rdf:RDF></x:xmpmeta>"#);
-    let parsed = lightcraft_meta::parse_xmp(&packet).unwrap();
+    let parsed = lightcraft_meta::parse_xmp_inventory(&packet).unwrap();
     assert!(parsed.properties_truncated, "the fixture really exhausts the key budget");
     assert!(parsed.metadata.gps.is_none(), "the budget hides the coordinates");
 
