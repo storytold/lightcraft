@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn only_v8_with_a_mixer_gets_the_stage() {
+    fn only_v18_with_a_mixer_gets_the_stage() {
         assert!(MixerStage::new(&v18()).is_none());
         let mut s = v18();
         s.calibration.blue_hue = -20.0;

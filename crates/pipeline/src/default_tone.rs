@@ -109,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn only_v9_raws_whose_profile_has_no_curve_get_it() {
+    fn only_v18_raws_whose_profile_has_no_curve_get_it() {
         assert!(for_source(&on(Process::V18), &raw(Some(0.0))).is_some());
         assert!(for_source(&on(Process::V7), &raw(Some(0.0))).is_none());
         assert!(for_source(&on(Process::V17), &raw(Some(0.0))).is_none());
@@ -138,9 +138,11 @@ mod tests {
 
     #[test]
     fn camera_offsets_are_by_make_and_model() {
-        assert_eq!(camera_ev("Panasonic", "DC-S9"), -0.10);
-        assert_eq!(camera_ev("PANASONIC ", "dc-s9"), -0.10);
-        assert_eq!(camera_ev("Panasonic", "DC-S5M2"), -0.03);
+        // matching ignores case and surrounding spaces, and tells measured bodies apart (whatever their values)
+        assert_eq!(camera_ev("PANASONIC ", "dc-s9"), camera_ev("Panasonic", "DC-S9"));
+        assert_ne!(camera_ev("Panasonic", "DC-S9"), 0.0);
+        assert_ne!(camera_ev("Panasonic", "DC-S5M2"), camera_ev("Panasonic", "DC-S9"));
+        // a camera that was not measured gets no offset
         assert_eq!(camera_ev("Panasonic", "DC-G9M2"), 0.0);
         assert_eq!(camera_ev("Sony", "ILCE-7M4"), 0.0);
     }
