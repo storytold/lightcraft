@@ -42,6 +42,12 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### Lens profiles for compact cameras that name no lens
+- Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get
+  their lens profile from the lens database (issue #3855). The lens is built in, so the camera is enough to find it.
+  Photos already in the library pick it up when Enable Lens Corrections is ticked or the database is downloaded. A
+  camera body with an unnamed lens still gets no profile, since any lens could have been on it.
+
 ## 2026-10-31
 
 ### Filter for unrated photos

@@ -82,7 +82,7 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let probed = [1, 2].map(|id| {
-        let m = crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3") };
+        let m = crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), content_hash: None };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
     });
     let mut found = crate::cmd::lens_refresh::apply(&mut s, probed.into()).unwrap();
@@ -146,7 +146,7 @@ fn photos_get_their_profile_when_the_database_arrives() {
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
-    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into() };
+    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into(), content_hash: None };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
     assert!(crate::cmd::lens_refresh::apply(&mut s, vec![(stale, Ok(ok))]).unwrap().is_empty());
     assert!(s.catalog.photo(PhotoId(3)).unwrap().embedded_lens.is_none(), "a stale probe changes nothing");
@@ -154,6 +154,116 @@ fn photos_get_their_profile_when_the_database_arrives() {
     // without file access the command says so instead of clearing anything
     assert!(s.execute("library.refreshLensProfiles", &json!({})).is_err());
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
+}
+
+/// [`DB`] with two compacts: C1 has the lens alone and with a converter on its mount, C2 one profile.
+fn compacts() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(&DB.replace(
+        "</lensdatabase>",
+        r#"<camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 with tele converter</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="62" k1="0.01" /></calibration></lens>
+  <camera><maker>Testcam</maker><model>Compact C2</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+    ))
+    .unwrap()
+}
+
+/// A raw of compact C1 that names no lens.
+fn compact(id: u64) -> Photo {
+    let mut p = raw(id, "", false);
+    p.meta.camera = "Testcam Compact C1".into();
+    p
+}
+
+/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
+/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
+/// file's lens specification picks one when it is read, so the photo is listed.
+#[test]
+fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the compact without a profile, not the body");
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Compact C1"));
+    // a make of several words, as the library joins EXIF make "Testcam Imaging" and model "Compact C2"
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Imaging Compact C2"));
+    assert!(!crate::lens_profiles::has_built_in_lens(&db, "Testcam TC-1") && !crate::lens_profiles::has_built_in_lens(&db, ""));
+}
+
+/// A raw that names no lens and was read in vain is not read at every start, only when the rules that find a lens change,
+/// the database's files are replaced or the user asks. One that wasn't read yet (an offline drive, a new photo) is.
+#[test]
+fn unnamed_lenses_are_looked_up_once_per_rules() {
+    use crate::cmd::lens_refresh::{Missing, automatic, missing, remember_tried};
+    let dir = std::env::temp_dir().join(format!("lc-lens-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = compacts();
+    let ids = |v: Vec<Missing>| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let add = |s: &mut Session, photos: Vec<Photo>| {
+        s.execute_fn("test.add", |s| {
+            for p in photos {
+                s.apply_system(Op::AddPhoto { photo: Box::new(p) })?;
+            }
+            Ok(serde_json::Value::Null)
+        })
+        .unwrap();
+    };
+    // photo 3 is on an offline drive, the other files give no profile
+    let probed = |listed: Vec<Missing>| {
+        listed.into_iter().map(|m| if m.id.0 == 3 { (m, Err("offline".into())) } else { (m, Ok(Default::default())) }).collect()
+    };
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    add(&mut s, vec![compact(1), raw(2, "50mm F1.8", false), compact(3)]);
+    let listed = automatic(&s, &db, false);
+    assert_eq!(ids(listed.clone()), [1, 2, 3], "never looked up");
+    remember_tried(&mut s, &db, &probed(listed)).unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3], "the next start leaves the one read in vain alone");
+    add(&mut s, vec![compact(4)]);
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3, 4], "but not a new one");
+    assert_eq!(ids(missing(&s.catalog, &db, Some(&[PhotoId(1)]), false)), [1], "the user asked");
+    let again = automatic(&s, &db, true);
+    assert_eq!(ids(again.clone()), [1, 2, 3, 4], "the database's files were replaced");
+    remember_tried(&mut s, &db, &again.into_iter().map(|m| (m, Err("offline".into()))).collect()).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [1, 2, 3, 4], "and couldn't be read: tried again");
+    let listed = automatic(&s, &db, false);
+    remember_tried(&mut s, &db, &probed(listed)).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3]);
+    let reading = probed(automatic(&s, &db, true));
+    let (preview_only, preview_checked) = (None, String::new());
+    let content_hash = Some("another file".into());
+    s.commit("Relink Photo", Op::SetContent { id: PhotoId(4), width: 600, height: 400, file_size: 1, content_hash, preview_only, preview_checked })
+        .unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3, 4], "its file was replaced");
+    remember_tried(&mut s, &db, &reading).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3, 4], "while the old one was read");
+    let listed = automatic(&s, &db, false);
+    remember_tried(&mut s, &db, &probed(listed)).unwrap();
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [2, 3]);
+    let named = s.catalog.photo(PhotoId(2)).unwrap().meta.clone();
+    s.apply_system(Op::SetMeta { id: PhotoId(1), meta: Box::new(named) }).unwrap();
+    assert_eq!(ids(automatic(&s, &db, false)), [1, 2, 3], "its lens is named now");
+    let mut other = compacts();
+    other.extend(lightcraft_lensdb::LensDb::parse(DB).unwrap());
+    assert_eq!(ids(automatic(&s, &other, false)), [1, 2, 3, 4], "other data");
+    s.lens_tried_by.0 += 1;
+    assert_eq!(ids(automatic(&s, &db, false)), [1, 2, 3, 4], "other rules");
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {

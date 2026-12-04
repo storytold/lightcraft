@@ -333,6 +333,10 @@ pub struct Session {
     /// The host may offer the lens database at its start, and fetch it after the user's yes
     /// ([`Session::with_lens_auto_download`]; when: [`lensfun_download::fetch_on_start`]).
     pub lens_auto_download: bool,
+    /// The raws that name no lens and were read without finding a profile, by the rules and data `lens_tried_by`
+    /// ([`lens_profiles::rules`]), and the content hash each had. Saved with the library preferences.
+    pub lens_tried: std::collections::BTreeMap<PhotoId, Option<String>>,
+    pub lens_tried_by: (u32, u64),
     /// Reverse geocoding: the parsed place names and their download (`metadata.*PlaceNames`).
     pub place_names: cmd::geocode::PlaceNames,
     /// The user's own list of models to download (`catalog.json` in the models folder), as last read.
@@ -570,6 +574,8 @@ impl Session {
             face_downloads: Default::default(),
             lensfun: Default::default(),
             lens_auto_download: false,
+            lens_tried_by: Default::default(),
+            lens_tried: Default::default(),
             place_names: Default::default(),
             face_catalog: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
