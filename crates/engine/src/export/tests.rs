@@ -1737,8 +1737,13 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
 fn a_batch_is_prepared_a_step_at_a_time() {
     let mut s = crate::Session::with_demo();
     let ids: Vec<_> = s.visible().iter().copied().take(5).collect();
-    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
-    let whole: Vec<_> = prepare_batch(&mut s, &ids, &o).unwrap().iter().map(|i| (i.photo, i.file_name.clone())).collect();
+    // viewing an album: its name and the day name the batch's subfolder, as prepare_batch does it
+    let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    s.source = crate::LibrarySource::Album(lightcraft_catalog::AlbumId(album));
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40, "subfolder": "{album}/{date}"}));
+    let item = |i: &PreparedExport| (i.photo, i.file_name.clone(), i.subfolder.clone());
+    let whole: Vec<_> = prepare_batch(&mut s, &ids, &o).unwrap().iter().map(item).collect();
+    assert!(whole.iter().all(|w| w.2.starts_with("Trip/") && w.2.len() > "Trip/".len()), "{whole:?}");
     let mut prep = BatchPrep::new(&s, ids.clone());
     assert_eq!((prep.total(), prep.prepared()), (5, 0));
     let mut calls = 0;
@@ -1752,7 +1757,7 @@ fn a_batch_is_prepared_a_step_at_a_time() {
         }
         assert!(calls < 10_000, "the batch gets prepared");
     }
-    let got: Vec<_> = prep.into_items().iter().map(|i| (i.photo, i.file_name.clone())).collect();
+    let got: Vec<_> = prep.into_items().iter().map(item).collect();
     assert_eq!(got, whole);
     // told to go on, one call does it all
     let mut prep = BatchPrep::new(&s, ids.clone());
