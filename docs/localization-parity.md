@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-10-13 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6 · **Changes:** [revision history](#revision-history)
+> **Last reviewed:** 2026-12-04 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6 · **Changes:** [revision history](#revision-history)
 
 How far each interface language is from `full`. How to add or maintain a language is in
 [localization.md](localization.md); per-language notes are in `localization-<code>.md`
@@ -77,7 +77,7 @@ string follows that.
 | Georgian | `ka` | 2,398 / 2,398 (100%: every plain and formats message any catalog has on 2026-10-12, plus the 27 display labels and 397 What's New lines no other catalog translates) | Geor: no craft-fonts face yet (boxes until one is available) | yes (native speaker) | partial (lower-layer errors English) | 2–4 h (+ a Georgian face) |
 | Finnish | `fi` | 2,610 / 3,308 (79%, measured 2026-10-17: 2,313 plain + 297 formats; the rest is What's New) | Latin (Inter) | yes (written with an agent; native-speaker review by @roopeg) | partial (lower-layer errors English) | 3–5 h |
 | Polish | `pl` | 2,159 messages + 291 formats; every format message translated (2026-10-15) | Latin (Inter) | no (AI-drafted; follow-up by a native speaker) | partial (lower-layer errors English) | 2–4 h (full native review) |
-| Lithuanian | `lt` | 3,906 / 3,906 known plain catalog keys + 345 / 345 formats; 413 What's New lines still English (2026-12-04) | Latin (Inter) | no (AI-assisted; native-speaker review pending) | partial (What's New and lower-layer errors English) | 2–4 h (What's New and native review) |
+| Lithuanian | `lt` | 3,906 / 3,906 known plain catalog keys + 345 / 345 formats; all 413 distinct What's New lines translated (2026-12-04) | Latin (Inter) | no (AI-assisted; native-speaker review pending) | partial (lower-layer errors English; native review pending) | 2–4 h (native review and lower-layer errors) |
 
 Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
 (Thai needs shaping and line breaking without spaces). Each Latin-script one is ~10–16 h; Thai
@@ -103,6 +103,8 @@ Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
 ## Revision history
 
 | Date | Change | Summary |
+|---|---|---|
+| 2026-12-04 | major | Lithuanian (`lt`): translated all 413 distinct What's New lines; no untranslated lines remain in `docs/whats-new.md`; structural and placeholder checks still pending |
 |---|---|---|
 | 2026-10-26 | minor | Vietnamese (`vi`): 421 missing plain interface messages translated (2,658 plain + 307 formats = 2,965 messages; 0 missing non-What's New plain or format messages in `translation_gaps_report`) |
 | 2026-10-19 | minor | Indonesian interface catalog (`id`): every plain and formats message any catalog has, plus 69 command labels; What's New left in English |
