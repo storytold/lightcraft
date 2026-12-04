@@ -185,10 +185,11 @@ pub struct UiState {
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
     /// The photo shown in the loupe without a size in pixels (an online-only file of a cloud folder,
-    /// listed from its metadata) whose file was re-read when it was opened (#4857): not again while it
-    /// stays shown, and again at its next opening if it still has no size.
+    /// listed from its metadata) whose file was re-read when it was opened, and the drawing pass the
+    /// loupe last showed it in (#4857): not read again while it stays shown, and again at its next
+    /// opening (from another photo or from the grid) if it still has no size.
     #[serde(skip)]
-    pub sized_on_open: Option<u64>,
+    pub sized_on_open: Option<(u64, u64)>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
     /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
