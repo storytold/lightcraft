@@ -207,27 +207,37 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
             put(o, path, json!(v));
         }
     };
+    // Lightroom renders with the Light sliders of the photo's process version and ignores the other
+    // set, which newer versions store too (the `…2012` ones at 0 on an older-process photo, the
+    // older ones a photo had before it moved to 2012). An explicit process version decides (2012
+    // is 6.6 and later); a packet without one, such as a preset, is older when it has no `…2012`
+    // fields.
+    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
+    let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
+    // the set Lightroom ignores is still read, so it isn't reported as unmapped
+    let current = |o: &mut Value, crs: &str, path: &str| {
+        if let Some(v) = num(props, &format!("crs:{crs}"))
+            && !older
+        {
+            put(o, path, json!(v));
+        }
+    };
     // ---- Light (process version 2012+ names)
-    n(o, "Exposure2012", "light.exposure");
-    n(o, "Contrast2012", "light.contrast");
-    n(o, "Highlights2012", "light.highlights");
-    n(o, "Shadows2012", "light.shadows");
-    n(o, "Whites2012", "light.whites");
-    n(o, "Blacks2012", "light.blacks");
+    current(o, "Exposure2012", "light.exposure");
+    current(o, "Contrast2012", "light.contrast");
+    current(o, "Highlights2012", "light.highlights");
+    current(o, "Shadows2012", "light.shadows");
+    current(o, "Whites2012", "light.whites");
+    current(o, "Blacks2012", "light.blacks");
     // Lightroom's Light panel "HDR" button
     if let Some(on) = boolean(props, "crs:HDREditMode") {
         put(o, "hdr.enabled", json!(on));
     }
     // older process versions (most `.lrtemplate` presets): approximate the 2012 sliders from the
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
-    let has = |o: &Value, path: &str| path.split('.').try_fold(o, |v, k| v.get(k)).is_some();
-    // presets written by newer versions keep the old fields at their defaults: ignore them there
-    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
     let old = |o: &mut Value, crs: &str, path: &str, f: &dyn Fn(f64) -> f64| {
-        let v = num(props, &format!("crs:{crs}"));
-        if !pv2012
-            && !has(o, path)
-            && let Some(v) = v
+        if let Some(v) = num(props, &format!("crs:{crs}"))
+            && older
         {
             put(o, path, json!(f(v).clamp(-100.0, 100.0)));
         }
@@ -240,7 +250,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     old(o, "Brightness", "light.whites", &|v| (v - 50.0) * 0.6);
     // ---- Presence
     n(o, "Texture", "effects.texture");
-    n(o, "Clarity2012", "effects.clarity");
+    current(o, "Clarity2012", "effects.clarity");
     old(o, "Clarity", "effects.clarity", &|v| v);
     n(o, "Dehaze", "effects.dehaze");
     n(o, "Vibrance", "color.vibrance");
@@ -374,10 +384,8 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // An older process version's raw sharpening default (25) is an untouched photo's, like its
     // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
     // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
-    // An explicit process version decides (2012 is 6.6 and later); a packet without one is older
-    // when it has no `…2012` fields.
+    // The process version decides as for the Light sliders above.
     let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
-    let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
     if !(raw && older && num(props, "crs:Sharpness") == Some(25.0)) {
         n(o, "Sharpness", "detail.sharpen_amount");
     }
