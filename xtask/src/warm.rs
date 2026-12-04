@@ -300,7 +300,11 @@ fn drift_warning(seed: &Path, then: &SeedState, now: Result<SeedState, String>) 
 /// For `cargo xtask ci`: a warning when this checkout's target directory was warmed and the seed
 /// has moved since (see the module docs). Never fails.
 pub fn seed_drift(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(target_dir(root).join(RECORD)).ok()?;
+    seed_drift_from_record(&target_dir(root).join(RECORD))
+}
+
+fn seed_drift_from_record(record: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(record).ok()?;
     let (seed, then) = SeedState::parse(&text)?;
     drift_warning(&seed, &then, SeedState::read(&seed))
 }
@@ -539,10 +543,11 @@ mod tests {
         let committed = SeedState::read(&dir).unwrap();
         assert!(committed.head != clean.head && committed.changes.is_none());
         // the record a warm writes, read back and compared with the seed as it is now
-        let (seed, then) = SeedState::parse(&committed.record(&dir)).unwrap();
-        assert_eq!(drift_warning(&seed, &then, SeedState::read(&seed)), None);
+        let record = dir.join("warm-record");
+        std::fs::write(&record, committed.record(&dir)).unwrap();
+        assert!(seed_drift_from_record(&record).is_none(), "preflight sees the unchanged seed");
         std::fs::write(dir.join("fixture.txt"), "four").unwrap();
-        assert!(drift_warning(&seed, &then, SeedState::read(&seed)).is_some());
+        assert!(seed_drift_from_record(&record).is_some(), "a final check sees edits made during CI");
         assert!(SeedState::read(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
