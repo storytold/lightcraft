@@ -156,6 +156,10 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// A folder copied to another drive by a step the catalog took only in part: the originals and
+    /// the copies are both on disk. This step moves no folder; once the catalog has taken it, the
+    /// copies (each only while it is still the file checked) are removed.
+    pub(crate) copies: Option<Arc<rename::Copied>>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -809,7 +813,14 @@ impl Session {
             }
         }
         self.pending_log.push(fwd);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            copies: None,
+        });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > 1000 {
             let mut dropped = self.undo.remove(0);
@@ -949,7 +960,7 @@ impl Session {
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Folder moves and partially applied file steps stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
+        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.copies.is_some()) {
             return;
         }
         let tail = self.undo.split_off(self.undo.len() - n);
@@ -960,6 +971,7 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            copies: None,
         });
     }
 
@@ -995,6 +1007,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            copies: None,
         });
         Ok(e.label)
     }
@@ -1014,7 +1027,9 @@ impl Session {
             }
             op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
         };
-        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+        // (copies a move to another drive left beside their originals go with it: taking it back points the photos at the
+        // originals, and only then are the copies removed)
+        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new(), copies: e.copies.take() })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1041,6 +1056,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            copies: None,
         });
         Ok(e.label)
     }
@@ -1073,8 +1089,9 @@ impl Session {
         rename::validate_sidecars(fs, &entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         // Repair discarded file steps before another path change can stale their exact paths.
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
-        // the folder to rename on disk, if the step has one
-        let on_disk = entry.folder.as_ref().filter(|f| f.on_disk);
+        // the folder to rename on disk, if the step has one (one whose copies are already beside the originals moves nothing)
+        let own_copies = entry.copies.clone();
+        let on_disk = entry.folder.as_ref().filter(|f| f.on_disk && own_copies.is_none());
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
@@ -1109,6 +1126,10 @@ impl Session {
                 if let Some(c) = change.take() {
                     c.finish();
                 }
+                // the photos point at the originals again: the copies beside them can go
+                if let Some(Err(e)) = own_copies.as_deref().map(rename::Copied::remove_copies) {
+                    log::warn!("the folder copied to another drive was taken back, but some of the copy was kept: {e}");
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -1126,9 +1147,12 @@ impl Session {
                 }
             }
             Err(e) => {
-                if matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
+                let partly = matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
+                if partly {
                     // the step changed the catalog in part: the journal has to say so
                     self.pending_log.push(entry.op.clone());
+                    // what is left of it points photos back where this step's own copies are: they stay
+                    entry.copies = None;
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
                 let moved_back = rename::move_all(fs, &back);
@@ -1153,7 +1177,15 @@ impl Session {
                         e => EngineError::Other(format!("{e}; {moved}")),
                     });
                 }
-                undo_folder();
+                match change.take() {
+                    // a copy to another drive the catalog took in part: some photos point at the copies, the others at
+                    // the originals, so both stay until what is left of the step is taken back
+                    Some(c) if partly && c.is_copy() => entry.copies = c.into_copies(),
+                    Some(c) => {
+                        let _ = c.revert();
+                    }
+                    None => {}
+                }
                 Err(e)
             }
         }

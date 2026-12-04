@@ -510,7 +510,15 @@ fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", f.path.display())))?;
     RealFs.rename_no_replace(&f.path, &aside)?;
     if f.stamp.is_some() && Stamp::of(&aside).ok() == f.stamp {
-        return std::fs::remove_file(&aside);
+        // (a share that drops now leaves the file under the hidden name: it gets its own name back)
+        return std::fs::remove_file(&aside).map_err(|e| match RealFs.rename_no_replace(&aside, &f.path) {
+            Ok(()) => std::io::Error::new(e.kind(), format!("{}: {e}", f.path.display())),
+            Err(e2) => std::io::Error::other(format!(
+                "{}: {e}; it could not be given its name back either ({e2}): it is now {}",
+                f.path.display(),
+                aside.display()
+            )),
+        });
     }
     let kept = format!("{} changed after it was copied and checked, so it was kept", f.path.display());
     Err(match RealFs.rename_no_replace(&aside, &f.path) {

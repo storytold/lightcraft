@@ -371,6 +371,10 @@ fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<cra
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            // the link moves, not the folder it points at: copying through it would remove the target's files
+            if is_link(src) {
+                return Err(format!("{from} is a link, which can't be moved to another drive: move or remove it first"));
+            }
             crate::rename::move_folder_across_volumes(src, dst).map(Some).map_err(|e| format!("{from} → {to}: {e}"))
         }
         Err(e) => Err(format!("{from} → {to}: {e}")),
@@ -397,6 +401,17 @@ impl FolderChange {
         {
             log::warn!("moved {} to {}, but some of the original was kept: {e}", self.from, self.to);
         }
+    }
+
+    /// A copy to another drive, whose originals are all still in place.
+    pub(crate) fn is_copy(&self) -> bool {
+        self.copied.is_some()
+    }
+
+    /// The change stays unsettled, with the originals and the copies both on disk: what was copied, for the step
+    /// that settles it later (`None` for a change that copied nothing).
+    pub(crate) fn into_copies(self) -> Option<std::sync::Arc<crate::rename::Copied>> {
+        self.copied.map(std::sync::Arc::new)
     }
 
     /// Undo the change on disk: a renamed folder gets its old name back, a copy to another drive
@@ -786,9 +801,8 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     let folder = crate::FolderMove { from: to.to_string(), to: from.to_string(), on_disk: true };
     if let Err(e) = s.commit_with_folder(&label, Op::Batch { ops }, folder) {
         if matches!(e, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })) {
-            // part of it stays, and the undo step that takes it back renames the folder: it stays where it is (a copy
-            // to another drive keeps its originals too, where the photos not relinked still point)
-            drop(change);
+            // part of it stays, and the undo step that takes it back renames the folder: it stays where it is
+            keep_partly_applied(s, change);
             return Err(e.to_string());
         }
         // the catalog didn't take it: put the folder back where the photos still point
@@ -798,6 +812,17 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     change.finish();
     follow_folder(s, &from, &to);
     Ok(n)
+}
+
+/// A folder change whose step the catalog took only in part. A rename stays, for the step's undo to rename it back.
+/// A copy to another drive keeps its originals too, where the photos not relinked still point: the undo step can't
+/// move the folder back onto them, so it only takes the catalog back and then removes the checked copies.
+pub(crate) fn keep_partly_applied(s: &mut Session, change: FolderChange) {
+    if let Some(copies) = change.into_copies()
+        && let Some(e) = s.undo.last_mut()
+    {
+        e.copies = Some(copies);
+    }
 }
 
 /// Whether `path` is the user's home folder or one of its standard places (Pictures, Desktop,

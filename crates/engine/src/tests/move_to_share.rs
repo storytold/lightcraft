@@ -377,3 +377,105 @@ fn a_folder_with_a_link_in_it_is_not_moved_across_devices() {
     assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
     assert_eq!(file_of(&s, a), dir.path("local/trip/a.jpg"));
 }
+
+/// A link to a folder moved to another device: the link can't go there, and copying through it would
+/// remove the files of the folder it points at. Refused, with the folder it points at untouched.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_folder_is_not_moved_across_devices_through_it() {
+    let dir = Scratch::new("folder-devices-link-source");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-link-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    let target = dir.0.join("local/target");
+    std::fs::create_dir_all(&target).unwrap();
+    add_file(&mut s, &dir.path("local/target/a.jpg"), "A");
+    let link = dir.0.join("local/trip");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let before = tree(&target);
+    let r = s.execute("folder.move", &json!({"path": link.to_string_lossy(), "into": share.to_string_lossy()}));
+    let share_left = tree(&share);
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(r.is_err(), "refused: {r:?}");
+    assert_eq!(tree(&target), before, "the folder the link points at keeps its files");
+    assert!(std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()), "the link stays");
+    assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
+}
+
+/// Two photos in `local/trip` in one stack, and a catalog batch that the catalog can only take in part: the photo
+/// goes, then its stack, then an op fails, and putting the stack back needs the photo, which comes later.
+fn torn_folder_session(dir: &Scratch) -> (Session, Op) {
+    let mut s = Session::new();
+    std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    let b = add_file(&mut s, &dir.path("local/trip/b.jpg"), "B");
+    let stack = s.catalog.alloc_stack_id();
+    let group = lightcraft_catalog::Stack { id: stack, photos: vec![a, b], collapsed: false };
+    s.commit("Stack", Op::AddStack { stack: group }).unwrap();
+    let torn = Op::Batch { ops: vec![Op::RemovePhoto { id: a }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+    (s, torn)
+}
+
+/// A folder move to another device that the catalog takes only in part keeps the folder in both places (some photos
+/// point at the copy, the others at the originals). Its undo can't move the folder back onto the originals: it takes
+/// the catalog back and then removes the copy.
+#[test]
+fn a_partly_applied_folder_move_across_devices_can_be_undone() {
+    let dir = Scratch::new("folder-devices-partly");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-partly-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let (mut s, torn) = torn_folder_session(&dir);
+    let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
+    let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
+    let change = crate::cmd::browse::rename_folder_on_disk(&from, &to).unwrap();
+    let folder = crate::FolderMove { from: to.clone(), to: from.clone(), on_disk: true };
+    let e = s.commit_with_folder("Move Folder", torn, folder).unwrap_err();
+    crate::cmd::browse::keep_partly_applied(&mut s, change);
+    let both = std::path::Path::new(&from).is_dir() && std::path::Path::new(&to).is_dir();
+    let undone = s.execute("edit.undo", &json!({}));
+    let (after, copy_left) = ((s.catalog.to_snapshot(), tree(&dir.0.join("local/trip"))), std::path::Path::new(&to).exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(e, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })), "{e:?}");
+    assert!(both, "the originals and the copy both stay while the step is partly applied");
+    assert!(undone.is_ok(), "the undo isn't refused because the originals are still there: {undone:?}");
+    assert!(after == before, "the catalog and the folder are as they were");
+    assert!(!copy_left, "the copy is removed once the catalog is back");
+}
+
+/// An undo that copies a folder to another device and that the catalog takes only in part keeps the copy: some
+/// photos point at it. Taking back what is left of the step points them at the originals, and only then is the copy
+/// removed.
+#[test]
+fn a_partly_applied_undo_across_devices_keeps_the_copy_until_taken_back() {
+    let dir = Scratch::new("undo-devices-partly");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-undo-partly-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let (mut s, torn) = torn_folder_session(&dir);
+    let (from, to) = (dir.path("local/trip"), share.join("trip").to_string_lossy().to_string());
+    let before = (s.catalog.to_snapshot(), tree(&dir.0.join("local/trip")));
+    let folder = Some(crate::FolderMove { from: from.clone(), to: to.clone(), on_disk: true });
+    s.undo.push(crate::UndoEntry {
+        label: "Move Folder".into(),
+        op: torn,
+        folder,
+        retry_inverse: Vec::new(),
+        retry_sidecars: Vec::new(),
+        copies: None,
+    });
+    let e = s.execute("edit.undo", &json!({}));
+    let kept = tree(&share.join("trip"));
+    let taken_back = s.execute("edit.redo", &json!({}));
+    let (after, copy_left) = ((s.catalog.to_snapshot(), tree(&dir.0.join("local/trip"))), share.join("trip").exists());
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(matches!(e, Err(crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. }))), "{e:?}");
+    assert_eq!(kept, before.1, "the copy some photos point at stays");
+    assert!(taken_back.is_ok(), "{taken_back:?}");
+    assert!(after == before, "the catalog and the folder are as they were");
+    assert!(!copy_left, "the copy is removed once the photos point at the originals");
+}
