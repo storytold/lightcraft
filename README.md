@@ -637,6 +637,7 @@ Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They ar
 | Build | File |
 |---|---|
 | x86_64 | `lightcraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `lightcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 
