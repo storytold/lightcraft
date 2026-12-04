@@ -829,6 +829,17 @@ fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
     Arc::new(p.import_defaults())
 }
 
+/// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
+/// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
+fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
+    let Some(crop) = partial.get("crop") else { return };
+    let cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    if cropped.crop != p.develop.crop {
+        p.develop = Arc::new(cropped);
+        p.edited = Some(now.to_string());
+    }
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -1445,7 +1456,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
         }
-        if !src.settings.is_empty() && !src.untouched && !keep_develop {
+        if !src.settings.is_empty() && !keep_develop {
             match mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
@@ -1454,6 +1465,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
+                Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok((partial, unknown)) => {
                     p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
                     p.edited = Some(now.clone());

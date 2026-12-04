@@ -179,6 +179,30 @@ fn a_photo_lightroom_marks_untouched_imports_without_its_catalog_settings() {
     assert!(copy.edited.is_some());
     assert_ne!(copy.develop.light, master.develop.light);
 }
+/// Lightroom doesn't count a crop as a develop adjustment: a cropped photo it marks untouched
+/// keeps its crop, and only its crop; one with an uncropped frame stays unedited.
+#[test]
+fn a_photo_lightroom_marks_untouched_keeps_its_crop() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let master = data.photos.iter_mut().find(|p| p.source_id == 1).unwrap();
+    master.settings = "s = { ProcessVersion = \"5.7\", Brightness = 0, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.9, CropBottom = 0.8 }".into();
+    let copy = data.photos.iter_mut().find(|p| p.source_id == 2).unwrap();
+    copy.settings =
+        "s = { ProcessVersion = \"5.7\", Brightness = 0, CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 0 }".into();
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    let full = lightcraft_develop::DevelopSettings::default();
+    assert!(master.edited.is_some(), "a crop is an edit");
+    assert_ne!(master.develop.crop, full.crop);
+    assert!(master.develop.crop.geometry.rect.width() < 1.0);
+    assert_eq!(master.develop.light, full.light, "the crop alone, not the older process's sliders");
+    assert!(r["unmapped"].get("1").is_none());
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert!(copy.edited.is_none(), "an uncropped frame is no edit");
+    assert_eq!(copy.develop.crop, full.crop);
+}
 /// An untouched virtual copy of an edited master has the master's import look, not the master's
 /// edits it was cloned from (review of #4729).
 #[test]
