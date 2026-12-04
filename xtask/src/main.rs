@@ -70,8 +70,8 @@ commands:
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
                   translation gaps report. Prints how many tests each binary lists (includes ignored tests)
   shard-map [--shards N] [--fresh] | --check
-                  time every test module path (RUST_TEST_THREADS=2; cached in target/shard-times.json, --fresh
-                  retimes), split those too big for one shard, and write xtask/shard-map.json,
+                  time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
+                  --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,
                   balanced over N shards (default: the map's count); --check: every test runs in some shard
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite and CC0 raw samples (raw.pixls.us) into corpus/ and checks their sha256
@@ -180,6 +180,14 @@ pub fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn metadata() -> Result<serde_json::Value, String> {

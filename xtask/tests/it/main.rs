@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -136,14 +137,16 @@ fn a_filter_that_counts_other_modules_does_not_inflate_the_split_budget() {
     ws.fake_cargo(&[("sample", "printf '%s\\n' 'big::child::a: test' 'big::b: test' 'tests::c: test' 'a::tests::d: test'")]);
     // Synthetic cached times keep the split decision independent of the test machine's speed.
     // Counting `tests::` again would make the budget large enough to keep `big` whole.
-    let cache = json!({
-        "fixture/test/sample|big::": 12,
-        "fixture/test/sample|big::child::": 10,
-        "fixture/test/sample|a::": 2,
-        "fixture/test/sample|tests::": 100,
-        "fixture/test/sample|--skip big::child:: --skip a::": 11,
-        "fixture/test/sample|--skip big:: --skip a::": 11,
-    });
+    let fingerprint = Sha256::digest(fs::read(ws.0.join("sample")).unwrap());
+    let key = format!("fixture/test/sample|{fingerprint:x}");
+    let cache = json!({(key): {
+        "big::": 12,
+        "big::child::": 10,
+        "a::": 2,
+        "tests::": 100,
+        "--skip big::child:: --skip a::": 11,
+        "--skip big:: --skip a::": 11,
+    }});
     fs::create_dir(ws.0.join("target")).unwrap();
     fs::write(ws.0.join("target/shard-times.json"), cache.to_string()).unwrap();
     let output = ws.xtask(&["shard-map"]).output().unwrap();
@@ -151,4 +154,59 @@ fn a_filter_that_counts_other_modules_does_not_inflate_the_split_budget() {
     let map: serde_json::Value = serde_json::from_slice(&fs::read(ws.0.join("xtask/shard-map.json")).unwrap()).unwrap();
     let units = &map["binaries"]["fixture/test/sample"];
     assert!(units["big::child"].is_number() && units["big"].is_null(), "{units}");
+}
+
+#[test]
+fn a_rebuilt_binary_is_retimed_without_retiming_unchanged_binaries() {
+    let ws = Workspace::new("rebuilt", REST_ONLY);
+    let sample = |marker| format!("if [ \"$1\" = --list ]; then echo 'module::case: test'; else echo {marker} >> timed; fi");
+    ws.fake_cargo(&[("changed", &sample("old")), ("stable", &sample("stable"))]);
+    fs::create_dir(ws.0.join("target")).unwrap();
+    let generate = || {
+        let output = ws.xtask(&["shard-map"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    generate();
+    let binary = ws.0.join("changed");
+    let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+    // Same path, size and mtime, but not the same executable content.
+    ws.executable("changed", &sample("new"));
+    fs::File::open(binary).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    generate();
+    generate();
+    let invocations = fs::read_to_string(ws.0.join("xtask/timed")).unwrap();
+    assert_eq!(invocations.lines().collect::<Vec<_>>(), ["old", "stable", "new"]);
+}
+
+#[test]
+fn a_failed_start_preserves_the_map_and_does_not_supply_a_timing() {
+    let ws = Workspace::new("spawn-error", REST_ONLY);
+    ws.fake_cargo(&[(
+        "sample",
+        r#"
+if [ "$1" = --list ]; then
+    echo 'module::case: test'
+    if [ ! -e repaired ]; then chmod a-x "$0"; fi
+else
+    echo ran >> timed
+    exit 5
+fi"#,
+    )]);
+    fs::create_dir(ws.0.join("target")).unwrap();
+    let generate = || ws.xtask(&["shard-map"]).output().unwrap();
+    let failed = generate();
+    let unchanged = fs::read_to_string(ws.0.join("xtask/shard-map.json")).unwrap() == REST_ONLY;
+    assert!(!failed.status.success() && unchanged, "{failed:?}; map unchanged: {unchanged}");
+    let (_, stderr) = text(&failed);
+    assert!(stderr.contains("fixture/test/sample") && stderr.contains("failed to spawn"), "{stderr}");
+
+    // Repair without changing the executable bytes. Once it starts, even a nonzero exit
+    // remains a real sample, so the next rebalance should reuse it.
+    fs::set_permissions(ws.0.join("sample"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(ws.0.join("xtask/repaired"), "").unwrap();
+    for _ in 0..2 {
+        let output = generate();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(fs::read_to_string(ws.0.join("xtask/timed")).unwrap(), "ran\n");
 }
