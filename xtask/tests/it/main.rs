@@ -45,7 +45,9 @@ impl Workspace {
     }
 
     fn xtask(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        // The build-once gate relocates the exact Cargo-built xtask helper along with this harness.
+        let xtask = std::env::var_os("LIGHTCRAFT_XTASK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_xtask").into());
+        let mut command = Command::new(xtask);
         command
             .args(args)
             .current_dir(&self.0)

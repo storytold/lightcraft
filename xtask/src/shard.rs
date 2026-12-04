@@ -81,7 +81,7 @@ pub(crate) fn parse_map(json: &str) -> Result<Map, String> {
     Ok(Map { shards, binaries })
 }
 
-fn load_map(root: &Path) -> Result<Map, String> {
+pub(crate) fn load_map(root: &Path) -> Result<Map, String> {
     let path = root.join(MAP_FILE);
     let json = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_map(&json)
@@ -95,14 +95,14 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    fn args(&self) -> Vec<String> {
+    pub(crate) fn args(&self) -> Vec<String> {
         let skips = self.skips.iter().flat_map(|s| ["--skip".to_owned(), s.clone()]);
         self.filters.iter().cloned().chain(skips).collect()
     }
 
     /// Whether libtest runs `test` under these arguments: a filter (if any) is a substring of its
     /// name and no skip is.
-    fn selects(&self, test: &str) -> bool {
+    pub(crate) fn selects(&self, test: &str) -> bool {
         (self.filters.is_empty() || self.filters.iter().any(|f| test.contains(f.as_str()))) && !self.skips.iter().any(|s| test.contains(s.as_str()))
     }
 }
@@ -123,6 +123,7 @@ pub(crate) fn select(modules: Option<&BTreeMap<String, usize>>, shard: Shard) ->
 }
 
 /// One libtest executable the workspace test build produced.
+#[derive(Debug)]
 pub(crate) struct TestBinary {
     /// `<package>/<kind>/<target>`, e.g. `lightcraft-ui-egui/lib/lightcraft_ui_egui`: the map's key
     pub key: String,
@@ -134,14 +135,21 @@ pub(crate) struct TestBinary {
 /// Build every workspace test target as `ci` does (`--workspace --lib --bins --tests`, so the
 /// artifacts are the full run's) and list the test binaries.
 pub(crate) fn test_binaries() -> Result<Vec<TestBinary>, String> {
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
+    test_artifacts(false).map(|(tests, _)| tests)
+}
+
+/// Cargo also builds the normal CLI and xtask for integration tests (`CARGO_BIN_EXE_*`).
+/// Archive those exact executables rather than substituting a different build or a unit harness.
+pub(crate) fn test_artifacts(locked: bool) -> Result<(Vec<TestBinary>, BTreeMap<String, String>), String> {
+    let what =
+        if locked { "cargo test --locked --workspace --no-run --lib --bins --tests" } else { "cargo test --workspace --no-run --lib --bins --tests" };
     eprintln!("$ {what}");
-    let out = cargo()
-        .args(["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"])
-        .args(super::ci::TEST_TARGETS)
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    let mut command = cargo();
+    command.args(["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]).args(super::ci::TEST_TARGETS);
+    if locked {
+        command.arg("--locked");
+    }
+    let out = command.stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if !out.status.success() {
         return Err(format!("{what}: exited with {}", out.status));
     }
@@ -152,15 +160,27 @@ pub(crate) fn test_binaries() -> Result<Vec<TestBinary>, String> {
         .filter_map(|p| Some((p["manifest_path"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
         .collect();
     let mut binaries = Vec::new();
+    let mut helpers = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
+        if msg["reason"] != "compiler-artifact" {
             continue;
         }
         let (Some(exe), Some(manifest)) = (msg["executable"].as_str(), msg["manifest_path"].as_str()) else { continue };
         let Some(package) = names.get(manifest) else { continue };
         let kind = msg["target"]["kind"][0].as_str().unwrap_or("?");
         let target = msg["target"]["name"].as_str().unwrap_or("?");
+        if msg["profile"]["test"] != true {
+            if locked
+                && kind == "bin"
+                && target == package
+                && super::prebuilt::is_helper(target)
+                && helpers.insert(target.to_owned(), exe.to_owned()).is_some()
+            {
+                return Err(format!("more than one {target} helper executable in test build"));
+            }
+            continue;
+        }
         binaries.push(TestBinary {
             key: format!("{package}/{kind}/{target}"),
             package: package.clone(),
@@ -168,7 +188,7 @@ pub(crate) fn test_binaries() -> Result<Vec<TestBinary>, String> {
             exe: exe.to_owned(),
         });
     }
-    Ok(binaries)
+    Ok((binaries, helpers))
 }
 
 /// The command that runs a test binary as `cargo test` would: from its package directory, with
@@ -237,7 +257,7 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, skip_log: &Path) -> Result<()
 }
 
 /// Whether `test` is in module path `path`.
-fn within(test: &str, path: &str) -> bool {
+pub(crate) fn within(test: &str, path: &str) -> bool {
     test.strip_prefix(path).is_some_and(|rest| rest.starts_with("::"))
 }
 

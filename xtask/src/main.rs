@@ -13,6 +13,7 @@ mod ci_report;
 mod ico;
 mod layers;
 mod parity;
+mod prebuilt;
 mod roots;
 mod shard;
 mod stats;
@@ -69,6 +70,10 @@ commands:
   ci --shard K/N  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
                   translation gaps report. Prints how many tests each binary lists (includes ignored tests)
+  ci --archive-tests DIR
+                  run the doctests and stage the workspace libtest binaries and shard manifest in DIR
+  ci --shard K/N --prebuilt DIR
+                  verify and run the shard from DIR without building workspace test binaries
   shard-map [--shards N] [--fresh] | --check
                   time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
                   --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,

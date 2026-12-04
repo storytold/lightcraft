@@ -1,7 +1,7 @@
 use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
-use super::{Command, Path, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard};
+use super::{Command, Path, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, prebuilt, root, roots, run, shard};
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
@@ -166,6 +166,12 @@ fn translation_gaps() {
 }
 
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
+    if let Some(args) = args.strip_prefix(&["--archive-tests"]) {
+        return match args {
+            [dir] => prebuilt::build(&root(), Path::new(dir)),
+            _ => Err("ci: --archive-tests needs exactly one empty directory".into()),
+        };
+    }
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
     let quick = args.contains(&"--quick");
@@ -175,10 +181,16 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard_at = args.iter().position(|a| *a == "--shard");
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
+    let prebuilt_at = args.iter().position(|a| *a == "--prebuilt");
+    let archive = prebuilt_at.map(|i| args.get(i + 1).copied().ok_or("ci: --prebuilt needs a directory")).transpose()?;
+    if archive.is_some() && shard.is_none() {
+        return Err("ci: --prebuilt requires --shard".into());
+    }
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard")
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--prebuilt")
             && base_at.is_none_or(|b| *i != b + 1)
             && shard_at.is_none_or(|s| *i != s + 1)
+            && prebuilt_at.is_none_or(|p| *i != p + 1)
     });
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
@@ -214,6 +226,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     } else {
         None
     };
+    let prebuilt = archive.map(|dir| prebuilt::Prebuilt::open(&root, Path::new(dir))).transpose()?;
     let report_dir = ci_report::prepare(&root)?;
     let started = std::time::Instant::now();
     let started_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -231,7 +244,15 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if gpu.borrow().is_null() {
             eprintln!("\n=== ci: GPU probe ===");
             let t = std::time::Instant::now();
-            let mut found = ci_report::gpu(probe_gpu, hardware);
+            let mut found = ci_report::gpu(
+                |backend| match &prebuilt {
+                    Some(prebuilt) => prebuilt
+                        .diagnostic("lightcraft-gpu/test/it", "gpu_probe::gpu_probe", true, &ci_report::skip_log(&root, "test"))
+                        .and_then(|c| run_probe(c, backend)),
+                    None => probe_gpu(backend),
+                },
+                hardware,
+            );
             found["seconds"] = serde_json::json!(t.elapsed().as_secs_f64());
             *gpu.borrow_mut() = found;
         }
@@ -285,11 +306,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "test",
             Box::new(|| match &plan {
                 Some(p) if !p.workspace_wide => test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
-                // shard 1 also runs the doctests, as the probe and the translation gaps below
-                _ => match shard {
-                    Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
+                // Without an archive, shard 1 also runs doctests. Prebuilt mode ran them with the build.
+                _ => match (shard, prebuilt.as_ref()) {
+                    (Some(s), Some(prebuilt)) => prebuilt.run_shard(s, &ci_report::skip_log(&root, "test")),
+                    (Some(s), None) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
                         .and_then(|()| if s.k == 1 { test(doctests(), "test") } else { Ok(()) }),
-                    None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
+                    (None, _) => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
             }),
         ),
@@ -356,7 +378,20 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && plan.is_none() && shard.is_none_or(|s| s.k == 1) {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps();
+            if let Some(prebuilt) = &prebuilt {
+                eprintln!("\n=== ci: translation gaps ===");
+                let result = prebuilt
+                    .diagnostic("lightcraft-ui-egui/lib/lightcraft_ui_egui", TRANSLATION_GAPS_TEST, false, &ci_report::skip_log(&root, "test"))
+                    .and_then(|mut c| {
+                        c.arg("--quiet");
+                        run(c, TRANSLATION_GAPS_TEST)
+                    });
+                if let Err(e) = result {
+                    eprintln!("note: the translation gaps report did not run: {e}");
+                }
+            } else {
+                translation_gaps();
+            }
         }
         if let Err(e) = r {
             failure = Some((*name, e));
@@ -433,6 +468,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
     let mut c = cargo();
     c.args(["test", "-q", "--workspace", "--test", "it", "--", "--ignored", "--exact", "gpu_probe::gpu_probe", "--nocapture"]);
+    run_probe(c, backend)
+}
+
+fn run_probe(mut c: Command, backend: Option<&str>) -> Result<String, String> {
     c.env("LIGHTCRAFT_GPU_PROBE", backend.unwrap_or(""));
     let out = c.output().map_err(|e| format!("gpu_probe: {e}"))?;
     if !out.status.success() {
