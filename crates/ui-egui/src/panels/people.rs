@@ -93,8 +93,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
     // what is selected below, and the box to name it with
-    super::unnamed::naming_bar(app, ui);
     let unnamed = super::unnamed::faces(app, now);
+    super::unnamed::naming_bar(app, ui, !unnamed.faces.is_empty());
     if people.is_empty() && unnamed.faces.is_empty() {
         let (title, body) = if chips.is_empty() {
             ("No people yet", "Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named.")

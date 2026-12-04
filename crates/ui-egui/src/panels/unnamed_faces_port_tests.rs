@@ -42,6 +42,7 @@ impl Panel {
                 .map(|index| UnnamedFace {
                     photo: photo.0,
                     index,
+                    rect: lightcraft_geom::Rect { x0: 0.1 + index as f64 * 0.2, y0: 0.2, x1: 0.25 + index as f64 * 0.2, y1: 0.5 },
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
                 })
@@ -64,7 +65,7 @@ impl Panel {
                 let (_, record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("unnamed-port-record"), |ui| {
                     section_header(app, ui, list, pos2(24.0, 48.0), 1150.0);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(24.0, 160.0), pos2(1150.0, 300.0))), |ui| {
-                        naming_bar(app, ui);
+                        naming_bar(app, ui, !list.faces.is_empty());
                     });
                 });
                 if let Some(record) = record {
@@ -121,7 +122,7 @@ fn unnamed_port_select_all_none_and_clear_keep_exact_face_keys_and_never_name() 
     let mut p = Panel::new();
     let undo = p.app.session.undo.len();
     p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1));
-    p.app.ui.unnamed_anchor = Some(1);
+    p.app.ui.unnamed_anchor = Some((p.list.faces[1].photo, p.list.faces[1].index));
     p.frame(vec![], Pass::Real);
     p.frame(vec![], Pass::Real);
     p.click("unnamed:selectAll");
@@ -129,7 +130,7 @@ fn unnamed_port_select_all_none_and_clear_keep_exact_face_keys_and_never_name() 
     assert!(p.view.painted_text().iter().any(|text| text == "Select none"));
     p.click("unnamed:selectAll");
     assert!(p.app.ui.unnamed_selected.is_empty());
-    assert_eq!(p.app.ui.unnamed_anchor, Some(1), "select-none preserves the existing range anchor");
+    assert_eq!(p.app.ui.unnamed_anchor, Some((p.list.faces[1].photo, p.list.faces[1].index)), "select-none preserves the existing range anchor");
     p.click("unnamed:selectAll");
     p.app.ui.unnamed_name = "Not submitted".into();
     p.click("unnamed:clear");
@@ -172,7 +173,13 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.click("unnamed:openSettings");
     assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
     p.app.ui.dialog = None;
-    let face = UnnamedFace { photo: 17, index: 3, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }, suggestion: None };
+    let face = UnnamedFace {
+        photo: 17,
+        index: 3,
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+        view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+        suggestion: None,
+    };
     p.list.faces.push(face);
     p.list.ordered = false;
     p.frame(vec![], Pass::Real);
@@ -200,7 +207,7 @@ fn unnamed_port_sizing_never_registers_or_changes_selection_or_settings() {
             } else {
                 p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1));
                 p.app.ui.unnamed_name = "Keep draft".into();
-                p.app.ui.unnamed_anchor = Some(1);
+                p.app.ui.unnamed_anchor = Some((p.list.faces[1].photo, p.list.faces[1].index));
             }
             p.frame(vec![], Pass::Real);
             p.frame(vec![], Pass::Real);

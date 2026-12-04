@@ -45,6 +45,17 @@ fn click(h: &mut Headless, id: &str) {
     h.step();
 }
 
+/// A double click on widget `id`, after a pause, so it is not read as the end of an earlier burst of clicks.
+fn double_click(h: &mut Headless, id: &str) {
+    for _ in 0..30 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": id, "count": 2}), T);
+    assert_eq!(r["ok"], true, "{id}: {r}");
+    h.step();
+    h.step();
+}
+
 fn right_click(h: &mut Headless, id: &str) {
     let c = widget(h, id).center();
     let r = h.request("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}), T);
@@ -135,4 +146,30 @@ fn rename_person_asks_before_merging() {
     h.app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(stored(&h, ids[0])[0].as_deref(), Some("Jane Doe"));
     assert_eq!(stored(&h, ids[1])[0].as_deref(), Some("John Roe"));
+}
+
+/// A face opened from a person's page shows among that person's photos, not among the folder or album
+/// shown before; Escape still goes back to the page.
+#[test]
+fn a_face_opened_from_a_person_page_shows_among_their_photos() {
+    let mut h = demo();
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+    name_faces(&mut h, ids[0], vec![face(0.1, "Jane Doe")]);
+    name_faces(&mut h, ids[1], vec![face(0.3, "Jane Doe")]);
+    // what was shown last: a view with only a photo Jane isn't in
+    h.app.session.execute("library.filter", &json!({"only": [ids[2].0]})).unwrap();
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), T);
+    h.step();
+    double_click(&mut h, &format!("person-face:{}:0", ids[0].0));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    let mut shown = h.app.session.visible().to_vec();
+    shown.sort();
+    let mut theirs = vec![ids[0], ids[1]];
+    theirs.sort();
+    assert_eq!(shown, theirs, "the loupe steps through Jane's photos");
+    let r = h.request("engine.execute", json!({"command": "view.back"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(h.app.ui.person_page.as_deref(), Some("Jane Doe"));
 }

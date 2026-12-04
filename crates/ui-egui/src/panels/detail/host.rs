@@ -9,10 +9,12 @@ use std::hash::Hash;
 use std::ops::Deref;
 
 use craft::behavior::{Metrics, PressPhase, Sense};
+use craft::keymap::{Chord, Key};
 use craft::ui::contract::ShowContainer as _;
-use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
+use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
+use craft::ui::runtime::focus::{ActivateKeys, KeyUse};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -36,11 +38,15 @@ pub(crate) enum Mode {
     Hover,
 }
 
+const RETURN: &[Chord] = &[Chord::plain(Key::Enter)];
+
 #[derive(craft::ui::contract::Component)]
 struct HostTarget {
     #[common]
     common: Common,
     drag: bool,
+    own_return: bool,
+    returned: bool,
     #[style_key]
     mode: Mode,
 }
@@ -69,6 +75,14 @@ impl Component for HostTarget {
         }
     }
 
+    fn keys(&self) -> KeyUse {
+        if self.own_return { Self::KEYS.with_activate(ActivateKeys::Space).with_claims(RETURN) } else { Self::KEYS }
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        self.returned = self.own_return && cx.take_claimed(RETURN[0]);
+    }
+
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
         match self.mode {
             Mode::Control | Mode::Pointer => {}
@@ -94,7 +108,7 @@ impl Component for HostTarget {
         // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the
         // press itself (as mask_controls' HitOutput does)
         let drag_ended = matches!(cx.press().phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. });
-        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended }
+        HostOutput { response: cx.response.clone(), clicks, by_key, returned: self.returned, drag_ended }
     }
 }
 
@@ -104,6 +118,7 @@ pub(crate) struct HostOutput {
     pub response: Response,
     clicks: u32,
     by_key: bool,
+    returned: bool,
     drag_ended: bool,
 }
 
@@ -116,6 +131,16 @@ impl HostOutput {
     /// The activation was the second press of a double click.
     pub fn double_clicked(&self) -> bool {
         self.clicked() && self.clicks >= 2
+    }
+
+    /// Activated this pass from the keyboard.
+    pub fn by_key(&self) -> bool {
+        self.by_key
+    }
+
+    /// Return was pressed on it (a target with its own Return).
+    pub fn returned(&self) -> bool {
+        self.returned
     }
 
     /// A press that moved past the click slop ended this pass: released, or cancelled. This stands in for egui's
@@ -151,6 +176,8 @@ pub(crate) struct Target<'a> {
     pub drag: bool,
     /// Whether the target reads as the selected one.
     pub selected: bool,
+    /// Whether Return is the host's to read (it does something else than a click); Space alone activates then.
+    pub own_return: bool,
     /// How it takes part in input.
     pub mode: Mode,
     _lifetime: std::marker::PhantomData<&'a ()>,
@@ -158,7 +185,15 @@ pub(crate) struct Target<'a> {
 
 impl<'a> Target<'a> {
     pub fn new(label: impl Into<String>) -> Self {
-        Target { label: label.into(), tooltip: String::new(), drag: false, selected: false, mode: Mode::Control, _lifetime: std::marker::PhantomData }
+        Target {
+            label: label.into(),
+            tooltip: String::new(),
+            drag: false,
+            selected: false,
+            own_return: false,
+            mode: Mode::Control,
+            _lifetime: std::marker::PhantomData,
+        }
     }
 
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
@@ -182,6 +217,12 @@ impl<'a> Target<'a> {
         self
     }
 
+    /// Return is the host's to read, and only Space activates.
+    pub fn own_return(mut self) -> Self {
+        self.own_return = true;
+        self
+    }
+
     /// Pointer-only: no Tab stop.
     pub fn pointer_only(mut self) -> Self {
         self.mode = Mode::Pointer;
@@ -192,7 +233,7 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control = HostTarget { common: Common::new(), drag: spec.drag, mode: spec.mode }
+    let mut control = HostTarget { common: Common::new(), drag: spec.drag, own_return: spec.own_return, returned: false, mode: spec.mode }
         .id(egui::Id::unique(key))
         .label(spec.label)
         .selected(spec.selected)
