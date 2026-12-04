@@ -712,8 +712,7 @@ fn a_rating_row_records_a_key_that_rates_and_the_digit_stops() {
     record(&mut h, "photo.rate3", "photo.rate3");
     key(&mut h, "F3", false);
     assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.rate3"), Some("F3"));
-    key(&mut h, "Escape", false);
-    assert!(h.app.ui.dialog.is_none());
+    close_editor(&mut h);
     // F3 rates; the 3 is free
     h.app.run("photo.rate", json!({"rating": 1})).unwrap();
     key(&mut h, "3", false);
@@ -741,12 +740,20 @@ fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
     press(&mut h, "6", &["alt"]);
     h.step();
     assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.labelRed"), Some("Alt+6"));
-    key(&mut h, "Escape", false);
-    assert!(h.app.ui.dialog.is_none());
+    close_editor(&mut h);
     // Alt+6 labels (and takes the key from the sixth keyword); the 6 is free
     h.app.run("photo.label", json!({"label": "blue"})).unwrap();
     key(&mut h, "6", false);
     assert_eq!(label(&h), Some(ColorLabel::Blue));
     press(&mut h, "6", &["alt"]);
     assert_eq!(label(&h), Some(ColorLabel::Red));
+}
+
+/// Close Help ▸ Keyboard Shortcuts after a recording: the editor keeps the keyboard focus there, so the first Esc
+/// gives the focus up and the second closes the dialog.
+fn close_editor(h: &mut Headless) {
+    key(h, "Escape", false);
+    assert!(!h.view.ctx.egui_wants_keyboard_input(), "the first Esc gives the focus up");
+    key(h, "Escape", false);
+    assert!(h.app.ui.dialog.is_none());
 }
