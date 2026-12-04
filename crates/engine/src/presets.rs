@@ -569,7 +569,7 @@ impl Session {
         if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
             return Some((p.name.as_str(), p.group.as_str()));
         }
-        self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP))
+        self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), p.group()))
     }
 
     /// The imported profiles as (id, name, group): LUT profiles, then camera profiles (`.dcp`). A camera profile
@@ -581,7 +581,7 @@ impl Session {
             .dcp_profiles
             .iter()
             .filter(|p| self.media.camera_profiles.contains_key(&p.id))
-            .map(|p| (p.id.clone(), p.name.clone(), crate::cmd::dcp_profiles::DCP_GROUP.to_string()));
+            .map(|p| (p.id.clone(), p.name.clone(), p.group().to_string()));
         luts.chain(dcps).collect()
     }
 
@@ -610,8 +610,8 @@ impl Session {
             .into_iter()
             .map(|g| json!({"name": g, "profiles": PROFILES.iter().filter(|p| p.group == g).map(item).collect::<Vec<_>>()}))
             .collect();
-        // imported LUT profiles by their groups, then camera profiles
-        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().map(|p| p.group.as_str()).collect();
+        // imported LUT and camera profiles by their groups, then the camera profiles without a group of their own
+        let mut lut_groups: Vec<&str> = imported.iter().map(|p| p.2.as_str()).collect();
         lut_groups.sort_unstable();
         lut_groups.dedup();
         // the camera profiles' group once, last (a LUT group of the same name joins it rather than showing twice)
