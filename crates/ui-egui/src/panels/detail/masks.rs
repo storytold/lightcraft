@@ -95,15 +95,18 @@ fn region_body_drag(
 
 /// Where a box's × goes: in its top-right corner when the box has room for it beside the handles, else just
 /// outside its right edge (its left edge, when the right one is at the edge of the view), so a small box can still be
-/// removed without first making it larger.
+/// removed without first making it larger. When neither side has room, it goes inside the box's top-right corner, so
+/// it stays in view.
 fn remove_button(rect: Rect, clip: Rect) -> Rect {
     let size = vec2(16.0, 16.0);
     if rect.width() >= 44.0 && rect.height() >= 44.0 {
         Rect::from_center_size(pos2(rect.right() - 13.0, rect.top() + 13.0), size)
     } else if rect.right() + 24.0 <= clip.right() {
         Rect::from_center_size(pos2(rect.right() + 16.0, rect.top() + 8.0), size)
-    } else {
+    } else if rect.left() - 24.0 >= clip.left() {
         Rect::from_center_size(pos2(rect.left() - 16.0, rect.top() + 8.0), size)
+    } else {
+        Rect::from_center_size(pos2(rect.right().min(clip.right()) - 13.0, rect.top().max(clip.top()) + 8.0), size)
     }
 }
 
@@ -206,7 +209,8 @@ fn layout_labels(
 ) -> Vec<Option<Label>> {
     let t = Tokens::get(p.ctx());
     // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
-    let mut placed: Vec<Rect> = Vec::new();
+    // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
+    let mut placed: Vec<Rect> = boxes.iter().map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
     let mut labels: Vec<Option<Label>> = regions
         .photo
         .meta
@@ -234,9 +238,11 @@ fn layout_labels(
             Some(Label { galley, color, fill_alpha, invitation, rect, caret })
         })
         .collect();
+    // (and each clear of the invitations before it, for boxes the pointer is on at once)
     for (index, label) in labels.iter_mut().enumerate() {
         if let Some(l) = label.as_mut().filter(|l| l.invitation) {
             (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
+            placed.push(l.rect);
         }
     }
     labels
@@ -1268,6 +1274,20 @@ mod region_drag_tests {
         let [down, up] = click(pos2(227.0, 93.0));
         let edits = [frame(&[down]), frame(&[up]), frame(&[])];
         assert!(edits.iter().any(|e| matches!(e, Some(RegionEdit::Remove(0)))), "the big box's × removes it");
+    }
+
+    /// A box's × is in view wherever the box is: beside a small box with room on either side, and inside the box when
+    /// there is none.
+    #[test]
+    fn a_face_box_remove_button_stays_in_view() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        for b in [
+            Rect::from_min_max(pos2(100.0, 100.0), pos2(120.0, 120.0)),
+            Rect::from_min_max(pos2(370.0, 100.0), pos2(398.0, 120.0)),
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(390.0, 120.0)),
+        ] {
+            assert!(clip.contains_rect(remove_button(b, clip)), "{b:?}");
+        }
     }
 
     /// A drag left over from a photo with more boxes doesn't reach past the boxes of the one shown now.
