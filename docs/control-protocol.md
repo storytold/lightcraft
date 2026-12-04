@@ -237,6 +237,11 @@ scrolling pans in both axes and respects the operating system's scrolling direct
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 
+In Detail, `view.clickZoom {"ratio":"lastUsed"}` makes a photo click, Z or Space toggle
+between Fit and the most recent manual percentage, including pinch and wheel zoom.
+The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
+Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
+
 `view.compositionGrid` toggles the rule-of-thirds guides in single-photo Detail and Survey.
 Pass `{"on": true}` or `{"on": false}` to set the switch explicitly. The result reports `on`.
 The guides follow the displayed photo and stay off in Crop. They last for the current session
