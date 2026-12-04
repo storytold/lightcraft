@@ -115,3 +115,4 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 | 2026-12-02 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | Refine Saturation restores the colour after Whites, so Whites alone and Whites with a curve agree (review on #4099) |
+| 2026-12-04 | patch | The targeted Tone Curve tool samples the curve stage's input under V18, as the curve editor's histogram does (review on #4076) |
