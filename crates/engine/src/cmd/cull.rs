@@ -167,12 +167,13 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
 /// takes over, and the rest of the selection stays selected.
 fn keep_active_shown(s: &mut Session) {
     let vis = s.visible_cloned();
+    let vis_set: std::collections::HashSet<PhotoId> = vis.iter().copied().collect();
     if let Some(a) = s.selection.active
-        && !vis.contains(&a)
+        && !vis_set.contains(&a)
         && let Some(st) = s.catalog.stack_of(a)
     {
         let top = vis.iter().copied().find(|p| st.photos.contains(p)).unwrap_or(st.top());
-        s.selection.ids.retain(|id| vis.contains(id));
+        s.selection.ids.retain(|id| vis_set.contains(id));
         if !s.selection.ids.contains(&top) {
             s.selection.ids.push(top);
         }
@@ -239,8 +240,9 @@ fn move_to_burst(s: &mut Session, p: &Value) -> Result<Value> {
         old.entry(g).or_insert_with(|| index.get(&g).cloned().unwrap_or_default());
     }
     let mut new = old.clone();
+    let moved: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
     for members in new.values_mut() {
-        members.retain(|m| !ids.contains(m));
+        members.retain(|m| !moved.contains(m));
     }
     if let Some(g) = target {
         let members = new.entry(g).or_default();
