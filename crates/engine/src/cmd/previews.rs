@@ -735,7 +735,6 @@ fn launch_build(
     gives_way: Option<Arc<AtomicBool>>,
     adopted: Option<(TaskGuard, Arc<AtomicBool>)>,
 ) -> Result<Value> {
-    const C: &str = "library.buildPreviews";
     let (edge, background, force, row, wait, from) = (launch.edge, launch.background, launch.force, launch.row, launch.wait, launch.from);
     // the background build stays the session's until this one has started (a worker that can't
     // start leaves it running and in place: CodeRabbit on #3544)
@@ -772,6 +771,7 @@ fn launch_build(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        const C: &str = "library.buildPreviews";
         // the row stays while the worker runs (it is dropped with the closure, however that ends)
         #[cfg(test)]
         let started = if test_gate::take_fail_spawn() {
