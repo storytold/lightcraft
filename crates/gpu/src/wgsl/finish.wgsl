@@ -103,8 +103,8 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     if (hh == 0.0) {
         return 0.0;
     }
-    let span = max(pf(F_HS_RANGE_HI) - pf(F_HS_RANGE_LO), 0.1);
-    let amp = clamp(HS_H_AMP * pow(span / HS_H_SPAN, HS_H_POW), HS_H_AMP_MIN, HS_H_AMP_MAX);
+    let span = clamp(pf(F_HS_RANGE_HI) - pf(F_HS_RANGE_LO), 0.1, HS_H_SPAN_MAX);
+    let amp = max(HS_H_AMP * pow(span / HS_H_SPAN, HS_H_POW), HS_H_AMP_MIN);
     let low = -1.0 - HS_H_REACH * max(span - HS_H_SPAN, 0.0);
     return hh * amp * sstep(low, 2.8, base);
 }
