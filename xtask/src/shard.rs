@@ -298,23 +298,37 @@ fn times_file(root: &Path) -> std::path::PathBuf {
 pub(crate) fn cmd_shard_map(args: &[&str]) -> Result<(), String> {
     let root = root();
     let skip_log = std::env::temp_dir().join("lightcraft-shard-map-skips.jsonl");
-    if args == ["--check"] {
-        return check(&root, &skip_log);
+    enum Mode {
+        Check,
+        Write { shards: Option<usize>, fresh: bool },
     }
     let fresh = args.contains(&"--fresh");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--fresh").collect();
-    let shards = match rest.as_slice() {
-        // a map that exists but doesn't parse is an error, not a reason to start over with 4 shards
-        [] if !root.join(MAP_FILE).exists() => 4,
-        [] => load_map(&root)?.shards,
-        ["--shards", n] => n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--shards wants a whole number >= 1, got `{n}`"))?,
+    let mode = match rest.as_slice() {
+        ["--check"] if !fresh => Mode::Check,
+        [] => Mode::Write { shards: None, fresh },
+        ["--shards", n] => {
+            let shards = n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--shards wants a whole number >= 1, got `{n}`"))?;
+            Mode::Write { shards: Some(shards), fresh }
+        }
         _ => return Err(format!("shard-map: unknown arguments `{}`\n\n{}", args.join(" "), super::USAGE)),
     };
-    // it runs every test binary, some several times: one at a time with ci, so neither skews the
-    // other's times or runs the machine out of memory (ci_lock.rs)
+    // Both modes can compile the workspace. Hold the same slot as `ci` through the build and,
+    // when writing, the timed runs and map update.
     let command = std::iter::once("cargo xtask shard-map").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     let _slot = super::ci_lock::acquire(&root, &command)?;
-    write(&root, shards, fresh, &skip_log)
+    match mode {
+        Mode::Check => check(&root, &skip_log),
+        Mode::Write { shards, fresh } => {
+            let shards = match shards {
+                Some(n) => n,
+                // A map that exists but doesn't parse is an error, not a reason to start over with 4 shards.
+                None if !root.join(MAP_FILE).exists() => 4,
+                None => load_map(&root)?.shards,
+            };
+            write(&root, shards, fresh, &skip_log)
+        }
+    }
 }
 
 /// Time every module path on its own (`RUST_TEST_THREADS=2` unless set, as CI runs), split the
@@ -440,7 +454,7 @@ fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
             if !tests.iter().any(|t| within(t, m)) {
                 eprintln!("note: {MAP_FILE} lists `{m}` in {}, which has no tests there", binary.key);
             } else if !exclusive(&tests, m) {
-                eprintln!("note: `{m}::` in {} also matches tests outside it, which then run twice", binary.key);
+                eprintln!("note: `{m}::` in {} also matches tests outside its module", binary.key);
             }
         }
     }
