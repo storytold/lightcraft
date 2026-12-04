@@ -350,6 +350,52 @@ fn metadata_policies() {
 }
 
 #[test]
+fn rights_override_replaces_rights_in_the_file_only() {
+    use lightcraft_catalog::{Catalog, CopyrightStatus, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.creator = "Ann Lee".into();
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_status = CopyrightStatus::Copyrighted;
+    p.meta.usage_terms = "Editorial use only".into();
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let before = p.meta.clone();
+    let rights = RightsOverride {
+        creator: Some("Studio X".into()),
+        copyright_url: Some(String::new()),
+        copyright_status: Some(CopyrightStatus::PublicDomain),
+        ..Default::default()
+    };
+    for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
+        let o = ExportOptions { metadata: policy, rights: Some(rights.clone()), ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        let back = lightcraft_meta::extract(&jpg);
+        assert_eq!(back.artist.as_deref(), Some("Studio X"));
+        assert_eq!(back.copyright_url, None);
+        assert_eq!(back.copyright_marked, Some(false));
+        // fields the override leaves out keep the catalogue's values
+        assert_eq!((back.copyright.as_deref(), back.usage_terms.as_deref()), (Some("(c) Me"), Some("Editorial use only")));
+    }
+    assert_eq!(p.meta, before, "the catalogue record is not changed");
+    // no `metadata` to embed: nothing to override
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(rights), ..Default::default() };
+    assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
+}
+
+#[test]
+fn rights_params_are_checked_and_round_trip() {
+    let err = |v: serde_json::Value| ExportOptions::from_params(&v).unwrap_err().to_string();
+    assert!(err(json!({"rights": {"creater": "x"}})).contains("creater"));
+    assert!(err(json!({"rights": {"copyrightStatus": "maybe"}})).contains("copyrightStatus"));
+    assert!(err(json!({"metadata": "none", "rights": {"creator": "x"}})).contains("no effect"));
+    let o = ExportOptions::from_params(&json!({"rights": {"creator": "x", "copyrightStatus": "publicDomain"}})).unwrap();
+    assert_eq!(o.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("x"));
+    // saved presets go through `to_json` / `from_json`
+    assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
+    assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
+}
+
+#[test]
 fn watermark_draws_in_the_anchored_corner_only() {
     let mut img = Rgba8::new(400, 300);
     for p in img.data.iter_mut() {

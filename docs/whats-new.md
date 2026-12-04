@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Rights metadata per export
+- Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
+  terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
+  library (issue #5067).
+
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,
