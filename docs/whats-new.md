@@ -246,7 +246,8 @@
   LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
   and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
   doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
-  macOS's row stays.)
+  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
+  start.)
 
 ## 2026-11-02
 
