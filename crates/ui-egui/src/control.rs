@@ -160,7 +160,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
         "activity": app.session.activity.list(),
-        // commands waiting on a native file dialog shown off the UI thread (`pick`)
+        // commands waiting on a native file dialog, up or waiting for its turn (`pick`)
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
     })
