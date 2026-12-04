@@ -490,22 +490,44 @@ impl ScreenTextures for TestScreen {
 /// from the GPU has its pixels. Before, a mid-drag `ui.screenshot {"headless": true}` showed the
 /// photo as a white rectangle: the GPU-resident draft left no CPU copy (review of PR #1065).
 /// The test fixture with a small GPU texture (5 × 3 known texels) and a [`TestScreen`] that
-/// records the ids it frees; `None` without a GPU adapter.
+/// records the ids it frees; `Err` (why the test is skipped) without a GPU adapter, or when the
+/// process is ending.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::type_complexity)]
 fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
-) -> Option<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame)> {
+) -> Result<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame), &'static str> {
     use lightcraft_engine::gpu::wgpu;
-    let device = (|| {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = lightcraft_engine::gpu::backend::window_backends();
-        desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
-    })();
-    let (device, queue) = device?;
+    // The render device (created if need be, also while another test has turned GPU rendering
+    // off), or, only when no render device can exist in this process (the environment switches the
+    // GPU off, or creating it failed), one device of our own for the whole process, never dropped.
+    // A Vulkan instance created while other tests render on the render device on other threads
+    // crashed Vulkan loaders before 1.4.345 with SIGSEGV (Vulkan-Loader#1863:
+    // `vkEnumeratePhysicalDevices` unloads drivers that another thread's device call is walking).
+    static OWN: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    let (device, queue) = match lightcraft_gpu::shared_device() {
+        Some(shared) => shared,
+        // (`gpu::begin_shutdown`: a device of our own would be created during teardown)
+        None if lightcraft_gpu::shutting_down() => return Err("the process is ending: no device is created any more"),
+        None => OWN
+            .get_or_init(|| {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = lightcraft_engine::gpu::backend::window_backends();
+                desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
+                let instance = wgpu::Instance::new(desc);
+                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
+            })
+            .clone()
+            .ok_or("no GPU adapter")?,
+    };
+    // (an error outside a scope on the render device stops GPU rendering for every test in the
+    // process: this one's are caught here, on this thread)
+    let scopes = [
+        device.push_error_scope(wgpu::ErrorFilter::Validation),
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        device.push_error_scope(wgpu::ErrorFilter::Internal),
+    ];
     let (w, h) = (5usize, 3usize);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -524,9 +546,14 @@ fn gpu_drawn_fixture(
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
         wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
     );
+    for scope in scopes.into_iter().rev() {
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            panic!("the test texture: {e}");
+        }
+    }
     let (mut app, work, ctx) = fixture();
     app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed)));
-    Some((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
+    Ok((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
 }
 
 /// A headless screenshot (driven by the control channel: `keep_pixels`) of a view drawn straight
@@ -535,9 +562,12 @@ fn gpu_drawn_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(Default::default()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let (w, h) = (frame.width, frame.height);
     assert!(app.renderer.keep_pixels);
@@ -563,9 +593,12 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
 #[test]
 fn releasing_a_slot_frees_its_gpu_texture() {
     let freed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(freed.clone()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let job = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
     app.renderer.request(Slot::Main, job, 100);

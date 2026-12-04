@@ -124,12 +124,15 @@ pub enum Process {
     /// build-up times the highest falloff of the dabs that reach a point, so overlapping dabs no
     /// longer pile their soft edges up into a hard one; V1 to V15 accumulate each dab's falloff.
     V16,
+    /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
+    /// (`lightcraft_pipeline::proraw`).
+    V17,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 13] = [
+    pub const ALL: [Process; 14] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -143,8 +146,9 @@ impl Process {
         Process::V14,
         Process::V15,
         Process::V16,
+        Process::V17,
     ];
-    pub const LATEST: Process = Process::V16;
+    pub const LATEST: Process = Process::V17;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -161,6 +165,7 @@ impl Process {
             Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
+            Process::V17 => ProcessVersion(17),
         }
     }
 }
