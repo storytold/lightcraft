@@ -811,3 +811,35 @@ fn a_missing_photo_with_no_size_on_record_makes_the_scan_probe_nothing() {
     assert_eq!(c.missing.len(), 1);
     assert_eq!(progress.files.total.load(Relaxed), 0, "no file can be where that photo went");
 }
+
+#[test]
+fn a_renamed_photo_with_a_hash_but_no_size_on_record_is_not_removed() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = Scratch::new("hash-no-size");
+    let mut s = library(&dir);
+    let hash = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().content_hash.clone();
+    assert!(hash.is_some(), "the library's photos have a content hash");
+    std::fs::copy(dir.path("trip/a.png"), dir.path("trip/h.png")).unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: dir.path("trip/h.png") }, "h.png", "PNG", 24, 16, "2026-01-01T10:00:00");
+    p.content_hash = hash;
+    assert_eq!(p.file_size, 0);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    std::fs::rename(dir.path("trip/h.png"), dir.path("trip/day1/h-renamed.png")).unwrap();
+    let choice = json!({"path": dir.path("trip"), "importNew": false, "relinkMoved": false, "removeMissing": true});
+    let r = s.execute("folder.synchronize", &choice).unwrap();
+    assert_eq!(r["removed"].as_u64(), Some(0), "{r}");
+    assert!(s.catalog.photo(id).unwrap().in_library(), "the renamed photo is not removed");
+}
+
+#[test]
+fn relinking_without_importing_still_finds_a_photo_whose_file_moved() {
+    let dir = Scratch::new("relinkonly");
+    let mut s = library(&dir);
+    std::fs::write(dir.path("trip/notes.jpg"), vec![7u8; 5]).unwrap();
+    std::fs::create_dir_all(dir.path("trip/later")).unwrap();
+    std::fs::rename(dir.path("trip/day1/b.png"), dir.path("trip/later/b.png")).unwrap();
+    let r =
+        s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "relinkMoved": true, "removeMissing": true})).unwrap();
+    assert_eq!((r["relinked"].as_u64(), r["removed"].as_u64(), r["imported"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+}

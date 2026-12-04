@@ -54,10 +54,8 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         Some(c) => c,
         // the person agreed to what a scan showed: never act on something else
         None if bool_or(p, "scanned", false) => return Err(bad(C, format!("{path} changed since it was scanned: scan again"))),
-        // (only the library's own photos are checked when nothing new is imported or relinked)
-        None if !choice.import_new && !choice.relink_moved => {
-            scan_for_missing(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?
-        }
+        // (when nothing new is imported, only files that could be a missing photo's are read: all a relink needs)
+        None if !choice.import_new => scan_for_missing(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
         None => scan(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
     };
     let r = synchronize(s, changes, choice)?;

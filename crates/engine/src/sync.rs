@@ -318,12 +318,15 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     changes
 }
 
-/// The `files` that are the size of the file of some missing photo. A photo with no size on
-/// record (taken over from a Lightroom catalog) can't be matched by size or hash, so it asks for
-/// no file.
+/// The `files` that are the size of the file of some missing photo. A photo with no size and no
+/// hash on record (taken over from a Lightroom catalog) can't be matched by size or hash, so it
+/// asks for no file; one with a hash and no size can be matched by hash only, so it asks for all.
 fn same_size_as_missing(files: Vec<String>, photos: &[(Arc<Photo>, SidecarLookup)], checks: &[Check]) -> Vec<String> {
-    let sizes: std::collections::HashSet<u64> =
-        photos.iter().zip(checks).filter(|(_, c)| **c == Check::Missing).map(|((p, _), _)| p.file_size).filter(|n| *n > 0).collect();
+    let missing = || photos.iter().zip(checks).filter(|(_, c)| **c == Check::Missing).map(|((p, _), _)| p);
+    if missing().any(|p| p.file_size == 0 && p.content_hash.is_some()) {
+        return files;
+    }
+    let sizes: std::collections::HashSet<u64> = missing().map(|p| p.file_size).filter(|n| *n > 0).collect();
     if sizes.is_empty() {
         return Vec::new();
     }
