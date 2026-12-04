@@ -650,6 +650,7 @@ fn helper_arguments_are_checked_for_type_and_required_keys() {
         ("apply_preset", Value::Null, "preset"),
         ("crop", json!({"rect": [0, 0, 1]}), "rect"),
         ("command_batch", json!({"steps": [{"params": {}}]}), "steps[0].id"),
+        ("command_run", json!({"id": null}), "id"),
     ];
     for (tool, args, arg) in rejected {
         let e = check_args(tool, &args).expect_err(&format!("{tool} {args} should be rejected"));
@@ -661,6 +662,10 @@ fn helper_arguments_are_checked_for_type_and_required_keys() {
         ("select_photos", json!({"ids": [1, 2]})),
         ("apply_preset", json!({"preset": "p", "amount": 50})),
         ("command_list", Value::Null),
+        // handlers read a null optional argument as "not given"
+        ("command_run", json!({"id": "catalog.stats", "params": null})),
+        ("render_preview", json!({"id": null, "max_side": 512})),
+        ("command_batch", json!({"steps": [{"id": "catalog.stats", "params": null}]})),
         // generated command tools are not checked here
         ("cmd_photo_rate", json!({"rating": "four"})),
     ];

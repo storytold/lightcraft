@@ -491,7 +491,8 @@ fn check_object(tool: &str, path: &str, schema: &Value, m: &Map<String, Value>) 
             format!("unknown key \"{bad}\" in `{path}` for {tool}; expected: {}", accepted.join(", "))
         });
     }
-    for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for &k in &required {
         if !m.contains_key(k) {
             return Err(if path.is_empty() {
                 format!("missing required argument `{k}` for {tool}")
@@ -501,6 +502,10 @@ fn check_object(tool: &str, path: &str, schema: &Value, m: &Map<String, Value>) 
         }
     }
     for (k, v) in m {
+        // handlers read a null optional argument as "not given", so only a required key must not be null
+        if v.is_null() && props.contains_key(k) && !required.contains(&k.as_str()) {
+            continue;
+        }
         let sub = match props.get(k) {
             Some(s) => s,
             None if extra.is_object() => extra,
