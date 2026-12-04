@@ -55,7 +55,7 @@ fn errors() {
 #[test]
 fn unlisted_aliases_stay_callable() {
     let mut s = server();
-    let call = |s: &mut Server, id: i64, name: &str, args: Value| rpc(s, id, "tools/call", json!({"name": name, "arguments": args}));
+    let call = |s: &mut Server, id: u64, name: &str, args: Value| rpc(s, id, "tools/call", json!({"name": name, "arguments": args}));
     let r = call(&mut s, 1, "run_command", json!({"command": "catalog.stats"}));
     assert_eq!(r["result"]["isError"], false, "{r}");
     let r = call(&mut s, 2, "list_commands", json!({"enabled_only": true}));
