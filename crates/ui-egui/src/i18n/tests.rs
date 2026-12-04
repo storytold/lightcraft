@@ -720,6 +720,7 @@ fn korean_photography_terms_counts_and_dates() {
     assert_eq!(date_group_label("2026-09", false), "2026년 9월");
     for n in [0, 1, 2, 5, 21] {
         let suffix = plural_s(n);
+        assert_eq!(tr_format!("{n} photo{}", suffix, n = n), format!("사진 {n}장"));
         assert_eq!(tr_format!("Imported {} photo{}", n, suffix), format!("사진 {n}장을 가져왔습니다"));
     }
     assert_eq!(tr_format!("Added {n} photo{} to “{}”", "s", "서울 RAW 2026", n = 3), "“서울 RAW 2026”에 3장을 추가했습니다");
@@ -1650,7 +1651,7 @@ fn perspective_labels_are_translated_in_every_shipped_locale() {
 fn framework_words_follow_the_language() {
     let i18n = framework_catalogs();
     assert!(i18n.check_all().is_empty(), "every row given to craft-i18n reads: {:?}", i18n.check_all());
-    for language in [Locale::De, Locale::Uk, Locale::Fi, Locale::It, Locale::Vi] {
+    for language in [Locale::De, Locale::Uk, Locale::Fi, Locale::It, Locale::Vi, Locale::Ko] {
         let lang = framework_lang(language).unwrap_or_else(|| panic!("{language:?} is offered"));
         let about = language.tr("About LightCraft");
         assert_ne!(about, "About LightCraft", "{language:?} translates the About title");
