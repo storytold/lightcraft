@@ -1435,6 +1435,10 @@ mod tests {
         let tall = Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 800.0));
         let (label, _) = place_label(tall, size, clip, &[], 5.0);
         assert!(clip.contains_rect(label), "{label:?}");
+        // ... and clear of a name already at the bottom of the view, when there is room above it
+        let (bottom, _) = place_label(Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 767.0)), size, clip, &[], 5.0);
+        let (next, _) = place_label(tall, size, clip, &[bottom], 5.0);
+        assert!(clip.contains_rect(next) && !next.intersects(bottom), "{next:?} covers {bottom:?}");
     }
 
     /// The camera JPEG goes only where the window render will: a window of the left half of the

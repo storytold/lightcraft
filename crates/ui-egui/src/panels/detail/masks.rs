@@ -133,7 +133,9 @@ pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Re
     if free(&below) && below.bottom() <= clip.bottom() {
         return (below, Some((rect.bottom() + 1.0, rect.bottom() + caret + 1.0)));
     }
-    let start = if fits_above { above } else { below };
+    // (moved into view first, so the labels in its way are the ones where it will be)
+    let into_view = |l: Rect| l.translate(vec2(0.0, l.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())) - l.top()));
+    let start = into_view(if fits_above { above } else { below });
     // step past the labels in the way, down (or up) until it is clear of them
     let shift = |down: bool| {
         let mut label = start;
@@ -161,8 +163,7 @@ pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Re
         return (up, None);
     }
     // no free place in view: in view anyway, over the others
-    let y = down.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top()));
-    (Rect::from_min_size(pos2(down.left(), y), size), None)
+    (into_view(down), None)
 }
 
 /// A box's label, laid out: what it says, where, and whether it is the invitation to name the face.
