@@ -70,11 +70,17 @@ fn a_rule_edit_counts_for_its_own_rules() {
     assert!(h.step_until(T, |h| h.app.caches.rules_count.last().is_some()));
     let all = matching(&h);
     assert!(all > 0, "the demo library has photos");
-    // rules no photo meets
+    // rules no photo meets, counted slowly enough that the frame after the edit has no count of them yet
+    h.app.caches.rules_count.slow = Some(Duration::from_millis(1500));
     let Some(crate::state::Dialog::SmartRules { rules, .. }) = &mut h.app.ui.dialog else { panic!("no rule editor") };
     rules.rules = vec![serde_json::from_value(json!({"field": "keywords", "op": "contains", "value": "no-such-keyword"})).unwrap()];
     h.step();
-    assert!(!has(&h, "label:countUpdating"), "the count of the rules before ({all}) isn't shown for these");
+    let text = h.painted_text();
+    let before = format!("{all} photo{} match", if all == 1 { "" } else { "s" });
+    assert!(!text.iter().any(|t| t.contains(&before)), "the count of the rules before isn't shown for these: {text:?}");
+    assert!(text.iter().any(|t| t == "Counting…"), "the edit's count is pending: {text:?}");
+    assert!(!has(&h, "label:countUpdating"));
+    h.app.caches.rules_count.slow = Some(Duration::from_millis(40));
     assert!(h.step_until(T, |h| h.app.caches.rules_count.last().map(|(n, _)| n) == Some(0)), "the edit's own count arrives");
     assert_eq!(matching(&h), 0);
     assert_eq!(h.app.caches.rules_count.ui_thread_scans, 0);
