@@ -197,8 +197,13 @@ fn a_compare_pane_says_rendering_while_its_edit_renders() {
         h.step();
     }
     assert!(pill(&h), "the edited pane's render is on its way");
+    let edited = Slot::Compare(1);
+    let renderer = &h.app.renderer;
+    assert!(renderer.is_pending(edited), "the candidate's edit is still held");
+    let edited_key = renderer.wanted(edited).expect("the held edit has a render key");
+    assert_ne!(renderer.textures[&edited].key, edited_key, "the pane still shows the pre-edit render");
     open.set(true);
-    assert!(h.step_until(SETTLE, |h| ready(h) && !pill(h)), "gone once the render lands");
+    assert!(h.step_until(SETTLE, |h| ready(h) && h.app.renderer.textures[&edited].key == edited_key && !pill(h)), "gone once the render lands");
 }
 
 /// A pane whose render fails behind its thumbnail says so, as the loupe does, instead of showing
