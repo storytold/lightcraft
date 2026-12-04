@@ -1624,6 +1624,9 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
+    if Row::new(crate::i18n::tr("Show in Map")).show(ui) {
+        let _ = app.run("photo.showInMap", json!({"id": id.0}));
+    }
     if Row::new(crate::i18n::tr("Export…")).show(ui) {
         let _ = app.run("dialog.export", json!({}));
     }
