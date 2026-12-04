@@ -62,9 +62,9 @@ Hebrew file and folder names in every UI language (a Hebrew name's words stay in
 see [localization-parity](localization-parity.md)), and Noto Sans Georgian Regular for the
 Georgian interface. For Korean it embeds NanumGothic Regular (~2 MB). The web bundle includes
 the original copyright and OFL notices beside the embedded fonts’ module. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
-and loads it before the UI starts. The font-enabled 0.22 build without `wasm-opt` produces a
-42.7 MiB module, compared with 40.5 MiB on `c1f2cf664` using the same toolchain. Hosts with a 25 MiB limit on
-uncompressed files cannot serve either module directly. Without
+and loads it before the UI starts. With the release fonts and no `wasm-opt`, the WebAssembly module
+measured 52.60 MiB on `202683f4b` and 54.75 MiB with Korean support (+2,250,480 bytes).
+Both builds exceed a 25 MiB limit on uncompressed files. Without
 `CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Korean, Thai, Georgian and Hebrew
 text lack glyphs.
 
