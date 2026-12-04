@@ -766,11 +766,19 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let shown = shown_workspace(&fitted(&workspace, ui.available_width()));
     let specs = specs();
+    // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
+    app.mini_map = None;
+    // the Map view's location filter narrows the photos only while it is shown
+    crate::panels::map::sync_location_filter(app);
+    // a track log read on a worker thread lands here
+    crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
         let mut content = Content { app: &mut *app, canvas: None };
         let output = DockArea::new(AREA, Bind::given(Arc::clone(&shown)), &*specs, &mut content, dock_config()).show(ui);
         (output, content.canvas.take())
     };
+    // what the Map view drew is this frame's only (`map.state` reports no pins once it is gone)
+    app.map_drawn = Default::default();
     if let Some(invalid) = &output.error {
         log::warn!("the panel layout was not drawn: {}", invalid.error);
     }
@@ -796,8 +804,11 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             crate::state::ViewMode::Survey => crate::panels::compare::show_survey(app, ui),
             crate::state::ViewMode::Reference => crate::panels::compare::show_reference(app, ui),
             crate::state::ViewMode::People => crate::panels::people::show(app, ui),
+            crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
         });
     }
+    // no map drawn for two frames: the tile service stops fetching (only what is in view)
+    crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
 
     let rendered = workspace;
     let mut workspace = current(app);

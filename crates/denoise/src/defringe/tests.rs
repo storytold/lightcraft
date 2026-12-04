@@ -51,10 +51,38 @@ fn a_purple_fringe_is_taken_toward_the_grey_around_it_and_nothing_else_moves() {
 
 #[test]
 fn bands_and_tiles_leave_no_seams() {
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    struct CountingRunner<'a> {
+        model: &'a NetRunner,
+        calls: AtomicUsize,
+    }
+
+    impl TileRunner for CountingRunner<'_> {
+        fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.model.run(input)
+        }
+    }
+
     // taller than a band and wider than a tile: every row is the same, so every row's change must be too
     let (w, h) = (300, 2 * BAND + 50);
     let (rgb, clip) = fringed(w, h);
-    let changed = run(&model([-3.0, 3.0, 10.0]), &rgb, &clip, w, h);
+    let m = model([-3.0, 3.0, 10.0]);
+    let runner = CountingRunner { model: &m.runner, calls: AtomicUsize::new(0) };
+    let progress = Mutex::new(Vec::new());
+    let changed =
+        Model::correct_with_runner(&runner, &rgb, &clip, w, h, &|done, total| progress.lock().unwrap().push((done, total)), &AtomicBool::new(false))
+            .unwrap();
+    // Both tile columns see the fringe. A tile shared by two bands still has one invocation.
+    let tiles = grid(w).len() * grid(h).len();
+    assert_eq!(runner.calls.load(Ordering::Relaxed), tiles);
+    let progress = progress.into_inner().unwrap();
+    assert_eq!(progress.first(), Some(&(0, tiles)));
+    assert_eq!(progress.last(), Some(&(tiles, tiles)));
+    assert!(progress.iter().all(|&(done, total)| done <= total && total == tiles));
+    assert!(progress.windows(2).all(|p| p[0].0 <= p[1].0));
+
     let mut rows: Vec<Vec<(usize, [f32; 3])>> = vec![Vec::new(); h];
     for &(i, p) in &changed {
         rows[i as usize / w].push((i as usize % w, p));
