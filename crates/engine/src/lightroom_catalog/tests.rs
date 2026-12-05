@@ -215,6 +215,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     meta: lightcraft_catalog::Meta { camera: "Same Camera".into(), ..Default::default() },
                     captured: None,
                     orientation: None,
+                    stated_orientation: None,
                     sidecar: None,
                 })),
             }],
