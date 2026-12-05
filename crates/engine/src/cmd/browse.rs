@@ -212,6 +212,30 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Forget the untouched Local records of files a library photo has too
+    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step).
+    /// With `dry_run`, only count them. Journaled like [`Session::forget_local`], not an undo step.
+    pub fn forget_doubled_local(&mut self, dry_run: bool) -> usize {
+        let keep = held(self);
+        let ids: Vec<PhotoId> = self.catalog.doubled_local().into_iter().filter(|id| !keep.contains(id)).collect();
+        if dry_run {
+            return ids.len();
+        }
+        for chunk in ids.chunks(2000) {
+            let op = Op::Batch { ops: chunk.iter().map(|id| Op::RemovePhoto { id: *id }).collect() };
+            match self.catalog.apply(op.clone()) {
+                Ok(_) => self.pending_log.push(op),
+                Err(e) => log::warn!("forget doubled Local records: {e}"),
+            }
+        }
+        if !ids.is_empty() {
+            log::info!("forgot {} untouched Local record(s) of files the library has too", ids.len());
+        }
+        ids.len()
+    }
+}
+
 fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     let dry_run = bool_or(p, "dryRun", false);
     let days = match p.get("days") {
@@ -222,7 +246,8 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let used = days.unwrap_or(s.forget_local_days);
     let plan = s.forget_local(dry_run, days);
-    if !dry_run && !plan.evict.is_empty() {
+    let doubled = s.forget_doubled_local(dry_run);
+    if !dry_run && (!plan.evict.is_empty() || doubled > 0) {
         s.compact_soon();
     }
     Ok(json!({
@@ -234,6 +259,7 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
         "keptTouched": plan.kept_touched,
         "keptInUse": plan.kept_in_use,
         "foldersStamped": plan.stamp.len(),
+        "doubled": doubled,
     }))
 }
 
@@ -322,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Forget Unchanged Local Photos",
             [],
             None,
-            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
+            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog, and (whatever `days`) those of files a library photo has too; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, doubled, days, dryRun}",
             always,
             forget_local
         ),

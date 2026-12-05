@@ -4800,3 +4800,54 @@ fn a_broken_link_before_dotdot_is_an_error() {
     assert_eq!(crate::import::browse_spelling(&link.join("..")).unwrap(), dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Photos moved outside LightCraft and then shown in a folder view have Local records there: Find
+/// Missing Photos relinks the library's photos to those files and the Local records give way, so
+/// no file shows twice. One rated while browsing holds its file, and its photo stays missing.
+#[test]
+fn find_missing_takes_files_browsed_in_local_without_showing_them_twice() {
+    let dir = temp_dir("missing-local");
+    std::fs::create_dir_all(dir.join("old")).unwrap();
+    std::fs::create_dir_all(dir.join("new")).unwrap();
+    for (n, seed) in [("a.png", 1), ("b.png", 2)] {
+        write_png(&dir.join("old").join(n), seed);
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("old").to_string_lossy()]})).unwrap();
+    for n in ["a.png", "b.png"] {
+        std::fs::rename(dir.join("old").join(n), dir.join("new").join(n)).unwrap();
+    }
+    let new = dir.join("new").to_string_lossy().to_string();
+    s.execute("library.browse", &json!({"path": new})).unwrap();
+    let records = |s: &Session, name: &str| {
+        let path = dir.join("new").join(name).to_string_lossy().to_string();
+        s.catalog
+            .photos()
+            .filter(|p| !p.deleted && matches!(&p.source, lightcraft_catalog::Source::File { path: f } if *f == path))
+            .map(|p| (p.local, p.rating))
+            .collect::<Vec<_>>()
+    };
+    let rated = s.catalog.photos().find(|p| p.local && p.file_name == "b.png").map(|p| p.id).unwrap();
+    s.execute("photo.rate", &json!({"ids": [rated.0], "rating": 3})).unwrap();
+    assert_eq!(records(&s, "b.png"), [(true, 3)], "rated while browsing");
+
+    let r = s.execute("library.findMissing", &json!({"folder": new})).unwrap();
+    assert_eq!(
+        (r["found"].as_array().map(Vec::len), &r["replacedLocal"], &r["heldLocal"], &r["missing"]),
+        (Some(1), &json!(1), &json!(1), &json!(1)),
+        "{r}"
+    );
+    assert_eq!(records(&s, "a.png"), [(false, 0)], "the library's photo, once");
+    assert_eq!(records(&s, "b.png"), [(true, 3)], "the rated Local record keeps its file");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(records(&s, "a.png"), [(true, 0)], "undo brings the Local record back");
+    // one photo at a time, too
+    let a = s.catalog.photos().find(|p| p.in_library() && p.file_name == "a.png").map(|p| p.id).unwrap();
+    let b = s.catalog.photos().find(|p| p.in_library() && p.file_name == "b.png").map(|p| p.id).unwrap();
+    let path = |n: &str| dir.join("new").join(n).to_string_lossy().to_string();
+    s.execute("photo.relink", &json!({"id": a.0, "path": path("a.png")})).unwrap();
+    assert_eq!(records(&s, "a.png"), [(false, 0)]);
+    assert!(s.execute("photo.relink", &json!({"id": b.0, "path": path("b.png")})).is_err(), "the rated record keeps its file");
+    assert_eq!(records(&s, "b.png"), [(true, 3)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

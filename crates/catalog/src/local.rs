@@ -268,6 +268,20 @@ impl Catalog {
         plan
     }
 
+    /// Untouched Local records, nothing refers to, of files that a library photo has too: a file has one record,
+    /// and the library's photo is the one kept. (Find Missing Photos used to relink a library photo onto a file
+    /// already browsed in Local, and the folder then showed it twice.) Records holding something stay.
+    pub fn doubled_local(&self) -> Vec<PhotoId> {
+        let file = |p: &Photo| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        };
+        let library: HashSet<String> = self.photos.values().filter(|p| p.in_library()).filter_map(|p| file(p)).collect();
+        let doubled: HashSet<String> =
+            self.photos.values().filter(|p| p.local && !p.deleted).filter_map(|p| file(p)).filter(|f| library.contains(f)).collect();
+        self.local_records_of(&doubled).untouched
+    }
+
     /// Of `ids`, the untouched Local records nothing refers to (no album, stack or virtual copy):
     /// the ones [`Catalog::forget_local_plan`] could forget, whatever their folder's time.
     pub fn forgettable_local(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
