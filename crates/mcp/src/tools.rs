@@ -407,6 +407,8 @@ pub fn command_tools(backend: &mut dyn Backend) -> Result<Vec<Value>, String> {
         .filter_map(|c| {
             let id = c["id"].as_str()?;
             let label = c["label"].as_str().unwrap_or(id);
+            let params = c["params"].as_str().unwrap_or("");
+            crate::command_params::remember_doc(&command_tool_name(id), params);
             let mut d = format!("{label} (command `{id}`).");
             if let Some(p) = c["params"].as_str().filter(|p| !p.is_empty()) {
                 d.push_str(&format!(" Params: {p}."));
@@ -424,7 +426,7 @@ pub fn command_tools(backend: &mut dyn Backend) -> Result<Vec<Value>, String> {
                 "name": command_tool_name(id),
                 "title": label,
                 "description": d,
-                "inputSchema": {"type": "object", "additionalProperties": true},
+                "inputSchema": crate::command_params::schema(params),
                 "annotations": hints(label, read_only, read_only),
             }))
         })
@@ -791,7 +793,15 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
         // Command ids never contain `_`, so the mapping is reversible.
-        return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
+        // clients stringify arguments a free-form schema doesn't type (`"11"` for 11): undo that,
+        // reading the command's doc (listed by `tools/list`; asked for here when it wasn't)
+        let doc = crate::command_params::doc_of(name).or_else(|| {
+            // only to fill the doc cache: a list that fails leaves no doc, and the args go as sent
+            let _ = command_tools(b);
+            crate::command_params::doc_of(name)
+        });
+        let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
+        return ToolResult::from(exec(b, &rest.replace('_', "."), args));
     }
     match name {
         "list_commands" | "command_list" => {
