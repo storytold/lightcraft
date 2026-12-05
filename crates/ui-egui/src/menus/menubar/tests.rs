@@ -485,15 +485,30 @@ fn show_in_finder_reveals_the_selection() {
     // several files at once where the host supports it
     let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured = shown.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread = std::sync::Arc::new(std::sync::Mutex::new(None::<std::thread::ThreadId>));
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread_slot = reveal_thread.clone();
     photos.services.reveal_many = Some(std::sync::Arc::new(move |paths: &[String]| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *reveal_thread_slot.lock().unwrap() = Some(std::thread::current().id());
+        }
         captured.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
     assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
     let ctx = egui::Context::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let command_thread = std::thread::current().id();
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
     assert_eq!(r["background"], true, "the reveal runs off the UI thread");
     assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let worker = reveal_thread.lock().unwrap().expect("the reveal callback ran");
+        assert_ne!(worker, command_thread, "the reveal must not run on the command's thread");
+    }
     let mut got = shown.lock().unwrap().clone();
     got.sort();
     let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];

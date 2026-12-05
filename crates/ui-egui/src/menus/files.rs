@@ -72,7 +72,7 @@ fn reveal_in_background(app: &mut LightcraftApp, reveal: crate::services::Reveal
     crate::tasks::spawn(
         app,
         "Show in File Manager",
-        None,
+        Some("revealFiles"),
         move || reveal(&paths),
         |app, ctx, result| {
             if let Err(e) = result {
