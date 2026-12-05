@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Rights metadata per export
+- Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
+  terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
+  library (issue #5067). An Original export leaves the copied file's embedded metadata as it is and writes the
+  override only to its XMP sidecar. The creator also feeds the `{creator}` file-name token, and a TIFF
+  carries the override in its XMP only, not in the Artist and Copyright tags.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
