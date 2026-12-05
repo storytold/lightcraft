@@ -21,9 +21,10 @@ concurrency:
 
 jobs:
   gate:
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    # The trial holds gate and Rust revisions fixed across both measurements.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@53a49894bc17ffde7c8bbf6566a9cad3b97b49d8
     with:
+      toolchain: '1.100.1'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       # The lint checks (fmt, clippy, heif, parity, layers, assets, roots, wasm) on their own leg, beside the tests.
