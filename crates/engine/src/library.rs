@@ -347,6 +347,9 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// The view the background preparation finished on (see `PrepState::prepared`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared_view: Option<u64>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -874,6 +877,7 @@ impl Session {
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.prepared = prefs.prepared_view;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1403,6 +1407,7 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prepared_view: self.prep.prepared,
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
