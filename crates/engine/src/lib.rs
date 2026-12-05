@@ -878,25 +878,53 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
-                Op::SetContent { id, .. } => {
+                Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
                     invalidated.push((*id, true));
-                    replaced.push(*id);
+                    if self.catalog.photo(*id).is_some_and(|p| {
+                        (p.width, p.height, p.file_size, &p.content_hash, p.preview_only.is_some())
+                            != (*width, *height, *file_size, content_hash, preview_only.is_some())
+                    }) {
+                        replaced.push(*id);
+                    }
                 }
                 Op::SetDevelop { id, settings, .. }
                     if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
                 {
                     denoise_changed.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } => invalidated.push((*id, true)),
+                Op::Relink { id, kind, .. } => {
+                    invalidated.push((*id, true));
+                    if let Some(kind) = kind
+                        && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
+                    {
+                        replaced.push(*id);
+                    }
+                }
+                Op::SetFile { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
                 // Removing or restoring a photo does not change its file. Pending reads re-check
                 // membership at completion, so a restored same-file copy can use the result.
-                Op::RemovePhoto { id } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
+                Op::RemovePhoto { id } => invalidated.push((*id, false)),
                 Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
+                // Original decodes supply their own WB. User edits and Undo still supersede pending probes.
+                Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } if invalidate_reads => reads_only.push(*id),
+                Op::SetMeta { id, meta } => {
+                    if let Some(photo) = self.catalog.photo(*id) {
+                        if cmd::convert::render_metadata_changed(&photo.meta, meta) {
+                            invalidated.push((*id, true));
+                        } else if invalidate_reads && photo.meta.gps != meta.gps {
+                            reads_only.push(*id);
+                        }
+                    }
+                }
+                Op::SetCaptured { id, captured } if self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
+                    invalidated.push((*id, true));
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -908,6 +936,9 @@ impl Session {
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in reads_only {
+            self.reload_tickets.invalidate(id);
         }
         for (id, source_changed) in invalidated {
             if source_changed && invalidate_reads {
@@ -953,8 +984,8 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.catalog.apply(op);
-        if applied.is_ok() || matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+        let applied = self.apply_through(op, Catalog::apply, false);
+        if applied.is_ok() || matches!(applied, Err(EngineError::Catalog(CatalogError::PartlyApplied { .. }))) {
             // (a batch only partly taken back changed the catalog all the same: the journal has to say so)
             self.pending_log.push(fwd);
         }

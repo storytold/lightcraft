@@ -597,6 +597,127 @@ fn review_a_new_reload_supersedes_an_older_recheck() {
 }
 
 #[test]
+fn undo_of_source_metadata_rejects_a_pending_reload() {
+    use crate::cmd::reload;
+    let mut x = checked_orf("undone-source-metadata");
+    x.s.commit("Source white balance", Op::SetAsShotWb { id: x.id, wb: Some((4300.0, 7.0)) }).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
+    let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    let out = reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap();
+    assert!(out.checked.is_empty());
+}
+
+#[test]
+fn undo_and_redo_only_invalidate_pending_reloads_for_source_names() {
+    use crate::cmd::reload;
+    let mut x = checked_orf("metadata-history-source-names");
+    let id = x.id;
+    let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+    meta.camera = "Camera from the previous read".into();
+    meta.make = "Maker from the previous read".into();
+    meta.lens = "Lens from the previous read".into();
+    x.s.commit("Probe-derived metadata", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    for action in ["edit.undo", "edit.redo"] {
+        let items = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+        x.s.execute(action, &json!({})).unwrap();
+        let out = reload::apply(&mut x.s, items, vec![Ok(probe.clone())]).unwrap();
+        assert!(out.checked.is_empty(), "{action} must reject the older source read");
+    }
+    let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "Edited title".into();
+    x.s.commit("Photo title", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap().checked, [id]);
+}
+
+#[test]
+fn editing_gps_rejects_a_pending_reload_and_keeps_the_decoded_source() {
+    use crate::cmd::reload;
+    use crate::media::SourceLevel;
+    let mut x = library("gps-edit-pending-reload");
+    let id = x.id;
+    x.s.render_now(id, 96, 64).unwrap();
+    let decoded = x.s.media.get(id, SourceLevel::Thumb).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+    let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+
+    x.s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [45.0, 7.0]})).unwrap();
+
+    let cached = x.s.media.get(id, SourceLevel::Thumb).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&decoded, &cached));
+    assert!(reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap().checked.is_empty());
+    assert_eq!(x.s.catalog.photo(id).unwrap().meta.gps, Some((45.0, 7.0)));
+}
+
+#[test]
+fn undo_of_exposure_metadata_rejects_a_pending_reload() {
+    use crate::cmd::reload;
+    let mut x = checked_orf("undo-exposure");
+    let id = x.id;
+    let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+    let old = meta.exposure_time;
+    meta.shutter = "0.4 s".into();
+    meta.exposure_time = Some(0.4);
+    x.s.commit("Correct shutter", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+    let mut probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    probe.meta.shutter = "0.4 s".into();
+    probe.meta.exposure_time = Some(0.4);
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert!(reload::apply(&mut x.s, items, vec![Ok(probe.clone())]).unwrap().checked.is_empty());
+    assert_eq!(x.s.catalog.photo(id).unwrap().meta.exposure_time, old);
+    let new = reload::plan(&mut x.s, &json!({"id": id.0})).unwrap();
+    assert_eq!(reload::apply(&mut x.s, new, vec![Ok(probe)]).unwrap().checked, [id]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stamp_only_recheck_keeps_the_face_scan() {
+    let mut x = checked_orf("face-stamp");
+    let p = x.s.catalog.photo(x.id).unwrap().clone();
+    x.s.apply_system(Op::SetContent {
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: None,
+        preview_checked: OTHER.into(),
+    })
+    .unwrap();
+    x.s.faces.scanned.insert(x.id.0);
+    x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    assert!(x.s.faces.scanned.contains(x.id.0));
+    replace_checked_orf(&x.file);
+    x.s.execute("library.recheckPreviewOnly", &json!({"all": true})).unwrap();
+    assert!(!x.s.faces.scanned.contains(x.id.0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn relink_reclassification_invalidates_face_scan_without_changing_file_facts() {
+    let mut x = checked_orf("face-kind");
+    let photo = x.s.catalog.photo(x.id).unwrap().clone();
+    x.s.faces.scanned.insert(x.id.0);
+    let rename = Op::Relink { id: x.id, file_name: photo.file_name.clone(), source: photo.source.clone(), format: None, kind: None };
+    x.s.commit("Relink same source", rename).unwrap();
+    assert!(x.s.faces.scanned.contains(x.id.0));
+    let reclassify = Op::Relink {
+        id: x.id,
+        file_name: photo.file_name.clone(),
+        source: photo.source.clone(),
+        format: None,
+        kind: Some(lightcraft_catalog::MediaKind::Image),
+    };
+    x.s.commit("Relink different kind", reclassify).unwrap();
+    assert!(!x.s.faces.scanned.contains(x.id.0));
+    assert_eq!(x.s.catalog.photo(x.id).unwrap().content_hash, photo.content_hash);
+}
+
+#[test]
 fn an_older_reload_finishing_first_keeps_a_newer_pending_read() {
     use crate::cmd::reload;
     let mut x = checked_orf("older-first");
@@ -668,4 +789,19 @@ fn overlapping_source_checks(older_recheck: bool) {
     assert!(updated.is_empty());
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &current);
     assert_eq!(x.s.catalog.photo(x.id).unwrap().content_hash, replacement);
+}
+
+#[test]
+fn review_recheck_does_not_report_a_rendered_image_as_raw_recovery() {
+    let mut x = library("rendered-replacement");
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&[10, 20, 30]));
+    let png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
+    std::fs::write(&x.file, png).unwrap();
+    let r = x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([x.id.0]));
+    assert_eq!(r["cleared"], json!([]));
+    let photo = x.s.catalog.photo(x.id).unwrap();
+    assert_eq!(photo.kind, lightcraft_catalog::MediaKind::Image);
+    assert_eq!(photo.format, "PNG", "the rendered replacement keeps its detected container");
+    assert!(photo.preview_only.is_none() && !photo.develops_raw());
 }
