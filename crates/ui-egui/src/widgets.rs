@@ -1041,7 +1041,7 @@ pub mod rating;
 mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
-pub(crate) use slider::{Row as SliderRow, field as slider_field, slider_row, slider_salted};
+pub(crate) use slider::{Row as SliderRow, field as slider_field, slider_row, slider_salted, slider_short};
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
 pub mod text_field;
@@ -1050,6 +1050,10 @@ pub use text_button::TextButtonOutput;
 #[cfg(test)]
 #[path = "widgets/tests_slider_reset.rs"]
 mod slider_reset_tests;
+
+#[cfg(test)]
+#[path = "widgets/tests_slider_name.rs"]
+mod slider_name_tests;
 
 fn focused_slider_key() -> egui::Id {
     egui::Id::unique("lightcraft-focused-slider")
