@@ -1154,6 +1154,43 @@ fn stored_frame_regions_turn_by_the_catalog_orientation_when_the_packet_has_none
     assert!(close(stored, [0.7, 0.525, 0.8, 0.675]), "turned a half turn: {stored:?}");
 }
 
+/// A photo the catalog gives only a size for (its file is offline) is read as drawn on the stored photo exactly as the
+/// same photo already in the library, at its shown (upright) size, is: its `fileWidth` × `fileHeight` are the stored
+/// shape, not the upright one, so a quarter-turned photo's boxes turn in both cases (issue #4935).
+#[test]
+fn stored_frame_regions_of_an_offline_photo_turn_as_those_of_a_photo_in_the_library() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let rect_after = |shown_in_library: bool| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+        if shown_in_library {
+            let id = s.catalog.alloc_photo_id();
+            let shown = Photo::new(id, Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 10, 20, "before");
+            s.commit("Browse folder", Op::AddPhoto { photo: Box::new(shown) }).unwrap();
+        }
+        apply(&mut s, data, true).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let close = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let offline = rect_after(false);
+    let in_library = rect_after(true);
+    assert!(close(offline, in_library), "offline {offline:?}, in the library {in_library:?}");
+    assert!(!close(offline, [0.2, 0.325, 0.3, 0.475]), "the boxes were turned: {offline:?}");
+}
+
 /// Masks only the catalog's XMP has (the develop row has none to replace them) are on the stored
 /// image too: on a vertical shot (`DA`) they turn like the row's, and a radial keeps its shape on
 /// the 2:1 stored image, also for a photo already in the library at its shown 10 × 20.

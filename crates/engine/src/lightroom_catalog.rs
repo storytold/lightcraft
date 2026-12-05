@@ -1296,6 +1296,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             .map(PhotoId)
             .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
+        // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
+        let mut offline = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1378,6 +1380,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if ["RAW", "DNG", "ARW", "CR2", "CR3", "CRW", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
                 p.kind = lightcraft_catalog::MediaKind::Raw;
             }
+            offline = true;
             p
         };
         // Offline videos bypass file probing; Lightroom's format still identifies their kind.
@@ -1405,7 +1408,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         strip_xmp_sentinels(partial);
                         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
                     }
+                    // merge_into takes the photo's size as the upright one, and an offline record has the file's, as
+                    // stored: give it the upright size for the region step, so the stored shape it derives is the file's
+                    let upright = offline && sc.stored_regions && orientation.swaps_axes();
+                    if upright {
+                        std::mem::swap(&mut p.width, &mut p.height);
+                    }
                     crate::sidecar::merge_into(&mut p, &sc, &now);
+                    if upright {
+                        std::mem::swap(&mut p.width, &mut p.height);
+                    }
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
