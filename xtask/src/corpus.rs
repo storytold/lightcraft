@@ -1,5 +1,5 @@
 use super::raw_samples::RAW_SAMPLES;
-use super::{Command, Path, root, run};
+use super::{Command, Path, file_sha256, root, run};
 
 /// A Nikon D750 ColorChecker set released under CC0 by dieli (github.com/dieli/d750-lightcraft-colorchecker),
 /// pinned to one commit: a matrix-only dual-illuminant DNG camera profile (Cool White Fluorescent + D55)
@@ -87,14 +87,6 @@ fn fetch_pinned(dest: &Path, files: &[(&str, &str, &str)], bad: &mut Vec<String>
         }
     }
     Ok(())
-}
-
-fn file_sha256(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(test)]

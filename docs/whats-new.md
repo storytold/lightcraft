@@ -1,5 +1,54 @@
 # What's new in LightCraft
 
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
+
+## Unreleased
+
+### Skip the update check at startup
+- In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
+  `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
+
+### Filter for originals or virtual copies
+- The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
+  Originals only the photos they were made from and the others, and it combines with the type and the other filters,
+  so you can find the alternate edits of a shoot quickly (issue #5029).
+
+### Filter for photos without a colour label
+- The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
+  a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
+  culling (issue #5028).
+
+### Apple ProRAW tone chain fitted to Lightroom (process 17)
+- On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
+  Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
+  (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
+  Photo ▸ Update to Current Process.
+- A source without the curve, including an older offline smart preview, keeps V16 rendering.
+
+### Brush Feather works on strokes (process 16)
+- A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
+  almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
+  now 50 %, as one dab is. Below Flow 100 a soft brush's centre builds up as a hard one's does, and Feather shapes only
+  the edge. Auto Mask strokes, whose edge follows the photo's, are unchanged. New photos (and Reset) get it;
+  photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
+### Brush Flow as in Lightroom (process 15)
+- Flow now builds up the way it does in Lightroom: one stroke at Flow 25 covers a little under half, at Flow 50 about
+  three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
+  New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
+## 2026-10-31
+
+### Filter for unrated photos
+- In the filter bar, Rating "= exactly" or "≤ at most" with no stars now shows the photos without a rating, as in
+  Lightroom. Before, it switched the rating rule off and showed every photo. "≥ at least" with no stars still shows
+  everything, and the chip above the grid reads "Unrated" (issue #3417).
+
 ## 2026-10-29
 
 ### Lens profiles are no longer looked up again at every start
@@ -13,7 +62,7 @@
   asks for every photo (`library.refreshLensProfiles` with `all`). When a changed database makes it read photos it had
   already looked up, its notice says so, and the command's result counts the photos it skipped (`skipped`) and those
   it read again for the new database (`recheck`).
-- The catalog format is now version 15 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
+- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
   library, older versions refuse it, as with every format change. Opening a library in an older format now says so
   once, with the other library notices, and `library.info` → `load.upgradedFrom` names the format it was in.
 ### Select by a single star rating
@@ -61,6 +110,17 @@
   it: a press there, where a text selection often starts, dragged the whole window instead. The whole box is now
   the search field's. A click anywhere in it puts the cursor in the field, and only the bar's empty space moves the
   window (#2807).
+
+### One capture time for several photos
+- Edit Capture Time with several photos selected moves them all by the same amount, as before; tick "Give every
+  selected photo this time" under Set date & time to give each of them exactly the time you type instead
+  (issue #4205).
+
+### Import several Lightroom catalogs at once
+- File ▸ Import Lightroom Catalog… now takes several catalogs. The first asks where it goes, as before; the others are
+  imported after it, one by one, into the same library, so two catalogs end up in one library without starting each
+  import by hand. Each catalog's result is shown in turn. If an import is cancelled or fails, the rest of the batch is
+  not imported, and closing the destination window without importing drops it.
 
 ### Export subfolder variables
 - The Export dialog's Subfolder field now supports `{album}` (active album name sanitized for filesystem safety, empty outside an album view), `{date}` (batch export date in `YYYYMMDD`, local time), and `{hour}` (batch export time in `HHMM`, local time). An **Insert…** dropdown next to the field inserts tokens at the cursor. Tokens are stored in presets and expanded at export time, so the same preset produces dated subfolders on every use.
@@ -1003,6 +1063,16 @@
 
 ## 2026-10-22
 
+### The crash log moved to the settings folder
+- The desktop app keeps `lightcraft-panics.log` in its settings folder now, next to `logs/`, instead of the system
+  temp folder (issue #2572). On Linux and FreeBSD every user shares that folder, so someone else could create the
+  file first to read what LightCraft wrote there, or plant a link that made it write into another file. A `--memory`
+  session, `LIGHTCRAFT_NO_PREFS` and an empty `LIGHTCRAFT_CONFIG_DIR` keep no crash log; panics still go to standard
+  error.
+- An empty or relative `HOME`, `APPDATA` or `XDG_CONFIG_HOME` no longer puts the settings folder (and the crash log
+  and logs in it) under the folder LightCraft was started from: it is ignored (`XDG_CONFIG_HOME` then gives way to
+  `HOME`), and with no usable one there is no settings folder: panics then go to standard error only.
+
 ### Exports don't create a photo's sidecar
 - Saving an export, a preset or any other file as `IMG_1.xmp` or `IMG_1.jpg.xmp` in the folder of the library photo
   `IMG_1.jpg` is now refused when no sidecar is there yet, as writing over an existing one already was. The library
@@ -1310,6 +1380,13 @@
   could make it allocate gigabytes.
 
 ## 2026-10-16
+
+### Nikon D750, D780 and D90 colour profiles from one library
+- Raws from the Nikon D750, D780 and D90 now start from a built-in colour profile, made with
+  `lightcraft-cli calibrate` from about 300 photos per camera (about 100 for the D90, all shot with the Standard
+  Picture Control), with the camera's tone curve. Colours that one photo
+  shows only a little of, and shadows you push up, keep the camera's colour instead of whatever that photo's own fit
+  learned.
 
 ### Dark raws keep their camera's colour and tone
 - A raw whose camera JPEG is too dark (or too colourless) to fit a look to no longer drops its camera profile's
