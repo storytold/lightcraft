@@ -63,7 +63,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 ## Closed recently (kept for calibration)
 
-- 2026-11-19: draft shared ORF adoption adds app import/render/offline-preview checks and preserves the withdrawal/provenance record in [orf-compression.md](orf-compression.md). The Craft Libs provenance decision is recorded on #2356. The merged revision and final validation are pending. Gap and coverage counts stay unchanged. Legacy support stamps are rechecked on open, including records from the same app version.
+- 2026-11-19: shared ORF adoption adds app import/render/offline-preview checks and preserves the withdrawal/provenance record in [orf-compression.md](orf-compression.md). The decoder is from Craft Libs #2356. Gap and coverage counts stay unchanged. Legacy support stamps are rechecked on open, including records from the same app version.
 
 - 2026-11-19: smart previews retain their decoded raw interpretation across Reload, Relink and Undo. Catalog edits preserve old proxy files; legacy raw proxies need matching recorded facts, while ordinary JPEG proxies without facts keep working. Status validates pixels off the UI thread, and Local cleanup retains records with incompatible legacy files for recovery. No ranked gap or headline count changes.
 
@@ -105,7 +105,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-26 | minor | Gap 31 added: sidebar multi-selection — the batch album, keyword and library-folder commands (#2757) have no sidebar caller yet |
-| 2026-11-19 | draft | Shared ORF adoption keeps format-level evidence in craft-libs #2356 and tests app import/render/fallback/proxy migration. The merged dependency revision and broader coverage remain open. Counts are unchanged. |
+| 2026-11-19 | patch | Shared ORF adoption keeps format-level evidence in Craft Libs #2356 and tests app import/render/fallback/proxy migration. Broader coverage remains open. Counts are unchanged. |
 | 2026-11-19 | correction | LR-CLOUD-SMARTPREVIEW: immutable raw interpretation identities, read-only legacy compatibility, retryable failed refreshes, and worker-validated status; old files remain available for Undo or recovery. Counts unchanged. |
 | 2026-11-19 | patch | Relink, Reload and generated DNGs keep actual source classification and file facts; ORF container labels survive filename changes, with older wrong labels repaired by online Reload; conversion preserves input metadata and edits, and repeated Copy as DNG imports deduplicate. Catalog format 16 records classification and reads earlier journals. No ranked gap or headline estimate changes. |
 | 2026-11-19 | patch | Reload and preview rechecks respect virtual copies’ actual source files, retain selected metadata targets and scope overlapping reads to the family and file; edits and legacy shutter repair are preserved. No ranked gap or headline number changes. |
