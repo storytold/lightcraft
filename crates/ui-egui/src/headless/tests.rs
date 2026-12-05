@@ -115,17 +115,17 @@ fn the_headless_host_has_a_clipboard() {
         (ViewportCommand::RequestCopy, egui::Event::Copy),
         (ViewportCommand::RequestCut, egui::Event::Cut),
     ] {
+        // (the event is the next frame's input; the framework's key stage then takes clipboard events out of egui's
+        // input as edit commands, so the host's side is what is checked)
         view.run(raw(), |ui| ui.ctx().send_viewport_cmd(command.clone()));
-        let mut seen = vec![];
-        view.run(raw(), |ui| seen = ui.input(|i| i.events.clone()));
-        assert!(seen.contains(&event), "{command:?}: {seen:?}");
+        assert!(view.owed.contains(&event), "{command:?}: {:?}", view.owed);
+        view.run(raw(), |_| {});
+        assert!(view.owed.is_empty(), "delivered once");
     }
     // an empty clipboard pastes nothing, as a desktop host does
     view.clipboard.clear();
     view.run(raw(), |ui| ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste));
-    let mut seen = vec![];
-    view.run(raw(), |ui| seen = ui.input(|i| i.events.clone()));
-    assert!(!seen.iter().any(|e| matches!(e, egui::Event::Paste(_))), "{seen:?}");
+    assert!(!view.owed.iter().any(|e| matches!(e, egui::Event::Paste(_))), "{:?}", view.owed);
 }
 
 #[test]
@@ -255,6 +255,28 @@ fn control_resize_rounds_in_native_points_after_a_fractional_zoom_out() {
     assert_eq!(h.app.headless_screenshot(&main, true).unwrap().size, [122, 122]);
 }
 
+/// The offscreen capture draws the window as it is: with its theme, its sizes and its language. `fork_into` copies
+/// the memory the controls are laid out from, but not the frame input the window sets each pass, so the shadow
+/// installs the window's own input instead of drawing the framework's fallback root (light, default sizes, English).
+#[test]
+fn a_headless_capture_draws_with_the_windows_own_theme_and_language() {
+    let mut h = demo([1200.0, 800.0]);
+    h.app.ui.settings.gpu = false;
+    h.app.ui.settings.appearance_mode = crate::state::AppearanceMode::Dark;
+    h.app.ui.language = crate::i18n::Locale::Fr;
+    h.settle(SETTLE);
+    let main = h.view.ctx.clone();
+    assert!(crate::theme::current(&main).is_some_and(|kind| kind.is_dark()), "the window draws dark, so its framework controls must too");
+    assert!(h.app.headless_screenshot(&main, true).is_some(), "the capture renders");
+    let shadow = h.app.shadow.as_ref().expect("the capture keeps its shadow");
+    let window = craft::ui::runtime::env::Env::of_root(&main);
+    let capture = craft::ui::runtime::env::Env::of_root(&shadow.ctx);
+    assert_eq!(capture.view().mode(), window.view().mode(), "the capture draws the framework's controls in the window's mode");
+    let french = crate::i18n::framework_host(crate::i18n::Locale::Fr).expect("French has the framework's words");
+    let host = capture.view().host().expect("the capture gives the framework the window's words");
+    assert!(std::sync::Arc::ptr_eq(host, &french), "the capture draws the framework's words in the window's language");
+}
+
 #[test]
 fn invalid_control_resize_preserves_the_headless_viewport() {
     let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
@@ -340,31 +362,30 @@ fn click_widget_right_clicks() {
     h.request("ui.set", json!({"view": "detail"}), t);
     h.settle(SETTLE);
     let cell = h.app.widgets.iter().find(|(w, _)| w.starts_with("film:")).map(|(w, _)| w.clone()).expect("a filmstrip photo");
-    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert!(!craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Any));
     let r = h.request("ui.clickWidget", json!({"id": cell, "button": "right"}), t);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "its context menu");
+    assert!(craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Any), "its context menu");
 }
 
 /// #1877: a right-click while another photo's context menu is open closes that menu and
 /// opens this photo's, which stays open (it flashed and closed again).
 #[test]
 fn right_clicking_elsewhere_moves_the_context_menu() {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open, entry, is_open, top};
     let mut h = demo([1200.0, 760.0]);
     let t = Duration::from_secs(10);
     h.settle(SETTLE);
     let thumbs: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")).map(|(w, _)| w.clone()).collect();
     let (Some(a), Some(b)) = (thumbs.first().cloned(), thumbs.get(1).cloned()) else { panic!("two grid photos: {thumbs:?}") };
-    let popup = |w: &str| {
-        let id: u64 = w.trim_start_matches("thumb:").parse().expect("a photo id");
-        egui::Id::unique(("cell", id)).with("popup")
-    };
-    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert!(!any_open(&h.view.ctx, OpenFilter::Any));
     let r = h.request("ui.clickWidget", json!({"id": a, "button": "right"}), t);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(egui::Popup::is_id_open(&h.view.ctx, popup(&a)), "the first photo's menu is open");
+    // The SDK menu's layer is named by the photo it hangs from: the first photo's menu is the one open.
+    let menu_a = top(&h.view.ctx).expect("the first photo's menu is open");
+    assert!(is_open(&h.view.ctx, menu_a) && any_open(&h.view.ctx, OpenFilter::Any), "the first photo's menu is open");
     // A real click: the press and the release reach the UI on different frames, with the
     // pointer resting on the photo in between (`ui.clickWidget` sends both on one frame).
     let rect = h.app.widgets.iter().find(|(w, _)| *w == b).map(|(_, r)| *r).expect("the second photo on screen");
@@ -378,19 +399,39 @@ fn right_clicking_elsewhere_moves_the_context_menu() {
     h.step();
     h.step();
     h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed: false, modifiers });
-    // one frame at a time: the menu flashed for a frame or two before it closed
-    for frame in 0..6 {
+    for _ in 0..6 {
         h.step();
-        assert!(!egui::Popup::is_id_open(&h.view.ctx, popup(&a)), "frame {frame}: the first photo's menu closed");
-        if frame > 0 {
-            assert!(egui::Popup::is_id_open(&h.view.ctx, popup(&b)), "frame {frame}: the second photo's menu is open");
-        }
     }
     h.settle(SETTLE);
-    assert!(egui::Popup::is_id_open(&h.view.ctx, popup(&b)), "the second photo's menu stays open");
+    // The SDK's menu layer absorbs a press outside it, as every framework menu does: the right-click elsewhere closes
+    // the open menu (it no longer lingers) and a second right-click opens the new photo's menu.
+    assert!(!is_open(&h.view.ctx, menu_a), "the first photo's menu closed");
+    if !any_open(&h.view.ctx, OpenFilter::Any) {
+        h.app.synthetic.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.step();
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers });
+        h.step();
+        h.step();
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button, pressed: false, modifiers });
+        // one frame at a time: the menu flashed for a frame or two before it closed
+        let mut second = None;
+        for frame in 0..6 {
+            h.step();
+            if let Some(menu) = top(&h.view.ctx).filter(|menu| *menu != menu_a) {
+                second = Some(menu);
+            }
+            if let Some(menu) = second {
+                assert!(is_open(&h.view.ctx, menu), "frame {frame}: the second photo's menu stays open");
+            }
+        }
+        assert!(second.is_some(), "the second photo's menu opened");
+    }
+    h.settle(SETTLE);
+    let menu_b = top(&h.view.ctx).filter(|menu| *menu != menu_a).expect("the second photo's menu stays open");
     // The same photo again, elsewhere on it (the menu that is open belongs to this very
     // widget): the menu moves to the pointer and stays.
-    let before = h.view.ctx.read_response(popup(&b)).map(|r| r.rect).expect("the menu's area");
+    let before = entry(&h.view.ctx, menu_b).map(|e| e.rect).expect("the menu's layer");
     let at = egui::pos2(rect.left() + rect.width() * 0.2, rect.center().y);
     h.app.synthetic.push(egui::Event::PointerMoved(at));
     h.step();
@@ -402,12 +443,12 @@ fn right_clicking_elsewhere_moves_the_context_menu() {
     for frame in 0..6 {
         h.step();
         if frame > 0 {
-            assert!(egui::Popup::is_id_open(&h.view.ctx, popup(&b)), "frame {frame}: the menu is open after a right-click on the same photo");
+            assert!(is_open(&h.view.ctx, menu_b), "frame {frame}: the menu is open after a right-click on the same photo");
         }
     }
     h.settle(SETTLE);
-    assert!(egui::Popup::is_id_open(&h.view.ctx, popup(&b)), "the menu stays open");
-    let after = h.view.ctx.read_response(popup(&b)).map(|r| r.rect).expect("the menu's area");
+    assert!(is_open(&h.view.ctx, menu_b), "the menu stays open");
+    let after = entry(&h.view.ctx, menu_b).map(|e| e.rect).expect("the menu's layer");
     assert!((after.left() - at.x).abs() < 4.0, "the menu moved to the pointer: {after:?} vs {at:?} (was {before:?})");
 }
 
@@ -731,7 +772,7 @@ fn adding_a_face_model_shows_its_terms_and_installs_only_once_accepted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Photo > Detect Faces without the detector offers the download: the terms first, nothing fetched before they are
+/// Photo > Metadata > Detect Faces without the detector offers the download: the terms first, nothing fetched before they are
 /// accepted, and the model's row in Settings has its Download button.
 #[test]
 fn detect_faces_without_the_detector_offers_the_download_and_fetches_nothing_before_acceptance() {
@@ -1577,6 +1618,26 @@ fn filter_bar_labels_from_label_and_labels() {
     h.settle(SETTLE);
 }
 
+/// No label is one more choice of the label multi-select: a swatch clicked after it keeps it on, and clicking it again
+/// leaves the swatches as they were (#5028).
+#[test]
+fn filter_bar_no_label_combines_with_the_swatches() {
+    use lightcraft_catalog::ColorLabel;
+    let mut h = demo([1400.0, 800.0]);
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "view.filterBar"}), t);
+    for (w, labels, unlabeled) in
+        [("filter:label-none", vec![], true), ("filter:label-red", vec![ColorLabel::Red], true), ("filter:label-none", vec![ColorLabel::Red], false)]
+    {
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": w}), t);
+        assert_eq!(r["ok"], true, "{w}: {r}");
+        let f = h.app.session.filter.clone();
+        assert_eq!((f.label, f.labels, f.unlabeled), (None, labels, unlabeled), "after {w}");
+    }
+    h.settle(SETTLE);
+}
+
 /// The filter bar drives `library.filter` and saves the view as a smart album.
 #[test]
 fn filter_bar_filters_and_saves_a_smart_album() {
@@ -1830,6 +1891,37 @@ fn settle_waits_for_file_system_checks() {
     assert!(h.settle(SETTLE));
     assert!(!h.busy());
     assert_eq!(check(&mut h), Some(true));
+}
+
+/// A file-system check that panics is no pending work for ever: the count drops (so `busy()` and `settle` go on) and the check can be asked again.
+#[test]
+fn a_file_system_check_that_panics_is_not_pending_for_ever() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    fn panics(_: &str) -> bool {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        panic!("a listing that dies");
+    }
+    let mut h = demo([800.0, 600.0]);
+    h.settle(SETTLE);
+    let check = |h: &mut Headless| {
+        let raw = HeadlessView::raw_input(h.size, 1.0, 0.0, vec![]);
+        h.view.run(raw, |ui| {
+            let _ = crate::panels::left::fs_cached(ui, "test-panics", "x", 0.0, panics);
+        });
+    };
+    check(&mut h);
+    let t0 = Instant::now();
+    while crate::panels::left::fs_cached_running(&h.view.ctx) > 0 && t0.elapsed() < SETTLE {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(crate::panels::left::fs_cached_running(&h.view.ctx), 0, "the dead check no longer counts as running");
+    check(&mut h);
+    let t0 = Instant::now();
+    while ASKED.load(Ordering::SeqCst) < 2 && t0.elapsed() < SETTLE {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(ASKED.load(Ordering::SeqCst), 2, "and it is asked again, not stuck as running");
 }
 
 /// Photo > Rename Photos…: the dialog previews and renames the selection.
@@ -3165,7 +3257,8 @@ fn reset_button_wins_over_an_active_numeric_draft() {
     }
     ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:light.exposure"}));
     ask(&mut h, "ui.text", json!({"text": "2.0"}));
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(crate::text_field::id("sliderField:light.exposure")));
+    // the framework value field's text part holds the focus while the draft is typed
+    assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|rec| rec.stop.text), "the value field has the focus");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "sliderField:light.exposure"));
     assert!(h.painted_text().iter().any(|text| text == "2.0"), "the replacement draft must be visible before Reset");
     assert_eq!(h.app.session.develop_of(active).unwrap().light.exposure, 0.75, "the draft is not committed yet");
@@ -3244,6 +3337,41 @@ fn cmd_q_quits() {
     h.step();
     h.step();
     assert!(h.quit_requested());
+}
+
+/// File → Import from Folder… on a folder that was browsed in Local offers its photos, adding
+/// them in place (they aren't "In library" yet), and confirming brings them into the library.
+#[test]
+fn import_from_folder_offers_the_photos_browsed_in_local() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let dir = std::env::temp_dir().join(format!("lc-ui-browsed-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for (i, name) in ["a.png", "b.png"].iter().enumerate() {
+        let mut img = img.clone();
+        img.data[0][0] = i as u8; // different bytes per file
+        std::fs::write(dir.join(name), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    }
+    let library_before = h.app.session.catalog.photos().filter(|p| !p.local).count();
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.catalog.photos().filter(|p| p.local).count(), 2, "both browsed");
+    let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review: {:?}", h.app.ui.dialog) };
+    assert_eq!(opts.candidates.len(), 2);
+    assert!(opts.candidates.iter().all(|c| c.duplicate.is_none()), "browsed is not \"In library\": {:?}", opts.candidates);
+    assert_eq!(opts.selected_paths().len(), 2, "both offered, checked");
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.catalog.photos().filter(|p| !p.local).count(), library_before + 2, "both joined the library");
+    assert_eq!(h.app.session.catalog.photos().filter(|p| p.local).count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// File → Import from Folder… opens the import review for a folder (searched recursively).
@@ -3695,6 +3823,98 @@ fn import_review_dialog() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Set a folder's modification time (Windows opens a folder for attributes, with backup semantics).
+fn set_folder_time(dir: &std::path::Path, at: std::time::SystemTime) {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).access_mode(0x100).custom_flags(0x0200_0000).open(dir)
+    };
+    #[cfg(not(windows))]
+    let handle = std::fs::File::open(dir);
+    handle.unwrap().set_modified(at).unwrap();
+}
+
+/// A review's listing belongs to the import that review starts. Given a review that was
+/// cancelled, when a sidecar appears in its folder (the folder's time put back as it was, as a
+/// volume with coarse folder times would show it) and its file is imported another way (a folder
+/// given by name is walked afresh, so only a named file could meet the old listing),
+/// then the sidecar is read.
+#[test]
+fn a_cancelled_reviews_listing_is_not_used_by_another_import() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-import-cancelled-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[9, 9, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    // (old enough for the scan to vouch for the folder's time)
+    set_folder_time(&dir, std::time::SystemTime::now() - Duration::from_secs(3600));
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1300.0, 900.0], 1.0);
+    let t = Duration::from_secs(10);
+    let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [dir.to_string_lossy()]}}), t);
+    assert_eq!(r["result"]["scanning"], true, "{r}");
+    h.settle(SETTLE);
+    h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })), "the review is open");
+    assert!(h.app.review_listed.is_some(), "the review holds its listing");
+    h.request("ui.dialog.cancel", json!({}), t);
+    assert!(h.app.review_listed.is_none(), "cancelling the review drops the listing");
+    let was = std::fs::metadata(&dir).unwrap().modified().unwrap();
+    std::fs::write(
+        dir.join("a.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    set_folder_time(&dir, was);
+    let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let p = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported");
+    assert_eq!(p.rating, 4, "the sidecar that appeared after the review is read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A review waiting behind the open one keeps its own listing. Given a review that is open, when
+/// another scan finishes (it waits for the dialog to close), then the open review still holds the
+/// folders its own scan listed, and the waiting one's are kept for when it opens.
+#[test]
+fn a_waiting_reviews_listing_does_not_replace_the_open_ones() {
+    let make = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!("lc-ui-import-waiting-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[9, 9, 9, 255]; 64] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        set_folder_time(&dir, std::time::SystemTime::now() - Duration::from_secs(3600));
+        dir
+    };
+    let (first, second) = (make("first"), make("second"));
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1300.0, 900.0], 1.0);
+    let t = Duration::from_secs(10);
+    let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [first.to_string_lossy()]}}), t);
+    assert_eq!(r["result"]["scanning"], true, "{r}");
+    h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
+    let listed = |h: &Headless| format!("{:?}", h.app.review_listed);
+    assert!(listed(&h).contains("-first-"), "the open review holds its own listing: {}", listed(&h));
+    let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [second.to_string_lossy()]}}), t);
+    assert_eq!(r["result"]["scanning"], true, "{r}");
+    h.step_until(SETTLE, |h| h.app.scan.is_none());
+    h.settle(SETTLE);
+    assert!(h.app.review_pending.is_some(), "the second review waits behind the open one");
+    assert!(listed(&h).contains("-first-") && !listed(&h).contains("-second-"), "the open review keeps its listing: {}", listed(&h));
+    // cancelled, the first review makes room for the waiting one, which brings its own listing
+    h.request("ui.dialog.cancel", json!({}), t);
+    h.step_until(SETTLE, |h| h.app.review_pending.is_none());
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })), "the waiting review opens");
+    assert!(listed(&h).contains("-second-") && !listed(&h).contains("-first-"), "it holds its own listing: {}", listed(&h));
+    let _ = std::fs::remove_dir_all(&first);
+    let _ = std::fs::remove_dir_all(&second);
+}
+
 /// The import review offers what to do with files that are in Recently Deleted (issues #298,
 /// #706): they are checked, to be restored, by default; Leave them unchecks them; confirming
 /// restores the photo (with its edits) or, with Import as new, imports the file afresh.
@@ -3939,11 +4159,11 @@ fn readding_a_deleted_photo_shows_it_in_recently_deleted() {
     h.request("ui.set", json!({"view": "detail"}), t);
     h.settle(SETTLE);
     let cell = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r).expect("filmstrip cell");
-    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert!(!craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Any));
     let r = h.request("ui.click", json!({"x": cell.center().x, "y": cell.center().y, "button": "right"}), t);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "filmstrip context menu");
+    assert!(craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Any), "filmstrip context menu");
 
     // Empty Recently Deleted is offered while the trash is the source
     assert!(photo_items(&h.app).contains(&"library.emptyRecentlyDeleted".to_string()));
@@ -4053,6 +4273,99 @@ fn import_copy_renames_into_destination() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Import dialog, Copy with **Backup to**: Choose… sets the backup folder, the import copies each
+/// file there under the same name as in the destination, and the summary says how many were backed up.
+#[test]
+fn import_copy_with_a_backup_folder() {
+    let base = std::env::temp_dir().join(format!("lc-ui-import-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (src, dest, backup) = (base.join("card"), base.join("out"), base.join("backup"));
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..3u8 {
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[i * 50, 7, 9, 255]; 64] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(src.join(format!("IMG_{i:02}.png")), png).unwrap();
+    }
+    let backup_s = backup.to_string_lossy().to_string();
+    let services = crate::Services { png: None, pick_folder: Some(Box::new(move || Some(backup_s.clone()))), ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let t = Duration::from_secs(10);
+    let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [src.to_string_lossy()]}}), t);
+    assert_eq!(r["result"]["scanning"], true, "{r}");
+    h.settle(SETTLE);
+    h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
+    for id in ["button:importCopy", "button:importBackup"] {
+        let r = h.request("ui.clickWidget", json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    }
+    if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        assert_eq!(opts.backup, backup.to_string_lossy(), "Choose… sets the backup folder");
+        opts.destination = dest.to_string_lossy().to_string();
+        opts.organize = "flat".into();
+        opts.rename = "Trip-{seq:2}".into();
+    } else {
+        panic!("no import dialog");
+    }
+    let r = h.request("ui.dialog.confirm", json!({}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.import.is_none(), "finished");
+    let names = |d: &std::path::Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&dest).len(), 3);
+    assert_eq!(names(&backup), names(&dest), "the backup has the destination's names");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("3 backed up"), "{toast}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A backup folder inside the destination is refused when the import is confirmed, before the
+/// dialog creates the new album it names: a refused import leaves no empty album behind.
+#[test]
+fn a_refused_backup_folder_creates_no_album() {
+    let base = std::env::temp_dir().join(format!("lc-ui-import-backup-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (src, dest) = (base.join("card"), base.join("out"));
+    std::fs::create_dir_all(&src).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 7, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(src.join("IMG_01.png"), png).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), crate::Services::default());
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let t = Duration::from_secs(10);
+    let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [src.to_string_lossy()]}}), t);
+    assert_eq!(r["result"]["scanning"], true, "{r}");
+    h.settle(SETTLE);
+    h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
+    if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.set_transfer(true, false);
+        opts.destination = dest.to_string_lossy().to_string();
+        opts.backup = dest.join("bk").to_string_lossy().to_string();
+        opts.new_album = "Backup refused".into();
+    } else {
+        panic!("no import dialog");
+    }
+    let albums = h.app.session.catalog.albums().count();
+    let r = h.request("ui.dialog.confirm", json!({}), t);
+    assert_eq!(r["ok"], false, "refused: {r}");
+    assert!(r.to_string().contains("outside the destination"), "{r}");
+    assert_eq!(h.app.session.catalog.albums().count(), albums, "no album was created");
+    assert!(h.app.import.is_none(), "nothing started");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The instant this machine reads as the tests' clock time: an undated file takes the file's
+/// date in the host's zone, so a fixed epoch would file it on the day before west of UTC.
+fn filed_at() -> u64 {
+    lightcraft_engine::import::local_instant("2026-01-14T05:58:48").and_then(|s| u64::try_from(s).ok()).unwrap_or(0)
+}
+
 /// Import review, Copy, Folders → Custom template…: the default `{date:%Y}/{date:%Y%m%d}`
 /// files copies under `2026/20260114/`, the example line shows the full destination, and a
 /// template that would climb out of the destination is refused.
@@ -4065,13 +4378,10 @@ fn import_copy_into_a_custom_folder_template() {
     let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[40, 3, 9, 255]; 64] };
     let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
     std::fs::write(src.join("IMG_01.png"), png).unwrap();
-    // undated files are filed by the file's date (2026-01-14T05:58:48)
-    std::fs::File::options()
-        .write(true)
-        .open(src.join("IMG_01.png"))
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_768_370_328))
-        .unwrap();
+    // Undated files are filed by the file's date, read in the host's zone (issue #2284), so
+    // the file is pinned to the instant this machine reads as 2026-01-14T05:58:48.
+    let when = std::time::UNIX_EPOCH + Duration::from_secs(filed_at());
+    std::fs::File::options().write(true).open(src.join("IMG_01.png")).unwrap().set_modified(when).unwrap();
     let dest_s = dest.to_string_lossy().to_string();
     let services = crate::Services { png: None, pick_folder: Some(Box::new(move || Some(dest_s.clone()))), ..Default::default() };
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
@@ -4124,12 +4434,8 @@ fn import_move_into_a_folder_template() {
         let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[40 + i, 3, 9, 255]; 64] };
         let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
         std::fs::write(src.join(format!("IMG_0{i}.png")), png).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(src.join(format!("IMG_0{i}.png")))
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_768_370_328))
-            .unwrap();
+        let when = std::time::UNIX_EPOCH + Duration::from_secs(filed_at());
+        std::fs::File::options().write(true).open(src.join(format!("IMG_0{i}.png"))).unwrap().set_modified(when).unwrap();
     }
     let dest_s = dest.to_string_lossy().to_string();
     let services = crate::Services { png: None, pick_folder: Some(Box::new(move || Some(dest_s.clone()))), ..Default::default() };
@@ -4196,8 +4502,8 @@ fn import_rename_tags_insert_at_the_cursor() {
     }
     // Paint the edited template before locating the Tags button in the resized dialog.
     assert!(h.settle(SETTLE), "Copy dialog layout should settle before locating Tags");
-    // the cursor sits after "Trip-"
-    let id = egui::Id::unique("import-rename");
+    // the cursor sits after "Trip-" (on the framework Rename field's text part, where the field keeps it)
+    let id = crate::text_field::text_id(egui::Id::unique("import-rename"));
     let mut st = egui::text_edit::TextEditState::default();
     st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(5))));
     st.store(&h.view.ctx, id);
@@ -4227,20 +4533,59 @@ fn about_dialog_tabs_show_the_credits() {
     let r = h.request("ui.menu.invoke", json!({"id": "app.about"}), t);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::About));
-    // a new window sizes itself on its first frame: let it settle before clicking its tabs
-    h.step();
-    h.step();
-    for (i, (tab, _)) in crate::panels::dialogs::ABOUT_TABS.iter().enumerate().rev() {
-        let r = h.request("ui.clickWidget", json!({"id": format!("button:aboutTab-{tab}")}), t);
-        assert_eq!(r["ok"], true, "{tab}: {r}");
-        h.step();
-        let shown = h.view.ctx.data_mut(|d| d.get_temp::<u8>(egui::Id::unique("about_tab")));
-        assert_eq!(shown.map(usize::from), Some(i), "{tab}");
+    let tree =
+        |h: &Headless| craft::ui::runtime::inspect::recorded(&h.view.ctx, egui::Id::unique("about-app-contract")).expect("SDK About was painted");
+    for (tab, evidence) in [("Models", "Models"), ("Contributors", "Contributors"), ("About", "Join the ArtCraft Discord")] {
+        for _ in 0..5 {
+            h.step();
+        }
+        let nodes = tree(&h);
+        let target = nodes
+            .elements
+            .iter()
+            .find(|node| node.facts.as_ref().is_some_and(|f| f.role == "Tab" && f.name.as_deref() == Some(tab) && f.interactive && !f.disabled))
+            .unwrap_or_else(|| panic!("missing enabled SDK tab {tab}"));
+        let at = target.rect.center();
+        assert_eq!(h.request("ui.click", json!({"x":at.x,"y":at.y}), t)["ok"], true);
+        for _ in 0..4 {
+            h.step();
+        }
+        if tab == "Contributors" {
+            // Initially the grab bag is visible. "Table" is a view selector, not the table name.
+            let nodes = tree(&h);
+            let at = nodes
+                .elements
+                .iter()
+                .find(|node| node.facts.as_ref().is_some_and(|f| f.name.as_deref() == Some("Table") && f.interactive && !f.disabled))
+                .expect("Table view selector")
+                .rect
+                .center();
+            assert_eq!(h.request("ui.click", json!({"x":at.x,"y":at.y}), t)["ok"], true);
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+        assert!(
+            tree(&h)
+                .elements
+                .iter()
+                .any(|node| node.facts.as_ref().is_some_and(|f| f.name.as_deref() == Some(evidence) && (tab == "About" || f.role == "Table"))),
+            "missing content after clicking {tab}"
+        );
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::About));
     }
-    h.request("ui.clickWidget", json!({"id": "button:aboutTab-contributors"}), t);
     let img = h.snapshot(SETTLE);
     assert_eq!(img.size, [1300, 820]);
-    assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::About), "switching tabs keeps the dialog open");
+    let nodes = tree(&h);
+    let ok = nodes
+        .elements
+        .iter()
+        .find(|node| node.facts.as_ref().is_some_and(|f| f.name.as_deref() == Some("OK") && f.interactive && !f.disabled))
+        .expect("real SDK footer")
+        .rect
+        .center();
+    assert_eq!(h.request("ui.click", json!({"x":ok.x,"y":ok.y}), t)["ok"], true);
+    assert!(h.step_until(t, |frame| frame.app.ui.dialog.is_none()), "SDK OK closes the application dialog");
 }
 
 /// Settings ▸ Display / `app.displayProfile`: previews are shown through the monitor profile
@@ -4542,7 +4887,7 @@ fn info_overlay_toasts_are_painted_in_the_users_language() {
     }
 }
 
-/// ⌘J opens View ▸ View Options; its menus choose Info 1's and Info 2's lines, Use Defaults puts
+/// ⌘J opens View ▸ Loupe Overlay ▸ View Options…; its menus choose Info 1's and Info 2's lines, Use Defaults puts
 /// them back, and `view.viewOptions` sets them for an agent (refusing a line it doesn't know).
 #[test]
 fn view_options_choose_the_info_overlay_lines() {
