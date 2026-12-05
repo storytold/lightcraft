@@ -402,7 +402,9 @@ fn a_library_change_asks_again_for_an_online_only_quick_thumbnail() {
     catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
     let other_photo = Photo::new(other, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 60, 40, "2026-01-01");
     catalog.apply(Op::AddPhoto { photo: Box::new(other_photo) }).unwrap();
-    let files = lightcraft_engine::availability::Availability::default();
+    // the files are there (a missing file is tried at every change)
+    let mut files = lightcraft_engine::availability::Availability::default();
+    files.set_probe(Arc::new(|_| true));
     let slot = Slot::ThumbQuick(p.id);
     let mut r = Renderer::default();
     r.follow_catalog(&catalog, &files);
