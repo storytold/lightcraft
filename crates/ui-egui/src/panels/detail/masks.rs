@@ -433,8 +433,10 @@ pub(super) fn region_overlay(
             let says = crate::i18n::tr_format!("Name this face {name}", name = who.as_str());
             let resp = Hit::new(&format!("regionConfirm:{index}"), says.clone()).show_at(ui, c);
             let hot = resp.hovered() || resp.has_focus();
-            p.rect_filled(c, 3.0, if hot { Color32::from_rgb(52, 120, 220) } else { Color32::from_white_alpha(28) });
-            let mark = Stroke::new(1.8, if hot { Color32::WHITE } else { Color32::from_gray(215) });
+            // on the label's dark plate (over the photo, the same in every theme), in the label's colour; lit with
+            // the theme's accent
+            p.rect_filled(c, 3.0, if hot { Tokens::get(ui.ctx()).accent } else { Color32::from_white_alpha(28) });
+            let mark = Stroke::new(1.8, if hot { Color32::WHITE } else { color });
             let (m, k) = (c.center(), 4.0);
             p.line_segment([m + vec2(-k, 0.0), m + vec2(-k * 0.3, k * 0.7)], mark);
             p.line_segment([m + vec2(-k * 0.3, k * 0.7), m + vec2(k, -k * 0.8)], mark);
