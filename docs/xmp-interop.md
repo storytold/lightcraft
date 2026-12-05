@@ -30,8 +30,10 @@ What we write (standard namespaces, so other tools can read the metadata):
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
 
-Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
-kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
+Reading merges into the catalog with the **sidecar winning** for every field it states, including **GPS**.
+A sidecar's `exif:GPSLatitude`/`exif:GPSLongitude` replaces the camera's position. The shared XMP reader rejects
+out-of-range positions, negative parts before a hemisphere letter, and hemisphere letters on the wrong axis.
+Fields the sidecar doesn't state are kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
 clock values are skipped, allowing DateTimeDigitized, IFD0 DateTime or embedded XMP to supply the time. If the file
 has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photoshop:DateCreated`, else `xmp:CreateDate`
 (ISO 8601) is used — on import (it then also files a copied photo in its date folder) and by
@@ -78,8 +80,37 @@ the only copy of those edits outside that application's catalog. Saving never dr
   `WebStatement` and everything in `lc:`. They are replaced on every save, and removed when LightCraft has no value
   (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
   from what the sidecar said.
-- The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
-  `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
+- The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) is replaced when LightCraft has a value.
+- **GPS** is replaced when LightCraft has a position, subject to the following rules. A position the
+  sidecar already states that matches the library's (to within about a centimetre) is kept as written there, in its
+  own precision. When the library has a position, a save writes it over a different one in the sidecar, including one
+  another app wrote after LightCraft last read the file (Read Metadata from File first to take it).
+  A position removed in LightCraft (`photo.setMeta` with `gps: null`) is remembered in the library (not in the file).
+  While the photo has no position, a save removes every `exif:GPS*` tag (altitude, time stamp, direction,
+  destination…) and `exifEX:GPSHPositioningError` from a sidecar that states the removed position or no position.
+  The match uses a distance of less than 15 m and accepts XMP's hemisphere spellings and plain decimal degrees.
+  If the sidecar states several positions, it loses them only when they all match the removed place. A matching
+  position written again after the clear is also removed on the next save.
+  Saves preserve a different position or unrecognised GPS spelling, along with any other position in the file.
+  Read Metadata from File takes a position the XMP reader recognises, and clearing it then removes it. The removal
+  belongs to the photo's metadata, not to a save: undo and redo bring it back with the position, and a failed save
+  changes nothing. A photo whose position LightCraft never set keeps the one its sidecar states. Read Metadata from
+  File takes the sidecar's position whenever the sidecar states one, and forgets the removal.
+  Catalog format 16 records removals in `Meta.gps_removed`. Older catalogs load without removal records.
+  Limits: the removal lives only in this library, so a re-import (or another library) reads the file afresh and gets
+  the camera's embedded position back, as does `photo.reload`. Clearing again while the library already has no
+  position changes nothing (`photo.setMeta` with only `gps` reports `changed: 0`), so a different position written
+  by another app stays until a read shows it. Likewise, setting the position the library already has changes nothing, so with
+  auto-write on it doesn't rewrite the sidecar over another app's position written since (a manual save does). A
+  position at least 15 m away counts as a different place and stays (minutes to
+  2 decimals are at most about 13 m off, whole seconds up to about 22 m). A
+  position typed in and cleared again before any save is the one remembered: a different position the sidecar still
+  holds from before stays (save in between, or use auto-write). An Original export copies the file's bytes, so a
+  camera position embedded in them goes with it. The `exif:GPSLatitude`/`GPSLongitude` fields inside IPTC Extension
+  location structs (`Iptc4xmpExt:LocationCreated`, `LocationShown`) aren't touched by a clear. Malformed or rare
+  shapes are read simply: a latitude and a longitude in descriptions that name different RDF subjects (`rdf:about`) are
+  still read as one position, and of a file that states more than one position, reading takes the first; a save whose
+  library position matches that first one keeps the file's GPS as written, a different second position included.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
   ones), `xmp:CreatorTool`, comments, the packet wrapper and padding. LightCraft's properties go into one
   `rdf:Description` of their own; owned properties written by another application (in attribute or element form) are

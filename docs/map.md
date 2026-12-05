@@ -54,12 +54,12 @@ As in Lightroom Classic's Map module:
   reaches 85.05° north or south at most. The longitude of a drop on the world's repeat at low zoom is
   wrapped into −180…180. Type a position closer to a pole in the Info panel's GPS field.
 - **Sidecars.** Positions are written to XMP sidecars as EXIF GPS (`exif:GPSLatitude`, `exif:GPSLongitude`)
-  when sidecars are written (Photo ▸ Save Metadata to File, or at once with automatic XMP writing on). For a
-  photo whose position you set or cleared in LightCraft (a drop, a pin move, Remove GPS Coordinates, the Info
-  panel's GPS field), the sidecar takes LightCraft's position as it is: clearing it, or undoing a geotag,
-  removes the GPS from the sidecar. The library remembers these photos (`prefs.json` `gpsOwned`), so a
-  position cleared before you close it still leaves the sidecar when it is written later. A photo whose position you never touched here keeps
-  whatever GPS another app put in its sidecar, since LightCraft doesn't read GPS from sidecars.
+  when sidecars are written (Photo ▸ Save Metadata to File, or at once with automatic XMP writing on).
+  Clearing a position or undoing a Map geotag removes it from the sidecar. The library remembers ownership
+  (`prefs.json` `gpsOwned`), so the removal still happens if you close the library before saving to XMP.
+  A valid sidecar position wins on import or Read Metadata from File. A clear from the Info panel also
+  remembers the removed position and preserves a different position written by another app. See
+  [XMP interoperability](xmp-interop.md) for the save rules.
 
 `map.state` reports the view (`lat`, `lon`, `zoom`, `maxZoom`, `source`, `offline`, `attribution`), the map
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,

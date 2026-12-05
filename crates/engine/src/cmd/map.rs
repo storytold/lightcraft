@@ -67,6 +67,7 @@ fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Opt
         .map(|ph| {
             let mut meta = ph.meta.clone();
             meta.gps = gps;
+            meta.gps_removed = None;
             Op::SetMeta { id: ph.id, meta: Box::new(meta) }
         })
         .collect();

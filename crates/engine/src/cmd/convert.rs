@@ -254,6 +254,9 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
         m.serial_number = src.serial_number.clone();
     }
     m.gps = m.gps.or(src.gps);
+    if m.gps.is_some() {
+        m.gps_removed = None;
+    }
     // the camera's focus point: photos imported before it was read get it here
     if m.focus.is_none() {
         m.focus = src.focus.clone();
