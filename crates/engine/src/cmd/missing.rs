@@ -128,18 +128,20 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-        && let Some(content) = crate::cmd::convert::content_op(id, ph, info)
-    {
-        // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
-        // nothing about the replacement: a later sweep reads it. An unchanged file (the usual moved-file
-        // relink) keeps its stamp.
-        if !ph.lens_checked.is_empty() {
-            ops.push(Op::SetLensChecked { id, checked: String::new() });
-        }
-        ops.push(content);
+    let probed = if s.media.file_probe.is_some() { crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop() } else { None };
+    let verified = matches!(probed, Some(Ok(_)));
+    let content = match (probed, s.catalog.photo(id)) {
+        (Some(Ok(info)), Some(ph)) => crate::cmd::convert::content_op(id, ph, info),
+        _ => None,
+    };
+    // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
+    // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the content
+    // unchanged (the usual moved-file relink) keeps the stamp; a replacement that could not be read has
+    // not been shown to match, so its stamp goes too.
+    if (content.is_some() || !verified) && s.catalog.photo(id).is_some_and(|ph| !ph.lens_checked.is_empty()) {
+        ops.push(Op::SetLensChecked { id, checked: String::new() });
     }
+    ops.extend(content);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },

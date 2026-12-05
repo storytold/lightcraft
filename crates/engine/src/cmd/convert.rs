@@ -367,6 +367,15 @@ pub(crate) fn reload_ops(
             changed.push(c.id);
         }
     }
+    // The same holds the other way: a read of a virtual copy that changed the lookup inputs
+    // stales the original's remembered miss, since the sweep resolves a copy to its original
+    // before it looks at the stamp.
+    if lookup_changed && let Some(orig) = ph.copy_of.and_then(|o| cat.photo(o)).filter(|o| !o.lens_checked.is_empty()) {
+        ops.push(Op::SetLensChecked { id: orig.id, checked: String::new() });
+        if !changed.contains(&orig.id) {
+            changed.push(orig.id);
+        }
+    }
     // A copy's read that changed the shared file's lookup inputs stales the original's
     // remembered miss the same way — the lookup keys on the file, not on the record — so
     // the original's stamp goes too when its own ops above did not already clear it.
