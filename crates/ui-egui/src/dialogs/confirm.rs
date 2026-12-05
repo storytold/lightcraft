@@ -67,7 +67,10 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                         .file_name()
                         .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
                 });
-            if kept {
+            // Rename Group opens with the group's exact name the same way: one with spaces at its ends, confirmed
+            // unchanged, would otherwise reach the engine trimmed, as a rename to another name
+            let kept_group = command == "preset.renameGroup" && params["name"].as_str() == Some(value.as_str());
+            if kept || kept_group {
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();

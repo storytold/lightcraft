@@ -98,6 +98,44 @@ fn a_stale_group_deletion_deletes_nothing() {
     assert!(!h.app.session.presets.iter().any(|p| p.id == ids[0]));
 }
 
+/// A deletion refused when confirmed says why, rather than closing the question without a word.
+#[test]
+fn a_refused_group_deletion_says_why() {
+    let (mut h, ids) = app();
+    let library = h.app.session.library_generation();
+    h.app.ui.dialog = Some(Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 3, library: library + 1 });
+    frames(&mut h);
+    click(&mut h, "button:dialogOk", json!({}));
+    assert!(h.app.ui.dialog.is_none(), "the question closes");
+    assert!(h.painted_text().iter().any(|t| t.contains("nothing was deleted")), "{:?}", h.painted_text());
+    assert!(h.app.session.presets.iter().any(|p| p.id == ids[0]), "the presets stay");
+}
+
+/// A group whose name has spaces at its ends keeps it when the rename prompt is confirmed unchanged.
+#[test]
+fn renaming_a_padded_group_unchanged_keeps_its_name() {
+    let (mut h, _) = app();
+    let padded = Preset {
+        id: String::new(),
+        name: "four".into(),
+        group: " Padded ".into(),
+        settings: json!({"light": {"exposure": 0.5}}),
+        favorite: false,
+        builtin: false,
+    };
+    let id = h.app.session.add_presets(vec![padded]).remove(0);
+    let prompt = Dialog::TextPrompt {
+        title: "Rename Preset Group".into(),
+        hint: "Group name".into(),
+        value: " Padded ".into(),
+        command: "preset.renameGroup".into(),
+        params: json!({"name": " Padded "}),
+        key: "to".into(),
+    };
+    crate::dialogs::confirm_dialog(&mut h.app, &prompt).unwrap();
+    assert!(h.app.session.presets.iter().any(|p| p.id == id && p.group == " Padded "));
+}
+
 /// The question reads right for a group of one preset.
 #[test]
 fn deleting_a_group_of_one_preset_says_so() {
