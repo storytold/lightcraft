@@ -739,6 +739,13 @@ fn adding_a_face_box_by_hand_and_naming_it() {
     h.step();
     assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
     assert_eq!(h.app.session.undo.len(), undo + 2, "adding and naming are an undo step each");
+    // with `id`, the box goes on that photo, not the active one (the loupe's menu names the photo it was opened on)
+    let other = h.app.session.catalog.photos().filter(|p| p.in_library()).map(|p| p.id).find(|&o| o != id).unwrap();
+    let before = h.app.session.catalog.photo(other).unwrap().meta.regions.len();
+    let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {"id": other.0}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.catalog.photo(other).unwrap().meta.regions.len(), before + 1);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions.len(), 1, "the active photo is left alone");
 }
 
 /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
