@@ -189,13 +189,20 @@ impl LightcraftApp {
             {
                 self.ui.sidecar_scan_at = now;
                 let folders = self.session.sidecar_watch_folders();
+                let generation = self.session.library_generation();
                 let work = move || lightcraft_engine::sidecar::watch::list_sidecars(&folders);
                 let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listing: Vec<(String, u64, u64)>| {
+                    // another library was opened while this one was listed: those are not its sidecars
+                    if app.session.library_generation() != generation {
+                        return;
+                    }
                     // the scan commits its re-reads as an undo step: not while an import or a folder sync is changing the library
                     if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
-                    let Ok(r) = app.session.execute("library.sidecarScan", &serde_json::json!({"listing": listing, "at": now})) else { return };
+                    let Ok(r) = app.session.execute("library.sidecarScan", &serde_json::json!({"listing": listing, "at": app.tick_now()})) else {
+                        return;
+                    };
                     let count = |k: &str| r[k].as_array().map_or(0, Vec::len);
                     let (updated, skipped) = (count("updated"), count("skipped"));
                     let mut notes = Vec::new();

@@ -235,7 +235,11 @@ impl Session {
             })
             .collect();
         if let Err(e) = move_all(fs, &moves) {
-            return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
+            // the sidecars of the files that stayed moved went with them: LightCraft's own work, not another app's change
+            let stuck: Vec<String> = e.stuck.iter().map(|m| m.1.clone()).collect();
+            let message = self.follow_stuck(&op, e, true).0;
+            self.note_own_sidecars_of(stuck.iter().map(String::as_str));
+            return Err(EngineError::Other(message));
         }
         if n > 0
             && let Err(err) = self.commit(&label(n), op)

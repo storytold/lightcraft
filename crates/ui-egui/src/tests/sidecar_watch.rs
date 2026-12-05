@@ -38,6 +38,11 @@ fn run_for(h: &mut Headless, secs: f64) {
     }
 }
 
+/// Whether a sidecar scan was started after `since` (the app clock when the last one was) and has finished.
+fn scanned_after(h: &Headless, since: f64) -> bool {
+    h.app.ui.sidecar_scan_at > since && !h.app.tasks.is_running("Sidecar Scan")
+}
+
 fn toast(h: &Headless) -> Option<String> {
     h.app.ui.toast.as_ref().map(|t| t.0.clone())
 }
@@ -47,8 +52,8 @@ fn a_sidecar_another_app_changed_is_read_and_said_quietly() {
     let (mut h, dir) = library("on");
     let id = h.app.session.catalog.photos().next().unwrap().id;
     h.app.run("library.xmpPreferences", json!({"rereadChanged": true})).unwrap();
-    // the first listing only records what is there
-    run_for(&mut h, 4.0);
+    // the first listing only records what is there: wait until it is done before another app writes
+    assert!(h.step_until(T, |h| scanned_after(h, 0.0)), "no first scan");
     h.app.ui.toast = None;
     let undo = h.app.session.undo.len();
     std::fs::write(dir.join("a.xmp"), FOREIGN).unwrap();
@@ -59,7 +64,9 @@ fn a_sidecar_another_app_changed_is_read_and_said_quietly() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
     assert_eq!(std::fs::read_to_string(dir.join("a.xmp")).unwrap(), FOREIGN, "not written back");
     h.app.ui.toast = None;
-    run_for(&mut h, 8.0);
+    // a scan that starts and ends after the read finds the same sidecar again
+    let last = h.app.ui.sidecar_scan_at;
+    assert!(h.step_until(T, |h| scanned_after(h, last)), "no later scan");
     assert_eq!(toast(&h), None, "read once");
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let _ = std::fs::remove_dir_all(dir);

@@ -281,7 +281,8 @@ fn a_sidecar_the_import_read_is_not_read_again() {
 }
 
 /// A listing taken before LightCraft's own write (a worker thread lists, the write lands, the old listing
-/// arrives) must not make the next listing look like a new file.
+/// arrives) must not make the next listing look like a new file: neither an empty one nor one that shows an
+/// older version of the sidecar. The write is the only one, so nothing can re-record its fingerprint.
 #[test]
 fn an_old_listing_does_not_make_an_own_write_look_new() {
     let (mut s, src, id) = watched("sw-stale", true);
@@ -289,15 +290,242 @@ fn an_old_listing_does_not_make_an_own_write_look_new() {
     s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
     let sidecar = src.join("a.xmp");
     let scan_with = |s: &mut Session, listing: &Value, at: f64| s.execute("library.sidecarScan", &json!({"listing": listing, "at": at})).unwrap();
-    // the old listing (made before the write) shows no sidecar
+    // the old listings (made before the write): no sidecar, then an older one
     assert!(nothing_read(&[scan_with(&mut s, &json!([]), 1.0)]));
-    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert!(nothing_read(&[scan_with(&mut s, &json!([[sidecar.to_string_lossy(), 10, 5_000_000]]), 2.0)]));
+    // from then on the listings show what was written, through the settle time and beyond
     let md = std::fs::metadata(&sidecar).unwrap();
     let mtime = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
     let after = json!([[sidecar.to_string_lossy(), md.len(), mtime]]);
-    let scans: Vec<Value> = [4.0, 8.0, 12.0].iter().map(|at| scan_with(&mut s, &after, *at)).collect();
+    let scans: Vec<Value> = [4.0, 8.0, 12.0, 16.0].iter().map(|at| scan_with(&mut s, &after, *at)).collect();
     assert!(nothing_read(&scans), "{scans:?}");
+    assert_eq!(rating(&s, id), 3);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Turning the setting off and on again starts from what is there, even when no scan ran while it was off.
+#[test]
+fn turning_the_setting_off_and_on_starts_from_what_is_there() {
+    let (mut s, src, id) = watched("sw-toggle", true);
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": false})).unwrap();
+    std::fs::write(src.join("a.xmp"), rating_sidecar(4)).unwrap();
+    stamp(&src.join("a.xmp"), 1_000);
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    let scans = settle(&mut s, 10.0);
+    assert!(nothing_read(&scans), "{scans:?}");
+    assert_eq!(rating(&s, id), 0);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A folder that goes away for longer than the listings are held (a share that drops out) and comes back with
+/// the same sidecar has nothing new; a different one still settles and is read.
+#[test]
+fn a_folder_that_was_away_and_returns_unchanged_is_not_news() {
+    let (mut s, src, id) = edited_after_its_sidecar("sw-outage");
+    let sidecar = src.join("a.xmp");
+    let listing = |s: &Path| {
+        let md = std::fs::metadata(s).unwrap();
+        let mtime = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        json!([[s.to_string_lossy(), md.len(), mtime]])
+    };
+    let scan_with = |s: &mut Session, listing: &Value, at: f64| s.execute("library.sidecarScan", &json!({"listing": listing, "at": at})).unwrap();
+    let back = listing(&sidecar);
+    let scans: Vec<Value> = [10.0, 20.0, 30.0].iter().map(|at| scan_with(&mut s, &json!([]), *at)).collect();
+    assert!(nothing_read(&scans), "{scans:?}");
+    let scans: Vec<Value> = [40.0, 44.0, 48.0].iter().map(|at| scan_with(&mut s, &back, *at)).collect();
+    assert!(nothing_read(&scans), "{scans:?}");
+    assert_eq!(rating(&s, id), 3, "the unwritten edit is kept");
+    // another app's change after the outage is read
+    std::fs::write(&sidecar, rating_sidecar(5)).unwrap();
+    stamp(&sidecar, 7_000);
+    let changed = listing(&sidecar);
+    scan_with(&mut s, &changed, 60.0);
+    assert_eq!(scan_with(&mut s, &changed, 64.0)["updated"], json!([id.0]));
+    assert_eq!(rating(&s, id), 5);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A read that fails (here a file that can't be opened for a moment) is not "dealt with": the same (size, mtime)
+/// is tried again later, and once readable it is read.
+#[cfg(unix)]
+#[test]
+fn a_failed_read_is_tried_again() {
+    let (mut s, src, id) = watched("sw-retry", true);
+    let sidecar = src.join("a.xmp");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&sidecar, rating_sidecar(4)).unwrap();
+    stamp(&sidecar, 1_000);
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    scan(&mut s, 10.0);
+    let r = scan(&mut s, 14.0);
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    // readable now, with the fingerprint it had
+    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut updated = false;
+    for at in [15.0, 30.0, 60.0, 120.0] {
+        updated |= scan(&mut s, at)["updated"] == json!([id.0]);
+    }
+    assert!(updated, "never read");
     assert_eq!(rating(&s, id), 4);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Photos whose own write is waiting use none of the per-scan limit: a changed sidecar after many of them is read.
+#[test]
+fn held_photos_do_not_use_up_the_scan_limit() {
+    let src = temp_dir("sw-limit");
+    for i in 0..66 {
+        write_png(&src.join(format!("p{i:02}.png")), i as u8 + 1);
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    scan(&mut s, 0.0);
+    let mut ids: Vec<(String, PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    assert_eq!(ids.len(), 66);
+    for (name, id) in &ids {
+        let sidecar = src.join(name).with_extension("xmp");
+        std::fs::write(&sidecar, rating_sidecar(4)).unwrap();
+        stamp(&sidecar, 1_000);
+        if name < &ids[64].0 {
+            s.unsaved_sidecars.insert(*id);
+        }
+    }
+    scan(&mut s, 10.0);
+    let r = scan(&mut s, 14.0);
+    assert_eq!(r["skipped"].as_array().map(Vec::len), Some(64), "said once: {r}");
+    assert_eq!(r["updated"], json!([ids[64].1.0, ids[65].1.0]), "{r}");
+    assert_eq!(scan(&mut s, 18.0)["skipped"], json!([]));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A raw `a.CR3` and a `a.JPG` of one folder: the raw owns `a.xmp`, the JPEG reads `a.JPG.xmp`.
+fn raw_and_jpeg(tag: &str) -> (Session, std::path::PathBuf, PhotoId, PhotoId) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let src = temp_dir(tag);
+    let mut s = Session::new().with_fs();
+    let mut ids = Vec::new();
+    for (name, raw) in [("a.CR3", true), ("a.JPG", false)] {
+        std::fs::write(src.join(name), b"").unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let path = src.join(name).to_string_lossy().to_string();
+        let mut p = Photo::new(id, Source::File { path }, name, "X", 6, 4, "2026-01-01");
+        if raw {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    // the JPEG has a packet of its own
+    std::fs::write(src.join("a.JPG.xmp"), rating_sidecar(2)).unwrap();
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    scan(&mut s, 0.0);
+    (s, src, ids[0], ids[1])
+}
+
+/// A change to the sidecar the raw owns goes to the raw only: the JPEG would read its own, older packet.
+#[test]
+fn a_changed_stem_sidecar_is_read_by_its_owner_only() {
+    let (mut s, src, raw, jpeg) = raw_and_jpeg("sw-owner");
+    std::fs::write(src.join("a.xmp"), rating_sidecar(4)).unwrap();
+    stamp(&src.join("a.xmp"), 1_000);
+    scan(&mut s, 10.0);
+    let r = scan(&mut s, 14.0);
+    assert_eq!((r["updated"].clone(), r["failed"].clone()), (json!([raw.0]), json!([])), "{r}");
+    assert_eq!((rating(&s, raw), rating(&s, jpeg)), (4, 0));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Importing `a.JPG` beside the raw that owns `a.xmp` does not make that sidecar LightCraft's own.
+#[test]
+fn placing_a_photo_does_not_acknowledge_a_sidecar_its_sibling_owns() {
+    let (mut s, src, raw, jpeg) = raw_and_jpeg("sw-sibling");
+    std::fs::write(src.join("a.xmp"), rating_sidecar(4)).unwrap();
+    stamp(&src.join("a.xmp"), 1_000);
+    s.note_own_sidecars_of_photos(&[jpeg.0]);
+    scan(&mut s, 10.0);
+    assert_eq!(scan(&mut s, 14.0)["updated"], json!([raw.0]));
+    assert_eq!(rating(&s, raw), 4);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Opening another library starts the watch over: the sidecars of the last one's folders are not the new one's.
+#[test]
+fn opening_a_library_starts_the_watch_over() {
+    let a = temp_dir("sw-lib-a");
+    write_png(&a.join("a.png"), 1);
+    let b = temp_dir("sw-lib-b");
+    write_png(&b.join("b.png"), 1);
+    let lib_a = temp_dir("sw-lib-a-data");
+    let lib_b = temp_dir("sw-lib-b-data");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib_b, false).unwrap();
+    s.close_library().unwrap();
+    std::fs::write(lib_b.join("prefs.json"), r#"{"xmp": {"rereadChanged": true}}"#).unwrap();
+    s.open_library(&lib_a, false).unwrap();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    scan(&mut s, 0.0);
+    s.open_library(&lib_b, false).unwrap();
+    assert!(s.xmp.reread_changed);
+    s.execute("library.import", &json!({"paths": [b.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    std::fs::write(b.join("b.xmp"), rating_sidecar(4)).unwrap();
+    stamp(&b.join("b.xmp"), 1_000);
+    let scans = settle(&mut s, 10.0);
+    assert!(nothing_read(&scans), "{scans:?}");
+    assert_eq!(rating(&s, id), 0);
+    for d in [a, b, lib_a, lib_b] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A rename that stops half way leaves the sidecars of the files that did move at their new paths: LightCraft's
+/// own work, not another app's change.
+#[test]
+fn the_sidecars_of_a_partly_failed_rename_are_not_read_back() {
+    use crate::rename::{MoveFs, RealFs};
+    /// Real files, but renames of the named files fail.
+    struct Failing(&'static [&'static str]);
+    impl MoveFs for Failing {
+        fn exists(&self, p: &Path) -> bool {
+            RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            if a.file_name().is_some_and(|n| self.0.iter().any(|f| n == *f)) {
+                return Err(std::io::Error::other("injected failure"));
+            }
+            RealFs.rename_no_replace(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, p: &Path) -> Option<String> {
+            RealFs.stem_sibling(p)
+        }
+    }
+    let (mut s, src, id) = edited_after_its_sidecar("sw-partly");
+    write_png(&src.join("b.png"), 2);
+    s.execute("library.import", &json!({"paths": [src.join("b.png").to_string_lossy()]})).unwrap();
+    let other = s.catalog.photos().map(|p| p.id).find(|i| *i != id).unwrap();
+    scan(&mut s, 1.0);
+    // b can't be renamed, and a can't be moved back
+    let plans = s.plan_rename_with(&RealFs, &[id, other], "Trip-{seq}", 1);
+    let e = s.apply_rename_with(&Failing(&["b.png", "Trip-1.png"]), &plans).unwrap_err();
+    assert!(src.join("Trip-1.xmp").is_file() && !src.join("a.xmp").exists(), "{e}");
+    let scans = settle(&mut s, 10.0);
+    assert!(nothing_read(&scans), "{scans:?}");
+    assert_eq!(rating(&s, id), 3);
     let _ = std::fs::remove_dir_all(&src);
 }
 
