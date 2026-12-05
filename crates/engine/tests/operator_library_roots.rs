@@ -3,7 +3,7 @@
 
 use lightcraft_engine::Session;
 use lightcraft_engine::cmd::lut_profiles::LutProfile;
-use lightcraft_engine::file_access::{AutomationRoots, confine_process};
+use lightcraft_engine::file_access::{AutomationRoots, check_read, confine, confine_process};
 
 /// A small identity `.cube`.
 fn identity_cube() -> String {
@@ -31,7 +31,12 @@ fn a_profile_elsewhere_is_judged_by_the_roots_while_the_library_opens() {
     for d in [&root, &outside] {
         std::fs::create_dir_all(d).unwrap();
     }
-    assert!(confine_process(AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap()));
+    // process roots set while a thread already has other roots in force take over on that thread too
+    let earlier = AutomationRoots::new(Some(&outside), Some(&outside)).unwrap().unwrap();
+    confine(Some(&earlier), || {
+        assert!(confine_process(AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap()));
+        assert!(check_read(&outside).is_err() && check_read(&root).is_ok());
+    });
     let mut s = Session::new().with_fs();
     s.open_operator_library(&lib, false).unwrap();
     let own = lib.join("Profiles").join("own.cube");

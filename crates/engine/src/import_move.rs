@@ -313,8 +313,11 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
+        crate::file_access::check_write_container(dir)?;
         fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
+    // (a name already there may be a link out of the roots: judged before it is compared or written)
+    crate::file_access::check_write(&dst)?;
     // (tests: the backup's copy comes out bad, not the main one)
     #[cfg(test)]
     let corrupt = injected(Fault::CorruptBackup);

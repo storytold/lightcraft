@@ -1036,3 +1036,20 @@ fn a_sidecar_name_outside_the_roots_is_not_a_candidate() {
     assert!(count(&outside) > 0, "without roots every name is");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A backup copy is a write: outside the write root nothing is made.
+#[test]
+fn a_backup_copy_outside_the_write_root_is_refused() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = temp_dir("backup-roots");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let photo = root.join("dest").join("a.png");
+    write_png(&photo, 1);
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let copied = confine(Some(&roots), || crate::import_move::backup_copy(&photo, &root, &outside.join("backup"), None));
+    assert!(copied.unwrap_err().contains("automation"));
+    assert!(!outside.join("backup").exists(), "no folder is made out there");
+    let _ = std::fs::remove_dir_all(&base);
+}

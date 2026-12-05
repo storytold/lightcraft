@@ -328,6 +328,33 @@ pub fn same_file_strict(a: &Path, b: &Path) -> io::Result<bool> {
     compare_files(a, b, true)
 }
 
+/// Whether `a` and `b` are one file by identity alone: the device and inode, or on Windows the volume serial number and
+/// file index. Unlike [`same_file_strict`] it never falls back to comparing spellings, so two files whose names differ
+/// only in case are not taken for one. `Err` when an identity cannot be read; a path that does not exist is `Ok(false)`.
+pub fn same_identity(a: &Path, b: &Path) -> io::Result<bool> {
+    let missing = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+    let (ma, mb) = match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => (ma, mb),
+        (Err(e), _) | (_, Err(e)) if !missing(&e) => return Err(e),
+        _ => return Ok(false),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(windows)]
+    {
+        let _ = (ma, mb);
+        file_ids(a, b).and_then(|(ia, ib)| same_file_id(ia, ib, true))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (ma, mb);
+        Ok(false)
+    }
+}
+
 fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
     let missing = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
     let (ma, mb) = match (fs::metadata(a), fs::metadata(b)) {
@@ -514,6 +541,21 @@ mod tests {
     }
 
     /// Detects when two different names refer to the same file.
+    /// Identity tells a second name from a copy with the same bytes.
+    #[test]
+    fn same_identity_is_not_fooled_by_equal_files() {
+        let d = temp("identity");
+        let (a, copy, link) = (d.join("a"), d.join("b"), d.join("link"));
+        fs::write(&a, b"same").unwrap();
+        fs::write(&copy, b"same").unwrap();
+        assert!(!same_identity(&a, &copy).unwrap());
+        assert!(!same_identity(&a, &d.join("gone")).unwrap());
+        if fs::hard_link(&a, &link).is_ok() {
+            assert!(same_identity(&a, &link).unwrap());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn same_file_sees_a_hard_link_under_another_name() {
         let d = temp("same-link");

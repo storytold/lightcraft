@@ -97,10 +97,16 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lightcraft_engine::export::{Destination, DestinationMode, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
         // After the merge: a preset can name a watermark too, and without this it would just go missing.
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
-        lightcraft_engine::file_access::check_command("app.export", p)?;
+        // (`dir` is not used when each file goes beside its original, so it is not judged then)
+        let beside = p.get("destinationMode").and_then(Value::as_str).and_then(DestinationMode::parse) == Some(DestinationMode::SameAsOriginal);
+        let mut judged = p.clone();
+        if beside && let Some(o) = judged.as_object_mut() {
+            o.remove("dir");
+        }
+        lightcraft_engine::file_access::check_command("app.export", &judged)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
         if !ExportOptions::has_size_param(p) {

@@ -757,6 +757,19 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     }
 }
 
+/// Whether `path` is a link (or, on Windows, a junction).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_link(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Whether the proxy at `path`, under the smart previews folder `dir`, is reached through a link: the folder, the
+/// shard or the file. The library's own folder is not confined, but a link there is judged like any other path.
+#[cfg(not(target_arch = "wasm32"))]
+fn through_link(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    is_link(dir) || path.parent().is_some_and(|p| p != dir && is_link(p)) || is_link(path)
+}
+
 /// The file-system half of Build / Discard Smart Previews (runs on a worker thread in the app).
 /// `custom`: the folder was chosen (on another drive, perhaps): it must be there, it is never
 /// recreated. With `state`, progress and cancel.
@@ -786,16 +799,20 @@ fn smart_run(
         // Read either the new shard or a pre-upgrade flat file, without making new work
         // depend on having the original online.
         let path = crate::smart::existing_file_path(dir, path);
-        // (the older flat file may be a link out of a custom folder: a read of it is judged where it lies)
-        if confine && crate::file_access::check_read(&path).is_err() {
+        // (a custom folder, and a linked one in the library, is judged by the roots, each proxy where it lies: its
+        // shard folder or an older flat file may be a link out of it)
+        let confine = confine || through_link(dir, &path);
+        // (a proxy that may not be read or written is left, counted and reported, before anything is decoded for it)
+        let refusal =
+            if confine { crate::file_access::check_read(&path).and_then(|()| crate::file_access::check_write(&path)).err() } else { None };
+        if let Some(e) = refusal {
             n.refused += 1;
-            continue;
-        }
-        if discard {
-            // (a shard folder of a custom folder may be a link out of it: each file is judged where it lies)
-            if confine && crate::file_access::check_write(&path).is_err() {
-                n.refused += 1;
-            } else if std::fs::remove_file(&path).is_ok() {
+            n.failed.push(json!([id.0, e]));
+            if let Some((st, _)) = state {
+                st.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if discard {
+            if std::fs::remove_file(&path).is_ok() {
                 n.removed += 1;
             }
         } else {
@@ -803,11 +820,6 @@ fn smart_run(
             // full drive) is (re)built, and so is one written by an older encoding or camera-look
             // fit (see `smart::ENCODE_VERSION` and `camera_preview::LOOK_VERSION`) when its
             // original can be read
-            // (a proxy that may not be written is left, and counted, before anything is decoded for it)
-            if confine && crate::file_access::check_write(&path).is_err() {
-                n.refused += 1;
-                continue;
-            }
             let damaged = path.exists();
             let valid = damaged && crate::smart::is_valid(&path);
             let newer = valid && crate::smart::from_newer_build(&path);
@@ -1026,7 +1038,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, custom: bool, compl
         .map(|(id, path, source, ages)| (id, crate::smart::existing_file_path(dir, path), source, ages))
         .filter(|(_, path, _, _)| {
             // (a proxy the roots do not let be read stays eligible for a later refresh)
-            let readable = !custom || crate::file_access::check_read(path).is_ok();
+            let readable = !(custom || through_link(dir, path)) || crate::file_access::check_read(path).is_ok();
             denied |= !readable;
             readable
         })
@@ -1042,7 +1054,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, custom: bool, compl
                     n.stale_kept
                 );
                 // (a proxy the roots refused stays eligible: the folder is not marked)
-                if custom && n.refused > 0 {
+                if n.refused > 0 {
                     return;
                 }
             }
@@ -1053,8 +1065,12 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, custom: bool, compl
             }
         }
     }
-    // (a custom folder is marked checked only when every proxy was one the roots let through: the marker stands for all)
-    if custom && (!complete || denied) {
+    // (a folder is marked checked only when every proxy was one the roots let through: the marker stands for all)
+    if !complete || denied {
+        return;
+    }
+    // (the markers are writes of their own, also when no proxy needed any)
+    if (custom || is_link(dir)) && crate::file_access::check_write_container(dir).is_err() {
         return;
     }
     let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1112,6 +1128,8 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     // (the library's own default folder is the operator's choice; any other place is judged by the roots)
     if custom.is_some() {
         crate::file_access::check_write(&new_dir).map_err(|e| bad(C, e))?;
+    } else if is_link(&new_dir) {
+        crate::file_access::check_write_container(&new_dir).map_err(|e| bad(C, e))?;
     }
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
@@ -1124,10 +1142,13 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
     // (moving or discarding what the old folder holds writes there, whichever folder it is)
-    if !matches!(existing, crate::smart::Existing::Leave) {
+    // (the library's default folder is its own, unless it is a link: not judged by the roots)
+    let own_current = s.smart_previews_dir.is_none() && !is_link(&current);
+    let own_new = custom.is_none() && !is_link(&new_dir);
+    if !own_current && !matches!(existing, crate::smart::Existing::Leave) {
         crate::file_access::check_write(&current).map_err(|e| bad(C, e))?;
     }
-    let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
+    let (moved, failed) = crate::smart::migrate_owned(&current, &new_dir, existing, own_current, own_new);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
     s.save_prefs()?;

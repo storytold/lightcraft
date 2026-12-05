@@ -186,8 +186,26 @@ fn bare(onnx: &Path, name: &str) -> Result<Manifest, String> {
 
 /// The bytes of model file `path`, held to the automation roots, the size cap and the SHA-256 in `m`.
 fn read_model_file(path: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     crate::file_access::check_read(path)?;
+    read_checked_model(path, m)
+}
+
+/// The bytes of the installed model file `path`. The models folder is the app's own, so it is not confined to the
+/// automation roots; a link on the way down from it, or a second name of the file, is judged like any other path.
+fn read_installed_model(path: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
+    // the file, the installed model's folder and the folder that holds it
+    let linked = path.ancestors().take(3).any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()));
+    if linked {
+        crate::file_access::check_read(path)?;
+    } else {
+        crate::file_access::reject_other_names(path)?;
+    }
+    read_checked_model(path, m)
+}
+
+/// The bytes of model file `path`, held to the size cap and the SHA-256 in `m`; access is the caller's question.
+fn read_checked_model(path: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     // read at most one byte past the limit, whatever the file says its size is
@@ -751,7 +769,7 @@ impl Session {
         if let Some(l) = &self.aidefringe.model {
             return Ok(l.clone());
         }
-        let model = Arc::new(load_model(&read_model_file(&file, &m)?)?);
+        let model = Arc::new(load_model(&read_installed_model(&file, &m)?)?);
         self.aidefringe.model = Some((m.sha256.clone(), model.clone()));
         Ok((m.sha256, model))
     }

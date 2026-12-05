@@ -21,10 +21,16 @@ thread_local! {
 /// Run `f` with renders on this thread resolving LUTs for session `owner`: a LUT only another session registered is
 /// not found. `None` names no session.
 pub fn in_scope<T>(owner: Option<u64>, f: impl FnOnce() -> T) -> T {
-    let before = SCOPE.with(|s| s.replace(owner));
-    let out = f();
-    SCOPE.with(|s| s.set(before));
-    out
+    /// Puts the scope back when dropped, so also when `f` panics.
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        /// Restore the thread's previous scope.
+        fn drop(&mut self) {
+            SCOPE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SCOPE.with(|s| s.replace(owner)));
+    f()
 }
 
 /// The session whose renders run on this thread, to hand to a worker ([`in_scope`]).
@@ -84,6 +90,9 @@ mod tests {
     /// a shared one is found by all, and the LUT goes once its last owner lets it go.
     #[test]
     fn a_registered_lut_is_found_only_in_the_scope_of_its_owners() {
+        let before = current_scope();
+        assert!(std::panic::catch_unwind(|| in_scope::<()>(Some(4_000_009), || panic!("scope test"))).is_err());
+        assert_eq!(current_scope(), before, "a panic leaves no scope behind");
         let lut = || Lut3d::parse_cube(&format!("LUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(8))).unwrap();
         let (mine, shared) = ("lut:scope-test-mine", "lut:scope-test-shared");
         register_for(4_000_001, mine, lut());

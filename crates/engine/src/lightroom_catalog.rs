@@ -1022,8 +1022,11 @@ fn strip_xmp_sentinels(value: &mut Value) {
 /// requested; missing originals remain catalogued for later relinking. The source catalog is read-only.
 pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> crate::Result<Value> {
     crate::file_access::check_read(path).map_err(error)?;
-    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
-    crate::file_access::check_read(&wal_path).map_err(error)?;
+    // (a backup zip has no -wal that is read; a live catalog's is)
+    if !crate::lightroom_backup::is_backup(path) {
+        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+        crate::file_access::check_read(&wal_path).map_err(error)?;
+    }
     let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?;
     let cancel = AtomicBool::new(false);
     let prepared = job.prepare(&cancel)?;

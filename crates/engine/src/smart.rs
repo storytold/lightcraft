@@ -390,6 +390,16 @@ impl Existing {
 
 /// Apply `what` to the smart previews in `from` for the new folder `to` → (moved or removed, failed).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
+    migrate_owned(from, to, what, false, false)
+}
+
+/// [`migrate`], where `own_from` / `own_to` say that folder is the library's own default one: a file there is not
+/// judged by the automation roots unless it is reached through a link.
+pub(crate) fn migrate_owned(from: &Path, to: &Path, what: Existing, own_from: bool, own_to: bool) -> (usize, Vec<String>) {
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    // the file itself, or a shard folder between it and `root`, is a link
+    let linked = |root: &Path, p: &Path| is_link(p) || p.parent().is_some_and(|d| d != root && is_link(d));
+    let judge = |own: bool, root: &Path, p: &Path| if own && !linked(root, p) { Ok(()) } else { crate::file_access::check_write(p) };
     let (mut done, mut failed) = (0, Vec::new());
     if what == Existing::Leave {
         return (done, failed);
@@ -402,8 +412,8 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
             .filter(|stem| stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
             .map_or_else(|| to.join(name), |stem| to.join(&stem[..2]).join(name));
         // a link among the shards can lead out of the automation roots: judged before it is touched
-        let judged = crate::file_access::check_write(&src)
-            .and_then(|()| if what == Existing::Discard { Ok(()) } else { crate::file_access::check_write(&dst) })
+        let judged = judge(own_from, from, &src)
+            .and_then(|()| if what == Existing::Discard { Ok(()) } else { judge(own_to, to, &dst) })
             .map_err(std::io::Error::other);
         let r = judged.and_then(|()| match what {
             Existing::Discard => std::fs::remove_file(&src),

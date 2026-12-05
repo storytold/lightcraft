@@ -70,7 +70,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
         let path = Path::new(p);
         // (a camera profile is asked about, and reported, by its own import)
         let camera_profile = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
-        if camera_profile {
+        // (a folder so named is searched like any other; it is looked at only where the roots allow)
+        if camera_profile && !(crate::file_access::check_read(p).is_ok() && path.is_dir()) {
             continue;
         }
         if let Err(e) = crate::file_access::check_read(p) {

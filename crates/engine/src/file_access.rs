@@ -130,7 +130,7 @@ impl AutomationRoots {
         if one_entry {
             return one_name(path);
         }
-        let same = lightcraft_catalog::safe_file::same_file_strict(path, placed)
+        let same = lightcraft_catalog::safe_file::same_identity(path, placed)
             .map_err(|e| format!("automation path rejected: cannot verify the placed file pair ({path:?}, {placed:?}): {e}"))?;
         if same {
             // two names of one file, not a link to it: the count follows links, and a link left standing
@@ -229,11 +229,17 @@ enum Unresolved {
 }
 
 impl AutomationRoots {
-    /// Is `path` a link standing in a root? Then "a link that leads nowhere" says what is wrong, and does not
-    /// describe an outside path.
+    /// Is `path` a link standing in a root whose missing target would be in a root too? Then "a link that leads
+    /// nowhere" says what is wrong. For a target elsewhere it would tell a client that nothing is there.
     fn dangling_link_inside(&self, path: &Path, in_roots: &impl Fn(&Path) -> bool) -> bool {
         let Some(folder) = folder_of_link(path) else { return false };
-        self.resolve(folder).is_ok_and(|found| in_roots(&found))
+        if !self.resolve(folder).is_ok_and(|found| in_roots(&found)) {
+            return false;
+        }
+        let Ok(target) = std::fs::read_link(path.components().as_path()) else { return false };
+        // (a relative target is read from the folder the link stands in)
+        let target = if target.is_relative() { folder.join(target) } else { target };
+        self.resolve(&target).is_ok_and(|found| in_roots(&found))
     }
 }
 
@@ -325,7 +331,8 @@ pub(crate) fn unconfined<T>(f: impl FnOnce() -> T) -> T {
 /// The roots in force on this thread, if any.
 pub fn current() -> Option<Arc<AutomationRoots>> {
     match SCOPE.with(|s| s.borrow().clone()) {
-        Some(Scope::Confined(r)) => Some(r),
+        // (process roots set after the scope began still win: the order of the two doesn't decide)
+        Some(Scope::Confined(r)) => Some(PROCESS.get().cloned().unwrap_or(r)),
         Some(Scope::Unconfined) => None,
         None => PROCESS.get().cloned(),
     }
@@ -365,7 +372,8 @@ pub(crate) fn check_read_process(path: impl AsRef<Path>) -> Result<(), String> {
 /// [`unconfined`].
 fn effective_roots() -> Option<Arc<AutomationRoots>> {
     match SCOPE.with(|s| s.borrow().clone()) {
-        Some(Scope::Confined(r)) => Some(r),
+        // (process roots set after the scope began still win: the order of the two doesn't decide)
+        Some(Scope::Confined(r)) => Some(PROCESS.get().cloned().unwrap_or(r)),
         Some(Scope::Unconfined) | None => PROCESS.get().cloned(),
     }
 }
@@ -848,7 +856,10 @@ mod tests {
         assert!(e.contains("outside the write root"), "a folder link out: {e}");
         assert!(made(&base.join("outside/gone.jpg"), &base.join("out/dangling.png")));
         let e = roots.check(s(base.join("out/dangling.png")), Access::Write).unwrap_err();
-        assert!(e.contains("a link that leads nowhere"), "writing would create the file outside: {e}");
+        assert!(e.contains("outside the write root"), "writing would create the file outside: {e}");
+        assert!(made(&base.join("out/gone.jpg"), &base.join("out/dangling-in.png")));
+        let e = roots.check(s(base.join("out/dangling-in.png")), Access::Write).unwrap_err();
+        assert!(e.contains("a link that leads nowhere"), "a missing target inside the root is told as it is: {e}");
         // A link to a folder inside the root stays inside.
         assert!(made(&base.join("in/sub"), &base.join("in/alias")));
         assert_eq!(roots.check(s(base.join("in/alias/x.jpg")), Access::Read), Ok(()));

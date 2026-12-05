@@ -896,6 +896,7 @@ fn an_imported_lut_belongs_to_the_session_that_imported_it() {
     assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the importing session's LUT stands");
     let found = |session: u64| lightcraft_pipeline::lut::in_scope(Some(session), || lightcraft_pipeline::lut::get(&id)).is_some();
     assert!(found(first.session_id) && !found(second.session_id), "and only it finds it");
+    lightcraft_pipeline::lut::unregister_for(first.session_id, &id);
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -431,6 +431,10 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 h = h.with_automation_roots(r.clone())?;
             }
             if !files.is_empty() {
+                // (before expansion: a refused folder would otherwise come out as no files and no error)
+                for f in &files {
+                    lightcraft_engine::file_access::check_read(f)?;
+                }
                 let paths = expand_paths(&files);
                 let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
                 eprintln!("lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));

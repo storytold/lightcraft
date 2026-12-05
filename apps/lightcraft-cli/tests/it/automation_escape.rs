@@ -101,6 +101,12 @@ impl Mcp {
         for var in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"] {
             cmd.env(var, base.join("home"));
         }
+        // the developer's own overrides would point the sweep (which removes models) at real folders
+        for (var, _) in std::env::vars_os() {
+            if var.to_string_lossy().starts_with("LIGHTCRAFT_") {
+                cmd.env_remove(var);
+            }
+        }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -376,7 +382,7 @@ fn walk(tag: &str, read: bool, write: bool) -> Vec<String> {
             // A command that reaches the path check has to be refused by the roots, so a missing
             // path and an existing one outside get the same answer. Commands in `REFUSES_EARLIER`
             // fail on a missing id or a non-file parameter first.
-            if (read || write) && reaches_path_check(id, &params, &base, target, read, write) && !r.to_string().contains("automation") {
+            if (read || write) && reaches_path_check(id, &params, &base, target, read, write) && !(r["result"]["isError"] == true && r.to_string().contains("automation")) {
                 found.push(format!("{id} {target}: expected an automation refusal: {r}"));
             }
         }

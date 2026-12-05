@@ -327,7 +327,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let sibling = src.with_file_name("denoise-model.json");
     // (the manifest beside a model is a file of its own: asked about like the model, and a refusal reads as unreadable)
     let Some(bytes) = crate::file_access::check_read(&sibling).ok().and_then(|()| read_capped(&sibling, MAX_MANIFEST_BYTES)) else {
-        let why = if sibling.is_file() {
+        // (a refused manifest gets one answer: nothing beside it is looked at, whatever is or isn't there)
+        let why = if !crate::file_access::may_probe(&sibling) || sibling.is_file() {
             "denoise-model.json could not be read or is too large"
         } else if src.with_file_name("model.json").is_file() {
             // other apps ship their models with a model.json of their own (#1381)
