@@ -62,13 +62,15 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     for id in s.targets(p)? {
         match s.read_sidecar_op_with_warnings(id) {
             Ok(Some((op, from, mut photo_warnings))) => {
+                // a sidecar that changes nothing can still hold what LightCraft can't take (a camera profile,
+                // Upright): report it as a plain read would
+                warnings.append(&mut photo_warnings);
                 if only_changed && !changes_photo(s, &op) {
                     unchanged.push(json!({"id": id.0, "from": from.display().to_string()}));
                     continue;
                 }
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
-                warnings.append(&mut photo_warnings);
             }
             Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
             Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
