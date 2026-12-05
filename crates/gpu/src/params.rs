@@ -119,6 +119,9 @@ const FIELDS: &[(&str, usize)] = &[
     // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
     // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
     ("TONE_RGB", 1),
+    // an imported camera profile's curve per channel in linear ProPhoto (`FinishParams::tone_rgb`,
+    // `finish::profile_rgb_tone`): the tone LUT on the largest and smallest channel
+    ("TONE_PROFILE_RGB", 1),
     ("TONE_STAGED", 1),
     ("TONE_PRE_OFF", 1),
     ("TONE_BK", 1),
@@ -235,6 +238,9 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
         let hdr = map.hdr().map(|(_, t)| push(t));
         (stages, contrast, hs_in, hdr)
     });
+    if fp.tone_rgb {
+        p.b("TONE_PROFILE_RGB", true);
+    }
     if let Some((stages, contrast, hs_in, hdr)) = proraw {
         p.b("TONE_RGB", true);
         if let Some((pre, blacks, whites, post)) = stages {

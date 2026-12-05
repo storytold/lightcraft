@@ -101,6 +101,10 @@ pub struct SourceInfo {
     /// the developed pixels (Bradford, linear Rec.2020).
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
+    /// `camera_tone` is an imported DNG camera profile's (`.dcp`) `ProfileToneCurve`: the tone map
+    /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
+    /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, `finish::profile_rgb_tone`).
+    pub camera_tone_rgb: bool,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
     /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
@@ -127,6 +131,7 @@ impl Default for SourceInfo {
             legacy_relative_wb: false,
             camera_color: None,
             camera_tone: None,
+            camera_tone_rgb: false,
             mattes: None,
             local_tone: None,
             proraw: None,
