@@ -184,6 +184,7 @@ fn bare(onnx: &Path, name: &str) -> Result<Manifest, String> {
     Manifest::parse(&serde_json::to_string(&m).map_err(|e| e.to_string())?)
 }
 
+/// The bytes of model file `path`, held to the automation roots, the size cap and the SHA-256 in `m`.
 fn read_model_file(path: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
     use std::io::Read;
     crate::file_access::check_read(path)?;
@@ -929,6 +930,7 @@ impl Session {
         arrived
     }
 
+    /// Make the correction of `r` on a worker thread, under the roots in force here, and record it as the running job.
     fn aidefringe_start(&mut self, r: Recipe, name: &str) {
         let (done, total, cancel) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let task = self.activity.start("aidefringe", "AI Defringe", crate::activity::Cancel::Flag(cancel.clone()));

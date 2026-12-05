@@ -1330,6 +1330,7 @@ mod smart_provenance_tests {
         Ok(dir)
     }
 
+    /// A damaged proxy is repaired from the original only, never from a cached older proxy.
     #[test]
     fn damaged_shard_never_relabels_cached_legacy_fallback_and_repairs_from_online_original() {
         let dir = temp("legacy-fallback").unwrap();
@@ -1386,6 +1387,7 @@ mod smart_provenance_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A missing proxy is never built from another proxy, and a valid one is kept offline.
     #[test]
     fn missing_target_never_encodes_proxy_sources_but_keeps_valid_offline_proxies() {
         let dir = temp("missing-target").unwrap();
@@ -1534,6 +1536,7 @@ mod smart_provenance_tests {
         }
     }
 
+    /// A lens database reload during a decode leaves the proxy and the folder marker as they were.
     #[test]
     fn runtime_lens_reload_during_smart_decode_preserves_destinations_and_scan_marker() {
         const CHILD: &str = "LIGHTCRAFT_TEST_SMART_RELOAD_CHILD";
