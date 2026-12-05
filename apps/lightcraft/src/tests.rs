@@ -710,8 +710,10 @@ fn batch_reveal_falls_back_without_a_second_show_items() {
 }
 
 /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
-/// An activation timeout (a slowly starting file manager, review on #4653) counts as asked:
-/// no fallback, so the manager's own window is not doubled by the parent folder.
+/// A still-pending activation timeout (a slowly starting file manager, review on #4653) counts
+/// as asked: no fallback, so the manager's own window is not doubled by the parent folder. A
+/// terminal `TimedOut` reply is a different failure: the bus dropped the request, so it falls
+/// back (see `terminal_activation_timeout_falls_back_to_the_folder`).
 #[test]
 fn single_reveal_selects_or_falls_back_to_its_parent() {
     use platform::{parent_dir_for, reveal_files_with, reveal_one_with};
@@ -775,6 +777,41 @@ fn single_reveal_selects_or_falls_back_to_its_parent() {
     );
     assert!(ok.is_ok());
     assert!(opened.borrow().is_empty());
+}
+
+/// Review on #4661: a terminal `org.freedesktop.DBus.Error.TimedOut` reply means the bus dropped
+/// the queued `ShowItems` without delivering it, so no window opens — unlike a still-pending
+/// activation timeout, it falls back to the folder. The D-Bus error name (not only "timed out"
+/// text) decides.
+#[test]
+fn terminal_activation_timeout_falls_back_to_the_folder() {
+    use platform::{parent_dir_for, reveal_files_with, reveal_one_with};
+    use std::cell::RefCell;
+    // single reveal opens the parent, not nothing
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-terminal/a.jpg",
+        |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-terminal/a.jpg")]);
+    // batch reveal opens the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["/nowhere-lightcraft-terminal/a.jpg", "/nowhere-lightcraft-terminal/b.jpg"].map(String::from);
+    let ok = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().as_slice(), ["/nowhere-lightcraft-terminal"]);
 }
 
 #[test]

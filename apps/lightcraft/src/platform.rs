@@ -118,14 +118,25 @@ pub(crate) fn parent_dir_for(path: &str) -> String {
 /// cold start) rather than missing: the manager may yet show the files, so the caller treats
 /// the request as asked and skips the `xdg-open` fallback, which would otherwise open a second
 /// window next to the manager's own (review on #4653).
+///
+/// A terminal `org.freedesktop.DBus.Error.TimedOut` reply is different: the bus dropped the
+/// queued `ShowItems` without delivering it, so no window opens (review on #4661). That failure
+/// carries its D-Bus error name, so match on the name, not only on "timed out" text: only a
+/// timeout without the terminal name counts as still pending.
 fn is_activation_timeout(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("timeout") || error.to_ascii_lowercase().contains("timed out")
+    let lower = error.to_ascii_lowercase();
+    if !(lower.contains("timeout") || lower.contains("timed out")) {
+        return false;
+    }
+    !error.contains("org.freedesktop.DBus.Error.TimedOut")
 }
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
 /// session bus. A folder opens as before; a file is selected once, then its parent opens.
-/// An activation timeout counts as asked (no fallback): the manager is starting and may yet
-/// show the file, and opening the parent as well would leave two windows.
+/// A still-pending activation timeout counts as asked (no fallback): the manager is starting
+/// and may yet show the file, and opening the parent as well would leave two windows. A terminal
+/// `TimedOut` reply falls back to the parent instead: the bus dropped the request, so no window
+/// opens (review on #4661).
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -146,8 +157,9 @@ pub(crate) fn reveal_one_with(
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
 /// call selects them in the same window; when that fails the first file's folder opens
 /// directly. The fallback never retries `ShowItems` for the first file, so an unresponsive
-/// file manager costs at most one reply timeout on one UI command. An activation timeout
-/// counts as asked (see `is_activation_timeout`): no fallback, no second window.
+/// file manager costs at most one reply timeout on one UI command. A still-pending activation
+/// timeout counts as asked (see `is_activation_timeout`): no fallback, no second window; a
+/// terminal `TimedOut` reply falls back like any other failure.
 pub(crate) fn reveal_files_with(
     paths: &[String],
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -174,40 +186,41 @@ pub(crate) fn reveal_files_with(
 }
 
 /// Reveal one path on Linux/FreeBSD (issue #4652): a folder opens as before, a file is selected
-/// in the file manager and only falls back to opening its parent folder. The D-Bus round trip
-/// (connect plus up to the 2 s `ShowItems` method timeout) runs on a short-lived thread, as
-/// `xdg_open_dir` already does for its wait (review on #4653): a slowly starting file manager
-/// must not stop the window, and the timeout fallback is skipped there too so no second window
-/// opens. The command's result therefore means "asked", which is all it can know. Unconditional
-/// (with the D-Bus attempt Linux-only) so every platform build references it via `session`'s
-/// runtime `cfg!`.
+/// in the file manager and only falls back to opening its parent folder. Blocking: the D-Bus
+/// round trip (connect plus up to the 2 s `ShowItems` method timeout) runs on the UI thread only
+/// through the background task in `show_in_finder`/`open_log_folder` (reviews on #4653 and
+/// #4661), so a slowly starting file manager never stops the window. The `Result` is definitive
+/// again: a worker failure reaches the UI as a toast instead of a discarded `let _`.
+/// Unconditional (with the D-Bus attempt Linux-only) so every platform build references it via
+/// `session`'s runtime `cfg!`.
 pub(crate) fn linux_reveal_one(path: &str) -> Result<(), String> {
-    let path = path.to_owned();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        let _ = reveal_one_with(&path, linux_show_items, xdg_open_dir);
-        #[cfg(not(target_os = "linux"))]
-        let _ = reveal_one_with(&path, |_: &[String]| Err("unsupported".into()), xdg_open_dir);
-    });
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        reveal_one_with(path, linux_show_items, xdg_open_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reveal_one_with(path, |_: &[String]| Err("unsupported".into()), xdg_open_dir)
+    }
 }
 
 /// Reveal several files on Linux (issue #4652): one `ShowItems` call selects them in the same
 /// window; without the service it opens the first file's folder, as a single reveal did before.
-/// Runs on a short-lived thread like `linux_reveal_one`, so the command never waits on D-Bus.
-/// Unconditional (D-Bus attempt Linux-only) so every platform build references it.
+/// Blocking like `linux_reveal_one`, for the same background task to run: the command never waits
+/// on D-Bus on the UI thread. Unconditional (D-Bus attempt Linux-only) so every platform build
+/// references it.
 pub(crate) fn linux_reveal_files(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no photo selected".into());
     }
-    let paths = paths.to_owned();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        let _ = reveal_files_with(&paths, linux_show_items, xdg_open_dir);
-        #[cfg(not(target_os = "linux"))]
-        let _ = reveal_files_with(&paths, |_: &[String]| Err("unsupported".into()), xdg_open_dir);
-    });
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        reveal_files_with(paths, linux_show_items, xdg_open_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reveal_files_with(paths, |_: &[String]| Err("unsupported".into()), xdg_open_dir)
+    }
 }
 /// The file dialogs' parent, set once the window exists (`services`). A dialog with a parent is
 /// a child of the app's window; without one, the xdg-desktop-portal picker on Wayland is a stray

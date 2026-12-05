@@ -453,9 +453,25 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     assert!(matches!(find(&help(&app), "app.openLogFolder"), Some(MenuNode::Item { enabled: true, .. })));
     let r = run_item(&mut app, "app.openLogFolder", Value::Null).unwrap();
     assert_eq!(r["path"], log);
+    // Linux backgrounds the D-Bus round trip (issue #4658): the stub runs on the task.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(r["background"], true);
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut app, &ctx, std::time::Duration::from_secs(5)));
+    }
     assert_eq!(shown.lock().unwrap().as_slice(), [log]);
-    // the file manager's failure is the command's
+    // the file manager's failure is the command's (or a toast where it is backgrounded)
     app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
+    #[cfg(target_os = "linux")]
+    {
+        let r = run_item(&mut app, "app.openLogFolder", Value::Null).unwrap();
+        assert_eq!(r["background"], true);
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut app, &ctx, std::time::Duration::from_secs(5)));
+        assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("no file manager")), "failure toasts, got {:?}", app.ui.toast);
+    }
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
 }
 
@@ -491,6 +507,14 @@ fn show_in_finder_reveals_the_selection() {
     }));
     assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    // Linux backgrounds the D-Bus round trip (issue #4658): the stub runs on the task.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(r["background"], true);
+        let ctx = photos.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+        assert!(photos.services.reveal_many.is_some(), "the background task gives the service back");
+    }
     let mut got = shown.lock().unwrap().clone();
     got.sort();
     let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];
@@ -506,6 +530,12 @@ fn show_in_finder_reveals_the_selection() {
         Ok(())
     }));
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(r["background"], true);
+        let ctx = photos.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    }
     assert_eq!(single.lock().unwrap().len(), 1);
     assert!(expected.contains(&r["path"].as_str().unwrap_or_default().to_string()));
     let _ = std::fs::remove_dir_all(&dir);
