@@ -1768,6 +1768,20 @@ fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
     assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
 }
 
+/// A creator override keeps its dots, like the catalogue creator does: "Dr." names the file the same either way.
+#[test]
+fn creator_override_keeps_its_dots_in_the_file_name() {
+    let mut cat = named("IMG_1.jpg");
+    cat.meta.creator = "Dr.".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Dr.".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {

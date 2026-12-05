@@ -666,7 +666,7 @@ impl ExportOptions {
         // a creator override feeds `{creator}` too; blank leaves it empty
         let overridden = self.rights.as_ref().and_then(|r| r.creator.as_deref()).map(|c| {
             let mut q = p.clone();
-            q.meta.creator = crate::rename::sanitize(c.trim());
+            q.meta.creator = crate::rename::replace_reserved(c.trim()).trim().to_string();
             q
         });
         let name = crate::rename::expand_tokens(base, overridden.as_ref().unwrap_or(p), n, 3);

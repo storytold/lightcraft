@@ -53,7 +53,7 @@ use sidecar::RetainedPacket;
 pub(crate) use sidecar::{SidecarMove, retry_sidecars, validate_sidecars};
 #[cfg(test)]
 use tokens::format_date;
-pub(crate) use tokens::sanitize;
+pub(crate) use tokens::replace_reserved;
 pub use tokens::{
     DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, TokenHelp, expand, expand_folder, expand_tokens, expand_tokens_with, folder_template_error,
     sample_photo, token_example, token_help_json, token_summary, unknown_tokens,
