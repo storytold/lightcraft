@@ -392,6 +392,43 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     assert!(r.request_needed(slot, 77, 10), "a missing file is tried again");
 }
 
+/// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
+/// only the regular thumbnail slot; another photo's change leaves it.
+#[test]
+fn a_library_change_asks_again_for_an_online_only_quick_thumbnail() {
+    let mut catalog = Catalog::default();
+    let p = photo();
+    let other = PhotoId(2);
+    catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
+    let other_photo = Photo::new(other, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 60, 40, "2026-01-01");
+    catalog.apply(Op::AddPhoto { photo: Box::new(other_photo) }).unwrap();
+    let files = lightcraft_engine::availability::Availability::default();
+    let slot = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.follow_catalog(&catalog, &files);
+    r.failed.insert(slot, (77, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, p.id));
+    r.quick_tried.insert(slot, 77);
+    catalog.apply(Op::SetRating { id: other, rating: 3 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(r.quick_tried.contains_key(&slot), "another photo's change retries nothing");
+    catalog.apply(Op::SetRating { id: p.id, rating: 2 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.quick_tried.contains_key(&slot), "its own photo changed");
+    assert!(r.failed.contains_key(&slot), "the cloud stays until the new answer");
+}
+
+/// Cells of unedited raws request only the quick thumbnail, so retrying a regular thumbnail's online-only answer
+/// also frees the quick one to be asked for again.
+#[test]
+fn retrying_online_only_also_frees_the_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    r.quick_tried.insert(Slot::ThumbQuick(id), 7);
+    r.retry_online_only(Some(id));
+    assert!(!r.quick_tried.contains_key(&Slot::ThumbQuick(id)));
+}
+
 #[test]
 fn a_fast_draft_is_drawn_in_the_frame_that_asked_for_it() {
     let mut s = Session::new();
