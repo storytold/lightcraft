@@ -1050,6 +1050,12 @@ impl Renderer {
         self.pool.live_workers()
     }
 
+    /// The size bucket this photo's thumbnail was last asked for at (rendered or through the camera's
+    /// embedded preview), if it was.
+    pub fn thumb_bucket(&self, id: PhotoId) -> Option<usize> {
+        self.thumb_inputs.get(&id).map(|e| e.1).or_else(|| self.embedded_thumbs.get(&id).map(|e| e.1))
+    }
+
     /// The texture to show for a grid/filmstrip thumbnail: the rendered one, else its stand-in.
     pub fn thumb(&self, id: PhotoId) -> Option<&Tex> {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
