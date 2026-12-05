@@ -33,17 +33,50 @@ pub(crate) enum StemShare {
     /// Another catalogued file has this stem and owns the stem sidecar: it stays, and no copy of
     /// it goes along under the new name (issue #4713).
     Sibling,
+    /// This file owns the stem sidecar of its stem, and at the new name another catalogued file
+    /// (a raw of that name) will own the stem sidecar there: the packet goes along under this
+    /// file's own `<file>.xmp` name, so it neither lands in that file's sidecar nor loses its
+    /// file the next time this one moves (issue #4713).
+    Demoted,
+    /// The move back of a [`StemShare::Demoted`] one: the stem sidecar at the old name is another
+    /// file's and stays, and the file's own `<file>.xmp` becomes the stem sidecar again.
+    Promoted,
 }
 
-/// [`StemShare`] of each move, by the pair of its paths in either direction ([`share_key`]): the
+impl StemShare {
+    /// The share of the move from `b` to `a`, given the share of the move from `a` to `b`.
+    pub(crate) fn reversed(self) -> StemShare {
+        match self {
+            StemShare::Demoted => StemShare::Promoted,
+            StemShare::Promoted => StemShare::Demoted,
+            other => other,
+        }
+    }
+}
+
+/// [`StemShare`] of each move, by its paths in the direction it was decided ([`share_key`]); the
 /// move back after a failure, and the undo or redo of the move, treat the stem sidecar as the
-/// move did. Keyed by both paths, so a move whose destination is another move's source keeps its
-/// own share. A move that isn't listed is [`StemShare::Alone`].
+/// move did ([`share_of`]). Keyed by both paths, so a move whose destination is another move's
+/// source keeps its own share. A move that isn't listed is [`StemShare::Alone`].
 pub(crate) type StemShares = HashMap<(String, String), StemShare>;
 
-/// The key of the move between `a` and `b` (either way round) in [`StemShares`].
+/// The key of the move from `a` to `b` in [`StemShares`].
 pub(crate) fn share_key(a: &str, b: &str) -> (String, String) {
-    if a <= b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) }
+    (a.to_string(), b.to_string())
+}
+
+/// The share of the move from `a` to `b`: the one decided for it, else the reverse of the one
+/// decided for the move from `b` to `a`.
+pub(crate) fn share_of(shares: &StemShares, a: &str, b: &str) -> Option<StemShare> {
+    shares.get(&share_key(a, b)).copied().or_else(|| shares.get(&share_key(b, a)).map(|s| s.reversed()))
+}
+
+/// Put the decisions `decided` into `shares`, replacing what `shares` has for those moves in either direction.
+pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
+    for (key, share) in decided {
+        shares.remove(&(key.1.clone(), key.0.clone()));
+        shares.insert(key.clone(), *share);
+    }
 }
 
 /// Move `from` to `to` (never over an existing file) together with its sidecars. On error the
@@ -73,8 +106,10 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     // lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
     let present = |(sc, _, upper): &(PathBuf, SidecarNaming, bool)| fs.is_file(sc) && (!*upper || fs.listed(sc));
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
-    let own: Vec<(PathBuf, SidecarNaming, bool)> =
-        sidecars(from).into_iter().filter(|(_, naming, _)| share != StemShare::Sibling || *naming != SidecarNaming::Stem).collect();
+    let own: Vec<(PathBuf, SidecarNaming, bool)> = sidecars(from)
+        .into_iter()
+        .filter(|(_, naming, _)| !matches!(share, StemShare::Sibling | StemShare::Promoted) || *naming != SidecarNaming::Stem)
+        .collect();
     let mut packets: Vec<RetainedPacket> = own
         .iter()
         .filter(|sc| present(sc))
@@ -83,13 +118,19 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     let mut done: Vec<SidecarMove> = Vec::new();
     let mut remaining = own.into_iter().filter(present).map(|(sc, naming, upper)| {
-        let mut dst = crate::sidecar::sidecar_path(to, naming);
+        // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
+        let dst_naming = match (share, naming) {
+            (StemShare::Demoted, SidecarNaming::Stem) => SidecarNaming::Full,
+            (StemShare::Promoted, SidecarNaming::Full) => SidecarNaming::Stem,
+            _ => naming,
+        };
+        let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
         if upper {
             dst = dst.with_extension("XMP");
         }
         // A stem sidecar another photo still uses is copied, not taken away (issue #92), unless
         // the library says it is this file's (issue #4713).
-        let owned_stem = naming == SidecarNaming::Stem && share == StemShare::Owner;
+        let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
         let copied = naming == SidecarNaming::Stem && !owned_stem && fs.stem_sibling(&sc).is_some();
         SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new() }
     });
@@ -178,7 +219,7 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
     let listed = ListedSources::new(fs, moves);
     let fs: &dyn MoveFs = &listed;
-    let share = |a: &str, b: &str| shares.get(&share_key(a, b)).copied().unwrap_or_default();
+    let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
         let Err(e) = move_file_shared(fs, &m.0, &m.1, share(&m.0, &m.1)) else {

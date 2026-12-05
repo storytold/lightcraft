@@ -891,6 +891,11 @@ fn stem_key(original: &str) -> String {
     sidecar_path(original, SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
+/// Whether files `a` and `b` map to the same stem sidecar.
+pub(crate) fn same_stem(a: &str, b: &str) -> bool {
+    stem_key(a) == stem_key(b)
+}
+
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
 /// what `with_extension` replaces. A plain path is ASCII and ends in its file's name with an
 /// extension, which is what a library's paths are; `None` for any other shape.

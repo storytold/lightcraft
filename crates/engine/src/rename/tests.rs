@@ -608,7 +608,7 @@ fn shared_stem_sidecar_follows_only_its_owner() {
 
 /// Issue #4713: undo and redo move a stem sidecar as the rename did, even when the library ranks
 /// the new name's stem differently. `a.jpg` owns `a.xmp` beside `a.tif` and is renamed to `b.jpg`
-/// beside the raw `b.dng`, which would own `b.xmp`: undo still takes the packet back to `a.xmp`.
+/// beside the raw `b.dng`, which would own `b.xmp`: the packet goes to `b.jpg.xmp`, and undo takes it back to `a.xmp`.
 #[test]
 fn undo_moves_the_stem_sidecar_as_the_rename_did() {
     let root = crate::tests_xmp::temp_dir("stem-share-undo");
@@ -625,14 +625,50 @@ fn undo_moves_the_stem_sidecar_as_the_rename_did() {
     s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
     s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
     let after = files_under(&root);
-    assert!(after.contains(&("b.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
-    assert!(!after.iter().any(|(name, _)| name == "a.xmp"), "{after:?}");
+    // the stem sidecar of b is the raw's to own: the JPEG's packet goes under the JPEG's own name
+    assert!(after.contains(&("b.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    assert!(!after.iter().any(|(name, _)| name == "a.xmp" || name == "b.xmp"), "{after:?}");
     for _ in 0..2 {
         s.execute("edit.undo", &serde_json::json!({})).unwrap();
         assert_eq!(files_under(&root), before);
         s.execute("edit.redo", &serde_json::json!({})).unwrap();
         assert_eq!(files_under(&root), after);
     }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4713: a packet that went under its photo's own name when the photo was renamed beside a raw stays with
+/// the photo when it is renamed again (`a.jpg` → `b.jpg` beside `b.dng` → `c.jpg`), and undo takes it back step by step.
+#[test]
+fn a_demoted_packet_stays_with_its_photo_on_the_next_rename() {
+    let root = crate::tests_xmp::temp_dir("stem-share-demoted-twice");
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.xmp", "jpeg edits"), ("a.tif.xmp", "tiff edits"), ("b.dng", "raw")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &root.join("a.jpg").to_string_lossy())) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, &root.join("a.tif").to_string_lossy())) }).unwrap();
+    let mut raw = file_photo(3, &root.join("b.dng").to_string_lossy());
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
+    let middle = files_under(&root);
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.iter().any(|(_, bytes)| bytes == "jpeg edits"), "the JPEG's packet is still beside it: {after:?}");
+    assert!(
+        after.iter().filter(|(name, _)| name.starts_with("c.")).any(|(_, bytes)| bytes == "jpeg edits"),
+        "the packet moved with the photo to c: {after:?}"
+    );
+    assert!(!after.iter().any(|(name, _)| name.starts_with("b.") && name != "b.dng"), "nothing of the JPEG's is left at b: {after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), middle);
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), middle);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

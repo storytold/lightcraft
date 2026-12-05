@@ -2,7 +2,7 @@ use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{BatchMoveError, StemShare, StemShares, move_all_shared, rest_after_move_back, set_file_ops_to, share_key};
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
-use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, Source};
+use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
@@ -333,8 +333,10 @@ impl Session {
         let ids: Vec<PhotoId> = moving.iter().map(|p| p.id).collect();
         let owners = crate::sidecar::StemOwners::among(&self.catalog, &ids);
         let mut by_path: HashMap<&str, StemShare> = HashMap::new();
+        let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
         for p in moving {
             let Source::File { path } = &p.source else { continue };
+            kinds.entry(path.as_str()).or_insert(p.kind);
             let share = match owners.owns_shared(p) {
                 None => StemShare::Alone,
                 Some(true) => StemShare::Owner,
@@ -347,11 +349,21 @@ impl Session {
                 *entry = StemShare::Owner;
             }
         }
+        // In a library that names stem sidecars after the stem, the owner of one that moves to a name whose stem
+        // another catalogued file will own (a raw of the new name) takes its packet under its own file's name
+        // instead: the stem sidecar there is that file's (the library as it is now stands for the library after
+        // the move, but for the files that move).
+        let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
+            moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
+        let at_destination =
+            (self.xmp.naming == SidecarNaming::Stem).then(|| crate::sidecar::ImportStems::for_import(Some(&self.catalog), arriving.iter().copied()));
         let mut shares = StemShares::new();
         for (a, b) in moves {
-            if let Some(share) = by_path.get(a.as_str()).copied() {
-                shares.insert(share_key(a, b), share);
+            let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
+            if share == StemShare::Owner && !crate::sidecar::same_stem(a, b) && at_destination.as_ref().is_some_and(|stems| !stems.owns(b)) {
+                share = StemShare::Demoted;
             }
+            shares.insert(share_key(a, b), share);
         }
         shares
     }

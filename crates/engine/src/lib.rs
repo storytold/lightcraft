@@ -1002,9 +1002,10 @@ impl Session {
                 .iter()
                 .zip(afters)
                 .find(|((_, before), after)| before != *after)
-                .and_then(|((i, before), after)| steps.get(*i)?.stem_shares.get(&rename::share_key(before, after)));
+                .and_then(|((i, before), after)| rename::share_of(&steps.get(*i)?.stem_shares, before, after));
             if let Some(share) = decided {
-                shares.insert(rename::share_key(&now, start), *share);
+                // (the merged step's move is the first rename's: from where the photo started to where it is now)
+                shares.insert((start.clone(), now), share);
             }
         }
         shares
@@ -1149,7 +1150,7 @@ impl Session {
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
         let mut shares = self.stem_shares(&moves);
-        shares.extend(entry.stem_shares.iter().map(|(key, share)| (key.clone(), *share)));
+        rename::overlay_shares(&mut shares, &entry.stem_shares);
         if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {

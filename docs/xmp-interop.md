@@ -117,6 +117,9 @@ takes it along; the other file takes only its own `<file>.xmp` and leaves the st
 its sibling's packet appears under its new name, and the file left behind never finds a copy of the owner's packet
 beside it either (issue #4713). Only a file that is the one file of its stem in the library copies a stem sidecar
 that another file on disk (not in the library) still shares, rather than taking it from that file (issue #92).
+An owner renamed to a name whose stem sidecar another library file owns (a raw of that name) takes its packet under its own
+`<file>.xmp` name instead, so it neither lands in that file's sidecar nor is left behind when the photo is renamed again;
+undo moves it back to the stem sidecar.
 
 ## Face regions (MWG)
 
