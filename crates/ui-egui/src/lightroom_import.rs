@@ -140,6 +140,22 @@ fn unsupported_wasm() -> Result<Value, String> {
     Err("Lightroom catalog import is unavailable in browser builds; open the catalog in the native LightCraft app".into())
 }
 
+/// Tests: a catalog import that never ends while the returned value lives, so a drop meets it pending.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn stall_import(app: &mut LightcraftApp) -> Box<dyn std::any::Any> {
+    let (tx, rx) = mpsc::channel::<Message>();
+    let task = LightroomTask::new(
+        &app.session,
+        Kind::Import,
+        PathBuf::from("catalog.lrcat"),
+        Arc::new(AtomicBool::new(false)),
+        LightroomProgress::default(),
+        rx,
+    );
+    app.lightroom = Some(task);
+    Box::new(tx)
+}
+
 /// Whether a Lightroom task currently owns the catalog transition.
 pub fn is_running(app: &LightcraftApp) -> bool {
     app.lightroom.is_some()
@@ -159,6 +175,7 @@ fn busy(app: &LightcraftApp) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_inspect(
     path: PathBuf,
+    temp: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
     tx: mpsc::Sender<Message>,
@@ -168,7 +185,7 @@ fn spawn_inspect(
         .name("lc-lightroom-inspect".into())
         .spawn(move || {
             let result = lightcraft_engine::guard::catch("Lightroom inspect", || {
-                lightcraft_engine::lightroom_catalog::read_with_progress(&path, &cancel, &progress.catalog_total, &progress.catalog_done)
+                lightcraft_engine::lightroom_catalog::read_source(&path, temp.as_deref(), &cancel, &progress.catalog_total, &progress.catalog_done)
             })
             .and_then(|r| r.map(inspect_report));
             let _ = tx.send(Message::Inspected(result));
@@ -228,13 +245,16 @@ fn spawn_finalize(
     unsupported_wasm().map(|_| ())
 }
 
+/// What `status` and the result window show for an inspected catalog: counts, missing originals,
+/// warnings and skipped images.
 #[cfg(not(target_arch = "wasm32"))]
 fn inspect_report(data: lightcraft_engine::lightroom_catalog::CatalogImport) -> Value {
     json!({
         "photos": data.photos.len(),
         "collections": data.collections.iter().filter(|r| r.get("systemOnly").and_then(Value::as_f64).unwrap_or(0.0) == 0.0).count(),
-        "missing": data.photos.iter().filter(|p| !std::path::Path::new(&p.path).is_file()).map(|p| &p.path).collect::<Vec<_>>(),
+        "missing": data.photos.iter().filter(|p| !p.original_is_file()).map(|p| &p.path).collect::<Vec<_>>(),
         "warnings": data.warnings,
+        "skipped": data.skipped,
     })
 }
 
@@ -284,21 +304,69 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         }
     };
     if matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) {
-        app.lightroom_result = Some(result_dialog(&value, &message));
+        app.lightroom_results.push(result_dialog(&value, &message, &app.session.catalog));
         show_result(app);
     }
+    let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
     app.lightroom_last = Some(value);
     app.lightroom = None;
     app.toast_for(ctx, message, 6.0);
-}
-
-fn show_result(app: &mut LightcraftApp) {
-    if app.ui.dialog.is_none() {
-        app.ui.dialog = app.lightroom_result.take();
+    // several catalogs chosen: the next one merges into the library this one went into; a cancelled or failed
+    // import, or another library open by now, ends the batch. Only the end of the import the batch follows moves it.
+    let batch = if matches!(kind, Kind::Import) { app.lightroom_queue.take_if(|b| std::path::Path::new(&b.after) == task.path) } else { None };
+    if let Some(batch) = batch.filter(|_| imported) {
+        if batch.library != app.session.library_generation() {
+            app.toast_for(ctx, crate::i18n::tr("Another library was opened: the other Lightroom catalogs were not imported").to_string(), 6.0);
+        } else if let Some((next, rest)) = batch.rest.split_first() {
+            let req = crate::lightroom_destination::Request { into: Some(crate::lightroom_destination::Destination::Open), ..Default::default() };
+            if let Err(e) = import_batch(app, next, rest, &req) {
+                app.toast_for(ctx, crate::i18n::tr_format!("{next} was not imported: {e}", next = next, e = e), 6.0);
+            }
+        }
     }
 }
 
-fn result_dialog(value: &Value, summary: &str) -> crate::state::Dialog {
+/// Catalogs chosen together, waiting for the import of `after` to end: then the first of `rest` is imported into
+/// the library `after` went into (`library`, its generation), followed by the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Batch {
+    pub after: String,
+    pub library: u64,
+    pub rest: Vec<String>,
+}
+
+/// Import `first` as `req` says and the `rest` after it, one by one into the same library: once `first`'s import
+/// starts they wait for it ([`Batch`]); while its destination window asks, the window keeps them, and closing it
+/// drops them. A refused request changes no batch.
+pub(crate) fn import_batch(
+    app: &mut LightcraftApp,
+    first: &str,
+    rest: &[String],
+    req: &crate::lightroom_destination::Request,
+) -> Result<Value, String> {
+    let r = crate::lightroom_destination::import(app, first, req)?;
+    if !rest.is_empty() {
+        if app.lightroom.as_ref().is_some_and(|t| t.path == std::path::Path::new(first)) {
+            app.lightroom_queue = Some(Batch { after: first.to_string(), library: app.session.library_generation(), rest: rest.to_vec() });
+        } else if let Some(crate::state::Dialog::LightroomDestination { catalog, then, .. }) = app.ui.dialog.as_mut()
+            && catalog == first
+        {
+            *then = rest.to_vec();
+        }
+    }
+    Ok(r)
+}
+
+fn show_result(app: &mut LightcraftApp) {
+    if app.ui.dialog.is_none() && !app.lightroom_results.is_empty() {
+        app.ui.dialog = Some(app.lightroom_results.remove(0));
+    }
+}
+
+/// The lasting result window for an inspect or import: counts, failures, missing originals, the
+/// skipped images (one line, in the UI language) and at most eight warnings. Show in Library goes
+/// to the lowest mapped photo that is not in Recently Deleted, where All Photos can show it.
+fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Catalog) -> crate::state::Dialog {
     let report = value.get("report").unwrap_or(value);
     let mut details = Vec::new();
     if let Some(photos) = report["photos"].as_u64() {
@@ -319,6 +387,22 @@ fn result_dialog(value: &Value, summary: &str) -> crate::state::Dialog {
             missing = missing
         ));
     }
+    let in_trash = report["inRecentlyDeleted"].as_u64().unwrap_or(0);
+    if in_trash > 0 {
+        details.push(crate::i18n::tr_format!(
+            "{in_trash} catalog photos are in this library's Recently Deleted and stay there; restore them from Recently Deleted to see them.",
+            in_trash = in_trash
+        ));
+    }
+    // images whose catalog records are incomplete come as data (`skipped`), said here in the UI
+    // language; their ids are in the report for the CLI and agents
+    let skipped = report["skipped"].as_array().map_or(0, Vec::len);
+    if skipped > 0 {
+        details.push(crate::i18n::tr_format!(
+            "{skipped} catalog images were not imported because their records in the catalog are incomplete.",
+            skipped = skipped
+        ));
+    }
     if let Some(warning) = value.get("indexWarning").and_then(Value::as_str) {
         details.push(warning.to_string());
     }
@@ -329,7 +413,10 @@ fn result_dialog(value: &Value, summary: &str) -> crate::state::Dialog {
             details.push(crate::i18n::tr_format!("{count} more warnings.", count = warnings.len() - 8));
         }
     }
-    let first = value.get("error").is_none().then(|| report["mapping"].as_object()?.values().filter_map(Value::as_u64).min()).flatten();
+    // a catalog photo can map to a library photo left in Recently Deleted (#2589), which All
+    // Photos doesn't show
+    let live = |id: &u64| catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some_and(|p| !p.deleted);
+    let first = value.get("error").is_none().then(|| report["mapping"].as_object()?.values().filter_map(Value::as_u64).filter(live).min()).flatten();
     crate::state::Dialog::LightroomResult {
         summary: summary.to_string(),
         library: report["library"].as_str().or_else(|| value["library"].as_str()).map(str::to_string),
@@ -344,7 +431,8 @@ fn start_inspect(app: &mut LightcraftApp, path: PathBuf, ctx: &egui::Context) ->
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = LightroomProgress::default();
     let (tx, rx) = mpsc::channel();
-    spawn_inspect(path.clone(), cancel.clone(), progress.clone(), tx, ctx.clone())?;
+    let temp = lightcraft_engine::lightroom_catalog::backup_temp_root(&app.session);
+    spawn_inspect(path.clone(), temp, cancel.clone(), progress.clone(), tx, ctx.clone())?;
     app.lightroom_last = None;
     app.lightroom = Some(LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx));
     Ok(json!({"running": true, "kind": "inspect", "path": path}))
@@ -543,6 +631,65 @@ mod tests {
         h
     }
 
+    /// Several catalogs chosen (`file.importLightroom {paths}`): when one import ends, the next catalog starts,
+    /// merging into the library the first went into.
+    #[test]
+    fn the_next_chosen_catalog_starts_when_an_import_ends() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-lrqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = dir.join("Second.lrcat");
+        std::fs::write(&next, b"not really SQLite").unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("Library"), false).unwrap();
+        let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        h.step();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        let library = h.app.session.library_generation();
+        h.app.lightroom_queue = Some(Batch { after: "fixture.lrcat".into(), library, rest: vec![next.to_string_lossy().into_owned()] });
+        tx.send(Message::Finalized(Ok(()))).unwrap();
+        h.step();
+        assert!(h.app.lightroom_queue.is_none(), "the queued catalog was taken");
+        assert!(h.app.lightroom.as_ref().is_some_and(|t| t.path == next), "the queued catalog is importing");
+        assert!(h.step_until(std::time::Duration::from_secs(20), |h| h.app.lightroom.is_none()), "its import never ended");
+        let last = h.app.lightroom_last.clone().unwrap_or_default();
+        assert_eq!(last["path"], serde_json::json!(next.to_string_lossy()), "{last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While a batch's destination window asks, another import that succeeds (started elsewhere: an agent, the
+    /// control channel) starts none of the catalogs waiting in the window.
+    #[test]
+    fn another_import_ending_starts_none_of_an_unconfirmed_batch() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-lrunconfirmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("First.lrcat"), dir.join("Second.lrcat"));
+        for c in [&first, &second] {
+            std::fs::write(c, b"not really SQLite").unwrap();
+        }
+        let (first, second) = (first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned());
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("Library"), false).unwrap();
+        let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        h.step();
+        assert_eq!(h.app.run("file.importLightroom", json!({"paths": [first, second.clone()]})).unwrap()["asking"], true);
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        tx.send(Message::Finalized(Ok(()))).unwrap();
+        h.step();
+        assert!(h.app.lightroom.is_none() && h.app.lightroom_queue.is_none(), "nothing of the waiting batch started");
+        assert!(
+            matches!(&h.app.ui.dialog, Some(crate::state::Dialog::LightroomDestination { then, .. }) if *then == vec![second]),
+            "the window still asks, with the rest: {:?}",
+            h.app.ui.dialog
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn lightroom_row_is_not_cancellable_while_committing() {
         let mut h = demo();
@@ -615,6 +762,9 @@ mod tests {
         h.app.session.filter.text = "no-photo-has-this-name".into();
         h.app.session.filter.only = vec![lightcraft_catalog::PhotoId(u64::MAX)];
         h.app.session.filter.labels = vec![lightcraft_catalog::ColorLabel::Red];
+        h.app.session.filter.virtual_copy = Some(true);
+        h.app.session.filter.unlabeled = true;
+        h.app.session.filter.flags = vec![lightcraft_catalog::Flag::Reject];
         h.app.session.filter.rule_set = Some(lightcraft_catalog::RuleSet {
             mode: lightcraft_catalog::rules::Match::All,
             rules: vec![lightcraft_catalog::rules::Rule::Field { field: "rating".into(), op: "is".into(), value: json!(5) }],
@@ -643,6 +793,33 @@ mod tests {
         assert!(!h.app.session.visible().is_empty());
     }
 
+    /// Show in Library goes to a photo All Photos shows: not a master left in Recently Deleted
+    /// whose new virtual copy the import added (#2589), and nowhere when no mapped photo is shown.
+    #[test]
+    fn show_in_library_skips_photos_in_recently_deleted() {
+        use lightcraft_catalog::{Op, Photo, Source};
+        let mut s = lightcraft_engine::Session::new();
+        let mut add = |deleted: bool| {
+            let id = s.catalog.alloc_photo_id();
+            let mut p = Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "a.jpg", "JPEG", 2, 2, "now");
+            p.deleted = deleted;
+            s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id.0
+        };
+        let (trashed, live) = (add(true), add(false));
+        assert!(trashed < live);
+        let first = |mapping: Value| {
+            let crate::state::Dialog::LightroomResult { first, .. } = result_dialog(&json!({"report": {"mapping": mapping}}), "done", &s.catalog)
+            else {
+                panic!("not a Lightroom result")
+            };
+            first
+        };
+        assert_eq!(first(json!({"1": trashed, "2": live})), Some(live));
+        assert_eq!(first(json!({"1": trashed})), None, "only a photo in Recently Deleted: no Show in Library");
+        assert_eq!(first(json!({"1": live + 100})), None, "no longer in the library");
+    }
+
     #[test]
     fn lightroom_failure_stays_readable_without_offering_a_success_action() {
         let mut h = demo();
@@ -662,22 +839,97 @@ mod tests {
         let (task, _tx, _, _) = fake_import(&h);
         terminal(&mut h.app, &h.view.ctx, &task, json!({"error": "catalog could not be read"}));
         assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::About)));
-        assert!(h.app.lightroom_result.is_some());
+        assert_eq!(h.app.lightroom_results.len(), 1);
         h.app.ui.dialog = None;
         tick(&mut h.app, &h.view.ctx);
         assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::LightroomResult { .. })));
-        assert!(h.app.lightroom_result.is_none());
+        assert!(h.app.lightroom_results.is_empty());
+    }
+
+    /// The catalogs of a batch finish one after another while the first result is still open: each keeps its own
+    /// result, shown in turn.
+    #[test]
+    fn every_finished_import_keeps_its_result() {
+        let mut h = demo();
+        let summary = |h: &crate::headless::Headless| match &h.app.ui.dialog {
+            Some(crate::state::Dialog::LightroomResult { summary, .. }) => summary.clone(),
+            other => panic!("no result window: {other:?}"),
+        };
+        for error in ["first catalog damaged", "second catalog damaged", "third catalog damaged"] {
+            let (task, _tx, _, _) = fake_import(&h);
+            terminal(&mut h.app, &h.view.ctx, &task, json!({"error": error}));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            tick(&mut h.app, &h.view.ctx);
+            seen.push(summary(&h));
+            h.app.ui.dialog = None;
+        }
+        for (shown, error) in seen.iter().zip(["first catalog damaged", "second catalog damaged", "third catalog damaged"]) {
+            assert!(shown.contains(error), "{shown} should be about {error}");
+        }
+        tick(&mut h.app, &h.view.ctx);
+        assert!(h.app.ui.dialog.is_none() && h.app.lightroom_results.is_empty());
+    }
+
+    #[test]
+    fn skipped_images_are_one_line() {
+        let value = json!({"report": {"photos": 3, "collections": 0, "warnings": ["w1", "w2"], "skipped": [
+            {"image": 7, "reason": "missingFile"},
+            {"image": 8, "reason": "missingRoot"},
+            {"image": 9, "reason": "masterSkipped"},
+        ]}});
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let crate::state::Dialog::LightroomResult { details: en, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a Lightroom result")
+        };
+        assert_eq!(en.len(), 4, "{en:?}");
+        assert_eq!(en[1], "3 catalog images were not imported because their records in the catalog are incomplete.");
+        assert_eq!(&en[2..], ["w1", "w2"]);
+    }
+
+    #[test]
+    fn photos_left_in_recently_deleted_are_one_line() {
+        let value = json!({"report": {"photos": 3, "collections": 0, "inRecentlyDeleted": 2}});
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a Lightroom result")
+        };
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(details[1].starts_with("2 catalog photos are in this library's Recently Deleted"), "{details:?}");
+        let value = json!({"report": {"photos": 3, "collections": 0, "inRecentlyDeleted": 0}});
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a Lightroom result")
+        };
+        assert_eq!(details.len(), 1, "no line when none are: {details:?}");
+    }
+
+    #[test]
+    fn skipped_images_do_not_take_the_warning_slots() {
+        let warnings: Vec<_> = (0..10).map(|i| format!("w{i}")).collect();
+        let skipped: Vec<_> = (0..500).map(|i| json!({"image": i, "reason": "missingFile"})).collect();
+        let value = json!({"report": {"warnings": warnings, "skipped": skipped}});
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a Lightroom result")
+        };
+        // one line for the skipped images, then the usual eight warnings and the rest counted
+        assert_eq!(details.len(), 10, "{details:?}");
+        assert!(details[0].starts_with("500 catalog images were not imported"));
+        assert_eq!(details[9], "2 more warnings.");
     }
 
     #[test]
     fn inspect_report_keeps_empty_catalog_shape() {
         let report = inspect_report(CatalogImport {
             source: "synthetic.lrcat".into(),
+            catalog_id: None,
+            catalog_path: None,
             photos: Vec::new(),
             collections: Vec::new(),
             members: Vec::new(),
             collection_content: Vec::new(),
             warnings: vec!["warning".into()],
+            skipped: Vec::new(),
         });
         assert_eq!(report["photos"], 0);
         assert_eq!(report["collections"], 0);

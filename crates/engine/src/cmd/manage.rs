@@ -9,8 +9,13 @@ use crate::Result;
 
 fn rename_args(s: &crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft_catalog::PhotoId>, String, usize)> {
     let template = str_param(p, "template").ok_or_else(|| bad(c, "missing `template`"))?.to_string();
-    let start = p.get("start").and_then(Value::as_u64).unwrap_or(1) as usize;
-    Ok((s.targets(p)?, template, start))
+    let start = p.get("start").and_then(Value::as_u64).unwrap_or(1);
+    let ids = s.targets(p)?;
+    // every number of the sequence `start..start + n` must fit
+    let last = start.checked_add((ids.len() as u64).saturating_sub(1));
+    let start = last.and_then(|l| usize::try_from(l).ok()).and_then(|_| usize::try_from(start).ok());
+    let start = start.ok_or_else(|| bad(c, "start out of range"))?;
+    Ok((ids, template, start))
 }
 
 /// A named set of colour-label names (red, yellow, green, blue, purple; empty = the colour's name).
@@ -65,30 +70,24 @@ fn set_names_ops(s: &crate::Session, names: &[String; 5]) -> Vec<Op> {
 fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
     use lightcraft_meta::{DateTime, Match, parse_gpx};
     const C: &str = "photo.autoTagTracklog";
-    let text = match (str_param(p, "gpx"), str_param(p, "path")) {
-        (Some(t), _) => t.to_string(),
-        (None, Some(path)) => std::fs::read_to_string(path).map_err(|e| bad(C, format!("can't read {path}: {e}")))?,
-        (None, None) => return Err(bad(C, "missing `path` (a .gpx file) or `gpx` (its text)")),
+    // the bound this command always had; the Map view's track log (which keeps the parsed file) has less
+    const MAX_GPX_BYTES: u64 = 256 << 20;
+    let from_map = bool_or(p, "loaded", false);
+    // the Map view's track log (its active track and offset), or a file / text given here
+    let (log, map_offset) = if from_map {
+        let t = s.map.track.as_ref().ok_or_else(|| bad(C, "no track log is loaded in the Map view (map.trackLog {path})"))?;
+        (t.active_log.clone(), t.offset_minutes)
+    } else {
+        let (text, _) = crate::tracklog::read_gpx(C, p, MAX_GPX_BYTES)?.ok_or_else(|| bad(C, "missing `path` (a .gpx file) or `gpx` (its text)"))?;
+        (std::sync::Arc::new(parse_gpx(&text).map_err(|e| bad(C, e.to_string()))?), None)
     };
-    let log = parse_gpx(&text).map_err(|e| bad(C, e.to_string()))?;
     let (start, end) = log.span().ok_or_else(|| bad(C, "the track log has no timed track points"))?;
     // minutes east of UTC; `None` = not given (zone-less capture times are then read as UTC)
     let offset: Option<i64> = match p.get("offset") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(o)) if o.trim().is_empty() => None,
-        Some(Value::Number(h)) => {
-            let h = h.as_f64().unwrap_or(0.0);
-            if h.abs() > 18.0 {
-                return Err(bad(C, "offset is at most ±18 hours"));
-            }
-            Some((h * 60.0).round() as i64)
-        }
-        Some(Value::String(o)) => {
-            Some(DateTime::parse_offset(o).ok_or_else(|| bad(C, format!("can't read offset `{o}` (e.g. +02:00 or -5)")))? as i64)
-        }
-        Some(_) => return Err(bad(C, "offset is `+HH:MM` or a number of hours")),
+        None => map_offset,
+        Some(v) => crate::tracklog::parse_offset(C, v)?,
     };
-    let max_gap = f64_or(p, "maxGap", 600.0);
+    let max_gap = f64_or(p, "maxGap", crate::tracklog::DEFAULT_MAX_GAP);
     if max_gap.is_nan() || max_gap < 0.0 {
         return Err(bad(C, "maxGap must be ≥ 0 seconds"));
     }
@@ -106,35 +105,39 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
             no_time += 1;
             continue;
         };
-        // UTC seconds: the recorded zone wins, else the caller's offset
-        let utc = match dt.offset_minutes {
-            Some(_) => dt.unix_seconds(),
-            None => {
-                if offset.is_none() {
-                    assumed_utc += 1;
-                }
-                dt.unix_seconds() - offset.unwrap_or(0) * 60
-            }
-        } as f64
-            + dt.millis as f64 / 1000.0;
-        let Some((g, m)) = log.locate(utc, max_gap) else {
+        if dt.offset_minutes.is_none() && offset.is_none() {
+            assumed_utc += 1;
+        }
+        let Some((g, m)) = log.locate(crate::tracklog::capture_utc(&dt, offset), max_gap) else {
             outside += 1;
             continue;
         };
         if m == Match::Interpolated {
             interpolated += 1;
         }
-        let pos = ((g.latitude * 1e7).round() / 1e7, (g.longitude * 1e7).round() / 1e7);
+        let pos = crate::tracklog::rounded(&g);
         photos.push(json!({"id": id.0, "gps": [pos.0, pos.1], "match": if m == Match::Interpolated { "interpolated" } else { "nearest" }}));
         if ph.meta.gps != Some(pos) {
             let mut meta = ph.meta.clone();
             meta.gps = Some(pos);
+            meta.gps_removed = None;
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
     }
     let tagged = photos.len();
     if !bool_or(p, "dryRun", false) && !ops.is_empty() {
+        // the positions are LightCraft's (as photo.setGps's): marked once the commit landed (a
+        // refused one marks nothing), before the sidecars are written after the command, so they
+        // and an undo follow them
+        let ids: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetMeta { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
         s.commit("Auto-Tag from Tracklog", Op::Batch { ops })?;
+        s.own_gps(ids);
     }
     let iso = |t: f64| format!("{}Z", lightcraft_catalog::dates::civil(t.floor() as i64));
     Ok(json!({
@@ -152,10 +155,10 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "photo.renameTokens", "Rename Template Tags", [], None, "{} → {tokens: [{tag, aliases, meaning, example}], dateDirectives: [{directive, meaning}], notes: [..], sample} — the file-name template tags shared by photo.rename, library.import (rename) and app.export (naming); examples are for a sample photo", always, |_, _| {
+        cmd!(read "photo.renameTokens", "Rename Template Tags", [], None, "{} → {tokens: [{tag, aliases, meaning, example}], dateDirectives: [{directive, meaning}], notes: [..], sample} — the file-name template tags shared by photo.rename, library.import (rename) and app.export (naming); examples are for a sample photo", always, |_, _| {
             Ok(crate::rename::token_help_json())
         }),
-        cmd!(query "photo.renamePreview", "Rename Preview", [], None, "{template: e.g. `{date}_{name}`, `Trip-{seq:3}` (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each), start?: first sequence number (1), ids?} — renames the files on disk (sidecars too, never overwriting: collisions get -1, -2…); undoable", has_selection, |s, p| {
+        cmd!(read "photo.renamePreview", "Rename Preview", [], None, "{template: e.g. `{date}_{name}`, `Trip-{seq:3}` (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each), start?: first sequence number (1), ids?} → the planned renames photo.rename would make (collisions get -1, -2…); changes nothing on disk", has_selection, |s, p| {
             let (ids, template, start) = rename_args(s, p, "photo.renamePreview")?;
             Ok(serde_json::to_value(s.plan_rename(&ids, &template, start)).unwrap_or_default())
         }),
@@ -178,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Capture Time",
             [],
             None,
-            "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..]}",
+            "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..], unreadable: photos skipped because their capture time can't be read}",
             has_selection,
             |s, p| {
                 use lightcraft_catalog::dates::{iso_seconds, normalize_iso, shift_iso};
@@ -208,12 +211,25 @@ pub fn specs() -> Vec<CommandSpec> {
                         let from = normalize_iso(anchor_date.trim().get(..10).unwrap_or(""))
                             .and_then(|_| iso_seconds(&anchor_date))
                             .ok_or_else(|| bad(c, "the photo's date doesn't parse"))?;
-                        delta += iso_seconds(&t).unwrap_or(from) - from;
+                        // the others move by the anchor's change, so it must read in full, not just
+                        // its leading digits (a Lightroom catalog's capture time is copied verbatim);
+                        // alone, it simply gets the time, which repairs it
+                        if shift_iso(&anchor_date, 0).is_some() {
+                            delta += iso_seconds(&t).unwrap_or(from) - from;
+                        } else if targets.len() == 1 {
+                            each = Some(t);
+                        } else {
+                            return Err(bad(
+                                c,
+                                "the active photo's capture time can't be read, so the other photos can't move by the same amount; set its time with it selected alone",
+                            ));
+                        }
                     }
                 }
                 let mut ops = Vec::new();
                 let mut out = Vec::new();
                 let mut out_of_range = 0usize;
+                let mut unreadable = 0usize;
                 for id in &targets {
                     let from = match &each {
                         Some(t) => t.clone(),
@@ -221,9 +237,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let Some(new) = shift_iso(&from, delta) else {
                         // a date that reads but would leave years 0000–9999 is refused below; one
-                        // that doesn't read is skipped, as before
-                        if iso_seconds(&from).is_some() {
+                        // that doesn't read is skipped and counted
+                        if shift_iso(&from, 0).is_some() {
                             out_of_range += 1;
+                        } else {
+                            unreadable += 1;
                         }
                         continue;
                     };
@@ -239,7 +257,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Edit Capture Time", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n, "captured": out}))
+                Ok(json!({"changed": n, "captured": out, "unreadable": unreadable}))
             }
         ),
         cmd!(
@@ -247,11 +265,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto-Tag Photos from Tracklog",
             [],
             None,
-            "{path?: GPX file | gpx?: GPX text, ids?, offset?: camera clock's UTC offset for photos whose capture time has no zone (`+02:00`, or hours; default UTC), maxGap?: seconds (600), replace?: bool (also photos that already have GPS), dryRun?: bool} → {tagged, interpolated, nearest, skipped: {noTime, outside, hasGps}, assumedUtc, points, start, end, photos: [{id, gps, match}]} — positions from the track log by capture time; one undo step",
+            "{path?: GPX file (at most 50 MB) | gpx?: GPX text | loaded?: true (the Map view's track log: its active track, and its offset unless `offset` is given; map.trackLog), ids?, offset?: camera clock's UTC offset for photos whose capture time has no zone (`+02:00`, or hours; default UTC), maxGap?: seconds (600), replace?: bool (also photos that already have GPS), dryRun?: bool} → {tagged, interpolated, nearest, skipped: {noTime, outside, hasGps}, assumedUtc, points, start, end, photos: [{id, gps, match}]} — positions from the track log by capture time; one undo step",
             has_selection,
             auto_tag_tracklog
         ),
-        cmd!(query "label.names", "Color Label Names", [], None, "{} → [{label, name, custom}]", always, |s, _| {
+        cmd!(read "label.names", "Color Label Names", [], None, "{} → [{label, name, custom}]", always, |s, _| {
             Ok(json!(ColorLabel::ALL
                 .iter()
                 .map(|l| json!({"label": format!("{l:?}").to_lowercase(), "name": s.catalog.label_name(*l), "custom": s.catalog.custom_label_name(*l)}))
@@ -282,7 +300,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"changed": n}))
             }
         ),
-        cmd!(query "label.sets", "Color Label Sets", [], None, "{} → {sets: [{name, names: [red, yellow, green, blue, purple], builtin}], current: name|null}", always, |s, _| Ok(label_sets_json(s))),
+        cmd!(read "label.sets", "Color Label Sets", [], None, "{} → {sets: [{name, names: [red, yellow, green, blue, purple], builtin}], current: name|null}", always, |s, _| Ok(label_sets_json(s))),
         cmd!("label.applySet", "Apply Color Label Set", [], None, "{name} — use a set's label names (undoable)", always, |s, p| {
             let name = str_param(p, "name").ok_or_else(|| bad("label.applySet", "missing `name`"))?;
             let set = all_label_sets(s)

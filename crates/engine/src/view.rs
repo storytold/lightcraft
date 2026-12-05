@@ -150,22 +150,44 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if !f.text.trim().is_empty() {
         add(format!("Search: “{}”", f.text.trim()), json!({"text": ""}));
     }
-    if f.rating > 0 {
+    if f.rating_filters() {
         let op = match f.rating_op {
             RatingOp::AtLeast => "≥",
             RatingOp::Exactly => "=",
             RatingOp::AtMost => "≤",
         };
-        add(format!("Rating {op} {}★", f.rating), json!({"rating": 0}));
+        // "= 0" and "≤ 0" are the unrated photos; clearing the chip takes the operator back too
+        let label = if f.rating == 0 { "Unrated".to_string() } else { format!("Rating {op} {}★", f.rating) };
+        add(label, json!({"rating": 0, "ratingOp": "atLeast"}));
     }
-    if let Some(fl) = f.flag {
-        add(format!("Flag: {}", format!("{fl:?}").to_lowercase()), json!({"flag": Null}));
+    if let Some(shown) = f.flags_shown() {
+        let name = |fl: &lightcraft_catalog::Flag| format!("{fl:?}").to_lowercase();
+        let or = |fls: &[lightcraft_catalog::Flag]| fls.iter().map(name).collect::<Vec<_>>().join(" or ");
+        // empty: `flag` and `flags` exclude each other, so name both constraints
+        let names = if shown.is_empty() {
+            // parenthesised when plural, so "pick and reject or none" cannot read as "(pick and reject) or none"
+            let plural = if f.flags.len() > 1 { format!("({})", or(&f.flags)) } else { or(&f.flags) };
+            format!("{} and {plural}", f.flag.as_ref().map(name).unwrap_or_default())
+        } else {
+            or(&shown)
+        };
+        add(format!("Flag: {names}"), json!({"flag": Null, "flags": []}));
     }
-    let mut labels = f.labels.clone();
-    labels.extend(f.label.filter(|l| !labels.contains(l)));
-    if !labels.is_empty() {
-        let names: Vec<String> = labels.iter().map(|l| cat.label_name(*l)).collect();
-        add(format!("Label: {}", names.join(" or ")), json!({"label": Null, "labels": []}));
+    if let Some(shown) = f.labels_shown() {
+        // the colours, then "No label" when the photos without one pass too
+        let or = |ls: &[lightcraft_catalog::ColorLabel], none: bool| {
+            ls.iter().map(|l| cat.label_name(*l)).chain(none.then(|| "No label".to_string())).collect::<Vec<_>>().join(" or ")
+        };
+        // empty and no unlabeled photos: `label` and `labels` exclude each other, so name both constraints
+        let names = if shown.is_empty() && !f.unlabeled_shown() {
+            // parenthesised when plural, so "Red and Yellow or Green" cannot read as "(Red and Yellow) or Green"
+            let plural =
+                if f.labels.len() + usize::from(f.unlabeled) > 1 { format!("({})", or(&f.labels, f.unlabeled)) } else { or(&f.labels, f.unlabeled) };
+            format!("{} and {plural}", f.label.map(|l| cat.label_name(l)).unwrap_or_default())
+        } else {
+            or(&shown, f.unlabeled_shown())
+        };
+        add(format!("Label: {names}"), json!({"label": Null, "labels": [], "unlabeled": false}));
     }
     if let Some(k) = f.kind {
         let n = match k {
@@ -186,6 +208,9 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     }
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
+    }
+    if let Some(c) = f.virtual_copy {
+        add(if c { "Virtual copies".into() } else { "Originals".into() }, json!({"virtualCopy": Null}));
     }
     for (name, key, val) in
         [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
@@ -214,8 +239,9 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(rs) = f.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
         add(format!("Rules: {}", rs.describe_with(cat)), json!({"ruleSet": Null}));
     }
-    if !f.only.is_empty() {
-        add(format!("Only {} photos", f.only.len()), json!({"only": []}));
+    if f.only_none || !f.only.is_empty() {
+        let n = if f.only_none { 0 } else { f.only.len() };
+        add(format!("Only {n} photos"), json!({"only": [], "onlyNone": false}));
     }
     v
 }
