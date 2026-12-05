@@ -1,10 +1,16 @@
 /// The desktop `open_url` service: an `https://` link goes to the default browser through
 /// [`open_url_command`], started by [`launch`] and not waited for.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    open_url_with(url, open_url_command)
+}
+
+/// [`open_url`] with the opener command supplied per call, so a test can drive the whole handler
+/// (the `https://` check, then [`launch`]) with a fake opener and no change to the process-wide `PATH`.
+pub(crate) fn open_url_with(url: &str, opener: impl FnOnce(&str) -> std::process::Command) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("only https links are opened".into());
     }
-    launch(open_url_command(url))
+    launch(opener(url))
 }
 
 /// The command that opens `url` in the default browser on this system.

@@ -694,28 +694,76 @@ fn windows_links_open_in_the_browser() {
     assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
 }
 
-/// A link opener is started and left to run: `open_url` returns while it still runs (an `xdg-open` that stays
-/// attached to the browser froze the window; review of #3694), and one that can't start is still an error.
+/// A scratch directory this test owns: created exclusively under a name no other test or earlier run has used,
+/// and removed when dropped, so a failed assertion leaves no handshake files behind.
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&dir).is_ok() {
+                return Self(dir);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The desktop `open_url` handler starts the link opener and leaves it to run: it returns while the opener still
+/// waits (an `xdg-open` that stays attached to the browser froze the window; review of #3694), hands the opener the
+/// link, and refuses a link that is not `https://` without starting anything. An opener that can't start is an error.
 #[test]
 #[cfg(unix)]
 fn a_link_opener_is_not_waited_for() {
-    use crate::platform::launch;
-    let dir = std::env::temp_dir().join(format!("lc-link-opener-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (gate, passed) = (dir.join("gate"), dir.join("passed"));
-    // the opener waits at a gate this test opens only after `launch` has returned
-    let mut c = std::process::Command::new("sh");
-    c.arg("-c").arg(format!("while [ ! -e '{}' ]; do sleep 0.05; done; : > '{}'", gate.display(), passed.display()));
+    use crate::platform::{launch, open_url_with};
+    let dir = Scratch::new();
+    let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
+    let url = "https://github.com/storytold/lightcraft";
+    // a fake opener that records the link it was given, then waits at a gate this test opens only after the
+    // handler has returned; the paths are arguments, so no quoting of the temp path is involved
+    let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
+    let fake = move |link: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf %s "$3" > "$2"; while [ ! -e "$1" ]; do sleep 0.05; done; : > "$4""#)
+            .arg("opener")
+            .arg(&g)
+            .arg(&se)
+            .arg(link)
+            .arg(&pa);
+        c
+    };
+    // a refused link starts no opener
+    let built = std::cell::Cell::new(false);
+    for refused in ["http://example.com", "file:///etc/passwd"] {
+        let r = open_url_with(refused, |_| {
+            built.set(true);
+            std::process::Command::new("true")
+        });
+        assert!(r.is_err(), "{refused} is refused");
+    }
+    assert!(!built.get(), "an opener was built for a refused link");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(launch(c));
+        let _ = tx.send(open_url_with(url, fake));
     });
     // (a watchdog, not a timing check: an opener that was waited for never returns at all)
     let returned = rx.recv_timeout(std::time::Duration::from_secs(120));
     let still_gated = !passed.exists();
     std::fs::write(&gate, b"").unwrap();
-    assert_eq!(returned, Ok(Ok(())), "launch returned while its opener still waited at the gate");
-    assert!(still_gated, "the opener had not got past its gate when launch returned");
+    assert_eq!(returned, Ok(Ok(())), "the handler returned while its opener still waited at the gate");
+    assert!(still_gated, "the opener had not got past its gate when the handler returned");
     // and the opener was left running: it gets through the gate afterwards
     for _ in 0..2400 {
         if passed.exists() {
@@ -723,8 +771,8 @@ fn a_link_opener_is_not_waited_for() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(passed.exists(), "the opener kept running after launch returned");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(passed.exists(), "the opener kept running after the handler returned");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), url, "the opener was given the link");
     let missing = launch(std::process::Command::new("lc-no-such-opener"));
     assert!(missing.as_ref().is_err_and(|e| e.starts_with("lc-no-such-opener: ")), "{missing:?}");
 }
