@@ -323,6 +323,7 @@
   "Creates {stacks} stack{} from {photos} of {scope}": "Skapar staplar: {stacks} · foton: {photos} av {scope}{:.0}",
   "{n} selected photo{} · {pages} page{}": "Markerade foton: {n} · sidor: {pages}{:.0}{:.0}",
   "{n} photo{} in view · {slides} slide{} · {time}": "Foton i vyn: {n} · bilder: {slides} · {time}{:.0}{:.0}",
+  "Ignored faces: {total} · Selected: {selected}": "Ignorerade ansikten: {total} · Markerade: {selected}",
   "Can't read this folder: {}": "Det går inte att läsa den här mappen: {}",
   "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).": "LightCraft kan korrigera distorsion och vinjettering för många objektiv med hjälp av den öppna objektivdatabasen (lensfun, cirka {size} MB).",
   "No lens profile found for {}.": "Ingen objektivprofil hittades för {}.",

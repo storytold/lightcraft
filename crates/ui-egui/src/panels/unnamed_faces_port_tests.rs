@@ -33,20 +33,24 @@ impl Panel {
                 description: None,
             })
             .collect();
-        app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta) }).unwrap();
         let list = Unnamed {
             total: 3,
             ready: true,
             ordered: true,
-            faces: (0..3)
-                .map(|index| UnnamedFace {
+            faces: meta
+                .regions
+                .iter()
+                .enumerate()
+                .map(|(index, region)| UnnamedFace {
                     photo: photo.0,
                     index,
+                    rect: region.rect,
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
                 })
                 .collect(),
         };
+        app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta) }).unwrap();
         app.caches.unnamed = Some((app.session.catalog.revision, app.caches.faces_indexed, 0.0, Arc::new(list.clone())));
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
@@ -172,7 +176,8 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.click("unnamed:openSettings");
     assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
     p.app.ui.dialog = None;
-    let face = UnnamedFace { photo: 17, index: 3, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }, suggestion: None };
+    let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 };
+    let face = UnnamedFace { photo: 17, index: 3, rect, view: rect, suggestion: None };
     p.list.faces.push(face);
     p.list.ordered = false;
     p.frame(vec![], Pass::Real);
