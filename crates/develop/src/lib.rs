@@ -378,6 +378,26 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
+    }
+
+    #[test]
     fn hdr_peak_is_finite_for_a_non_finite_headroom() {
         let mut h = Hdr { enabled: true, max_ev: f64::NAN, ..Hdr::default() };
         assert_eq!(h.peak(), (Hdr::DEFAULT_MAX_EV as f32).exp2());

@@ -434,6 +434,27 @@ fn lens_blur_brush_strokes_and_reset() {
     assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
 }
 
+/// `lensBlur.bokeh` sets every shape by its JSON name (one undo step each); an unknown or missing
+/// name is an error and changes nothing.
+#[test]
+fn lens_blur_bokeh_sets_each_shape() {
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    for (name, b) in
+        [("bubble", Bokeh::Bubble), ("blades5", Bokeh::Blades5), ("ring", Bokeh::Ring), ("catEye", Bokeh::CatEye), ("circle", Bokeh::Circle)]
+    {
+        s.execute("lensBlur.bokeh", &json!({"bokeh": name})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, b, "{name}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye, "a shape is one undo step");
+    for bad in [json!({"bokeh": "heart"}), json!({"bokeh": 3}), json!({})] {
+        assert!(s.execute("lensBlur.bokeh", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye);
+}
+
 /// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
 /// leaves the photo as it was: no empty mask, the blur not switched on.
 #[test]
