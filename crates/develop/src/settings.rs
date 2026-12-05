@@ -127,12 +127,17 @@ pub enum Process {
     /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
     /// (`lightcraft_pipeline::proraw`).
     V17,
+    /// V17 plus: a lifted toe (`Blacks > 0` on the generic raw curve, no per-file camera look)
+    /// adds neutral light: the per-pixel stage fades deep shadows towards grey by the lifted
+    /// amount instead of scaling their chromaticity up, so lifted blacks stay neutral rather than
+    /// turning purple. V1 to V17 renders are unchanged.
+    V18,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 14] = [
+    pub const ALL: [Process; 15] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -147,8 +152,9 @@ impl Process {
         Process::V15,
         Process::V16,
         Process::V17,
+        Process::V18,
     ];
-    pub const LATEST: Process = Process::V17;
+    pub const LATEST: Process = Process::V18;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -166,6 +172,7 @@ impl Process {
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
         }
     }
 }

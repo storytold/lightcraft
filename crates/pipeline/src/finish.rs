@@ -25,6 +25,13 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Fade a tone-mapped pixel towards neutral grey by the lifted-toe amount (process V18):
+/// deep shadows lifted by `Blacks > 0` stay neutral instead of amplifying their cast.
+fn fade_lifted_toe(display: [f32; 3], output_luma: f32, toe: f32) -> [f32; 3] {
+    let fade = ((output_luma - toe) / output_luma).clamp(0.0, 1.0);
+    if fade < 1.0 { display.map(|v| output_luma + (v - output_luma) * fade) } else { display }
+}
+
 /// Parametric region curve (encoded domain) composed with the master point curve.
 pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
@@ -148,10 +155,12 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 if draft => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18
+                if draft =>
+            {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => {
                 crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
             }
         }
@@ -313,6 +322,10 @@ pub struct FinishParams {
     /// Peak linear output relative to SDR white: 1 for SDR renders; `2^max_ev` for an HDR render
     /// ([`OutputDepth::F32Hdr`] with HDR on), which keeps values above 1 instead of clipping them.
     pub peak: f32,
+    /// Neutral lift of the toe from `Blacks > 0` on the generic raw curve (process V18): the
+    /// per-pixel stage fades deep shadows towards grey by this amount; 0 on older processes,
+    /// on raws with a per-file camera look, and on display-referred sources.
+    pub toe: f32,
 }
 
 pub struct FinishParamsInput<'a> {
@@ -356,6 +369,7 @@ impl FinishParams {
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
         FinishParams {
             peak,
+            toe: toe_for(s, info),
             calib: if calibration { crate::colorops::calibration_matrix(&s.calibration) } else { None },
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
@@ -449,6 +463,26 @@ pub fn texture_slider(value: f64, process: lightcraft_develop::Process) -> f32 {
     if process >= lightcraft_develop::Process::V13 && t < 0.0 { (t * NEGATIVE_TEXTURE_V13) as f32 } else { t as f32 }
 }
 
+/// Additive toe lift per unit `blacks / 100` when `blacks > 0` (process V18).
+const TOE_LIFT_SCALE: f32 = 0.03;
+
+/// Neutral toe lift for `s` on `info`: `Blacks > 0` on the generic raw curve (a raw without a
+/// per-file camera look, and not an Apple ProRAW render) from process V18; 0 everywhere else,
+/// so V1 to V17 render as before.
+pub fn toe_for(s: &DevelopSettings, info: &SourceInfo) -> f32 {
+    if s.process.process() < Process::V18 {
+        return 0.0;
+    }
+    if !info.raw || info.camera_tone.is_some() {
+        return 0.0;
+    }
+    if crate::proraw::active(s, info).is_some() {
+        return 0.0;
+    }
+    let b = (s.light.blacks / 100.0) as f32;
+    if b > 0.0 { b * TOE_LIFT_SCALE } else { 0.0 }
+}
+
 /// The base tone map (scene → display luminance, with Contrast, Whites and Blacks) of `s`'s
 /// rendering process. This is where a new tone model branches: a retuned default tone curve (issue
 /// #146) is a new [`Process`] with its own arm here, and V1's arm stays as it is, so photos edited
@@ -474,7 +508,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V4, with a raw's tone curve rolling off into white in stops: a camera curve past its last
-        // knot, the generic curve from half a stop below its white point instead of clipping (issue #1632)
+        // knot, the generic curve from half a stop below its white point instead of clipping (issue #1632).
+        // V18 uses the same tone map; its lifted toe is a per-pixel fade (`FinishParams::toe`).
         Process::V5
         | Process::V6
         | Process::V7
@@ -484,7 +519,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V14
         | Process::V15
         | Process::V16
-        | Process::V17 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        | Process::V17
+        | Process::V18 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, l.whites, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
@@ -626,7 +662,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(&fp.tone, c, peak, fp.toe),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -843,10 +879,15 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+/// `toe` (> 0 only on V18 generic raws with `Blacks > 0`) fades the lifted toe towards grey
+/// before the chroma scale, so the lift stays neutral.
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, toe: f32) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
     let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    if toe > 0.0 && o > 0.0 {
+        d = fade_lifted_toe(d, o, toe);
+    }
     let k = tone.chroma_scale(o);
     if k != 1.0 {
         d = d.map(|v| o + (v - o) * k);
