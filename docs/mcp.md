@@ -212,7 +212,8 @@ connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate`
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `list_commands`). They are off by default:
 there are several hundred, more than some MCP clients accept, and their descriptions take a large
-part of an agent's context. Without them, `command_run {id, params}` runs the same commands and
+part of an agent's context. `--compact` turns them off again, and when both flags are given the last one wins, so
+a `--compact` already in a client's configuration still hides them if `--command-tools` comes before it. Without them, `command_run {id, params}` runs the same commands and
 `command_list` documents their params; `cmd_x_y` below is the same as `command_run {id: "x.y"}`.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
