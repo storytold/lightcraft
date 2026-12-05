@@ -468,7 +468,7 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
 
 /// Whether a thumbnail's failure is only that its original is online only and no picture of it is kept
 /// ([`lightcraft_engine::media::ONLINE_ONLY`]).
-fn online_only(error: &str) -> bool {
+pub(crate) fn online_only(error: &str) -> bool {
     error == lightcraft_engine::media::ONLINE_ONLY
 }
 

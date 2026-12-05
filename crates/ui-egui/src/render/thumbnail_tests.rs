@@ -2235,6 +2235,29 @@ fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {
     assert!(!r.request_needed(other, 7, 5), "another photo's cell stays");
 }
 
+/// A quick thumbnail's online-only answer still in flight when its photo opens (and downloads it) is stale, even
+/// though no failure was remembered yet to retry; another photo's answer is not.
+#[test]
+fn a_late_online_only_answer_before_the_photo_opened_is_stale() {
+    let mut r = Renderer::default();
+    let asked = lightcraft_preview::next_tick();
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.online_only_is_stale(PhotoId(1), asked), "asked before the photo opened");
+    assert!(!r.online_only_is_stale(PhotoId(2), asked), "another photo's request is unaffected");
+    assert!(!r.online_only_is_stale(PhotoId(1), lightcraft_preview::next_tick()), "asked after it opened");
+}
+
+/// A current online-only answer of the quick thumbnail shows the cloud even when the regular thumbnail's older
+/// error is still remembered.
+#[test]
+fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (6, "bad header".into(), r.catalog_rev, id));
+    r.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    assert_eq!(r.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+}
+
 /// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
 /// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
 #[test]

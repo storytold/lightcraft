@@ -73,7 +73,8 @@ pub struct CacheOnly {
 impl CacheOnly {
     /// The picture kept at the larger size, shrunk to `edge`.
     pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
-        fit_cached(&cache.get(self.larger?)?, edge, edge)
+        let img = cache.get(self.larger?)?;
+        fit_cached(&img, edge, edge)
     }
 }
 

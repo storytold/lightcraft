@@ -322,6 +322,9 @@ pub struct Renderer {
     /// The tick of the last [`Self::retry_online_only`]: an online-only answer to a request made before it is stale
     /// (a build of previews or the loupe's download may have finished meanwhile) and is asked again, not remembered.
     online_only_retried_at: u64,
+    /// Per photo, the tick of the last [`Self::retry_online_only`] for it, set even when no failure was recorded yet:
+    /// a quick thumbnail's online-only answer still in flight when the photo opened is as stale as a remembered one.
+    online_only_opened_at: HashMap<PhotoId, u64>,
     /// The camera-preview edge each loupe stand-in ([`Slot::Preview`], [`Slot::QuickAhead`]) was
     /// asked for (0: one that doesn't depend on the size): a stand-in made ahead for a smaller loupe
     /// isn't taken over by a larger one.
@@ -442,6 +445,7 @@ impl Renderer {
             stages: HashMap::new(),
             quick_tried: HashMap::new(),
             online_only_retried_at: 0,
+            online_only_opened_at: HashMap::new(),
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
@@ -1112,10 +1116,11 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
-    /// Why a grid/filmstrip cell has no thumbnail: the thumbnail's own failure, else (an unedited raw is asked only for
-    /// its quick thumbnail) that its original is online only, the one answer of the quick slot that says so.
+    /// Why a grid/filmstrip cell has no thumbnail: that its original is online only (an unedited raw is asked only for its
+    /// quick thumbnail, whose one answer that says so wins over an older error), else the thumbnail's own failure.
     pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
-        self.failure(Slot::Thumb(id)).or_else(|| self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY))
+        // (a current online-only answer of the quick slot wins over an older error of the regular one)
+        self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY).or_else(|| self.failure(Slot::Thumb(id)))
     }
 
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after
@@ -1491,7 +1496,7 @@ impl Renderer {
                     });
                     x
                 }
-                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && r.request_id < self.online_only_retried_at => {
+                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => {
                     // asked before the original was fetched or its previews built: the grid asks again
                     self.decided(|| {
                         format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
@@ -1697,13 +1702,21 @@ impl Renderer {
             .filter(|(_, f)| f.1 == lightcraft_engine::media::ONLINE_ONLY && photo.is_none_or(|p| f.3 == p))
             .map(|(s, _)| *s)
             .collect();
-        if photo.is_none() || !slots.is_empty() {
-            self.online_only_retried_at = lightcraft_preview::next_tick();
+        match photo {
+            None => self.online_only_retried_at = lightcraft_preview::next_tick(),
+            Some(p) => {
+                self.online_only_opened_at.insert(p, lightcraft_preview::next_tick());
+            }
         }
         for slot in slots {
             self.failed.remove(&slot);
             self.quick_tried.remove(&slot);
         }
+    }
+
+    /// Whether an online-only answer to request `request_id` for `photo` predates the last retry that covers it.
+    fn online_only_is_stale(&self, photo: PhotoId, request_id: u64) -> bool {
+        request_id < self.online_only_retried_at.max(self.online_only_opened_at.get(&photo).copied().unwrap_or(0))
     }
 
     /// Drop the import review thumbnails (a new review, or the dialog closed).
