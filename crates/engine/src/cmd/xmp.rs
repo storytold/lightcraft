@@ -112,7 +112,7 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
         let r = v.as_bool().ok_or_else(|| bad(C, "`rereadChanged` must be true or false"))?;
         if s.xmp.reread_changed != r {
             // what was followed while it was on (or off) says nothing about what changed meanwhile: start from what is there
-            s.sidecar_watch = Default::default();
+            s.reset_sidecar_watch();
         }
         next.reread_changed = r;
     }

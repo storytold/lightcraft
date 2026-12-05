@@ -190,12 +190,18 @@ impl Session {
         // the sidecar LightCraft wrote or moved meanwhile ([`Session::note_own_sidecar`]). One that was read or
         // written is kept (a few bytes): a folder that was away and comes back unchanged is not news, while a
         // different (size, mtime) still settles and is read.
+        // A file that comes back after the listings did not show it has not been seen to hold still: settling
+        // starts again (unless it is the version already handled).
+        let mut returned: HashSet<String> = HashSet::new();
         w.files.retain(|p, e| {
             if listed.contains(p.as_str()) {
-                e.gone_since = None;
+                if e.gone_since.take().is_some() {
+                    returned.insert(p.clone());
+                }
                 return true;
             }
-            e.handled.is_some() || at - *e.gone_since.get_or_insert(at) <= 2.0 * SETTLE_SECS
+            let away = at - *e.gone_since.get_or_insert(at);
+            e.handled.is_some() || away <= 2.0 * SETTLE_SECS
         });
         let mut due: Vec<&str> = Vec::new();
         let mut waiting = 0;
@@ -215,6 +221,9 @@ impl Session {
             }
             if entry.handled == Some(f) {
                 continue;
+            }
+            if returned.contains(path) {
+                entry.since = at;
             }
             if at - entry.since >= SETTLE_SECS && at >= entry.retry_at {
                 due.push(path);

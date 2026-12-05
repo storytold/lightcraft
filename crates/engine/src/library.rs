@@ -908,7 +908,7 @@ impl Session {
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
         // the sidecars the last library followed say nothing about this one's files
-        self.sidecar_watch = Default::default();
+        self.reset_sidecar_watch();
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         let dropped = self.activity.library_changed();
         if dropped > 0 {

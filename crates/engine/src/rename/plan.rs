@@ -136,7 +136,8 @@ impl Session {
                 done = retry_sidecars(fs, &mut entry.retry_sidecars).map_err(EngineError::Other);
             }
         }
-        self.note_repaired_sidecars(&targets);
+        let remaining = self.sidecar_repair_targets();
+        self.note_repaired_sidecars(targets, &remaining);
         done
     }
 
@@ -149,7 +150,8 @@ impl Session {
                 done = retry_sidecars_for_paths(fs, &mut entry.retry_sidecars, paths).map_err(EngineError::Other);
             }
         }
-        self.note_repaired_sidecars(&targets);
+        let remaining = self.sidecar_repair_targets();
+        self.note_repaired_sidecars(targets, &remaining);
         done
     }
 
@@ -159,9 +161,16 @@ impl Session {
     }
 
     /// A repair that completed put a sidecar of LightCraft's own at its target: the watch must not read it as
-    /// another app's change ([`Session::note_own_sidecar`]). (Repairs that are still waiting have no file there.)
-    pub(crate) fn note_repaired_sidecars(&mut self, targets: &[PathBuf]) {
-        for t in targets {
+    /// another app's change ([`Session::note_own_sidecar`]). `before` and `after` are the targets of the repairs
+    /// retained before and after the retry; only the ones that left the queue were applied. (A repair that is still
+    /// waiting, or that a path-scoped retry skipped, put nothing there: another app's file may be at its target.)
+    pub(crate) fn note_repaired_sidecars(&mut self, mut before: Vec<PathBuf>, after: &[PathBuf]) {
+        for t in after {
+            if let Some(i) = before.iter().position(|b| b == t) {
+                before.swap_remove(i);
+            }
+        }
+        for t in &before {
             self.note_own_sidecar(t);
         }
     }

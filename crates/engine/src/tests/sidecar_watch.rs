@@ -560,3 +560,71 @@ fn a_library_saved_before_the_preference_opens_with_it_off() {
     assert!(s.xmp.reread_changed);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A listing under an earlier watch must be recognisable: the generation changes whenever the watch starts over
+/// (the preference toggled, a library opened), not when nothing is reset. (The UI keeps it with the library
+/// generation when it admits a scan and drops the completion if it changed; that callback runs on a worker
+/// thread's completion and is not driven here.)
+#[test]
+fn the_watch_generation_changes_when_the_watch_starts_over() {
+    let (mut s, src, _) = watched("sw-gen", true);
+    let g = s.sidecar_watch_generation();
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    assert_eq!(s.sidecar_watch_generation(), g, "nothing was reset");
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": false})).unwrap();
+    let off = s.sidecar_watch_generation();
+    assert_ne!(off, g);
+    s.execute("library.xmpPreferences", &json!({"rereadChanged": true})).unwrap();
+    assert_ne!(s.sidecar_watch_generation(), off);
+    let on = s.sidecar_watch_generation();
+    let lib = temp_dir("sw-gen-lib");
+    s.open_library(&lib, false).unwrap();
+    assert_ne!(s.sidecar_watch_generation(), on);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A path-scoped repair retry applies only the repairs that touch its paths: the target of another, still waiting
+/// repair holds a file of another app, not LightCraft's own, so that file is still read when it changes.
+#[test]
+fn an_unapplied_repair_target_is_not_marked_as_our_own() {
+    use crate::rename::{RealFs, SidecarMove};
+    let (mut s, src, _) = watched("sw-unapplied", true);
+    write_png(&src.join("b.png"), 2);
+    s.execute("library.import", &json!({"paths": [src.join("b.png").to_string_lossy()]})).unwrap();
+    let other = s.catalog.photos().map(|p| p.id).find(|i| s.catalog.photo(*i).unwrap().file_name.starts_with('b')).unwrap();
+    scan(&mut s, 1.0);
+    std::fs::write(src.join("b.xmp"), rating_sidecar(4)).unwrap();
+    stamp(&src.join("b.xmp"), 1_000);
+    s.pending_sidecar_repairs.push(SidecarMove::planned(src.join("gone.xmp"), src.join("b.xmp")));
+    s.repair_sidecars_for_paths(&[src.join("a.xmp")], &RealFs).unwrap();
+    assert_eq!(s.pending_sidecar_repairs.len(), 1, "not applied");
+    let scans = settle(&mut s, 10.0);
+    assert!(scans.iter().any(|r| r["updated"] == json!([other.0])), "{scans:?}");
+    assert_eq!(rating(&s, other), 4);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// An unhandled version that was first seen, vanished from the listings and comes back has not been seen to hold
+/// still since: settling starts again at its return.
+#[test]
+fn a_changed_sidecar_that_returns_after_an_outage_settles_again() {
+    let (mut s, src, id) = edited_after_its_sidecar("sw-return");
+    let sidecar = src.join("a.xmp");
+    std::fs::write(&sidecar, rating_sidecar(5)).unwrap();
+    stamp(&sidecar, 7_000);
+    let md = std::fs::metadata(&sidecar).unwrap();
+    let mtime = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+    let listing = json!([[sidecar.to_string_lossy(), md.len(), mtime]]);
+    let scan_with = |s: &mut Session, l: &Value, at: f64| s.execute("library.sidecarScan", &json!({"listing": l, "at": at})).unwrap();
+    assert_eq!(scan_with(&mut s, &listing, 1.0)["waiting"], json!(1));
+    for at in [2.0, 10.0] {
+        scan_with(&mut s, &json!([]), at);
+    }
+    let r = scan_with(&mut s, &listing, 19.0);
+    assert_eq!((r["updated"].clone(), r["waiting"].clone()), (json!([]), json!(1)), "{r}");
+    assert_eq!(rating(&s, id), 3);
+    assert_eq!(scan_with(&mut s, &listing, 22.0)["updated"], json!([id.0]));
+    assert_eq!(rating(&s, id), 5);
+    let _ = std::fs::remove_dir_all(&src);
+}

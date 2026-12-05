@@ -361,6 +361,9 @@ pub struct Session {
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
     /// The sidecars followed for changes by other apps ([`sidecar::watch`]).
     pub(crate) sidecar_watch: sidecar::watch::SidecarWatch,
+    /// Changes whenever the watch starts over (the preference toggled, a library opened): a listing taken
+    /// under an earlier one must not prime the new watch ([`Session::sidecar_watch_generation`]).
+    sidecar_watch_generation: u64,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -585,6 +588,19 @@ impl Session {
         self.library_generation
     }
 
+    /// Changes each time the sidecar watch starts over (`rereadChanged` toggled, a library opened). A host that
+    /// lists the sidecars on a worker thread keeps it with [`Session::library_generation`] and drops a listing
+    /// whose watch is gone: it may hold what LightCraft wrote since, and priming with it would read that back.
+    pub fn sidecar_watch_generation(&self) -> u64 {
+        self.sidecar_watch_generation
+    }
+
+    /// Forget what the watch followed, and invalidate the listings in flight.
+    pub(crate) fn reset_sidecar_watch(&mut self) {
+        self.sidecar_watch = Default::default();
+        self.sidecar_watch_generation = self.sidecar_watch_generation.wrapping_add(1);
+    }
+
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -621,6 +637,7 @@ impl Session {
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             sidecar_watch: Default::default(),
+            sidecar_watch_generation: 0,
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1317,7 +1334,8 @@ impl Session {
         }
         let repair_targets: Vec<std::path::PathBuf> = entry.retry_sidecars.iter().map(|r| r.to.clone()).collect();
         let repaired = rename::retry_sidecars(fs, &mut entry.retry_sidecars);
-        self.note_repaired_sidecars(&repair_targets);
+        let remaining: Vec<std::path::PathBuf> = entry.retry_sidecars.iter().map(|r| r.to.clone()).collect();
+        self.note_repaired_sidecars(repair_targets, &remaining);
         repaired.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
