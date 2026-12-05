@@ -8,42 +8,19 @@ use std::path::Path;
 /// Most bytes of a photo, video or other media file read into memory.
 pub(crate) const MAX_MEDIA_BYTES: u64 = 8 << 30;
 
-/// `O_NONBLOCK` of the platforms that have a FIFO to wait on (std has no name for it, and libc is a
-/// dev-dependency only); 0 elsewhere, where a FIFO open still waits for a writer.
-#[cfg(unix)]
-const O_NONBLOCK: i32 = if cfg!(all(
-    any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
-)) {
-    0x800
-} else if cfg!(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-)) {
-    0x4
-} else {
-    0
-};
-
-/// Opens `path` for reading without waiting for a FIFO's writer (a FIFO is refused by [`read_open`], not waited on). A
-/// regular file is unaffected by the flag.
-pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+/// Options for reading user-named files. The open itself must not wait on a FIFO
+/// substituted between checking the path and inspecting the opened handle.
+pub(crate) fn read_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    options.open(path)
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options
+}
+
+/// Open for reading with the same nonblocking options used by file verification.
+pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    read_options().open(path)
 }
 
 /// The whole of the regular file at `path`, at most `max` bytes.

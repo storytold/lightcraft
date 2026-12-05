@@ -57,6 +57,9 @@ jiff = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
 
@@ -74,6 +77,5 @@ lightcraft-testkit = { workspace = true }
 craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
 craft-heif = { workspace = true, features = ["testdata"] }
-libc = { workspace = true }
 craft-tiff = { workspace = true }
 crc32fast = { workspace = true }

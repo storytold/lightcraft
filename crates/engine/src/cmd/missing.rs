@@ -150,13 +150,23 @@ pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
 }
 
+/// Skip special files before opening them and check the opened handle again
+/// because the path may have been replaced. Callers use nonblocking read options on Unix.
+fn open_hash_file(path: &str, options: &std::fs::OpenOptions) -> Option<(std::fs::File, std::fs::Metadata)> {
+    if !Path::new(path).is_file() {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok().filter(|m| m.is_file())?;
+    Some((file, meta))
+}
+
 /// The content hash of the file at `path` (as import computes it), if it can be read. Read in
 /// pieces: the file is whatever is on the disk, of any size.
 pub(crate) fn file_hash(path: &str) -> Option<String> {
     use std::io::Read;
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok().filter(|m| m.is_file())?;
+    let (file, meta) = open_hash_file(path, &crate::read_file::read_options())?;
     hash_reader(file.take(meta.len()))
 }
 

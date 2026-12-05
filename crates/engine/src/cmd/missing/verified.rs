@@ -1,5 +1,6 @@
 //! Live content evidence for the UI's worker plan. It never crosses the JSON command boundary.
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::fs::File;
 use std::io::Read;
 
@@ -69,15 +70,13 @@ impl From<&std::fs::Metadata> for UnixVersion {
 
 impl VerifiedFile {
     fn read(path: &str) -> Option<Self> {
-        let mut options = File::options();
-        options.read(true);
+        let options = &mut crate::read_file::read_options();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
         }
-        let file = options.open(path).ok()?;
-        let meta = file.metadata().ok().filter(|m| m.is_file())?;
+        let (file, meta) = super::open_hash_file(path, options)?;
         let hash = hash_reader((&file).take(meta.len()))?;
         Some(Self {
             hash,
