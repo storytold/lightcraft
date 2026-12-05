@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Local folders forget untouched raws again
+- Raws you only browsed under Local with LightCraft 0.2.0 or older, and never changed, are forgotten again once their
+  folder hasn't been browsed for the days set in Settings ▸ Performance ▸ Forget unchanged photos (issue #4255):
+  since Remove Hot Pixels existed, each of them counted as changed and was kept. This is for raws whose white
+  balance isn't shown in Kelvin; raws whose white balance is shown in Kelvin, DNGs among them, are still kept. Files
+  and sidecars are never touched.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
