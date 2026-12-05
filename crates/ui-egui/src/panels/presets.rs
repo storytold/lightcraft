@@ -411,6 +411,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 && let Some((saved_id, saved_preset, saved_label)) =
                     ui.data(|d| d.get_temp::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id))
                 && saved_id == id
+                // a preset deleted meanwhile (with its group, say) isn't previewed any more
+                && app.session.presets.iter().any(|p| p.id == saved_preset.id)
                 && let Some(s) = app.session.preset_applied(id, &saved_preset, 1.0)
             {
                 app.hover_preview = Some(HoverPreview { label: saved_label, settings: s });
