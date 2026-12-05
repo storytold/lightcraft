@@ -49,7 +49,7 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
     ("library.autoImportScan", &[("listing[0]", Read)]),
     ("library.browse", &[("path", Read)]),
     ("library.findMissing", &[("folder", Read)]),
-    ("library.import", &[("paths", Read), ("destination", Write)]),
+    ("library.import", &[("paths", Read), ("destination", Write), ("backup", Write)]),
     ("library.importLightroom", &[("path", Read)]),
     ("library.importPreview", &[("paths", Read)]),
     ("library.inspectLightroom", &[("path", Read)]),
@@ -514,6 +514,7 @@ pub fn check_command(id: &str, params: &Value) -> Result<(), String> {
 /// a link to a folder is judged by where it leads, so an alias of the write root is the write root.
 pub const CONTAINERS: &[(&str, &str)] = &[
     ("library.import", "destination"),
+    ("library.import", "backup"),
     ("app.export", "dir"),
     ("folder.create", "parent"),
     ("folder.move", "into"),
@@ -951,6 +952,9 @@ mod tests {
             let nested = json!({"paths": [{"path": outside}]});
             // `paths` is the declared parameter; the object inside the list is still a path.
             assert!(check_command("library.import", &nested).unwrap_err().contains("automation"));
+            // the backup folder is probed while the import is set up, so it is asked about before that
+            let backup = json!({"paths": [], "mode": "copy", "backup": base.join("elsewhere").to_string_lossy()});
+            assert!(check_command("library.import", &backup).unwrap_err().contains("automation"));
             assert!(check_command("library.import", &json!({"paths": [1]})).unwrap_err().contains("must be a string"));
         });
         let _ = std::fs::remove_dir_all(&base);

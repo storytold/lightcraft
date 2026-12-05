@@ -763,6 +763,7 @@ impl Session {
         self.aidefringe.installed.as_ref().map(|i| i.0.clone())
     }
 
+    /// The installed model, loaded once, with its SHA-256.
     fn aidefringe_loaded(&mut self) -> Result<(String, Arc<Model>), String> {
         self.aidefringe_refresh(false);
         let (m, file) = self.aidefringe.installed.clone().ok_or("no defringe model is installed: install one in Settings > AI Defringe")?;

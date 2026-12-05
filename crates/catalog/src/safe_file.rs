@@ -556,6 +556,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A hard link is the same file under another name.
     #[test]
     fn same_file_sees_a_hard_link_under_another_name() {
         let d = temp("same-link");
