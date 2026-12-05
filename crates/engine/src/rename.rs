@@ -41,10 +41,11 @@ mod tokens;
 #[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
 pub(crate) use fs::{MoveFs, RealFs};
-#[cfg(test)]
-pub(crate) use moves::move_file_with;
 pub use moves::{MoveError, move_file};
-pub(crate) use moves::{move_all, rest_after_move_back};
+pub(crate) use moves::{StemShare, StemShares, move_all_shared, overlay_shares, rest_after_move_back, share_of};
+#[cfg(test)]
+pub(crate) use moves::{move_all, move_file_shared, move_file_with, share_key};
+pub(crate) use plan::file_sources;
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
 pub(crate) use sidecar::PacketVersion;

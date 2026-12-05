@@ -231,3 +231,17 @@ fn the_key_in_a_buffer_is_the_key() {
     }
     assert_eq!(tried, (0..=6).map(|n| 6usize.pow(n)).sum::<usize>());
 }
+
+/// Given a raw that owns a stem and leaves it in the same batch, when a file arrives at that stem, then it is
+/// no longer ranked below the raw: it owns the stem sidecar, as it does when the raw never was there (issue #4713).
+#[test]
+fn a_file_leaving_a_stem_is_no_rival_for_a_file_arriving_at_it() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: "/pics/b.dng".into() }, "b.dng", "X", 6, 4, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    c.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let arriving = || [("/pics/b.jpg", MediaKind::Image)].into_iter();
+    assert!(!ImportStems::for_moves(Some(&c), arriving(), &std::collections::HashSet::new()).owns("/pics/b.jpg"), "the raw stays: it owns the stem");
+    assert!(ImportStems::for_moves(Some(&c), arriving(), &std::collections::HashSet::from(["/pics/b.dng"])).owns("/pics/b.jpg"), "the raw leaves");
+}

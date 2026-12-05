@@ -156,6 +156,9 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// How the step's file moves treated each stem sidecar ([`rename::StemShares`]), reused by
+    /// its undo and redo (issue #4713).
+    pub(crate) stem_shares: rename::StemShares,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -809,7 +812,14 @@ impl Session {
             }
         }
         self.pending_log.push(fwd);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: rename::StemShares::new(),
+        });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > 1000 {
             let mut dropped = self.undo.remove(0);
@@ -953,6 +963,7 @@ impl Session {
             return;
         }
         let tail = self.undo.split_off(self.undo.len() - n);
+        let stem_shares = self.merged_stem_shares(&tail);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -960,7 +971,77 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares,
         });
+    }
+
+    /// The stem shares of the undo steps `steps` (oldest first) merged into one (issue #4713).
+    /// The merged step moves each photo once, between its path now and its path before the
+    /// first of the steps that moved it, and that move takes the decision that first step took
+    /// for that photo, read from that step alone (another photo's step can have moved between
+    /// the same two paths), except that a packet taken under the file's own name by a later step
+    /// stays a demoted one, and that a step where the photo stood beside another file's stem
+    /// sidecar (`Sibling`) makes the merged step one that leaves the stem sidecar alone: undoing
+    /// the merged step never takes a stem packet the photo does not own at its current path.
+    fn merged_stem_shares(&self, steps: &[UndoEntry]) -> rename::StemShares {
+        // per photo: its path before each step that sets it, in order
+        let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
+        for (i, step) in steps.iter().enumerate() {
+            for (id, before) in rename::file_sources(&step.op) {
+                paths.entry(id).or_default().push((i, before));
+            }
+        }
+        let mut shares = rename::StemShares::new();
+        for (id, befores) in paths {
+            let Some(lightcraft_catalog::Source::File { path: now }) = self.catalog.photo(id).map(|p| p.source.clone()) else { continue };
+            let Some((_, start)) = befores.first() else { continue };
+            if *start == now {
+                continue;
+            }
+            // The steps that moved the photo, in order (a step that brought it back where it was, a merged a → b → a,
+            // moved nothing and decided nothing). Taking a packet under the file's own name (Demoted) or back under
+            // the stem (Promoted) carries through the chain; otherwise the first decision stands.
+            let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
+            let mut net: Option<rename::StemShare> = None;
+            let mut first: Option<rename::StemShare> = None;
+            let mut sibling = false;
+            // whether the photo owned the stem packet where it started: the merged move leaves from there
+            let mut owned_at_start: Option<bool> = None;
+            for ((i, before), after) in befores.iter().zip(afters) {
+                if before == after {
+                    continue;
+                }
+                let Some(share) = steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) else { continue };
+                owned_at_start.get_or_insert(matches!(share, rename::StemShare::Owner | rename::StemShare::Demoted));
+                match share {
+                    rename::StemShare::Demoted | rename::StemShare::DemotedAlone | rename::StemShare::Promoted => {
+                        // (a promotion and a demotion of either kind cancel)
+                        net = if net.is_some_and(|n| (n == rename::StemShare::Promoted) != (share == rename::StemShare::Promoted)) {
+                            None
+                        } else {
+                            net.or(Some(share))
+                        };
+                    }
+                    other => {
+                        sibling |= other == rename::StemShare::Sibling;
+                        first.get_or_insert(other);
+                    }
+                }
+            }
+            // A demotion moves the packet if the photo owned it where the merged move starts, else it copies it
+            // when another file on disk still shares it.
+            let net = net.map(|n| match n {
+                rename::StemShare::Demoted | rename::StemShare::DemotedAlone if owned_at_start == Some(true) => rename::StemShare::Demoted,
+                rename::StemShare::Demoted | rename::StemShare::DemotedAlone => rename::StemShare::DemotedAlone,
+                other => other,
+            });
+            let decided = net.or(sibling.then_some(rename::StemShare::Sibling)).or(first);
+            if let Some(share) = decided {
+                // (the merged step's move is the first rename's: from where the photo started to where it is now)
+                shares.insert((start.clone(), now), share);
+            }
+        }
+        shares
     }
 
     /// Apply without recording undo (interactive previews).
@@ -995,6 +1076,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1014,7 +1096,14 @@ impl Session {
             }
             op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
         };
-        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+        Some(UndoEntry {
+            label: e.label.clone(),
+            op,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: e.stem_shares.clone(),
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1041,6 +1130,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1090,7 +1180,11 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
-        if let Err(mut e) = rename::move_all(fs, &moves) {
+        // The step's own decisions first; a move it has none for (an older step, or one merged
+        // from several renames of a photo) is decided by the library as it is now.
+        let mut shares = self.stem_shares(fs, &moves);
+        rename::overlay_shares(&mut shares, &entry.stem_shares);
+        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1126,7 +1220,7 @@ impl Session {
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all(fs, &back);
+                let moved_back = rename::move_all_shared(fs, &back, &shares);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
