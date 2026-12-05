@@ -369,6 +369,10 @@ impl ExportOptions {
             return Err(bad("`rights` must be an object {creator?, copyright?, copyrightStatus?, usageTerms?, copyrightUrl?}".into()));
         };
         for (k, v) in obj {
+            // an unknown key is refused whatever its value, null included
+            if !RIGHTS_PARAMS.contains(&k.as_str()) {
+                return Err(bad(unknown_key("rights key", k, RIGHTS_PARAMS)));
+            }
             if v.is_null() {
                 continue;
             }
