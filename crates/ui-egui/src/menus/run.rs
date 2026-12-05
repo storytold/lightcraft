@@ -122,7 +122,9 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let index = r.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("{C}: no index"))?;
     app.ui.view = ViewMode::Detail;
     app.ui.face_boxes = true;
-    app.ui.name_edit = Some(crate::state::NameEdit { photo: id.0, index, text: String::new(), fresh: true });
+    // the name box waits until the box has been put on a face
+    app.ui.name_edit = None;
+    app.ui.placing_face = Some((id.0, index));
     Ok(json!({"id": id.0, "index": index}))
 }
 

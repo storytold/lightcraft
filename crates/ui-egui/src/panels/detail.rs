@@ -456,6 +456,10 @@ fn face_boxes(
     if app.ui.name_edit.as_ref().is_some_and(|e| e.photo != id.0) {
         app.ui.name_edit = None;
     }
+    // a box being placed on another photo, or one that is gone or already named, is placed
+    if app.ui.placing_face.is_some_and(|(p, i)| p != id.0 || photo.meta.regions.get(i).is_none_or(|r| r.name.is_some())) {
+        app.ui.placing_face = None;
+    }
     let hints = super::faces::hints_for(app, id.0);
     let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
     // while the name box is open and recognition is not set up, the box offers the next step
@@ -468,6 +472,8 @@ fn face_boxes(
             super::faces::take_step(app, ui.ctx(), setup);
         }
         Some(RegionEdit::Remove(index)) => {
+            // removing a box shifts the ones after it, so a box being placed is let go
+            app.ui.placing_face = None;
             let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
         }
         Some(RegionEdit::Name(index, name)) => {
@@ -475,9 +481,18 @@ fn face_boxes(
             let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
         }
         Some(RegionEdit::Resize(index, r)) => {
-            let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            let moved = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            // a box added by hand asks for its name once it has been put on a face
+            if moved.is_ok() && app.ui.placing_face == Some((id.0, index)) {
+                app.ui.placing_face = None;
+                app.ui.name_edit = Some(crate::state::NameEdit { photo: id.0, index, text: String::new(), fresh: true });
+            }
         }
         None => {}
+    }
+    // a name box opened another way (a click on the box's label) ends the placing too
+    if app.ui.name_edit.is_some() {
+        app.ui.placing_face = None;
     }
 }
 

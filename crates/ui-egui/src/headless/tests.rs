@@ -729,8 +729,16 @@ fn adding_a_face_box_by_hand_and_naming_it() {
     assert!(0.0 < b.x0 && b.x0 < b.x1 && b.x1 < 1.0 && 0.0 < b.y0 && b.y0 < b.y1 && b.y1 < 1.0, "{b:?}");
     assert_eq!(regions[0].kind, lightcraft_meta::RegionKind::Face);
     assert!(h.app.ui.face_boxes, "the new box is shown");
-    assert!(matches!(&h.app.ui.name_edit, Some(NameEdit { index: 0, .. })), "{:?}", h.app.ui.name_edit);
+    // the name box waits until the box is put on a face: moving it there opens it
     h.settle(SETTLE);
+    h.step();
+    assert!(h.app.ui.name_edit.is_none(), "no name box before the box is placed: {:?}", h.app.ui.name_edit);
+    let r = h.request("ui.dragWidget", json!({"id": "regionBody:0", "dx": 40.0, "dy": 20.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
+    h.step();
+    h.step();
+    assert_ne!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect, b, "the box moved");
+    assert!(matches!(&h.app.ui.name_edit, Some(NameEdit { index: 0, .. })), "{:?}", h.app.ui.name_edit);
     h.step();
     h.request("ui.text", json!({"text": "Ann"}), t);
     h.step();
@@ -738,9 +746,9 @@ fn adding_a_face_box_by_hand_and_naming_it() {
     h.step();
     h.step();
     assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
-    assert_eq!(h.app.session.undo.len(), undo + 2, "adding and naming are an undo step each");
+    assert_eq!(h.app.session.undo.len(), undo + 3, "adding, moving and naming are an undo step each");
     // with `id`, the box goes on that photo, not the active one (the loupe's menu names the photo it was opened on),
-    // which the loupe then shows with the new box's name box open
+    // which the loupe then shows, its name box opening once the new box is moved
     let other = h.app.session.catalog.photos().filter(|p| p.in_library()).map(|p| p.id).find(|&o| o != id).unwrap();
     let before = h.app.session.catalog.photo(other).unwrap().meta.regions.len();
     let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {"id": other.0}}), t);
@@ -748,6 +756,11 @@ fn adding_a_face_box_by_hand_and_naming_it() {
     assert_eq!(h.app.session.catalog.photo(other).unwrap().meta.regions.len(), before + 1);
     assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions.len(), 1, "the other photo is left alone");
     assert_eq!(h.app.session.active(), Some(other), "the loupe shows the photo the box went on");
+    h.settle(SETTLE);
+    h.step();
+    assert!(h.app.ui.name_edit.is_none(), "{:?}", h.app.ui.name_edit);
+    let r = h.request("ui.dragWidget", json!({"id": format!("regionBody:{before}"), "dx": 30.0, "dy": 0.0}), t);
+    assert!(r.get("error").is_none(), "{r}");
     h.step();
     h.step();
     assert!(h.app.ui.name_edit.as_ref().is_some_and(|e| e.photo == other.0 && e.index == before), "{:?}", h.app.ui.name_edit);
