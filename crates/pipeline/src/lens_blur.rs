@@ -12,6 +12,15 @@
 //! blurred background around it (no halo). Boost brightens highlights before they are spread, so
 //! they turn into bright discs (bokeh), as a lens does with scene-linear light.
 //!
+//! With a depth map stored with the photo ([`LensBlur::depth_map`](lightcraft_develop::LensBlur),
+//! estimated by a model in the app) and focusing by depth switched on, the scene has its real
+//! depths: what lies within the focal range around the focal distance is in focus, and the blur
+//! grows linearly with the depth difference beyond it, in front and behind, as a lens's does (its
+//! circle of confusion grows with the disparity difference). The map is coarser than the photo, so
+//! it is guided-upsampled by the photo's luminance (its edges land on the photo's), and where the
+//! focus mask (or the file's person mattes) selects the subject, the subject takes one focus, its
+//! own: its edges (hair) are the mask's. Transition, a stand-in for depth, then does nothing.
+//!
 //! Brush Refinement paints the focus by hand: Focus brush strokes stay sharp, Blur brush strokes
 //! are blurred whatever the focus says.
 //!
@@ -28,6 +37,7 @@
 //! linear, so exposure commutes with it), on the CPU, for both renderers.
 
 use lightcraft_develop::{BrushStroke, DevelopSettings, Mask, MaskShape};
+use lightcraft_geom::Point;
 use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::geometry::Frame;
@@ -57,6 +67,110 @@ const MAX_CELLS: usize = 3_000_000;
 const FOCUS_WEIGHT: f32 = 1e-4;
 /// The brightest highlights grow this much brighter at Boost 100 before they are spread.
 const BOOST_GAIN: f32 = 4.0;
+/// With focusing by depth: the share of the depth range, beyond the focal range, over which the
+/// blur grows from none to the full Amount (linearly, as a lens's circle of confusion grows with
+/// disparity).
+const DEPTH_SPREAD: f32 = 0.35;
+/// The guided upsampling of a depth map: its window in map cells (Gaussian sigma), about the band
+/// bilinear enlargement leaves uncertain, and its regularization (EV² of log luminance).
+const DEPTH_WINDOW: f64 = 1.5;
+const DEPTH_EPS: f32 = 0.01;
+
+/// Whether the lens blur of `s` focuses by depth: switched on, with a stored depth map.
+pub fn by_depth(s: &DevelopSettings) -> bool {
+    s.lens_blur.depth && s.lens_blur.depth_map.is_some()
+}
+
+/// A decoded [`lightcraft_develop::DepthMap`]: 0 farthest .. 1 nearest, over mask coordinates.
+struct DepthGrid {
+    d: Vec<f32>,
+    w: usize,
+    h: usize,
+}
+
+impl DepthGrid {
+    /// The stored map of `s`, when it focuses by depth; `None` without one, or when it is damaged
+    /// (the focus is then as without depth).
+    fn of(s: &DevelopSettings) -> Option<DepthGrid> {
+        let m = s.lens_blur.depth_map.as_ref().filter(|_| by_depth(s))?;
+        let d = m.bytes()?.into_iter().map(|v| f32::from(v) / 255.0).collect();
+        Some(DepthGrid { d, w: m.width as usize, h: m.height as usize })
+    }
+
+    /// The bilinearly sampled depth at normalized mask point `n` (cell centres at `(i + 0.5) / w`).
+    fn at(&self, n: Point) -> f32 {
+        let (w, h) = (self.w, self.h);
+        let v = |x: usize, y: usize| self.d.get(y.min(h - 1) * w + x.min(w - 1)).copied().unwrap_or(0.0);
+        let (fx, fy) = ((n.x * w as f64 - 0.5) as f32, (n.y * h as f64 - 0.5) as f32);
+        let (fx, fy) = if fx.is_finite() && fy.is_finite() { (fx.clamp(0.0, (w - 1) as f32), fy.clamp(0.0, (h - 1) as f32)) } else { (0.0, 0.0) };
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let top = v(x0, y0) + (v(x0 + 1, y0) - v(x0, y0)) * tx;
+        let bot = v(x0, y0 + 1) + (v(x0 + 1, y0 + 1) - v(x0, y0 + 1)) * tx;
+        top + (bot - top) * ty
+    }
+
+    /// The depth at each pixel of a `w × h` output of `frame`, its edges guided onto the photo's
+    /// (`log_l`) where the map is coarser than the output.
+    fn plane(&self, frame: &Frame, w: usize, h: usize, log_l: &Plane) -> Plane {
+        let mut out = Plane::new(w, h);
+        let m = frame.out_to_mask(w, h);
+        crate::for_rows(&mut out.data, w, |y, row| {
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = self.at(m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)));
+            }
+        });
+        // output pixels per map cell
+        let cell = frame.px_per_long(w) / frame.ow.max(frame.oh).max(1e-9) * (frame.ow / self.w as f64).max(frame.oh / self.h as f64);
+        if cell.is_finite() && cell >= 1.0 && log_l.width == w && log_l.height == h {
+            out = masks::guided_cross(log_l, &out, (DEPTH_WINDOW * cell) as f32, DEPTH_EPS);
+        }
+        out
+    }
+}
+
+/// The stored depth (0 farthest .. 1 nearest) at `p` (normalized mask coordinates: the upright,
+/// uncropped photo), for setting the focal distance by clicking the photo; `None` without a depth
+/// map (or with a damaged one).
+pub fn depth_at(s: &DevelopSettings, p: Point) -> Option<f64> {
+    let m = s.lens_blur.depth_map.as_ref()?;
+    let d = m.bytes()?.into_iter().map(|v| f32::from(v) / 255.0).collect();
+    if !(p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let g = DepthGrid { d, w: m.width as usize, h: m.height as usize };
+    Some(f64::from(g.at(Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)))))
+}
+
+/// What is in focus by depth (see the module docs): 1 within the focal range, falling linearly to
+/// 0 over [`DEPTH_SPREAD`] beyond it; the subject (the focus mask's selection, else the file's
+/// person mattes) takes one focus, its own.
+fn depth_focus(s: &DevelopSettings, frame: &Frame, img: &Rgb32f, log_l: &Plane, mattes: Option<&Mattes>, grid: &DepthGrid) -> Plane {
+    let (w, h) = (img.width, img.height);
+    let mut depth = grid.plane(frame, w, h, log_l);
+    let b = &s.lens_blur;
+    let at = |v: f64| if v.is_finite() { (v.clamp(0.0, 100.0) / 100.0) as f32 } else { 0.0 };
+    let (plane, half) = (at(b.focal_distance), at(b.focal_range) / 2.0);
+    let focus_of = |d: f32| 1.0 - (((d - plane).abs() - half).max(0.0) / DEPTH_SPREAD).clamp(0.0, 1.0);
+    let subject = match focus_mask(s) {
+        Some(m) => Some(masks::evaluate_one(m, frame, w, h, img, log_l, s.light.exposure as f32, mattes)),
+        None if mattes.is_some_and(Mattes::selects_subject) => Some(masks::shape_alpha(&MaskShape::Subject, frame, w, h, img, log_l, 0.0, mattes)),
+        None => None,
+    };
+    // the subject's own depth: where the selection is sure of it
+    let own = subject.as_ref().and_then(|m| {
+        let (sum, n) = m.data.iter().zip(&depth.data).filter(|(a, _)| **a >= 0.5).fold((0.0f64, 0usize), |(s, n), (_, d)| (s + f64::from(*d), n + 1));
+        (n > 0).then(|| focus_of((sum / n as f64) as f32))
+    });
+    for (i, d) in depth.data.iter_mut().enumerate() {
+        let f = focus_of(if d.is_finite() { *d } else { 0.0 });
+        *d = match (own, subject.as_ref().and_then(|m| m.data.get(i))) {
+            (Some(own), Some(&a)) if a.is_finite() => f + (own - f) * a.clamp(0.0, 1.0),
+            _ => f,
+        };
+    }
+    depth
+}
 
 /// Whether `s` renders a lens blur (switched on, with some amount, and its section's eye open).
 pub fn active(s: &DevelopSettings) -> bool {
@@ -181,16 +295,24 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 
 /// What is in focus, 0..1 per pixel of `img` (scene-linear, before exposure, output resolution).
 pub fn focus(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> Plane {
-    focus_with(img, s, frame, mattes, None)
+    focus_with(img, s, frame, mattes, None, DepthGrid::of(s).as_ref())
 }
 
 /// [`focus`], taking the automatic subject estimate from `subject` (made from the whole photo,
 /// see [`subject_estimate`]) when there is one, so a window of the output gets the same focus as
-/// the whole render.
-fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, subject: Option<&SubjectEstimate>) -> Plane {
+/// the whole render; by `depth` when it focuses by depth.
+fn focus_with(
+    img: &Rgb32f,
+    s: &DevelopSettings,
+    frame: &Frame,
+    mattes: Option<&Mattes>,
+    subject: Option<&SubjectEstimate>,
+    depth: Option<&DepthGrid>,
+) -> Plane {
     let (w, h) = (img.width, img.height);
     let log_l = img.map(crate::local::log_lum);
     let mut a = match (focus_mask(s), s.lens_blur.focus_area(s.crop_center())) {
+        _ if let Some(grid) = depth => depth_focus(s, frame, img, &log_l, mattes, grid),
         (Some(m), _) => masks::evaluate_one(m, frame, w, h, img, &log_l, s.light.exposure as f32, mattes),
         // a fixed shape: where it was moved to, else the middle of the crop (in photo
         // coordinates, so it stays put in a zoomed view)
@@ -270,7 +392,12 @@ impl SubjectEstimate {
 /// subject estimate (switched on, no focus mask, no fixed shape) of a photo without a person
 /// matte; `None` otherwise (the focus then needs no whole-photo data).
 pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
-    if !active(s) || focus_mask(s).is_some() || s.lens_blur.focus_area(s.crop_center()).is_some() || mattes.is_some_and(Mattes::selects_subject) {
+    if !active(s)
+        || by_depth(s)
+        || focus_mask(s).is_some()
+        || s.lens_blur.focus_area(s.crop_center()).is_some()
+        || mattes.is_some_and(Mattes::selects_subject)
+    {
         return None;
     }
     if src.width == 0 || src.height == 0 || src.data.len() != src.width.saturating_mul(src.height) {
@@ -334,10 +461,12 @@ pub fn apply_with(
     let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
     let r = radius_px(s, px_per_long);
     if r >= 0.5 {
-        let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject));
+        let depth = DepthGrid::of(s);
+        let focus = crate::timed("lens blur focus", || focus_with(img, s, frame, mattes, subject, depth.as_ref()));
         if focus.data.len() == img.data.len() {
-            // the blur grows with the distance from what is in focus, as with depth
-            let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
+            // the blur grows with the distance from what is in focus, as with depth; with real depth, it already does
+            let d = if depth.is_some() { 0.0 } else { transition_px(s, px_per_long) };
+            let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, d, px_per_long, origin));
             let coc: Vec<f32> = focus.data.iter().enumerate().map(|(i, f)| (1.0 - f) * ramp.as_ref().map_or(1.0, |r| r.at(i))).collect();
             blur(img, &coc, r, boost_of(s.lens_blur.boost), origin);
         }
@@ -1250,5 +1379,146 @@ mod tests {
         let mut img = Rgb32f { width: 10, height: 10, data: vec![[0.5; 3]; 7] };
         apply(&mut img, &s, &frame(&s, 10, 10), 10.0, None);
         assert_eq!(img.data.len(), 7);
+    }
+
+    /// A stored depth map `w × h`: from 0 (far) on the left to 255 (near) on the right.
+    fn ramp_map(w: usize, h: usize) -> lightcraft_develop::DepthMap {
+        let data: Vec<u8> = (0..w * h).map(|i| ((i % w) * 255 / (w - 1)) as u8).collect();
+        lightcraft_develop::DepthMap::from_bytes(w, h, &data).unwrap()
+    }
+
+    /// Focusing by a stored depth map at `focal` with `range`.
+    fn by_depth_at(focal: f64, range: f64, map: lightcraft_develop::DepthMap) -> DevelopSettings {
+        let mut s = on(60.0);
+        s.lens_blur.depth = true;
+        s.lens_blur.depth_map = Some(map);
+        (s.lens_blur.focal_distance, s.lens_blur.focal_range) = (focal, range);
+        s
+    }
+
+    /// Focusing by depth (#4328's rule): what lies within the focal range is in focus and the blur
+    /// grows linearly with the depth beyond it, in front and behind.
+    #[test]
+    fn a_stored_depth_map_sets_the_focus() {
+        let (w, h) = (101, 8);
+        let s = by_depth_at(70.0, 20.0, ramp_map(w, h));
+        let img = Rgb32f::from_fn(w, h, |_, _| [0.2; 3]);
+        let f = focus(&img, &s, &frame(&s, w, h), None);
+        let at = |x: usize| f.data[3 * w + x];
+        assert!(at(70) > 0.99 && at(62) > 0.99 && at(78) > 0.99, "within the range: {} {} {}", at(62), at(70), at(78));
+        assert!(at(95) < at(85) && at(85) < 1.0, "nearer than the range: blurred more the nearer");
+        assert!(at(40) < at(55) && at(55) < 1.0, "farther: blurred more the farther");
+        assert!(at(5) < 0.01, "0.55 beyond the range: fully blurred, {}", at(5));
+        // linear, not a smooth step: halfway through the spread is half the focus
+        let x = ((0.8 + DEPTH_SPREAD / 2.0) * 100.0).round() as usize;
+        assert!((at(x) - 0.5).abs() < 0.05, "{}", at(x));
+    }
+
+    /// The focus mask's selection takes one focus, its own: in focus when the focal plane is on it,
+    /// uniformly blurred when it isn't, its edge the mask's.
+    #[test]
+    fn the_focus_mask_gives_the_subject_one_focus() {
+        let (w, h) = (90, 90);
+        let img = Rgb32f::from_fn(w, h, |_, _| [0.2; 3]);
+        let inside = |x: usize, y: usize| (x as f64 - 45.0).hypot(y as f64 - 45.0) < 12.0;
+        for (focal, sharp) in [(50.0, true), (5.0, false)] {
+            let mut s = by_depth_at(focal, 0.0, ramp_map(w, h));
+            s.masks.push(centre_mask(1, 0.2));
+            s.lens_blur.focus_mask = Some(1);
+            let f = focus(&img, &s, &frame(&s, w, h), None);
+            let sub: Vec<f32> = (0..w * h).filter(|i| inside(i % w, i / w)).map(|i| f.data[i]).collect();
+            if sharp {
+                assert!(sub.iter().all(|v| *v > 0.95), "the whole subject is sharp, not only its middle depth");
+            } else {
+                assert!(sub.iter().all(|v| (v - sub[0]).abs() < 0.02), "uniform over the subject");
+                assert!(sub[0] < 0.5);
+            }
+        }
+    }
+
+    /// Without a map, with focusing by depth off, or with a damaged map, the focus is as before;
+    /// Transition only applies without depth.
+    #[test]
+    fn without_a_usable_depth_map_the_focus_is_as_before() {
+        let (w, h) = (64, 48);
+        let img = scene(w, h, 50, 10);
+        let fr = frame(&on(60.0), w, h);
+        let plain = focus(&img, &on(60.0), &fr, None).data;
+        let mut s = by_depth_at(70.0, 20.0, ramp_map(w, h));
+        assert!(by_depth(&s));
+        assert!(subject_estimate(&img, &s, None).is_none(), "no estimate needed");
+        s.lens_blur.depth = false;
+        assert!(!by_depth(&s));
+        assert_eq!(focus(&img, &s, &fr, None).data, plain);
+        s.lens_blur.depth = true;
+        s.lens_blur.depth_map.as_mut().unwrap().data = "damaged!".into();
+        assert_eq!(focus(&img, &s, &fr, None).data, plain);
+        s.lens_blur.depth_map = None;
+        assert!(!by_depth(&s));
+        assert_eq!(focus(&img, &s, &fr, None).data, plain);
+    }
+
+    /// The blur follows the depth, from a map coarser than the photo too (guided upsampling):
+    /// focused near (the right), the right keeps its detail and the far left loses it; focused
+    /// far, the other way round.
+    #[test]
+    fn the_blur_follows_the_depth() {
+        let (w, h) = (120, 40);
+        let img = Rgb32f::from_fn(w, h, |x, y| if (x + y) % 2 == 0 { [0.8; 3] } else { [0.05; 3] });
+        for map in [ramp_map(w, h), ramp_map(30, 10)] {
+            for (focal, near_sharp) in [(100.0, true), (0.0, false)] {
+                let s = by_depth_at(focal, 10.0, map.clone());
+                let mut out = img.clone();
+                apply(&mut out, &s, &frame(&s, w, h), w as f64, None);
+                let contrast = |x0: usize, x1: usize| {
+                    let v: Vec<f32> = (x0..x1).map(|x| out.get(x, 20)[0]).collect();
+                    v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)
+                };
+                let (near, far) = (contrast(110, 118), contrast(2, 10));
+                if near_sharp {
+                    assert!(near > 0.7 && far < 0.2, "focused near: {near} {far}");
+                } else {
+                    assert!(far > 0.7 && near < 0.2, "focused far: {near} {far}");
+                }
+            }
+        }
+    }
+
+    /// Clicking the photo reads the stored depth there: 0 at the far left, 1 at the near right.
+    #[test]
+    fn depth_at_reads_the_point() {
+        let mut s = DevelopSettings::default();
+        assert_eq!(depth_at(&s, Point::new(0.5, 0.5)), None);
+        s.lens_blur.depth_map = Some(ramp_map(200, 100));
+        let at = |x: f64| depth_at(&s, Point::new(x, 0.5)).unwrap();
+        assert!(at(0.0) < 0.01 && at(1.0) > 0.99 && (at(0.5) - 0.5).abs() < 0.01, "{} {} {}", at(0.0), at(0.5), at(1.0));
+        assert_eq!(at(-3.0), at(0.0), "clamped to the photo");
+        assert!(depth_at(&s, Point::new(f64::NAN, 0.5)).is_none());
+    }
+
+    /// Hostile depth maps and focus values: no panic, no NaN, and a map that doesn't decode is no
+    /// depth.
+    #[test]
+    fn hostile_depth_maps_never_panic() {
+        let one = lightcraft_develop::DepthMap::from_bytes(1, 1, &[255]).unwrap();
+        let liar = lightcraft_develop::DepthMap { width: 1024, height: 1024, ..ramp_map(8, 8) };
+        let huge = lightcraft_develop::DepthMap { width: u32::MAX, height: u32::MAX, ..ramp_map(8, 8) };
+        for map in [one, liar.clone(), huge.clone(), ramp_map(8, 8)] {
+            for (focal, range) in [(f64::NAN, f64::INFINITY), (-5.0, 1e9), (50.0, -1.0)] {
+                let s = by_depth_at(focal, range, map.clone());
+                for (w, h) in [(1, 1), (1, 7), (9, 1), (33, 5)] {
+                    let mut img = Rgb32f::filled(w, h, [0.5, f32::NAN, f32::INFINITY]);
+                    apply(&mut img, &s, &frame(&s, w, h), 1e6, None);
+                    let mut img = Rgb32f::filled(w, h, [0.5; 3]);
+                    apply(&mut img, &s, &frame(&s, w, h), w.max(h) as f64, None);
+                    assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{w}×{h}");
+                }
+            }
+        }
+        let mut s = DevelopSettings::default();
+        for map in [liar, huge] {
+            s.lens_blur.depth_map = Some(map);
+            assert_eq!(depth_at(&s, Point::new(0.5, 0.5)), None);
+        }
     }
 }

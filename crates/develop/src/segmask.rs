@@ -69,6 +69,48 @@ impl SegMask {
     }
 }
 
+/// Longest side a stored depth map may claim (hostile input caps the allocation).
+pub const MAX_DEPTH_SIDE: usize = 1024;
+
+/// A depth map stored with the photo's settings (`LensBlur::depth_map`), so rendering never needs
+/// the model that estimated it: `width × height` bytes over the uncropped, oriented image, as a
+/// [`SegMask`] covers it (row `y`, column `x` covers normalized `((x + 0.5) / width, (y + 0.5) /
+/// height)`; the photo's aspect, so it isn't stretched), 0 the farthest, 255 the nearest (linear
+/// in disparity, as recorded depth is), deflated and base64 encoded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DepthMap {
+    pub width: u32,
+    pub height: u32,
+    pub data: String,
+}
+
+impl DepthMap {
+    /// From `width × height` bytes (0 far .. 255 near); `None` for a size of 0, a side over
+    /// [`MAX_DEPTH_SIDE`] or too few bytes.
+    pub fn from_bytes(width: usize, height: usize, bytes: &[u8]) -> Option<DepthMap> {
+        if !Self::size_ok(width, height) || bytes.len() < width * height {
+            return None;
+        }
+        let z = miniz_oxide::deflate::compress_to_vec(&bytes[..width * height], 8);
+        Some(DepthMap { width: width as u32, height: height as u32, data: base64_encode(&z) })
+    }
+
+    /// The bytes, or `None` when the data is damaged or claims an absurd size.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if !Self::size_ok(w, h) {
+            return None;
+        }
+        let z = base64_decode(&self.data)?;
+        let q = miniz_oxide::inflate::decompress_to_vec_with_limit(&z, w * h).ok()?;
+        (q.len() == w * h).then_some(q)
+    }
+
+    fn size_ok(w: usize, h: usize) -> bool {
+        w > 0 && h > 0 && w.max(h) <= MAX_DEPTH_SIDE
+    }
+}
+
 // The grid table a snapshot serialization refers to: each distinct grid's data → its index.
 thread_local! {
     static INTERNER: RefCell<Option<HashMap<String, u32>>> = const { RefCell::new(None) };
@@ -248,6 +290,24 @@ mod tests {
         assert!(m.logits().is_none(), "absurd size");
         assert!(SegMask { side: 8, data: "not base64 !".into(), rect: None, grid: None }.logits().is_none());
         assert!(SegMask { rect: Some([0.5, 0.0, 0.2, 1.0]), ..SegMask::from_logits(2, &[0.0; 4]) }.bounds().is_none());
+    }
+
+    #[test]
+    fn depth_maps_round_trip_and_refuse_hostile_sizes() {
+        let ramp: Vec<u8> = (0..30 * 20).map(|i| (i % 30 * 255 / 29) as u8).collect();
+        let m = DepthMap::from_bytes(30, 20, &ramp).unwrap();
+        assert_eq!(m.bytes().unwrap(), ramp);
+        assert!(DepthMap::from_bytes(0, 20, &ramp).is_none());
+        assert!(DepthMap::from_bytes(MAX_DEPTH_SIDE + 1, 1, &vec![0; MAX_DEPTH_SIDE + 1]).is_none());
+        assert!(DepthMap::from_bytes(30, 21, &ramp).is_none(), "too few bytes");
+        // a document claiming another size, an absurd one, or damaged data decodes to nothing
+        assert!(DepthMap { height: 21, ..m.clone() }.bytes().is_none());
+        assert!(DepthMap { width: 100_000, ..m.clone() }.bytes().is_none());
+        assert!(DepthMap { width: 0, ..m.clone() }.bytes().is_none());
+        assert!(DepthMap { data: "not base64 !".into(), ..m.clone() }.bytes().is_none());
+        // a deflate bomb stops at the claimed size
+        let bomb = DepthMap { width: 4, height: 4, data: base64_encode(&miniz_oxide::deflate::compress_to_vec(&[7; 1 << 20], 8)) };
+        assert!(bomb.bytes().is_none());
     }
 
     /// A `grid` read from a document is never written outside the snapshot interner, with or

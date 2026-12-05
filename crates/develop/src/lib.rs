@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
-pub use segmask::{SegMask, with_grid_interner};
+pub use segmask::{DepthMap, SegMask, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -575,6 +575,25 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    /// Focusing by a stored depth map is omitted while unused, so settings without it keep their
+    /// JSON (and hash); with it, the map round-trips.
+    #[test]
+    fn lens_blur_depth_is_omitted_while_unused() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        let mut keys: Vec<&String> = saved["lens_blur"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["amount", "enabled", "focal_distance", "focal_range"]);
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut with = original.clone();
+        with.lens_blur.depth = true;
+        with.lens_blur.depth_map = DepthMap::from_bytes(4, 3, &[0, 50, 100, 150, 200, 255, 0, 50, 100, 150, 200, 255]);
+        let back = DevelopSettings::from_json(&with.to_json()).unwrap();
+        assert_eq!(back.lens_blur, with.lens_blur);
+        assert_ne!(with.hash64(), original.hash64());
     }
 
     #[test]
