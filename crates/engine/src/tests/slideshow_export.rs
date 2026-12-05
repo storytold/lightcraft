@@ -169,6 +169,12 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     // a name of its own, and a portrait-free square check: the long side is the size
     let r = export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "name": "Slide", "ids": [ids[0]]}));
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
+    assert_eq!(r["warnings"], json!([]));
+    // a folder whose name can't name files (too long once `-001.jpg.part` is added) gives
+    // "Slideshow", as print's JPEG files give "Print"
+    let long = dir.path(&"é".repeat(101));
+    let r = export(&mut s, json!({"format": "jpeg", "path": long, "size": 64, "ids": [ids[0]]}));
+    assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&long).join("Slideshow-001.jpg").to_string_lossy());
 }
 
 /// MP4 boxes of a byte range: (type, body range).

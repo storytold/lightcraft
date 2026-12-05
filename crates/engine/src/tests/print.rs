@@ -287,7 +287,8 @@ fn export_pdf_with_a_printer_profile() {
 }
 
 /// Print to JPEG files (#4675): the output and the JPEG quality are print settings, and
-/// `print.exportJpeg` writes one file per page, named after the folder or `name`.
+/// `print.exportJpeg` writes one file per page, named after the folder or `name`, at the job's
+/// quality or the `quality` it is given for this print.
 #[test]
 fn export_jpeg_writes_a_file_per_page() {
     let mut s = Session::with_demo();
@@ -310,11 +311,24 @@ fn export_jpeg_writes_a_file_per_page() {
     assert_eq!(files, [folder.join("Proofs-001.jpg"), folder.join("Proofs-002.jpg")].map(|p| p.to_string_lossy().into_owned()));
     let total: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
     assert_eq!(total, r["bytes"].as_u64().unwrap());
+    assert_eq!(r["warnings"], json!([]));
     assert!(s.activity.list().is_empty(), "the row in the activity stack is gone when the print is done");
     let unnamed = run(&mut s, "print.exportJpeg", json!({"folder": folder, "name": null, "ids": ids}));
     assert_eq!(unnamed["files"][0], r["files"][0], "a null name is no name");
     let named = run(&mut s, "print.exportJpeg", json!({"folder": folder, "name": "Lab order", "ids": ids}));
     assert!(named["files"][0].as_str().unwrap().ends_with("Lab order-001.jpg"), "{named}");
+    let low = run(&mut s, "print.exportJpeg", json!({"folder": folder, "name": "Low", "quality": 10, "ids": ids}));
+    assert!(low["bytes"].as_u64().unwrap() < r["bytes"].as_u64().unwrap(), "{low} {r}");
+    let job = run(&mut s, "print.get", json!({}))["settings"]["job"].clone();
+    assert_eq!(job["jpegQuality"].as_u64(), Some(80), "quality is for this print only");
+    for bad in [
+        json!({"folder": folder, "quality": 0}),
+        json!({"folder": folder, "quality": 101}),
+        json!({"folder": folder, "quality": 50.5}),
+        json!({"folder": folder, "quality": "80"}),
+    ] {
+        fails(&mut s, "print.exportJpeg", bad);
+    }
     for bad in [
         json!({}),
         json!({"folder": folder, "typo": 1}),

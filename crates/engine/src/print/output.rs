@@ -1,13 +1,17 @@
-//! Writes composed pages as a print-ready PDF, or as JPEG files ([`write_jpegs`]): each page is converted to the job's colour target
-//! (a printer / paper profile, or sRGB / Adobe RGB when the printer manages colour) with its
-//! intent, black point compensation and print adjustment ([`crate::print_color`]), then embedded
-//! covering the paper as an ICC-tagged, losslessly compressed 16-bit (or 8-bit) image. A printer
-//! profile is also named as the document's output intent ([`crate::print_pdf`]).
+//! Writes composed pages as a print-ready PDF, or as JPEG files ([`write_jpegs`]). Either way each
+//! page is converted to the job's colour target (a printer / paper profile, or sRGB / Adobe RGB
+//! when the printer manages colour) with its intent, black point compensation and print
+//! adjustment ([`crate::print_color`]).
+//!
+//! In the PDF each page is embedded covering the paper as an ICC-tagged, losslessly compressed
+//! 16-bit (or 8-bit) image, and a printer profile is also named as the document's output intent
+//! ([`crate::print_pdf`]). A JPEG file holds one page as an 8-bit image at the job's JPEG quality,
+//! with the target's profile and the page's resolution embedded; JPEG has no output intent.
 use super::{MAX_JOB_PAGES, PageRaster, PrintJob};
 use crate::originals::OriginalGuard;
 use crate::print_color::PrintColorJob;
 use crate::print_pdf::ImageData;
-use crate::slideshow_export::{PartFile, commit_all, file_name_prefix};
+use crate::slideshow_export::{FileOps, PartFile, commit_all, file_name_prefix};
 use lightcraft_color::transfer::encode_srgb8;
 use lightcraft_color::{REC2020, SRGB};
 use lightcraft_pipeline::OutputSpace;
@@ -79,12 +83,40 @@ pub fn jpeg_name(name: Option<&str>, folder: &str) -> Result<String, String> {
     }
 }
 
+/// `quality` for one print to JPEG files: a whole number from 1 to 100, or none (null or absent)
+/// to use the job's own. Shared by `print.exportJpeg` and the app's `app.print`.
+pub fn jpeg_quality(quality: Option<&serde_json::Value>) -> Result<Option<u8>, String> {
+    match quality.filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => {
+            v.as_u64().and_then(|q| u8::try_from(q).ok()).filter(|q| super::JPEG_QUALITY.contains(q)).map(Some).ok_or_else(|| {
+                format!("quality must be a whole number from {} to {}, not {v}", super::JPEG_QUALITY.start(), super::JPEG_QUALITY.end())
+            })
+        }
+    }
+}
+
+/// What [`write_jpegs`] wrote.
+#[derive(Debug)]
+pub struct WrittenJpegs {
+    /// The files, in page order.
+    pub files: Vec<String>,
+    /// Their total size, bytes.
+    pub bytes: usize,
+    /// Things to tell the user about a print that did finish: a replaced file kept at its
+    /// `<file>.prev` name because it couldn't be removed.
+    pub warnings: Vec<String>,
+}
+
 /// Writes `pages` as JPEG files `<name>-001.jpg`, `<name>-002.jpg`… in `folder` (#4675), each in
-/// the job's colour target at its JPEG quality, with the profile and resolution embedded. Every
-/// file is written as `.part` first and they take their names together once all are written
-/// ([`commit_all`]): a failure, or `cancelled`, leaves no file of this print behind and every
-/// file it would have replaced as it was. `guard` keeps an original from being replaced.
-/// → the files written and their total bytes.
+/// the job's colour target at its JPEG quality, with the profile and resolution embedded.
+///
+/// Every file is written as `<file>.part` first, and once all are written they take their names
+/// together ([`commit_all`]); `cancelled` is checked until then. A file already at a page's name
+/// waits at `<file>.prev` meanwhile. A failure, or `cancelled`, removes this print's files and
+/// moves each replaced file back. If one of those steps fails as well, the error names the file
+/// of this print that is left and the `.prev` file that holds what it replaced. `guard` keeps an
+/// original from being replaced.
 pub fn write_jpegs(
     pages: &[PageRaster],
     job: &PrintJob,
@@ -92,7 +124,7 @@ pub fn write_jpegs(
     name: &str,
     guard: &OriginalGuard,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<String>, usize), String> {
+) -> Result<WrittenJpegs, String> {
     if pages.is_empty() {
         return Err("nothing to print".into());
     }
@@ -121,8 +153,8 @@ pub fn write_jpegs(
         return Err("Print cancelled".into());
     }
     let files = parts.iter().map(|p| p.target.to_string_lossy().into_owned()).collect();
-    commit_all(parts, guard, &|from, to| std::fs::rename(from, to))?;
-    Ok((files, bytes))
+    let warnings = commit_all(parts, guard, &FileOps::REAL)?;
+    Ok(WrittenJpegs { files, bytes, warnings })
 }
 
 #[cfg(test)]
@@ -211,7 +243,8 @@ mod tests {
         let pages = [raster(425, 550, [255, 255, 255]), raster(425, 550, [200, 30, 30])];
         let job = PrintJob { jpeg_quality: 80, ..PrintJob::default() };
         let guard = OriginalGuard::default();
-        let (files, bytes) = write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap();
+        let WrittenJpegs { files, bytes, warnings } = write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(files, [dir.join("Proofs-001.jpg"), dir.join("Proofs-002.jpg")].map(|p| p.to_string_lossy().into_owned()));
         let mut total = 0;
         for file in &files {
@@ -231,11 +264,13 @@ mod tests {
             calls.get() > 1
         };
         assert!(write_jpegs(&pages, &job, &again, "Proofs", &guard, &cancel).is_err());
-        assert_eq!(std::fs::read_dir(&again).map(|d| d.count()).unwrap_or(0), 0, "nothing left behind");
+        assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0, "nothing left behind");
         assert!(write_jpegs(&[], &job, &again, "Proofs", &guard, &|| false).is_err());
         // a name is a plain file name: no path, drive or reserved character; a folder whose name
         // can't name files gives "Print"
-        for bad in ["a/b", "a\\b", "D:lab", "", "x\u{0}y"] {
+        // 101 characters, but 202 bytes: `<name>-0001.jpg.part` would pass 255 bytes
+        let long = "é".repeat(101);
+        for bad in ["a/b", "a\\b", "D:lab", "", "x\u{0}y", long.as_str()] {
             assert!(jpeg_name(Some(bad), "/tmp/out").is_err(), "{bad:?}");
         }
         assert_eq!(jpeg_name(Some(" Lab order "), "/tmp/out").unwrap(), "Lab order");
@@ -295,7 +330,7 @@ mod tests {
                 }
                 std::fs::rename(from, to)
             };
-            let err = commit_all(staged(), &guard, &rename).unwrap_err();
+            let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
             assert!(err.contains("refused") && !err.contains("put back"), "{fails_at}: {err}");
             as_it_was(fails_at);
         }
@@ -305,28 +340,82 @@ mod tests {
         let rename = |from: &Path, to: &Path| {
             if to.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
         };
-        let err = commit_all(staged(), &guard, &rename).unwrap_err();
-        assert!(err.contains("Proofs-002.jpg could not be put back"), "{err}");
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
+        assert!(err.contains("Proofs-002.jpg could not be put back from") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
         assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1");
         // refused before any rename: a folder by a page's name, or something at a `.prev` name
         reset();
         std::fs::create_dir(dir.join(&names[2])).unwrap();
-        let err = commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps::REAL).unwrap_err();
         assert!(err.contains("a folder has this name"), "{err}");
         std::fs::remove_dir(dir.join(&names[2])).unwrap();
         as_it_was("a folder");
-        std::fs::write(dir.join("Proofs-002.jpg.prev"), b"mine").unwrap();
-        let err = commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap_err();
-        assert!(err.contains("in the way"), "{err}");
-        assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"mine");
-        std::fs::remove_file(dir.join("Proofs-002.jpg.prev")).unwrap();
-        as_it_was("a .prev in the way");
+        // a `.prev` already there (an earlier export may have left it), whether or not its file is
+        for prev in ["Proofs-002.jpg.prev", "Proofs-003.jpg.prev"] {
+            std::fs::write(dir.join(prev), b"mine").unwrap();
+            let err = commit_all(staged(), &guard, &FileOps::REAL).unwrap_err();
+            assert!(err.contains(prev) && err.contains("is in the way"), "{err}");
+            assert_eq!(std::fs::read(dir.join(prev)).unwrap(), b"mine");
+            std::fs::remove_file(dir.join(prev)).unwrap();
+            as_it_was(prev);
+        }
+        // the last page fails and then a page already named can't be removed: the error names
+        // that file and the `.prev` that holds what it replaced, and the rest still goes back
+        reset();
+        let rename = |from: &Path, to: &Path| {
+            if to.file_name().is_some_and(|n| n == "Proofs-003.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
+        };
+        let remove = |path: &Path| {
+            if path.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("busy")) } else { std::fs::remove_file(path) }
+        };
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: &remove }).unwrap_err();
+        assert!(err.contains("Proofs-002.jpg from this export could not be removed: busy"), "{err}");
+        assert!(err.contains("what it replaced is at") && err.contains("Proofs-002.jpg.prev"), "{err}");
+        assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
+        assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1");
+        assert!(!dir.join(&names[2]).exists());
+        // a page someone else removed meanwhile counts as removed: what it replaced goes back
+        reset();
+        let rename = |from: &Path, to: &Path| {
+            if to.file_name().is_some_and(|n| n == "Proofs-003.jpg") {
+                std::fs::remove_file(dir.join(&names[0])).unwrap();
+                return Err(std::io::Error::other("refused"));
+            }
+            std::fs::rename(from, to)
+        };
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
+        assert!(err.contains("refused") && !err.contains("could not"), "{err}");
+        as_it_was("a page removed meanwhile");
         // done: the replaced files are gone, and only the three pages are left
         reset();
-        commit_all(staged(), &guard, &|from, to| std::fs::rename(from, to)).unwrap();
+        assert!(commit_all(staged(), &guard, &FileOps::REAL).unwrap().is_empty());
         assert_eq!(listing(), names);
         assert!(names.iter().all(|n| std::fs::read(dir.join(n)).unwrap() == b"new"));
+        // done, but a replaced file can't be removed: it's kept at its `.prev` name and the
+        // export says so, and the next export there refuses until it's moved
+        reset();
+        let remove = |path: &Path| {
+            if path.extension().is_some_and(|e| e == "prev") { Err(std::io::Error::other("busy")) } else { std::fs::remove_file(path) }
+        };
+        let warnings = commit_all(staged(), &guard, &FileOps { rename: FileOps::REAL.rename, remove: &remove }).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("Proofs-001.jpg.prev") && warnings[0].contains("busy"), "{warnings:?}");
+        assert!(names.iter().all(|n| std::fs::read(dir.join(n)).unwrap() == b"new"));
+        assert_eq!(std::fs::read(dir.join("Proofs-001.jpg.prev")).unwrap(), b"old 1");
+        assert!(commit_all(staged(), &guard, &FileOps::REAL).unwrap_err().contains("is in the way"));
+        // a replaced file someone else already removed is no warning
+        reset();
+        let remove = |path: &Path| {
+            if path.extension().is_some_and(|e| e == "prev") {
+                std::fs::remove_file(path).unwrap();
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            std::fs::remove_file(path)
+        };
+        assert_eq!(commit_all(staged(), &guard, &FileOps { rename: FileOps::REAL.rename, remove: &remove }).unwrap(), Vec::<String>::new());
+        assert_eq!(listing(), names);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -342,7 +431,7 @@ mod tests {
         let job = PrintJob::default();
         // a leftover from an earlier print is replaced
         std::fs::write(dir.join("Proofs-001.jpg.part"), b"leftover").unwrap();
-        let (files, _) = write_jpegs(&pages, &job, &dir, "Proofs", &OriginalGuard::default(), &|| false).unwrap();
+        let files = write_jpegs(&pages, &job, &dir, "Proofs", &OriginalGuard::default(), &|| false).unwrap().files;
         assert!(std::fs::read(&files[0]).unwrap().starts_with(&[0xFF, 0xD8]));
         assert!(!dir.join("Proofs-001.jpg.part").exists());
         // the file of a catalogued photo is never removed: the print is refused

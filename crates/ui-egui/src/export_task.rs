@@ -140,7 +140,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
-    let settings = app.session.print.clone();
+    let mut settings = app.session.print.clone();
     let jpeg = settings.job.output == PrintOutput::Jpeg;
     let key = if jpeg { "folder" } else { "path" };
     let path = params.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or(format!("missing {key}"))?.to_string();
@@ -155,6 +155,10 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
             Some(Value::String(n)) => Some(n.as_str()),
             Some(v) => return Err(format!("`name` must be text, not {v}")),
         };
+        // quality for this print only, as print.exportJpeg takes it
+        if let Some(q) = output::jpeg_quality(params.get("quality"))? {
+            settings.job.jpeg_quality = q;
+        }
         Some(output::jpeg_name(name, &path)?)
     } else {
         None
@@ -184,9 +188,9 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                     return Err("Print cancelled".into());
                 }
                 if let Some(name) = &name {
-                    let (files, bytes) =
+                    let written =
                         output::write_jpegs(&pages, &settings.job, std::path::Path::new(&path), name, &guard, &|| c.load(Ordering::Relaxed))?;
-                    return Ok(vec![json!({"folder": path, "files": files, "pages": pages.len(), "photos": photos, "bytes": bytes, "print": true})]);
+                    return Ok(vec![json!({"folder": path, "files": written.files, "pages": pages.len(), "photos": photos, "bytes": written.bytes, "warnings": written.warnings, "print": true})]);
                 }
                 let bytes = output::write(&pages, &settings.job, &title)?;
                 guard.check(std::path::Path::new(&path))?;
@@ -255,6 +259,16 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+/// The first of a finished export's `warnings`, and how many more there are, after " · ".
+pub(crate) fn warnings_note(warnings: &Value) -> String {
+    let all: Vec<&str> = warnings.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match all.as_slice() {
+        [] => String::new(),
+        [one] => format!(" · {one}"),
+        [first, rest @ ..] => format!(" · {first} (and {} more)", rest.len()),
+    }
+}
+
 /// What a finished export says: how many files were written, skipped or failed, and the Apple Photos note.
 fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
@@ -268,6 +282,7 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
     if let Some(print) = files.first().filter(|f| f["print"] == true) {
         let to = if print.get("folder").is_some() { "JPEG files" } else { "PDF" };
         m = format!("Printed to {to}: {} photos, {} pages", print["photos"], print["pages"]);
+        m += &warnings_note(&print["warnings"]);
     }
     if skipped > 0 {
         m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
@@ -430,6 +445,18 @@ mod contact_sheet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A finished print or slideshow says what it left at a `.prev` name (#4676): the first
+    /// warning, and how many more.
+    #[test]
+    fn export_warnings_read_well() {
+        assert_eq!(warnings_note(&json!([])), "");
+        assert_eq!(warnings_note(&Value::Null), "");
+        assert_eq!(warnings_note(&json!(["a.jpg.prev: kept"])), " · a.jpg.prev: kept");
+        assert_eq!(warnings_note(&json!(["a", "b", "c"])), " · a (and 2 more)");
+        let print = json!({"folder": "/out", "files": [], "pages": 2, "photos": 3, "bytes": 1, "warnings": ["a", "b"], "print": true});
+        assert_eq!(export_summary(&[print], None, 3, false), "Printed to JPEG files: 3 photos, 2 pages · a (and 1 more)");
+    }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's
     /// warning, an error with what to do, a cancelled export.

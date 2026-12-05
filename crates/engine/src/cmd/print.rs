@@ -281,14 +281,22 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export_jpeg(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "print.exportJpeg";
-    let folder = export_target(p, ID, "folder", &["name"])?;
+    // Print is off in the web build: refuse before anything renders, as slideshow export does
+    if cfg!(target_arch = "wasm32") {
+        return Err(bad(ID, "printing to JPEG files needs the desktop app or lightcraft-cli"));
+    }
+    let folder = export_target(p, ID, "folder", &["name", "quality"])?;
     if p.get("name").is_some_and(|v| !v.is_string() && !v.is_null()) {
         return Err(bad(ID, "name must be a string"));
     }
+    let quality = crate::print::output::jpeg_quality(p.get("quality")).map_err(|e| bad(ID, e))?;
     let name = crate::print::output::jpeg_name(p.get("name").and_then(Value::as_str), folder).map_err(|e| bad(ID, e))?;
     s.check_write_target(folder).map_err(|e| bad(ID, e))?;
     let ids = s.targets(p)?;
-    let settings = s.print.clone();
+    let mut settings = s.print.clone();
+    if let Some(q) = quality {
+        settings.job.jpeg_quality = q;
+    }
     // a printer profile that can't be used, or one JPEG files can't hold, fails before anything renders
     crate::print_color::PrintColorJob::new(&settings.job.color).and_then(|c| c.jpeg_ready()).map_err(|e| bad(ID, e))?;
     let work = crate::print::compose::prepare(s, &settings, &ids).map_err(|e| bad(ID, e))?;
@@ -303,9 +311,11 @@ fn export_jpeg(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map_err(|e| bad(ID, e))?;
     let guard = s.original_guard();
-    let (files, bytes) =
+    let written =
         crate::print::output::write_jpegs(&pages, &settings.job, std::path::Path::new(folder), &name, &guard, &|| false).map_err(|e| bad(ID, e))?;
-    Ok(json!({"folder": folder, "files": files, "pages": pages.len(), "photos": ids.len(), "bytes": bytes}))
+    Ok(
+        json!({"folder": folder, "files": written.files, "pages": pages.len(), "photos": ids.len(), "bytes": written.bytes, "warnings": written.warnings}),
+    )
 }
 
 // ---- templates ------------------------------------------------------------------------------
@@ -587,7 +597,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, ids?: photo ids (default selection)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
             always, export_pdf),
         cmd!(query "print.exportJpeg", "Print to JPEG Files", [], None,
-            "{folder, name?: file name prefix (default the folder's name: <name>-001.jpg…), ids?: photo ids (default selection)} → {folder, files, pages, photos, bytes}; prints the current print.get settings as one JPEG file per page at the job's resolution and jpegQuality, in its colour target with the profile embedded (a CMYK printer profile is refused); the files are written as .part and take their names once all are done; replaces existing outputs, never an original",
+            "{folder, name?: file name prefix (default the folder's name: <name>-001.jpg…), quality?: 1..100 (default the job's jpegQuality; this print only), ids?: photo ids (default selection)} → {folder, files, pages, photos, bytes, warnings}; prints the current print.get settings as one JPEG file per page at the job's resolution and JPEG quality, in its colour target with the profile embedded (a CMYK printer profile is refused); the files are written as .part and take their names together once all are done (a file they replace waits at <file>.prev and is put back on failure; one that can't be removed afterwards is a warning); replaces existing outputs, never an original; desktop and CLI only",
             always, export_jpeg),
         cmd!(query "print.template.list", "Print Templates", [], None,
             "{} → {folders: [{name, default, templates: count}] (\"User Templates\" first, then the others by name), templates: [{name, folder, style, settings}]}",
