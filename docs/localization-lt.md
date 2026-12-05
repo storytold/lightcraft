@@ -10,7 +10,7 @@ Use consistent Lithuanian photography and interface terminology across menus, pa
 - Noise Reduction Strength → **Triukšmo slopinimo stiprumas**
 - Color Noise Reduction → **Spalvinio triukšmo slopinimas**
 - Tint → **Atspalvis**
-- Spot Color → **Baltos spalvos balanso pipetė**
+- Point Color → **Taškinė spalva**
 - Filter by → **Atrankos kriterijai**
 - Same folder as original photos → **Originalios nuotraukos aplankas**
 - Basic → **Pagrindinis**
