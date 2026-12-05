@@ -1145,6 +1145,11 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(existing, crate::smart::Existing::Leave) {
         crate::file_access::check_write(&current).map_err(|e| bad(C, e))?;
     }
+    // (moving writes into the new folder too, the library's default one included: refused here, before the location
+    // changes, rather than file by file with every preview left behind)
+    if matches!(existing, crate::smart::Existing::Move) {
+        crate::file_access::check_write(&new_dir).map_err(|e| bad(C, e))?;
+    }
     let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);

@@ -675,5 +675,12 @@ fn smart_previews_stay_put_unless_their_folder_can_be_written() {
         );
     }
     ok(&mut server, "run_command", json!({"command": "library.smartPreviewsLocation", "params": {"path": new_dir, "existing": "leave"}}));
+    // back to the default folder, which is outside the write root: a move there is refused before the location changes
+    refused(
+        &mut server,
+        "run_command",
+        json!({"command": "library.smartPreviewsLocation", "params": {"reset": true, "existing": "move"}}),
+        "outside the write root",
+    );
     let _ = std::fs::remove_dir_all(base);
 }
