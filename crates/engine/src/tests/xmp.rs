@@ -689,6 +689,36 @@ fn the_region_frame_setting_decides_a_half_turn_on_import_and_reread() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Review of the region-frame setting: under "as stored", a half turn only the XMP states (the Exif has none) doesn't
+/// turn boxes, as the photo is shown as stored; at import and when the file's metadata is read again, which agree.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_xmp_states() {
+    let src = temp_dir("regions-frame-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let packet = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3""#);
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { xmp: Some(&packet), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A sidecar that says nothing beside a photo whose file states an orientation isn't one the import counts: the
 /// file's orientation goes to a sidecar that said something, not into an empty one (#2674, #2589).
 #[test]

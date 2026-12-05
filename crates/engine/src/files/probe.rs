@@ -169,6 +169,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     content_hash,
                     xmp,
                     orientation: m.orientation,
+                    stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
                     ..Default::default()
                 });
@@ -204,6 +205,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
+            stated_orientation: Some(raw.orientation),
             preview_only: None,
         });
     }
@@ -256,6 +258,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         embedded_lens: None,
         xmp,
         orientation: m.orientation,
+        stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
     })
 }

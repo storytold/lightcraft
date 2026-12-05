@@ -1121,6 +1121,38 @@ fn imported_crops_use_the_catalog_orientation() {
     assert_eq!(r, [0.1, 0.1, 0.8, 0.6]);
 }
 
+/// Regions read as drawn on the photo as stored (the library's region-frame setting) turn by the catalog's orientation
+/// when the packet states none: a half turn (`CD`) puts the box where the upright photo has the face. With detection
+/// they stay as written.
+#[test]
+fn stored_frame_regions_turn_by_the_catalog_orientation_when_the_packet_has_none() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let rect_after = |frame| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("CD"));
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = frame;
+        apply(&mut s, data, false).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let close = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    let detect = rect_after(lightcraft_meta::RegionFrame::Detect);
+    assert!(close(detect, [0.25, 0.4, 0.35, 0.55]), "as written: {detect:?}");
+    let stored = rect_after(lightcraft_meta::RegionFrame::Stored);
+    assert!(close(stored, [0.65, 0.45, 0.75, 0.6]), "turned a half turn: {stored:?}");
+}
+
 /// Masks only the catalog's XMP has (the develop row has none to replace them) are on the stored
 /// image too: on a vertical shot (`DA`) they turn like the row's, and a radial keeps its shape on
 /// the 2:1 stored image, also for a photo already in the library at its shown 10 × 20.

@@ -481,6 +481,11 @@ impl SidecarData {
         if self.regions_drawn_on.is_none() && !self.stored_regions {
             return self;
         }
+        // Read as drawn on the photo as stored, the boxes turn only by an orientation the photo is shown by: the
+        // file's Exif (a raw's decoder), not one only an XMP packet states, and normal when it states none.
+        if self.stored_regions {
+            return SidecarData { orientation: file_orientation_in(original, false), ..self };
+        }
         SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
     }
 }
@@ -492,6 +497,12 @@ impl SidecarData {
 /// ([`late_orientation`]). A WebP's or PNG's chunks are always walked, since the last Exif chunk is the one that counts
 /// ([`webp_orientation`], [`png_orientation`]).
 fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
+    file_orientation_in(path, true)
+}
+
+/// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
+/// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
+fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
@@ -509,22 +520,23 @@ fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
         return match lightcraft_raw::probe_info(&bytes) {
             Ok(raw) => Some(raw.orientation),
             // unsupported / preview-only: same fallback the import uses (`ProbeInfo::orientation` from meta)
-            Err(_) => lightcraft_meta::extract(&bytes).orientation,
+            Err(_) if xmp => lightcraft_meta::extract(&bytes).orientation,
+            Err(_) => lightcraft_meta::exif_orientation(&bytes),
         };
     }
     if (head.len() as u64) < ORIENTATION_SPAN {
-        return lightcraft_meta::extract(&head).orientation;
+        return if xmp { lightcraft_meta::extract(&head).orientation } else { lightcraft_meta::exif_orientation(&head) };
     }
     if head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
-        return webp_orientation(&mut file);
+        return webp_orientation(&mut file, xmp);
     }
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return png_orientation(&mut file);
+        return png_orientation(&mut file, xmp);
     }
     if let Some(o) = exif_orientation(&head) {
         return Some(o);
     }
-    late_orientation(&mut file, &head).or_else(|| lightcraft_meta::extract(&head).orientation)
+    late_orientation(&mut file, &head, xmp).or_else(|| xmp.then(|| lightcraft_meta::extract(&head).orientation).flatten())
 }
 
 /// The orientation the Exif in `bytes` (a file, or the start of one) states, leaving out a separate XMP packet (the
@@ -537,7 +549,7 @@ fn exif_orientation(bytes: &[u8]) -> Option<lightcraft_meta::Orientation> {
 /// reading its image data (a JPEG's Exif can follow other long segments, many TIFF writers put the first IFD after the
 /// strips, and a PSD's image resources can outgrow `head`). As the import does, a JPEG takes its first Exif segment,
 /// else its first XMP segment.
-fn late_orientation(file: &mut (impl Read + Seek), head: &[u8]) -> Option<lightcraft_meta::Orientation> {
+fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     file.rewind().ok()?;
     match head.get(..4)? {
@@ -552,15 +564,15 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8]) -> Option<lightc
                     exif_seen = true;
                     return lightcraft_meta::read_exif(&exif).orientation;
                 }
-                if xmp.is_none() {
+                if xmp_counts && xmp.is_none() {
                     xmp = embedded.xmp.map(|x| lightcraft_meta::parse_xmp(&x).ok().and_then(|x| x.metadata.orientation));
                 }
                 None
             });
             exif.or(xmp.flatten())
         }
-        b"II*\0" | b"MM\0*" => tiff_orientation(file, 0, len),
-        b"8BPS" => psd_orientation(file),
+        b"II*\0" | b"MM\0*" => tiff_orientation(file, 0, len, xmp_counts),
+        b"8BPS" => psd_orientation(file, xmp_counts),
         _ => None,
     }
 }
@@ -569,7 +581,7 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8]) -> Option<lightc
 /// order they come. The chunk headers are walked from the start of `file` (at most [`WEBP_CHUNK_STEPS`], ending at a
 /// chunk that runs past the end of the file); then only the first IFD of the EXIF chunk is read, whatever its size
 /// ([`tiff_orientation`]), and the XMP chunk if it is at most [`ORIENTATION_SPAN`].
-fn webp_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Orientation> {
+fn webp_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let (mut exif, mut xmp) = (None, None);
     let mut at = 12u64;
@@ -589,10 +601,10 @@ fn webp_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Or
         // chunks are padded to an even size
         at = end + (size & 1);
     }
-    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end)) {
+    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end, xmp_counts)) {
         return Some(o);
     }
-    let (start, size) = xmp?;
+    let (start, size) = xmp.filter(|_| xmp_counts)?;
     xmp_orientation(file, start, size)
 }
 
@@ -601,11 +613,11 @@ const WEBP_CHUNK_STEPS: usize = 4096;
 
 /// The orientation the Exif chunk from `start` to `end` in `file` states: its TIFF stream comes after an `Exif\0\0` if
 /// the chunk starts with one (as `strip_exif_header` takes it).
-fn exif_chunk_orientation(file: &mut (impl Read + Seek), start: u64, end: u64) -> Option<lightcraft_meta::Orientation> {
+fn exif_chunk_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let mut prefix = [0; 5];
     file.seek(SeekFrom::Start(start)).ok()?;
     let prefixed = start + 6 <= end && file.read_exact(&mut prefix).is_ok() && &prefix == b"Exif\0";
-    tiff_orientation(file, if prefixed { start + 6 } else { start }, end)
+    tiff_orientation(file, if prefixed { start + 6 } else { start }, end, xmp_counts)
 }
 
 /// A PNG's orientation as the import takes it: from its last `eXIf` chunk, else its last uncompressed XMP `iTXt` chunk,
@@ -613,7 +625,7 @@ fn exif_chunk_orientation(file: &mut (impl Read + Seek), start: u64, end: u64) -
 /// `file` to `IEND` (at most [`png_chunk_steps`], ending at a chunk that runs past the end of the file); then only the
 /// first IFD of the `eXIf` chunk is read, whatever its size ([`tiff_orientation`]), and the `iTXt` chunk if it is at
 /// most [`ORIENTATION_SPAN`].
-fn png_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Orientation> {
+fn png_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let (mut exif, mut xmp) = (None, None);
     let mut at = 8u64;
@@ -635,10 +647,10 @@ fn png_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Ori
         // past the chunk's CRC
         at = end + 4;
     }
-    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end)) {
+    if let Some(o) = exif.and_then(|(start, end)| exif_chunk_orientation(file, start, end, xmp_counts)) {
         return Some(o);
     }
-    let (start, size) = xmp?;
+    let (start, size) = xmp.filter(|_| xmp_counts)?;
     let chunk = read_within_span(file, start, size)?;
     // keyword\0 compression-flag compression-method language\0 translated\0 text
     let text = chunk.get(20..)?.splitn(3, |&c| c == 0).nth(2)?;
@@ -655,7 +667,7 @@ fn png_chunk_steps(len: u64) -> u64 {
 /// A PSD's or PSB's orientation as the import takes it, from its image resources: the file's start up to their end is
 /// read if it is at most [`PSD_RESOURCES_SPAN`]. They come before the layers and the image data, after the 26-byte
 /// header and the colour-mode data; each of those two sections starts with its length.
-fn psd_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Orientation> {
+fn psd_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let mut length = [0; 4];
     file.seek(SeekFrom::Start(26)).ok()?;
     file.read_exact(&mut length).ok()?;
@@ -669,7 +681,7 @@ fn psd_orientation(file: &mut (impl Read + Seek)) -> Option<lightcraft_meta::Ori
     file.rewind().ok()?;
     let mut bytes = Vec::new();
     (&mut *file).take(end).read_to_end(&mut bytes).ok()?;
-    lightcraft_meta::extract(&bytes).orientation
+    if xmp_counts { lightcraft_meta::extract(&bytes).orientation } else { lightcraft_meta::exif_orientation(&bytes) }
 }
 
 /// How far into a PSD or PSB [`psd_orientation`] reads.
@@ -679,7 +691,7 @@ const PSD_RESOURCES_SPAN: u64 = 16 * 1024 * 1024;
 /// block of a WebP's EXIF chunk; its offsets count from `start`, and nothing past `end` is read). Only the IFD's 12-byte
 /// entries are read (at most 65535 of them, under 1 MiB): its orientation tag, else (as [`lightcraft_meta::read_exif`]
 /// does) the XMP packet its tag 700 holds, read if it is at most [`ORIENTATION_SPAN`].
-fn tiff_orientation(file: &mut (impl Read + Seek), start: u64, end: u64) -> Option<lightcraft_meta::Orientation> {
+fn tiff_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     // where the `len` bytes at `offset` in the stream are in the file, when all of them are in the stream
     let within = |offset: u32, len: u64| {
         let at = start.checked_add(u64::from(offset))?;
@@ -716,7 +728,7 @@ fn tiff_orientation(file: &mut (impl Read + Seek), start: u64, end: u64) -> Opti
                 }
             }
             // BYTE or UNDEFINED, at an offset (a packet longer than the field's four bytes)
-            (700, 1 | 7) if count > 4 => xmp = Some((u32_of([v0, v1, v2, v3]), u64::from(count))),
+            (700, 1 | 7) if xmp_counts && count > 4 => xmp = Some((u32_of([v0, v1, v2, v3]), u64::from(count))),
             _ => {}
         }
     }
@@ -1679,12 +1691,12 @@ mod tests {
         let walked = (0..).find(|&n| n as u64 + 2 == steps(len(n)) && n as u64 + 3 > steps(len(n + 1))).unwrap();
         let (last, past) = (split(walked), split(walked + 1));
         assert_eq!(last.len() as u64, len(walked));
-        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&last)), o6);
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&last), true), o6);
         assert_eq!(lightcraft_meta::extract(&past).orientation, o6);
-        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&past)), None);
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&past), true), None);
         // image data split into chunks of a KiB is walked whatever its length, up to the limit
         let kib_chunks = png(&[vec![idat(1012); 6000], vec![exif_chunk.clone()]].concat());
-        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&kib_chunks)), o6);
+        assert_eq!(super::png_orientation(&mut std::io::Cursor::new(&kib_chunks), true), o6);
         assert_eq!(steps(u64::MAX), 1 << 20);
 
         // image resources that end exactly at the limit, and a byte past it
@@ -1692,10 +1704,10 @@ mod tests {
         let padding = vec![0; limit - 58 - exif.len().next_multiple_of(2)];
         let within = psd(0, &[(1039, &padding[..]), exif_res], 0);
         assert_eq!(within.len(), limit);
-        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&within)), o6);
+        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&within), true), o6);
         let past = psd(1, &[(1039, &padding[..]), exif_res], 0);
         assert_eq!(lightcraft_meta::extract(&past).orientation, o6);
-        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&past)), None);
+        assert_eq!(super::psd_orientation(&mut std::io::Cursor::new(&past), true), None);
     }
 
     #[test]

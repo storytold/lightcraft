@@ -40,6 +40,12 @@ pub fn file_tag_rows(bytes: &[u8]) -> Vec<TagRow> {
     craft_metadata::file_tag_rows(bytes)
 }
 
+/// The orientation the Exif in `bytes` states in its first IFD, leaving out one only an XMP packet states: the photo
+/// is shown by the Exif alone ([`extract`] still reports the XMP's).
+pub fn exif_orientation(bytes: &[u8]) -> Option<Orientation> {
+    embedded(bytes).exif.as_deref().and_then(exif::ifd0_orientation)
+}
+
 /// Sniff the container and collect its metadata blocks. Unknown containers yield an empty result.
 pub fn embedded(bytes: &[u8]) -> Embedded {
     if bytes.starts_with(b"8BPS") {

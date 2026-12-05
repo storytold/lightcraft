@@ -1396,6 +1396,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.xmp.is_empty() {
             match crate::sidecar::parse_sidecar_with(&src.xmp, crate::crs::Target::for_photo(&p), s.xmp.region_frame) {
                 Ok(mut sc) => {
+                    // regions read as drawn on the stored photo turn by the orientation the catalog gives it when the
+                    // packet states none (merge_into turns them only with an orientation)
+                    if sc.stored_regions && sc.orientation.is_none() {
+                        sc.orientation = Some(orientation);
+                    }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
                         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);

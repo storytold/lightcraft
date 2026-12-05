@@ -204,7 +204,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         ui,
         t,
         crate::i18n::tr(
-            "Applies to photos imported or read from file afterwards. To fix photos already in the library, select them and use Read Metadata from File.",
+            "Applies to photos imported or read from file afterwards. To fix photos already in the library that have an XMP sidecar, or are raw or JPEG files, select them and use Read Metadata from File.",
         ),
     );
     if !cfg!(target_arch = "wasm32") {
