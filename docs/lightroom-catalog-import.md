@@ -62,7 +62,9 @@ is also available through `library.importLightroom {"status":true}` during that 
 
 Original files are referenced in place. Ratings, picks/rejects, color labels, XMP metadata,
 hierarchical keywords, regular collections/collection sets, virtual copies and mapped develop
-settings are imported. Missing originals remain catalogued for relinking, count as added records and are reported
+settings are imported. A colour label keeps its colour when the catalog was made in a German, French, Spanish
+or Italian Lightroom, whose default label set names the colours in that language (`Rot`, `Rouge`, `Roja`,
+`Rossa`); XMP sidecars with these names are read the same way. Missing originals remain catalogued for relinking, count as added records and are reported
 separately from failures reading files that are present. Known-missing originals are not probed
 again. Previously browsed Local records join All Photos even when their originals are offline;
 their promotion is counted once and undone together with the catalog import.

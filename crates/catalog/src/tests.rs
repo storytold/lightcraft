@@ -1305,3 +1305,50 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     p.embedded_lens = None;
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
 }
+
+/// A Lightroom made in another language names its default colour labels in that language and keeps
+/// those names in its catalog and sidecars (`Rot`, `Rouge`, `Roja`, `Rossa`), so they stand for the
+/// colours too; a custom name still comes first, and a name no table has stays no label.
+#[test]
+fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
+    let mut c = Catalog::new();
+    for (name, label) in [
+        ("Rot", ColorLabel::Red),
+        ("Jaune", ColorLabel::Yellow),
+        ("Grün", ColorLabel::Green),
+        ("Azul", ColorLabel::Blue),
+        ("Púrpura", ColorLabel::Purple),
+        ("Rossa", ColorLabel::Red),
+        ("gialla", ColorLabel::Yellow),
+        ("VIOLET", ColorLabel::Purple),
+    ] {
+        assert_eq!(c.label_from_name(name), Some(label), "{name}");
+    }
+    assert_eq!(c.label_from_name("Orange"), None);
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
+    assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
+}
+
+/// A rule the check accepts with a Lightroom label name (`label is Rot`) picks the photos with that
+/// colour, and `isNot` leaves them out, as with the English name.
+#[test]
+fn a_label_rule_with_a_lightroom_name_matches_its_colour() {
+    let mut c = Catalog::new();
+    let mut add = |label: Option<ColorLabel>| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "p.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.label = label;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let red = add(Some(ColorLabel::Red));
+    let blue = add(Some(ColorLabel::Blue));
+    let none = add(None);
+    let matched = |c: &Catalog, op: &str| {
+        let rules: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "label", "op": op, "value": "Rot"}]})).unwrap();
+        assert!(rules.check(c).is_empty(), "{:?}", rules.check(c));
+        c.photos().filter(|p| rules.matches(p, c)).map(|p| p.id).collect::<Vec<_>>()
+    };
+    assert_eq!(matched(&c, "is"), vec![red]);
+    assert_eq!(matched(&c, "isNot"), vec![blue, none]);
+}
