@@ -165,6 +165,9 @@ pub struct SidecarData {
     /// [`merge_into`] puts boxes drawn on the photo as stored where the upright photo has them (#2674).
     pub regions_drawn_on: Option<(f64, f64)>,
     pub orientation: Option<lightcraft_meta::Orientation>,
+    /// How to turn the regions when the photo's pixels were turned after they were drawn (no quarter turn stated, a
+    /// frame of the other shape): [`lightcraft_meta::XmpData::regions_turn`].
+    pub regions_turn: Option<lightcraft_meta::Orientation>,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
@@ -214,6 +217,7 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
         regions_drawn_on: d.regions_drawn_on(),
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: d.regions_drawn_on().and(m.orientation),
+        regions_turn: d.regions_drawn_on().map(|_| d.regions_turn()),
         captured: m.capture_time.map(|d| d.to_iso()),
         ..Default::default()
     };
@@ -343,12 +347,17 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         m.keywords = k.clone();
     }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
-        // (the photo's size is the upright one)
-        if let (Some(drawn_on), Some(o)) = (sc.regions_drawn_on, sc.orientation) {
-            let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
-            lightcraft_meta::upright_regions(&mut m.regions, drawn_on, o, stored);
-        }
+        m.regions = match sc.regions_drawn_on {
+            // placed as import places them (CodeRabbit on #4378): the photo's size is the upright one, so a quarter
+            // turn's stored size is the other way round
+            Some(drawn_on) => {
+                let o = sc.orientation.unwrap_or_default();
+                let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+                let turn = sc.regions_turn.unwrap_or(lightcraft_meta::Orientation::Rotate90);
+                lightcraft_meta::RegionsAsDrawn { regions: r.clone(), drawn_on, turn }.placed(o, stored)
+            }
+            None => r.clone(),
+        };
     }
     let develop = match &sc.develop {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
