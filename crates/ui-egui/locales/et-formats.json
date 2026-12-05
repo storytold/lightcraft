@@ -282,6 +282,7 @@
   "{name} value": "{name} väärtus",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} – lähtestamiseks topeltklõpsa",
+  "{next} was not imported: {e}": "{next} jäi importimata: {e}",
   "{n} JPEG files": "{n} JPEG-faili",
   "{n} Local photo{} skipped: albums hold library photos (Add to My Photos first)": "Kohalikest fotodest jäeti {n} vahele{:.0}: albumitesse saab lisada fotokogu fotosid (lisa esmalt Minu fotodesse)",
   "{n} added to Apple Photos": "Apple Photosesse lisatud: {n}",

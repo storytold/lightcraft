@@ -717,7 +717,11 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
     ui.spacing_mut().item_spacing.y = 3.0;
     let photo_suffix = if crate::i18n::language() == crate::i18n::Locale::Et {
         if photos == 1 { "" } else { "t" }
-    } else if photos == 1 { "" } else { "s" };
+    } else if photos == 1 {
+        ""
+    } else {
+        "s"
+    };
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", photo_suffix, n = photos)).color(t.text_dim));
 
     let close = templates_section(app, ui, t, pu);
