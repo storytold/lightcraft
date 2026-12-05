@@ -81,6 +81,33 @@ pub struct Tokens {
     /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
     pub caution: Color32,
     pub mask_overlay: Color32,
+    // The Map view's marks. They are drawn on map tiles, which are pictures no theme changes, so every
+    // theme starts from the same colours, picked to stand out on light streets, green parks and blue
+    // water; a theme that needs others sets them here.
+    /// A photo's pin, and the pins' legend dot.
+    pub map_pin: Color32,
+    /// A selected photo's pin, and a cluster badge with a selected photo in it.
+    pub map_pin_selected: Color32,
+    /// A cluster's badge.
+    pub map_badge: Color32,
+    /// The outline of a mark, and of a hovered one.
+    pub map_edge: Color32,
+    pub map_edge_hover: Color32,
+    /// Text and dots on a mark, and dark text on the light selected badge.
+    pub map_mark_text: Color32,
+    pub map_mark_text_on_light: Color32,
+    /// The selected-count bubble on a badge.
+    pub map_selected_bubble: Color32,
+    /// The tile credit: dark text on a light plate, as on the tiles it sits on.
+    pub map_credit_text: Color32,
+    pub map_credit_plate: Color32,
+    /// A saved location's circle, a private one's, and the name written over the map.
+    pub map_location: Color32,
+    pub map_location_private: Color32,
+    pub map_location_label: Color32,
+    /// A track log, and the casing that lifts it off the tiles.
+    pub map_track: Color32,
+    pub map_track_casing: Color32,
     // metrics (points)
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
@@ -164,6 +191,21 @@ impl Default for Tokens {
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
             mask_overlay: Color32::from_rgba_unmultiplied(0xe0, 0x20, 0x30, 110),
+            map_pin: Color32::from_rgb(255, 115, 0),
+            map_pin_selected: Color32::from_rgb(255, 204, 0),
+            map_badge: Color32::from_rgb(240, 100, 20),
+            map_edge: Color32::from_black_alpha(170),
+            map_edge_hover: Color32::WHITE,
+            map_mark_text: Color32::WHITE,
+            map_mark_text_on_light: Color32::BLACK,
+            map_selected_bubble: Color32::from_rgb(30, 110, 230),
+            map_credit_text: Color32::from_gray(38),
+            map_credit_plate: Color32::from_rgba_premultiplied(205, 205, 205, 205),
+            map_location: Color32::from_rgb(255, 204, 0),
+            map_location_private: Color32::from_rgb(230, 80, 80),
+            map_location_label: Color32::from_gray(20),
+            map_track: Color32::from_rgb(0xff, 0x3d, 0x8b),
+            map_track_casing: Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0),
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
