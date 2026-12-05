@@ -39,7 +39,7 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Lens Blur's depth
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
     /// these defaults out so existing settings keep their hashes.
@@ -57,6 +57,12 @@ impl DevelopSettings {
         if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // Focusing by depth and the depth map are left out while unused too: a copy from a photo without them must
+        // switch depth off and clear the map
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            lens_blur.insert("depth".into(), Value::Bool(self.lens_blur.depth));
+            lens_blur.entry("depth_map").or_insert(Value::Null);
         }
         v
     }
@@ -594,6 +600,23 @@ mod tests {
         let back = DevelopSettings::from_json(&with.to_json()).unwrap();
         assert_eq!(back.lens_blur, with.lens_blur);
         assert_ne!(with.hash64(), original.hash64());
+    }
+
+    #[test]
+    fn copying_lens_blur_without_depth_switches_depth_off_and_clears_the_map() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.depth = true;
+        target.lens_blur.depth_map = DepthMap::from_bytes(2, 2, &[0, 85, 170, 255]);
+        let source = DevelopSettings::default();
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert!(!pasted.lens_blur.depth);
+        assert!(pasted.lens_blur.depth_map.is_none());
+        let group = extract_groups(&source, &[SettingsGroup::LensBlur]);
+        let copied = apply_partial(&target, &group, 1.0);
+        assert!(!copied.lens_blur.depth);
+        assert!(copied.lens_blur.depth_map.is_none());
+        // the stored JSON (and hash) of the copy is still a photo without depth
+        assert_eq!(copied.hash64(), source.hash64());
     }
 
     #[test]
