@@ -36,12 +36,19 @@ pub struct Filter {
     /// Any of these labels (the filter bar's multi-select); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<ColorLabel>,
+    /// The photos without a colour label, as one more choice of the `labels` multi-select (the
+    /// filter bar's No label button): a photo passes with one of `labels` or with no label.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlabeled: bool,
     /// Any of these flags (the filter bar's multi-select: Picked and Unflagged hide only the
     /// rejects); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
     pub edited: Option<bool>,
+    /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_copy: Option<bool>,
     pub album: Option<AlbumId>,
     /// Show "Recently Deleted" instead of the library.
     pub deleted: bool,
@@ -152,6 +159,10 @@ fn shuffle_rank(seed: u64, id: PhotoId) -> u64 {
 pub(crate) struct Prepared {
     root: Option<String>,
     only: Option<std::collections::HashSet<PhotoId>>,
+    /// The search words ([`Filter::tokens`]).
+    tokens: Vec<String>,
+    /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
+    whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
     /// `None` tests them as written.
     rules: Option<crate::RuleSet>,
@@ -186,8 +197,8 @@ fn unquote(s: &str) -> &str {
     s.strip_prefix('"').map_or(s, |inner| inner.strip_suffix('"').unwrap_or(inner))
 }
 
-fn token_matches(p: &Photo, tok: &str) -> bool {
-    let t = tok.to_lowercase();
+/// Whether the word `t` (lower-cased) is in `p`, as a field of it or as plain text.
+fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
     // a token that starts with a quote is a phrase, even with a colon in it
     if let Some((field, quoted)) = t.split_once(':').filter(|_| !t.starts_with('"')) {
         let val = unquote(quoted);
@@ -231,20 +242,36 @@ fn token_matches(p: &Photo, tok: &str) -> bool {
             "name" | "file" => p.file_name.to_lowercase().contains(val),
             // Not a known field: the colon is part of a plain word ("10:30", "Re:"), its value unquoted
             // (`re:"a b"` is the text `re:a b`).
-            _ if val.len() != quoted.len() => text_matches(p, &format!("{field}:{val}")),
-            _ => text_matches(p, &t),
+            _ if val.len() != quoted.len() => hay.contains(&format!("{field}:{val}")),
+            _ => hay.contains(t),
         };
     }
-    text_matches(p, unquote(&t))
+    hay.contains(unquote(t))
 }
 
-/// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens, location,
-/// format, a keyword or the name of a person (a named face) of `p`.
-fn text_matches(p: &Photo, t: &str) -> bool {
-    let hay = [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format];
-    hay.iter().any(|h| h.to_lowercase().contains(t))
-        || p.meta.keywords.iter().any(|k| k.to_lowercase().contains(t))
-        || p.people().iter().any(|n| n.to_lowercase().contains(t))
+/// A photo's lower-cased text for the free-text search: the one the catalog keeps when `p` is its
+/// own photo and a pass over the library made them ([`Prepared::whole`]), else made when first asked.
+struct Hay<'a> {
+    p: &'a Photo,
+    cat: &'a Catalog,
+    whole: bool,
+    kept: std::cell::OnceCell<Option<&'a crate::index::PhotoText>>,
+    own: std::cell::OnceCell<crate::index::PhotoText>,
+}
+
+impl Hay<'_> {
+    fn text(&self) -> &crate::index::PhotoText {
+        match self.kept.get_or_init(|| self.cat.search_text(self.p, self.whole)) {
+            Some(t) => t,
+            None => self.own.get_or_init(|| crate::index::PhotoText::of(self.p)),
+        }
+    }
+
+    /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
+    /// is read from the fields themselves, for the joined text separates them with NUL.
+    fn contains(&self, t: &str) -> bool {
+        if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) }
+    }
 }
 
 /// Whether `p` has a named face region called `name` (case-insensitive).
@@ -254,15 +281,22 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
-    /// The labels that `label` and `labels` let through together (they AND), in `labels`' order;
-    /// `None` when neither is set, empty when they exclude each other. The chip and the filter
+    /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
+    /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
+    /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
     /// bar's buttons show this, so they match what is filtered.
     pub fn labels_shown(&self) -> Option<Vec<ColorLabel>> {
-        match (self.label, self.labels.is_empty()) {
+        match (self.label, self.labels.is_empty() && !self.unlabeled) {
             (None, true) => None,
             (Some(l), true) => Some(vec![l]),
             (l, false) => Some(self.labels.iter().copied().filter(|x| l.is_none_or(|l| l == *x)).collect()),
         }
+    }
+
+    /// Whether the photos without a label are let through by the label rules: [`Filter::unlabeled`]
+    /// is on and `label` (one colour) doesn't exclude them. The No label button is lit by this.
+    pub fn unlabeled_shown(&self) -> bool {
+        self.unlabeled && self.label.is_none()
     }
 
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).
@@ -273,6 +307,12 @@ impl Filter {
     /// [`Filter::describe`] naming the albums its rules test (`RuleSet::describe_with`).
     pub fn describe_with(&self, cat: &crate::Catalog) -> String {
         self.describe_in(Some(cat))
+    }
+
+    /// Whether the rating rule narrows the view. Only "at least no stars" lets every photo through:
+    /// "exactly" or "at most" no stars shows the unrated photos, as in Lightroom's filter bar (#3417).
+    pub fn rating_filters(&self) -> bool {
+        self.rating > 0 || self.rating_op != RatingOp::AtLeast
     }
 
     /// The flags that `flag` and `flags` let through together (they AND), in the filter bar's
@@ -288,7 +328,7 @@ impl Filter {
 
     fn describe_in(&self, cat: Option<&crate::Catalog>) -> String {
         let mut v: Vec<String> = Vec::new();
-        if self.rating > 0 {
+        if self.rating_filters() {
             let op = match self.rating_op {
                 RatingOp::AtLeast => "≥",
                 RatingOp::Exactly => "=",
@@ -305,14 +345,18 @@ impl Filter {
         if let Some(l) = self.label {
             v.push(format!("label {}", format!("{l:?}").to_lowercase()));
         }
-        if !self.labels.is_empty() {
-            v.push(format!("label {}", self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).collect::<Vec<_>>().join(" or ")));
+        if !self.labels.is_empty() || self.unlabeled {
+            let names = self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).chain(self.unlabeled.then(|| "none".to_string()));
+            v.push(format!("label {}", names.collect::<Vec<_>>().join(" or ")));
         }
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
         }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
+        }
+        if let Some(c) = self.virtual_copy {
+            v.push(if c { "virtual copies".into() } else { "originals".into() });
         }
         for (name, val) in [
             ("keyword", &self.keyword),
@@ -356,13 +400,13 @@ impl Filter {
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         // one photo: its rules are tested as written (ordering them would cost more than it saves)
-        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, rules: None })
+        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, tokens: self.tokens(), whole: false, rules: None })
     }
 
     /// [`Filter::prepare`] for testing one photo at a time, with what each needs worked out once
     /// (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        Prepared { root: self.library_root(), only: None, rules: self.ordered_rules(cat) }
+        Prepared { root: self.library_root(), only: None, tokens: self.tokens(), whole: false, rules: self.ordered_rules(cat) }
     }
 
     /// The rule set to test, cheapest rule first: once per prepared filter, not per photo. `None`
@@ -376,14 +420,21 @@ impl Filter {
     }
 
     /// What [`Filter::matches_in`] needs worked out once for a pass over many photos rather than
-    /// once per photo: the library folder's identity, the `only` ids as a set and the rules in the
-    /// order to test them.
+    /// once per photo: the library folder's identity, the `only` ids as a set, the search words and the
+    /// rules in the order to test them.
     pub(crate) fn prepare(&self, cat: &Catalog) -> Prepared {
         Prepared {
             root: self.library_root(),
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
+            tokens: self.tokens(),
+            whole: true,
             rules: self.ordered_rules(cat),
         }
+    }
+
+    /// The search words ([`search_tokens`]), lower-cased (as `str::to_lowercase` does, once per query, not once per photo).
+    fn tokens(&self) -> Vec<String> {
+        search_tokens(&self.text).map(str::to_lowercase).collect()
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -410,7 +461,7 @@ impl Filter {
                 }
             }
         }
-        if self.rating > 0 {
+        if self.rating_filters() {
             let ok = match self.rating_op {
                 RatingOp::AtLeast => p.rating >= self.rating,
                 RatingOp::Exactly => p.rating == self.rating,
@@ -426,12 +477,15 @@ impl Filter {
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;
         }
+        if self.virtual_copy.is_some_and(|c| c != p.copy_of.is_some()) {
+            return false;
+        }
         if let Some(rs) = &self.rule_set
             && !prepared.rules.as_ref().unwrap_or(rs).matches(p, cat)
         {
             return false;
         }
-        if !self.labels.is_empty() && !p.label.is_some_and(|l| self.labels.contains(&l)) {
+        if (!self.labels.is_empty() || self.unlabeled) && !p.label.map_or(self.unlabeled, |l| self.labels.contains(&l)) {
             return false;
         }
         if !self.flags.is_empty() && !self.flags.contains(&p.flag) {
@@ -510,7 +564,11 @@ impl Filter {
         {
             return false;
         }
-        search_tokens(&self.text).all(|tok| token_matches(p, tok))
+        if prepared.tokens.is_empty() {
+            return true;
+        }
+        let hay = Hay { p, cat, whole: prepared.whole, kept: std::cell::OnceCell::new(), own: std::cell::OnceCell::new() };
+        prepared.tokens.iter().all(|t| token_matches(p, t, &hay))
     }
 }
 

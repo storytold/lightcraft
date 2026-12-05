@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -79,6 +79,57 @@ fn tools_list_has_helpers_and_every_command() {
     assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("cmd_")));
 }
 
+/// A backend whose first `engine.commands` call fails, as a `--connect` server does before the app runs.
+struct LateApp {
+    inner: Headless,
+    failed_once: bool,
+}
+
+impl Backend for LateApp {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "engine.commands" && !self.failed_once {
+            self.failed_once = true;
+            return Err("not reachable".into());
+        }
+        self.inner.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// #5041: a client that listed tools before the app was up is told when the command tools appear.
+#[test]
+fn command_tools_are_announced_once_the_app_is_reachable() {
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    ];
+    let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    let mut out = Vec::new();
+    let mut s = Server::new(Box::new(LateApp { inner: Headless::demo(), failed_once: false }));
+    s.serve(std::io::Cursor::new(input.into_bytes()), &mut out).unwrap();
+    let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let at = |pred: &dyn Fn(&Value) -> bool| out.iter().position(pred);
+    let reply = |id: u64| at(&|m| m["id"] == id).unwrap();
+    let changed: Vec<usize> = (0..out.len()).filter(|&i| out[i]["method"] == "notifications/tools/list_changed").collect();
+    let cmd_count =
+        |id: u64| out[reply(id)]["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("cmd_")).count();
+
+    assert_eq!(out[reply(1)]["result"]["capabilities"]["tools"]["listChanged"], true);
+    assert_eq!(cmd_count(2), 0);
+    assert_eq!(changed.len(), 1);
+    assert!(reply(3) < changed[0] && changed[0] < reply(4));
+    assert!(cmd_count(4) > cmd_count(2));
+    assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -92,11 +143,13 @@ fn import_tool_copies_with_a_folder_template() {
     file_dated_2026_01_14(&src.join("a.png"));
     let mut b = Headless::demo();
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
-    let args =
-        json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}"});
+    let backup = base.join("backup");
+    let args = json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}",
+                      "backup": backup.to_string_lossy()});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
     assert!(dest.join("2026").join("20260114").join("a.png").is_file());
+    assert!(backup.join("2026").join("20260114").join("a.png").is_file(), "the backup mirrors the destination");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -325,6 +378,18 @@ fn command_tools_run_commands() {
     let r = call_tool(&mut b, "cmd_edit_undo", &json!({}));
     assert!(!r.is_error);
     assert_eq!(b.session.catalog.photo(first).unwrap().rating, 0);
+}
+
+#[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let (tools, _) = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
 }
 
 #[test]
@@ -600,5 +665,88 @@ fn render_and_screenshot_pngs_go_through_a_private_folder() {
         assert!(!dir.exists(), "{} was left behind", dir.display());
         assert!(!folders.contains(&dir), "{} was used twice", dir.display());
         folders.push(dir);
+    }
+}
+
+/// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
+/// (400) for one integer enum, so no helper tool declares one.
+#[test]
+fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
+    fn check(at: &str, v: &Value, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("enum")
+                    && !e.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
+                    bad.push(format!("{at}: {e}"));
+                }
+                for (k, x) in m {
+                    check(&format!("{at}.{k}"), x, bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| check(&format!("{at}[{i}]"), x, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for has_ui in [false, true] {
+        for t in crate::tools::helper_tools(has_ui) {
+            check(t["name"].as_str().unwrap_or("?"), &t["inputSchema"], &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "non-string enums: {bad:?}");
+}
+
+/// A wrong type or a missing required argument is an error naming the argument, not a silent default.
+#[test]
+fn helper_arguments_are_checked_for_type_and_required_keys() {
+    use crate::tools::check_args;
+    let rejected = [
+        ("render_photo", json!({"size": "800"}), "size"),
+        ("set_develop", json!({"values": {"light.exposure": "0.5"}}), "light.exposure"),
+        ("select_photos", json!({"ids": 3}), "ids"),
+        ("select_photos", json!({"ids": ["a"]}), "ids[0]"),
+        ("render_photo", json!({"size": 800.5}), "size"),
+        ("render_photo", json!({"size": 800.0}), "size"),
+        ("import", json!({"paths": "/a.jpg"}), "paths"),
+        ("apply_preset", json!({}), "preset"),
+        ("apply_preset", Value::Null, "preset"),
+        ("crop", json!({"rect": [0, 0, 1]}), "rect"),
+        ("command_batch", json!({"steps": [{"params": {}}]}), "steps[0].id"),
+        ("command_run", json!({"id": null}), "id"),
+    ];
+    for (tool, args, arg) in rejected {
+        let e = check_args(tool, &args).expect_err(&format!("{tool} {args} should be rejected"));
+        assert!(e.contains(arg) && e.contains(tool), "{tool} {args}: {e}");
+    }
+    let accepted = [
+        ("render_photo", json!({"size": 800})),
+        ("set_develop", json!({"values": {"light.exposure": 0.5}})),
+        ("select_photos", json!({"ids": [1, 2]})),
+        ("apply_preset", json!({"preset": "p", "amount": 50})),
+        ("command_list", Value::Null),
+        // handlers read a null optional argument as "not given"
+        ("command_run", json!({"id": "catalog.stats", "params": null})),
+        ("render_preview", json!({"id": null, "max_side": 512})),
+        ("command_batch", json!({"steps": [{"id": "catalog.stats", "params": null}]})),
+        // generated command tools are not checked here
+        ("cmd_photo_rate", json!({"rating": "four"})),
+    ];
+    for (tool, args) in accepted {
+        assert_eq!(check_args(tool, &args), Ok(()), "{tool} {args}");
+    }
+    // a non-object stays an error, and so does a misspelled key
+    assert!(check_args("render_photo", &json!(3)).is_err());
+    assert!(check_args("render_photo", &json!({"sizee": 1})).unwrap_err().contains("sizee"));
+}
+
+/// A schema whose `required` names a key it does not declare could never be satisfied.
+#[test]
+fn every_required_helper_argument_is_declared() {
+    for t in crate::tools::helper_tools(true) {
+        let schema = &t["inputSchema"];
+        for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            assert!(schema["properties"].get(k).is_some(), "{}: required `{k}` is not a property", t["name"]);
+        }
     }
 }
