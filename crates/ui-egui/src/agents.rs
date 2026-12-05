@@ -128,6 +128,13 @@ mod tests {
     use craft::automation::client::ControlClient;
     use std::time::{Duration, Instant};
 
+    /// Held by the tests that start a link: on Windows its token-file check starts `whoami` and
+    /// PowerShell, and two at once on a loaded machine could fail the check (no port, no retry).
+    fn one_link_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lightcraft-agents-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -140,6 +147,7 @@ mod tests {
     /// requests, its reply going back to that client; off, it stops and the connection file goes.
     #[test]
     fn the_link_follows_the_switch_and_hands_requests_to_the_app() {
+        let _one = one_link_at_a_time();
         let dir = temp("switch");
         let ctx = egui::Context::default();
         let link = AgentLink::new(Some(dir.clone()), "LightCraft test");
@@ -175,6 +183,7 @@ mod tests {
     /// The server refuses a client that signs in with the wrong token: nothing reaches the app.
     #[test]
     fn a_wrong_token_is_refused() {
+        let _one = one_link_at_a_time();
         let dir = temp("token");
         let ctx = egui::Context::default();
         let mut agents = Agents::new(AgentLink::new(Some(dir.clone()), "LightCraft test"), AgentSwitch::fixed(true, true), Some(dir.clone()));
