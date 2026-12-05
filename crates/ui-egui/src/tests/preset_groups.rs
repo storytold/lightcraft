@@ -136,6 +136,25 @@ fn renaming_a_padded_group_unchanged_keeps_its_name() {
     assert!(h.app.session.presets.iter().any(|p| p.id == id && p.group == " Padded "));
 }
 
+/// A rename prompt left open while another library opens renames nothing there.
+#[test]
+fn a_stale_group_rename_renames_nothing() {
+    let (mut h, ids) = app();
+    let library = h.app.session.library_generation();
+    let prompt = |library: u64| Dialog::TextPrompt {
+        title: "Rename Preset Group".into(),
+        hint: "Group name".into(),
+        value: "AAA Ours".into(),
+        command: "preset.renameGroup".into(),
+        params: json!({"name": "AAA Mine", "library": library}),
+        key: "to".into(),
+    };
+    assert!(crate::dialogs::confirm_dialog(&mut h.app, &prompt(library + 1)).is_err());
+    assert!(h.app.session.presets.iter().filter(|p| ids.contains(&p.id)).all(|p| p.group == "AAA Mine"));
+    crate::dialogs::confirm_dialog(&mut h.app, &prompt(library)).unwrap();
+    assert!(h.app.session.presets.iter().filter(|p| ids.contains(&p.id)).all(|p| p.group == "AAA Ours"));
+}
+
 /// The question reads right for a group of one preset.
 #[test]
 fn deleting_a_group_of_one_preset_says_so() {

@@ -449,7 +449,7 @@ fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuri
             "Group name",
             &group.name,
             "preset.renameGroup",
-            json!({"name": group.name}),
+            json!({"name": group.name, "library": app.session.library_generation()}),
             "to",
         );
     }
