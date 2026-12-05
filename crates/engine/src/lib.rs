@@ -1005,14 +1005,17 @@ impl Session {
             let mut net: Option<rename::StemShare> = None;
             let mut first: Option<rename::StemShare> = None;
             let mut sibling = false;
+            // whether the photo owned the stem packet where it started: the merged move leaves from there
+            let mut owned_at_start: Option<bool> = None;
             for ((i, before), after) in befores.iter().zip(afters) {
                 if before == after {
                     continue;
                 }
                 let Some(share) = steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) else { continue };
+                owned_at_start.get_or_insert(matches!(share, rename::StemShare::Owner | rename::StemShare::Demoted));
                 match share {
                     rename::StemShare::Demoted | rename::StemShare::DemotedAlone | rename::StemShare::Promoted => {
-                        // (a promotion and a demotion of either kind cancel; the first demotion's kind stands)
+                        // (a promotion and a demotion of either kind cancel)
                         net = if net.is_some_and(|n| (n == rename::StemShare::Promoted) != (share == rename::StemShare::Promoted)) {
                             None
                         } else {
@@ -1025,6 +1028,13 @@ impl Session {
                     }
                 }
             }
+            // A demotion moves the packet if the photo owned it where the merged move starts, else it copies it
+            // when another file on disk still shares it.
+            let net = net.map(|n| match n {
+                rename::StemShare::Demoted | rename::StemShare::DemotedAlone if owned_at_start == Some(true) => rename::StemShare::Demoted,
+                rename::StemShare::Demoted | rename::StemShare::DemotedAlone => rename::StemShare::DemotedAlone,
+                other => other,
+            });
             let decided = net.or(sibling.then_some(rename::StemShare::Sibling)).or(first);
             if let Some(share) = decided {
                 // (the merged step's move is the first rename's: from where the photo started to where it is now)
