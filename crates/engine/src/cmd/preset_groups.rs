@@ -18,7 +18,8 @@ fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
 /// The name of a group that exists, exactly as stored: an imported group's name can have spaces
 /// around it or run long, and trimming it would act on another group.
 fn existing_group_param(p: &Value, key: &str, c: &str) -> Result<String> {
-    str_param(p, key).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
+    // an empty name is a group too, when a preset was made in it: each command checks the group exists
+    str_param(p, key).map(str::to_string).ok_or_else(|| bad(c, format!("missing {key}")))
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {

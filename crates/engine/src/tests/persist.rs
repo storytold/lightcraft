@@ -657,6 +657,25 @@ fn opening_another_library_over_unsaved_settings_fails_and_keeps_this_one() {
     assert!(String::from_utf8_lossy(&prefs).contains(&id.0.to_string()), "written before the switch");
 }
 
+/// The same for presets.json: a preset group made while it can't be written isn't dropped by
+/// opening another library, which fails until it is written.
+#[test]
+fn opening_another_library_over_unsaved_presets_fails_and_keeps_this_one() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    files.set_failing(true);
+    s.execute("preset.createGroup", &json!({"name": "Clients"})).unwrap();
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    let e = s.open_library_in(other, false).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.presets.created_groups().contains("Clients"), "this library's group is still held");
+    files.set_failing(false);
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(other, false).unwrap();
+    let presets = files.files.files.lock().unwrap().get("presets.json").cloned().unwrap_or_default();
+    assert!(String::from_utf8_lossy(&presets).contains("Clients"), "written before the switch");
+}
+
 /// Opening another library while this one's changes are still queued (the catalog log couldn't
 /// take them) fails, and this library stays open with them queued; once the log can, they land.
 #[test]
