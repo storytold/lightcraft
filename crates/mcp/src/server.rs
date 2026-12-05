@@ -24,7 +24,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
 const INSTRUCTIONS: &str = "LightCraft is a non-destructive photo library and raw developer (a Lightroom alternative). \
-Photos have integer ids; most editing acts on the *active* photo (`set_develop`, `crop` and `export` with an explicit photo id end the current edit interaction, replace the selection with that one photo and make it active; `get_develop` and `render_photo` do not change the selection). \
+Photos have integer ids; most editing acts on the *active* photo (`set_develop`, `crop` and `export` with an explicit photo id end the current edit interaction, replace the selection with that one photo and make it active; `get_develop` and `render_photo` do not change the selection; the resources `lightcraft://photo/{id}` and `lightcraft://develop/{id}` read any photo without changing it). \
 Typical loop: query_photos → select_photos (or pass id) → list_controls → set_develop {values: {\"light.exposure\": 0.5}} → \
 render_preview to look at the result → export. Positions (crop rects, mask points, brush strokes) are normalized image \
 coordinates 0..1 with the origin at the top-left. Every action is a command: command_list shows ids and parameter \
@@ -38,12 +38,19 @@ pub const PHOTOS_URI: &str = "lightcraft://photos";
 pub const PHOTO_URI: &str = "lightcraft://photo/active";
 pub const DEVELOP_URI: &str = "lightcraft://develop/active";
 pub const CONTROLS_URI: &str = "lightcraft://controls";
+/// Resource templates: any photo by id, without changing the selection.
+pub const PHOTO_TEMPLATE: &str = "lightcraft://photo/{id}";
+pub const DEVELOP_TEMPLATE: &str = "lightcraft://develop/{id}";
 
 /// An MCP server bound to one backend.
 pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
     command_tools: bool,
+    /// The last `tools/list` could not include the command tools (the backend was unreachable).
+    commands_unlisted: bool,
+    /// Notifications queued for the client, drained by [`Self::take_notifications`].
+    outbox: Vec<String>,
     wire: Option<progress::Wire>,
     current: Option<(Value, Option<Value>)>,
     suppress: Arc<AtomicBool>,
@@ -61,9 +68,30 @@ fn resource(uri: &str, name: &str, title: &str, description: &str) -> Value {
     json!({"uri": uri, "name": name, "title": title, "description": description, "mimeType": "application/json"})
 }
 
+fn resource_template(uri_template: &str, name: &str, title: &str, description: &str) -> Value {
+    json!({"uriTemplate": uri_template, "name": name, "title": title, "description": description, "mimeType": "application/json"})
+}
+
+/// A photo id in a resource URI: digits only (no sign, no extra path segments).
+fn photo_id(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, command_tools: true, wire: None, current: None, suppress: Arc::new(AtomicBool::new(false)) }
+        Self {
+            backend,
+            initialized: false,
+            command_tools: true,
+            commands_unlisted: false,
+            outbox: Vec::new(),
+            wire: None,
+            current: None,
+            suppress: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
@@ -88,6 +116,13 @@ impl Server {
     /// For a process serving stdin, use [`Self::serve_stdio`] instead.
     pub fn serve(&mut self, input: impl BufRead + Send, output: impl Write + Send) -> std::io::Result<()> {
         self.serve_wire(input, output)
+    }
+
+    /// Drain the notifications the server queued while handling requests (currently
+    /// `notifications/tools/list_changed`, once the command tools become listable). Send each line
+    /// to the client after the reply that [`Self::handle_line`] returned; [`Self::serve`] does this itself.
+    pub fn take_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbox)
     }
 
     /// Handle one line; returns the reply line (None for notifications and blank lines).
@@ -139,6 +174,9 @@ impl Server {
         self.suppress.store(false, Ordering::Relaxed);
         let result = self.request(method, &params);
         self.current = None;
+        if matches!(method, "tools/call" | "resources/read") {
+            self.announce_commands_when_listable();
+        }
         if self.suppress.swap(false, Ordering::Relaxed) {
             return None;
         }
@@ -166,7 +204,7 @@ impl Server {
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
                 Ok(json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
                     "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
                 }))
@@ -174,7 +212,8 @@ impl Server {
             "ping" => Ok(json!({})),
             "tools/list" => {
                 let command_tools = self.command_tools;
-                let tools = self.guarded(|b| tool_definitions(b, command_tools)).map_err(|e| (INTERNAL_ERROR, e))?;
+                let (tools, unlisted) = self.guarded(|b| tool_definitions(b, command_tools)).map_err(|e| (INTERNAL_ERROR, e))?;
+                self.note_unlisted(unlisted);
                 Ok(json!({"tools": tools}))
             }
             "tools/call" => {
@@ -205,26 +244,40 @@ impl Server {
                 resource(DEVELOP_URI, "develop", "Develop settings", "The active photo's full develop settings JSON (develop.get)"),
                 resource(CONTROLS_URI, "controls", "Develop controls", "Every develop slider with id, range, default and current value (develop.controls)"),
             ]})),
-            "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+            "resources/templates/list" => Ok(json!({"resourceTemplates": [
+                resource_template(PHOTO_TEMPLATE, "photo", "Photo by id", "Everything about one photo, by id; the selection is unchanged (photo.inspect)"),
+                resource_template(DEVELOP_TEMPLATE, "develop-by-id", "Develop settings by id", "One photo's full develop settings JSON, by id; the selection is unchanged (develop.get)"),
+            ]})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing `uri`".to_string()))?;
-                let cmd = match uri {
-                    DOCUMENT_URI | COMMANDS_URI => "",
-                    LIBRARY_URI => "library.state",
-                    PHOTOS_URI => "catalog.query",
-                    PHOTO_URI => "photo.inspect",
-                    DEVELOP_URI => "develop.get",
-                    CONTROLS_URI => "develop.controls",
-                    _ => return Err((RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))),
+                // `lightcraft://photo/<id>` and `lightcraft://develop/<id>`: the command with `{id}` (no selection change)
+                let by_id = |prefix: &str, cmd: &'static str| Some((cmd, photo_id(uri.strip_prefix(prefix)?)?));
+                let (cmd, id) = match uri {
+                    DOCUMENT_URI | COMMANDS_URI => ("", None),
+                    LIBRARY_URI => ("library.state", None),
+                    PHOTOS_URI => ("catalog.query", None),
+                    PHOTO_URI => ("photo.inspect", None),
+                    DEVELOP_URI => ("develop.get", None),
+                    CONTROLS_URI => ("develop.controls", None),
+                    _ => match by_id("lightcraft://photo/", "photo.inspect").or_else(|| by_id("lightcraft://develop/", "develop.get")) {
+                        Some((cmd, id)) => (cmd, Some(id)),
+                        None => return Err((RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))),
+                    },
                 };
                 let v = self
                     .guarded(|b| match uri {
                         DOCUMENT_URI => doc_inspect(b),
                         COMMANDS_URI => b.call("engine.commands", json!({})),
-                        _ => b.call("engine.execute", json!({"command": cmd, "params": {}})),
+                        _ => b.call("engine.execute", json!({"command": cmd, "params": id.map_or(json!({}), |id| json!({"id": id}))})),
                     })
                     .and_then(|v| v)
-                    .map_err(|e| (INTERNAL_ERROR, e))?;
+                    .map_err(|e| {
+                        if id.is_some() && e.contains("no such photo") {
+                            (RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))
+                        } else {
+                            (INTERNAL_ERROR, e)
+                        }
+                    })?;
                 Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
@@ -233,6 +286,27 @@ impl Server {
 }
 
 impl Server {
+    /// Remember whether `tools/list` lacked the command tools. The reason goes to stderr once per failure state.
+    fn note_unlisted(&mut self, unlisted: Option<String>) {
+        if let Some(reason) = &unlisted
+            && !self.commands_unlisted
+        {
+            eprintln!("lightcraft-cli mcp: command tools could not be listed ({reason}); will announce them when LightCraft is reachable");
+        }
+        self.commands_unlisted = unlisted.is_some();
+    }
+
+    /// After a failed command listing, probe the backend; once it answers, queue `tools/list_changed` (once).
+    fn announce_commands_when_listable(&mut self) {
+        if !self.commands_unlisted {
+            return;
+        }
+        if matches!(self.guarded(|b| b.call("engine.commands", json!({}))), Ok(Ok(Value::Array(_)))) {
+            self.commands_unlisted = false;
+            self.outbox.push(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string());
+        }
+    }
+
     /// Escaped backend panics become errors; subsequent requests can keep using the session.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut dyn Backend) -> T) -> Result<T, String> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self.backend.as_mut()))).map_err(|p| {
