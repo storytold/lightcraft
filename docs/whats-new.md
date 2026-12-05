@@ -16,6 +16,10 @@
   balance isn't shown in Kelvin; raws whose white balance is shown in Kelvin, DNGs among them, are still kept. Files
   and sidecars are never touched.
 
+### Skip the update check at startup
+- In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
+  `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
+
 ### Filter for originals or virtual copies
 - The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
   Originals only the photos they were made from and the others, and it combines with the type and the other filters,
