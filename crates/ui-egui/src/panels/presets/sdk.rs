@@ -34,6 +34,11 @@ impl PresetRow<'_> {
             .state(craft::ui::contract::RowState { emphasized: self.in_selection, ..Default::default() })
             .depth(1)
             .ink(RowInk::Muted);
+        // the mark is only a tint, so the row also says it in words (its description, a tooltip): the
+        // applied preset is the one `selected`
+        if self.in_selection {
+            row = row.trailing_named("✓", crate::i18n::tr("In the selection"));
+        }
         if self.favorite {
             row = row.trailing_named("★", crate::i18n::tr("Favorites"));
         }

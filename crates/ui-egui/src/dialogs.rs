@@ -1124,8 +1124,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        // a refused group deletion (another library opened, the group changed) says why as it closes
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::DeletePresetGroup { .. }) => {
+        // a refused deletion of presets (another library opened, the group changed) says why as it closes
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::DeletePresetGroup { .. } | Dialog::DeletePresets { .. }) => {
             app.toast(ctx, e);
             closed = true;
         }
