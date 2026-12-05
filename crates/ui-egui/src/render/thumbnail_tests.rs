@@ -2269,3 +2269,20 @@ fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
     assert_eq!(r.thumb_failure(broken), None);
 }
+
+/// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the
+/// original became local, then the render failed): the cell shows it, not the cloud.
+#[test]
+fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let catalog_rev = app.renderer.catalog_rev;
+    app.renderer.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), catalog_rev, id));
+    assert_eq!(app.renderer.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+    let mut result = job.run();
+    result.rendered = Err("bad header".into());
+    finish(&mut app, &work, &ctx, slot, result);
+    assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
+}

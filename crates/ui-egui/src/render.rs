@@ -1511,6 +1511,10 @@ impl Renderer {
                         #[cfg(test)]
                         self.failure_messages.push(message.clone());
                         log::warn!("{message}");
+                        // (the newest answer wins: an older online-only quick one no longer hides this error)
+                        if let Slot::Thumb(id) = slot {
+                            self.failed.remove(&Slot::ThumbQuick(id));
+                        }
                         self.failed.insert(slot, (r.key, e, self.catalog_rev, r.photo));
                     } else {
                         // (a prefetch only prepares: its failure is no warning, but the trace says how it ended)
