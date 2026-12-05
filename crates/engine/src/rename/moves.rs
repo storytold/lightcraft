@@ -30,13 +30,14 @@ pub(crate) enum StemShare {
     /// Another catalogued file has this stem, and this file owns the stem sidecar: it moves with
     /// this file, so the file left behind doesn't read a copy of it (issue #4713).
     Owner,
-    /// Another catalogued file has this stem and owns the stem sidecar: it stays, and no copy of
-    /// it goes along under the new name (issue #4713).
+    /// Another catalogued file has this stem and owns the stem sidecar (or, at the new name, another
+    /// catalogued file will own it and there is no packet to demote): it stays, and no copy of it goes
+    /// along under the new name (issue #4713).
     Sibling,
-    /// This file owns the stem sidecar of its stem, and at the new name another catalogued file
-    /// (a raw of that name) will own the stem sidecar there: the packet goes along under this
-    /// file's own `<file>.xmp` name, so it neither lands in that file's sidecar nor loses its
-    /// file the next time this one moves (issue #4713).
+    /// This file owns the stem sidecar of its stem (or has no catalogued file of it), and at the new
+    /// name another catalogued file (a raw of that name) will own the stem sidecar there: the packet
+    /// goes along under this file's own `<file>.xmp` name, so it neither lands in that file's sidecar
+    /// nor loses its file the next time this one moves (issue #4713).
     Demoted,
     /// The move back of a [`StemShare::Demoted`] one: the stem sidecar at the old name is another
     /// file's and stays, and the file's own `<file>.xmp` becomes the stem sidecar again.
@@ -121,10 +122,18 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     let present_paths =
         |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
     let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
-    if share == StemShare::Demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s)) {
+    // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
+    if share == StemShare::Demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
         return Err(fail(format!(
             "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
         )));
+    }
+    // An extensionless destination's own sidecar name is its stem sidecar name, which the file owning that stem reads.
+    if share == StemShare::Demoted
+        && !stem_packets.is_empty()
+        && crate::sidecar::sidecar_path(to, SidecarNaming::Full) == crate::sidecar::sidecar_path(to, SidecarNaming::Stem)
+    {
+        return Err(fail(format!("rename {from}: its sidecar would become the stem sidecar of another file at {to}; move it aside first")));
     }
     let mut packets: Vec<RetainedPacket> = own
         .iter()

@@ -862,13 +862,53 @@ fn a_demotion_with_two_packets_is_refused_before_anything_moves() {
     assert_eq!(fs.listing(), before);
 }
 
-/// Issue #4713: an extensionless file's stem sidecar and its own sidecar are one path, so a demotion of it
-/// carries that one packet and is not refused as two colliding ones.
+/// Issue #4713: an extensionless file demoted to an extensionless name would put its packet at `b.xmp`, the stem
+/// sidecar of the file that owns that stem: refused before anything moves.
 #[test]
-fn a_demotion_of_an_extensionless_file_with_one_packet_goes_ahead() {
-    let fs = FakeFs::new(false, &[("/p/a", "Image"), ("/p/a.xmp", "packet")]);
-    move_file_shared(&fs, "/p/a", "/p/b", StemShare::Demoted).unwrap();
-    assert_eq!(fs.listing(), vec![("/p/b".into(), "Image".into()), ("/p/b.xmp".into(), "packet".into())]);
+fn a_demotion_to_an_extensionless_name_is_refused() {
+    let fs = FakeFs::new(false, &[("/p/a", "Image"), ("/p/a.xmp", "packet"), ("/p/b.dng", "Raw")]);
+    let before = fs.listing();
+    let error = move_file_shared(&fs, "/p/a", "/p/b", StemShare::Demoted).unwrap_err();
+    assert!(!error.moved && error.pending_sidecars.is_empty());
+    assert_eq!(fs.listing(), before);
+}
+
+/// Issue #4713: on a case-insensitive volume one packet answers to `a.XMP` and `a.xmp`; that is one packet, not
+/// two colliding ones, and it goes along once.
+#[test]
+fn a_demotion_with_one_packet_in_two_spellings_goes_ahead() {
+    let fs = FakeFs::new(true, &[("/p/a", "Image"), ("/p/a.XMP", "packet")]);
+    move_file_shared(&fs, "/p/a", "/p/b.jpg", StemShare::Demoted).unwrap();
+    let after = fs.listing();
+    assert!(after.iter().all(|(path, _)| !path.starts_with("/p/a.")), "{after:?}");
+    assert_eq!(after.iter().filter(|(_, content)| content == "packet").count(), 1, "{after:?}");
+}
+
+/// Issue #4713: a lone file (no catalogued file of its stem) with a stem packet, renamed beside a raw that owns
+/// the stem sidecar of the new name, leaves that sidecar to the raw and takes its packet under its own name.
+#[test]
+fn a_lone_file_with_a_stem_packet_is_demoted_beside_a_raw() {
+    let root = crate::tests_xmp::temp_dir("stem-share-lone-demotion");
+    for (name, bytes) in [("b.jpg", "jpeg"), ("b.xmp", "jpeg edits"), ("c.dng", "raw"), ("c.xmp", "raw edits")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    for (id, name) in [(1, "b.jpg"), (2, "c.dng")] {
+        let mut p = file_photo(id, &root.join(name).to_string_lossy());
+        if name.ends_with(".dng") {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("c.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    assert!(after.contains(&("c.xmp".to_string(), "raw edits".to_string())), "{after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Issue #4713: two renames merged into one undo step, the first an owner's move of its own packet and the

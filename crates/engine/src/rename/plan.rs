@@ -349,10 +349,10 @@ impl Session {
                 *entry = StemShare::Owner;
             }
         }
-        // In a library that names stem sidecars after the stem, the owner of one that moves to a name whose stem
-        // another catalogued file will own (a raw of the new name) takes its packet under its own file's name
-        // instead: the stem sidecar there is that file's (the library as it is now stands for the library after
-        // the move, but for the files that move).
+        // In a library that names stem sidecars after the stem, a file that owns one or has no catalogued file of
+        // its stem, and moves to a name whose stem another catalogued file will own (a raw of the new name), takes
+        // its packet under its own file's name instead: the stem sidecar there is that file's (the library as it
+        // is now stands for the library after the move, but for the files that move).
         let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
         let at_destination =
@@ -360,7 +360,10 @@ impl Session {
         let mut shares = StemShares::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
-            if share == StemShare::Owner && !crate::sidecar::same_stem(a, b) && at_destination.as_ref().is_some_and(|stems| !stems.owns(b)) {
+            if matches!(share, StemShare::Owner | StemShare::Alone)
+                && !crate::sidecar::same_stem(a, b)
+                && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
+            {
                 // (with no stem packet to carry along there is nothing to demote, and nothing for undo to promote)
                 share = if has_stem_packet(fs, a) { StemShare::Demoted } else { StemShare::Sibling };
             }
