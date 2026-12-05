@@ -7,7 +7,7 @@ pub(super) fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     let t: String =
         s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
     t.trim().trim_matches('.').trim().to_string()

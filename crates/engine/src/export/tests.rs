@@ -1754,6 +1754,20 @@ fn rights_creator_override_feeds_the_creator_file_name_token() {
     assert_ne!(a, b);
 }
 
+/// A creator override holding characters Windows cannot put in a file name still gives a creatable name.
+#[test]
+fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
+    let p = named("IMG_1.jpg");
+    let o = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Studio|X?".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    let name = o.file_name_for(&p, 1);
+    assert!(name.contains("Studio"), "{name}");
+    assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
