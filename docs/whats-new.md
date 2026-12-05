@@ -30,6 +30,20 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### Preset groups of your own
+- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
+- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
+- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
+
+### Select several presets
+- In the Presets panel a click still applies a preset. ⌘/Ctrl+click selects one without applying it, and Shift+click
+  selects the range from the last preset clicked; ⋯ → Select All and a group's Select All in Group take them all. Copy
+  to Group, Move to Group and Delete then act on the whole selection, from the bar under the list or a right-click
+  inside the selection (issues #1630, #3553). Built-in presets can be copied, and stay where they are. While presets
+  are selected, a plain click ends the selection and applies nothing.
+- ⋯ → Double-Click to Apply (off by default) keeps a stray click from changing the photo: a click selects a preset and
+  a double-click applies it. Resting the pointer on a preset still previews it.
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
