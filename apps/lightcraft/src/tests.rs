@@ -710,9 +710,11 @@ fn batch_reveal_falls_back_without_a_second_show_items() {
 }
 
 /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+/// An activation timeout (a slowly starting file manager, review on #4653) counts as asked:
+/// no fallback, so the manager's own window is not doubled by the parent folder.
 #[test]
 fn single_reveal_selects_or_falls_back_to_its_parent() {
-    use platform::{parent_dir_for, reveal_one_with};
+    use platform::{parent_dir_for, reveal_files_with, reveal_one_with};
     use std::cell::{Cell, RefCell};
     // success: selected, no folder opened
     let attempts = Cell::new(0);
@@ -748,6 +750,31 @@ fn single_reveal_selects_or_falls_back_to_its_parent() {
     assert!(ok.is_ok());
     assert_eq!(attempts.get(), 1);
     assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-single/a.jpg")]);
+    // timeout while the manager starts: asked, no second window via the fallback
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-single/a.jpg",
+        |_: &[String]| Err("org.freedesktop.DBus.Error.Timeout: timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert!(opened.borrow().is_empty());
+    // batch timeout: likewise asked, the first folder is not opened as well
+    let opened = RefCell::new(Vec::new());
+    let paths = ["/nowhere-lightcraft-batch/a.jpg", "/nowhere-lightcraft-batch/b.jpg"].map(String::from);
+    let ok = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("method call timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert!(opened.borrow().is_empty());
 }
 
 #[test]
