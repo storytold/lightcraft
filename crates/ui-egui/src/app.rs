@@ -214,6 +214,19 @@ impl LightcraftApp {
         self
     }
 
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
+        self
+    }
+
     /// Seconds on the app's monotonic clock. Every timer that must advance while the window is
     /// hidden (imports, autosave, playback, toasts, captures) uses this, never `i.time`.
     pub fn tick_now(&self) -> f64 {

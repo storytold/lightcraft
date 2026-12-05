@@ -257,6 +257,9 @@ fn mcp_window_options() {
     }
     let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
     assert!(String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+    // no settings folder: no window to look for, so it works without one, as before
+    let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
+    assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");
 
     let mut child = Command::new(binary())
         .args(["mcp", "--when-closed", "error"])

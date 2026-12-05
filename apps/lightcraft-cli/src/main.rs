@@ -402,11 +402,17 @@ fn mcp(args: &[String]) -> Result<(), String> {
     // A session with files or a library of its own works without a window, as --headless does.
     let headless = headless || !files.is_empty() || demo || library.is_some();
     let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
-    if when_closed.is_some() && !live {
-        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, or no AI-MCP flag)".into());
+    // the open window is found through the settings folder; without one, work without a window as before
+    let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
+    if live && live_dir.is_none() {
+        eprintln!("lightcraft-cli mcp: no settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty), so not looking for the open window");
     }
-    let backend: Box<dyn Backend> = match connect {
-        Some(addr) => {
+    let live = live_dir.is_some();
+    if when_closed.is_some() && !live {
+        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)".into());
+    }
+    let backend: Box<dyn Backend> = match (connect, live_dir) {
+        (Some(addr), _) => {
             if !files.is_empty() || demo || library.is_some() {
                 return Err("FILES, --demo and --library apply to headless mode only (import through the `import` tool instead)".into());
             }
@@ -424,16 +430,14 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        None if live => {
+        (None, Some(dir)) => {
             use lightcraft_mcp::live;
-            let dir = lightcraft_engine::config::config_dir()
-                .ok_or("can't find LightCraft's settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty); use --headless")?;
             let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
         }
-        None => {
+        (None, None) => {
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();

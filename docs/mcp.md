@@ -63,7 +63,7 @@ error that tells the agent to ask you to open it. A session that went headless s
 doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
 
 `lightcraft --control PORT` keeps its own server for the whole run; Settings › AI Agents then says the launch
-options manage the connection. LightCraft Nightly takes no agents this way, and the web version has no
+options manage the connection. LightCraft Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
 connection for them.
 
 Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input

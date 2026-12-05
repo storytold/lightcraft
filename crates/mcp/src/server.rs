@@ -223,7 +223,7 @@ impl Server {
                 let long = matches!(name, "export" | "cmd_app_export")
                     || (name == "command_run" && args["id"] == "app.export")
                     || (name == "run_command" && args["command"] == "app.export");
-                let hook = if long && !self.backend.has_ui() { self.progress_hook() } else { None };
+                let hook = if long && self.backend.runs_exports_here() { self.progress_hook() } else { None };
                 let result = self.guarded(|b| {
                     b.set_progress(hook);
                     call_tool(b, name, &args)

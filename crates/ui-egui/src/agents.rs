@@ -33,6 +33,9 @@ pub struct Agents {
     /// Where the agent settings are saved; `None`: nowhere (no settings folder).
     settings_dir: Option<PathBuf>,
     settings: AgentSettings,
+    /// Control input reached Settings › AI Agents while Settings is open: the page saves nothing
+    /// until Settings closes (`LightcraftApp::drain_control` clears it then).
+    pub(crate) page_by_control: bool,
 }
 
 impl Agents {
@@ -76,15 +79,16 @@ impl Agents {
     }
 
     /// Settings › AI Agents changed: save the settings for `lightcraft-cli mcp` too. The next
-    /// [`Self::sync`] applies them (another port). No command reaches this, so an agent can't
-    /// change its own folders or port.
+    /// [`Self::sync`] applies them (another port). A save that fails changes nothing, so the app and
+    /// the CLI never disagree. No command reaches this, so an agent can't change its own folders or
+    /// port.
     pub fn set_settings(&mut self, settings: AgentSettings) -> Result<(), String> {
-        let saved = match &self.settings_dir {
-            Some(dir) => agent_settings::save(dir, &settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
-            None => Err("couldn't save the agent settings: LightCraft has no settings folder".to_string()),
-        };
+        match &self.settings_dir {
+            Some(dir) => agent_settings::save(dir, &settings).map_err(|e| format!("couldn't save the agent settings: {e}"))?,
+            None => return Err("couldn't save the agent settings: LightCraft has no settings folder".to_string()),
+        }
         self.settings = settings;
-        saved
+        Ok(())
     }
 
     /// `ui.inspect`'s `agents`: the link's status, the flag and the switch.
@@ -193,6 +197,20 @@ mod tests {
         assert!(ControlClient::connect(([127, 0, 0, 1], port).into(), &wrong).is_err());
         assert!(agents.sync(&ctx).is_empty(), "no request reached the app");
         drop(agents);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A save that fails changes nothing: the app keeps the settings the CLI reads.
+    #[test]
+    fn a_failed_save_keeps_the_settings() {
+        let dir = temp("failed-save");
+        let file = dir.join("not-a-folder");
+        std::fs::write(&file, b"").unwrap();
+        let mut agents = Agents { settings_dir: Some(file), ..Agents::default() };
+        let mut wider = agents.settings().clone();
+        wider.read_root = "/everything".into();
+        assert!(agents.set_settings(wider).is_err());
+        assert_eq!(agents.settings(), &AgentSettings::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 

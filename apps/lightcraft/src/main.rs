@@ -708,8 +708,9 @@ fn main() -> eframe::Result {
                     let rx = control_server::start(port, cc.egui_ctx.clone());
                     app = app.with_control(rx);
                 }
-                if !nightly {
-                    app.agents = agents(control_port, &cc.egui_ctx);
+                // (an in-memory session writes nothing to the settings folder, the agent files included)
+                if !nightly && !in_memory {
+                    app = app.with_agents(agents(control_port, &cc.egui_ctx));
                 }
                 if let Some(mut p) = problem {
                     // imported once the user has chosen where (into the library, or the temporary session)

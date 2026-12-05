@@ -146,7 +146,19 @@ impl Live {
             let addr: SocketAddr = w.addr().parse().map_err(|e| format!("bad agent connection address {}: {e}", w.addr()))?;
             WindowClient::connect(addr, w.token.clone()).map(Arc::new)
         };
-        let headless = move |_: &HeadlessFolders| open_headless().map(|h| Arc::new(Mutex::new(h)));
+        // One session for the whole MCP session: the shared lookup asks again when the person turns
+        // the switch off (a session made with the app's folders isn't kept then), and a new one
+        // would drop what the agent imported and edited. LightCraft holds no session to folders yet.
+        let session: Mutex<Option<Session>> = Mutex::new(None);
+        let headless = move |_: &HeadlessFolders| {
+            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(s) = session.as_ref() {
+                return Ok(Arc::clone(s));
+            }
+            let made = Arc::new(Mutex::new(open_headless()?));
+            *session = Some(Arc::clone(&made));
+            Ok(made)
+        };
         let mut shared = agents::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, headless);
         shared.when_closed = when_closed;
         shared.launch = launch;
@@ -163,22 +175,26 @@ impl Live {
 
 impl Backend for Live {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        // An MCP client lists the tools as it connects: that alone must not start LightCraft (the
-        // closed-app choice is for the agent's work), so before any call picked a route the
-        // listing comes from the open window if there is one, else from a session without one.
-        if method == "engine.commands" && self.shared.current().is_none() {
+        // An MCP client lists the tools as it connects and again when told the list changed: that
+        // alone must not start LightCraft (the closed-app choice is for the agent's work). Unless
+        // the session already works without a window, the listing comes from the open window if
+        // there is one, else from a session without one.
+        if method == "engine.commands" && !matches!(self.shared.current(), Some(Route::Headless(_))) {
             let window = (self.allowed)() && agents::find_window(&self.config_dir, APP_NAME).ok().flatten().is_some();
             if !window {
                 return self.lister.get_or_insert_with(Headless::default).call(method, params);
             }
         }
         match self.shared.resolve()? {
-            Route::Window(window) => window.call(method, params),
+            Route::Window(window) => {
+                // the app reports its own export progress
+                self.progress = None;
+                window.call(method, params)
+            }
             Route::Headless(session) => {
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(hook) = self.progress.take() {
-                    session.set_progress(Some(hook));
-                }
+                // this call's hook, or none: a hook from an earlier export must not stay
+                session.set_progress(self.progress.take());
                 session.call(method, params)
             }
         }
@@ -195,6 +211,12 @@ impl Backend for Live {
 
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
         self.progress = hook;
+    }
+
+    fn runs_exports_here(&self) -> bool {
+        // an export may go to a session without a window, which needs the hook to report progress
+        // and to stop on `notifications/cancelled`; the window ignores it
+        true
     }
 
     fn agent_folders(&self) -> Value {
@@ -350,6 +372,55 @@ mod tests {
         assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
         let _ = live.call("ui.inspect", json!({}));
         assert!(LAUNCHED.load(Ordering::SeqCst), "a tool call follows the closed-app choice");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Listing again after the window went away (an MCP client does on `tools/list_changed`)
+    /// doesn't start LightCraft either.
+    #[test]
+    fn listing_after_the_window_closed_does_not_start_the_app() {
+        static LAUNCHED: AtomicBool = AtomicBool::new(false);
+        let _serial = crate::serial_sockets_and_children();
+        let dir = temp("listing-again");
+        let (port, _seen) = agent_server(TOKEN);
+        publish(&dir, port, TOKEN);
+        let mut cfg = LiveConfig::new(dir.clone(), Box::new(|| Ok(Headless::default())));
+        cfg.allowed = || true;
+        cfg.when_closed = Some(WhenAppClosed::Launch);
+        cfg.launch_timeout = std::time::Duration::ZERO;
+        cfg.launch = Some(Box::new(|| {
+            LAUNCHED.store(true, Ordering::SeqCst);
+            Err("not in a test".into())
+        }));
+        let mut live = Live::new(cfg);
+        assert_eq!(live.call("ui.inspect", json!({})), Ok(json!({"window": true})));
+        craft_control::agents::remove_connection(&dir, std::process::id());
+        assert!(matches!(live.call("engine.commands", json!({})), Ok(Value::Array(_))));
+        assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The session without a window is the same for the whole MCP session, also when the person
+    /// turns the launcher's switch off after it was made: what the agent imported stays.
+    #[test]
+    fn the_headless_session_outlives_a_switch_change() {
+        static ALLOWED: AtomicBool = AtomicBool::new(true);
+        static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = temp("headless-kept");
+        let mut cfg = LiveConfig::new(
+            dir.clone(),
+            Box::new(|| {
+                OPENED.fetch_add(1, Ordering::SeqCst);
+                Ok(Headless::default())
+            }),
+        );
+        cfg.allowed = || ALLOWED.load(Ordering::SeqCst);
+        cfg.when_closed = Some(WhenAppClosed::Headless);
+        let mut live = Live::new(cfg);
+        assert!(live.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
+        ALLOWED.store(false, Ordering::SeqCst);
+        assert!(live.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1, "a second session replaced the first");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -20,6 +20,11 @@ pub trait Backend {
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+    /// Whether a long export may run in this process, so the server gives it a progress hook
+    /// ([`Self::set_progress`]): a session without a window does, an app's window reports its own.
+    fn runs_exports_here(&self) -> bool {
+        !self.has_ui()
+    }
     /// The `agent_folders` tool's answer: Settings › AI Agents' folders, else the default agent
     /// folder `Documents/ArtCraft/Agents/LightCraft`.
     #[cfg(not(target_arch = "wasm32"))]

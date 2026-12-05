@@ -30,7 +30,12 @@ pub(super) fn agents_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         hint(ui, t, &e);
         return;
     }
-    let by_control = touched_by_control(ui.ctx(), app.synthetic_in_flight);
+    // A path an agent typed is committed only when its field loses the focus, which may be the
+    // person's own click later: once control input reached the page, it saves nothing until
+    // Settings closes.
+    if app.synthetic_in_flight {
+        app.agents.page_by_control = true;
+    }
     let status = app.agents.status();
     let out = craft::automation::ui::agents::AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui);
     if !out.changed {
@@ -38,7 +43,7 @@ pub(super) fn agents_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     }
     let settings = draft.to::<Value>().and_then(|v| serde_json::from_value(v[PAGE].clone()).ok());
     if let Some(settings) = settings
-        && let Err(e) = save(app, settings, by_control)
+        && let Err(e) = save(app, settings)
     {
         log::warn!("{e}");
         let ctx = ui.ctx().clone();
@@ -46,26 +51,14 @@ pub(super) fn agents_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     }
 }
 
-/// Whether control input reached the page since it was shown: this pass's input (`synthetic`), or
-/// an earlier pass's while the page stayed on screen. A path an agent typed is committed only when
-/// the field loses the focus, which may be the person's own click, so the page stays refused until
-/// it is shown anew.
-#[cfg(not(target_arch = "wasm32"))]
-fn touched_by_control(ctx: &egui::Context, synthetic: bool) -> bool {
-    let id = egui::Id::unique("settings.agents.byControl");
-    let pass = ctx.cumulative_pass_nr();
-    let (touched, last) = ctx.data(|d| d.get_temp::<(bool, u64)>(id)).unwrap_or((false, 0));
-    // not drawn on the previous passes: Settings or this page was opened again
-    let touched = synthetic || (touched && last.saturating_add(2) >= pass);
-    ctx.data_mut(|d| d.insert_temp(id, (touched, pass)));
-    touched
-}
-
 /// The page changed `settings`: saved for the app and `lightcraft-cli mcp`, unless control input
-/// reached the page (an agent or a script, not the person: [`touched_by_control`]).
+/// reached the page while Settings is open (an agent or a script, not the person).
 #[cfg(not(target_arch = "wasm32"))]
-fn save(app: &mut LightcraftApp, settings: lightcraft_engine::agent_settings::AgentSettings, by_control: bool) -> Result<(), String> {
-    if by_control {
+fn save(app: &mut LightcraftApp, settings: lightcraft_engine::agent_settings::AgentSettings) -> Result<(), String> {
+    if app.synthetic_in_flight {
+        app.agents.page_by_control = true;
+    }
+    if app.agents.page_by_control {
         return Err(crate::i18n::tr("Only you can change Settings › AI Agents: a change made by an agent or a script was not saved.").to_string());
     }
     app.agents.set_settings(settings)
@@ -94,17 +87,18 @@ mod tests {
         let mut wider = app.agents.settings().clone();
         wider.read_root = "/everything".into();
 
-        let ctx = egui::Context::default();
-        assert!(save(&mut app, wider.clone(), touched_by_control(&ctx, true)).is_err());
+        app.synthetic_in_flight = true;
+        assert!(save(&mut app, wider.clone()).is_err());
         assert_eq!(app.agents.settings().read_root, "", "not taken");
         assert_eq!(lightcraft_engine::agent_settings::load(&dir).read_root, "", "not saved");
 
-        // typed by control input, committed by the person's click on the next pass: still refused
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-        assert!(save(&mut app, wider.clone(), touched_by_control(&ctx, false)).is_err());
-        // the page shown anew, the person's own change
-        let fresh = egui::Context::default();
-        save(&mut app, wider, touched_by_control(&fresh, false)).unwrap();
+        // typed by control input, committed by the person's click on a later pass: still refused
+        app.synthetic_in_flight = false;
+        assert!(save(&mut app, wider.clone()).is_err());
+        // Settings closed and opened again: the person's own change is saved
+        app.ui.dialog = None;
+        app.end_agents_page_refusal();
+        save(&mut app, wider).unwrap();
         assert_eq!(lightcraft_engine::agent_settings::load(&dir).read_root, "/everything");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -13,10 +13,7 @@ impl LightcraftApp {
         #[cfg(target_arch = "wasm32")]
         let from_agents: Vec<control::ControlRequest> = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
-        if self.agents.status().port.is_some() {
-            // keep CPU copies of photo textures so an agent's `ui.screenshot {"headless": true}` can draw them
-            self.renderer.keep_pixels = true;
-        }
+        self.end_agents_page_refusal();
         let rx = self.control_rx.take();
         let queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
         for req in from_agents.into_iter().chain(queued) {
@@ -44,6 +41,15 @@ impl LightcraftApp {
             }
         }
         self.control_rx = rx;
+    }
+
+    /// Settings is closed: control input that reached Settings › AI Agents while it was open no
+    /// longer keeps the person's own changes there from being saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_agents_page_refusal(&mut self) {
+        if !matches!(self.ui.dialog, Some(crate::state::Dialog::Settings { .. })) {
+            self.agents.page_by_control = false;
+        }
     }
 
     /// The navigation/document/modal/panel state that decides what an automation id means.
