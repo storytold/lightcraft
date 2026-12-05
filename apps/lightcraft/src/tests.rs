@@ -706,8 +706,11 @@ impl Scratch {
         loop {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
-            if std::fs::create_dir(&dir).is_ok() {
-                return Self(dir);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                // only a name collision is retried; an unwritable or full temp directory fails the test at once
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create the scratch directory {}: {e}", dir.display()),
             }
         }
     }
@@ -731,12 +734,13 @@ fn a_link_opener_is_not_waited_for() {
     let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
     let url = "https://github.com/storytold/lightcraft";
     // a fake opener that records the link it was given, then waits at a gate this test opens only after the
-    // handler has returned; the paths are arguments, so no quoting of the temp path is involved
+    // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
+    // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
     let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
     let fake = move |link: &str| {
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
-            .arg(r#"printf %s "$3" > "$2"; while [ ! -e "$1" ]; do sleep 0.05; done; : > "$4""#)
+            .arg(r#"printf %s "$3" > "$2"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; : > "$4""#)
             .arg("opener")
             .arg(&g)
             .arg(&se)
