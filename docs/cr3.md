@@ -231,10 +231,14 @@ crossing it turned into a hard-edged pale band, a ring around a backlit portrait
 
 When the samples run past the stated level, the decoder (`craft-raw`; how it
 finds the level is in its `docs/cr3.md` → White level) raises the white level to
-the data's saturation point and adds the difference to the baseline exposure:
-everything under the stated level renders as before, and only the highlights
-gain range. A header probe can't see the samples, so LightCraft takes the raise
-as a full decode's baseline exposure minus the probe's
+the data's saturation point and adds the difference to the baseline exposure.
+The saturation point is the pile-up at the top of the data or, with no pile-up,
+the top of the bit depth when the data reaches it. Data that ends under the top
+without a pile-up, or piles up at or just over the stated level, keeps the
+stated level. Samples under the stated level keep their brightness and only the
+highlights gain range, so those tones stay close to the earlier render, though
+not identical to it (measured below). A header probe can't see the samples, so
+LightCraft takes the raise as a full decode's baseline exposure minus the probe's
 (`ColorData::white_extension_ev`, `crates/raw/src/convert.rs`), and
 `RawImage::info` leaves it out, as `probe_info` does.
 

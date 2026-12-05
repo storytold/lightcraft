@@ -11,7 +11,8 @@
 - CR3 highlights between the white level Canon states and where the sensor really clips are kept as real light
   (issue #2053). On photos with large clipped areas (EOS RP, R8, R5 Mark II and others) that also changed the camera
   look fitted to the photo's own JPEG, so shadows and colour shifted across the whole frame. The fit leaves out what
-  the camera clipped again, and only the highlights differ. Thumbnails and Smart Previews are redrawn.
+  the camera clipped again, and only the highlights differ. Thumbnails are redrawn, and so are Smart Previews whose
+  original is online when the library opens; one whose original is offline keeps its earlier look until then.
 
 ### Apple ProRAW tone chain fitted to Lightroom (process 17)
 - On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
