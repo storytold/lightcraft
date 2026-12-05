@@ -355,8 +355,8 @@ impl Session {
         // is now stands for the library after the move, but for the files that move).
         let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
-        let at_destination =
-            (self.xmp.naming == SidecarNaming::Stem).then(|| crate::sidecar::ImportStems::for_import(Some(&self.catalog), arriving.iter().copied()));
+        let at_destination = (self.xmp.naming == SidecarNaming::Stem)
+            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
         let mut shares = StemShares::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
