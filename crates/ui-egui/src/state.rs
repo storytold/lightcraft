@@ -166,6 +166,10 @@ pub struct UiState {
     /// A face's name being typed in the loupe.
     #[serde(skip)]
     pub name_edit: Option<NameEdit>,
+    /// A face box just added by hand, as (photo, region index): its name box opens once it has been
+    /// moved or resized onto a face, not before.
+    #[serde(skip)]
+    pub placing_face: Option<(u64, usize)>,
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
@@ -609,6 +613,7 @@ impl Default for UiState {
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             name_edit: None,
+            placing_face: None,
             person_page: None,
             person_from: None,
             last_person: None,

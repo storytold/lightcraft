@@ -98,6 +98,36 @@ fn remove_brush(app: &mut LightcraftApp) {
     }
 }
 
+/// `photo.addFaceBox {id?}`: a face the detector missed gets a box by hand. A square box, a fifth of the photo's
+/// short edge, goes in the middle of photo `id`, else the active photo (through `faces.add`, one undo step); the
+/// loupe shows it with the face boxes on, ready to be moved and resized onto the face, with its name box open. A
+/// photo other than the active one is selected first, so the loupe shows the box and its name box; when it can't be,
+/// nothing is added.
+fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const C: &str = "photo.addFaceBox";
+    // only an absent (or null) `id` means the active photo; any other non-id is refused
+    let id = match p.get("id").filter(|v| !v.is_null()) {
+        Some(v) => v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(|| format!("{C}: `id` must be a photo id, not {v}"))?,
+        None => app.session.active().ok_or_else(|| format!("{C}: no photo"))?,
+    };
+    let photo = app.session.catalog.photo(id).ok_or_else(|| format!("{C}: no such photo"))?;
+    // regions live on the upright photo, so its pixel size gives the box its shape
+    let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+    let side = w.min(h) / 5.0;
+    let (bw, bh) = (side / w, side / h);
+    if app.session.active() != Some(id) {
+        app.run("library.select", json!({"ids": [id.0], "active": id.0})).map_err(|e| format!("{C}: {e}"))?;
+    }
+    let r = app.session.execute("faces.add", &json!({"id": id.0, "rect": [0.5 - bw / 2.0, 0.5 - bh / 2.0, bw, bh]})).map_err(|e| e.to_string())?;
+    let index = r.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("{C}: no index"))?;
+    app.ui.view = ViewMode::Detail;
+    app.ui.face_boxes = true;
+    // the name box waits until the box has been put on a face
+    app.ui.name_edit = None;
+    app.ui.placing_face = Some((id.0, index));
+    Ok(json!({"id": id.0, "index": index}))
+}
+
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
@@ -462,6 +492,7 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.settings.reduce_motion = if follow == Some(true) { None } else { Some(on.unwrap_or(!app.reduce_motion())) };
             Ok(json!({"on": app.reduce_motion(), "followsSystem": app.ui.settings.reduce_motion.is_none()}))
         }
+        "photo.addFaceBox" => add_face_box(app, p),
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
             Ok(json!({"show": app.ui.face_boxes}))
