@@ -279,6 +279,23 @@ fn an_arriving_file_is_no_rival_of_its_own_record_spelled_with_other_separators(
     assert!(!ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
 }
 
+/// A UNC share written with `\\` and the same share written with `//` as its root and `\` below (a Windows import and
+/// a folder synchronization) are one folder: a raw and a JPEG of one stem there share a stem sidecar, so the raw owns it
+/// and the JPEG writes its own, however each path is spelled.
+#[test]
+fn files_of_a_unc_share_share_a_stem_whatever_the_root_separators() {
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("\\\\server\\share\\IMG.CR3", MediaKind::Raw), ("//server/share\\IMG.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Full]);
+}
+
 /// Review of #4467: on a POSIX path a `\\` is part of a name, not a separator. A raw named `a\\b.CR2` and a JPEG
 /// `b.JPG` in a folder `a` are separate files with separate stem sidecars, so both keep their own stem sidecar.
 #[test]

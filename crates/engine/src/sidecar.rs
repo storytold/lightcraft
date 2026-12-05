@@ -816,12 +816,13 @@ fn stem_key(original: &str) -> String {
     sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
-/// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, `//server`). Only there is
-/// `\` a separator.
+/// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
+/// somewhere, as a synchronization can write the root of a share with `/` and the rest with `\`). Only there is `\` a
+/// separator; a `//`-rooted path with no `\` has nothing to fold either way.
 fn windows_style(path: &str) -> bool {
     let b = path.as_bytes();
     let sep = |c: u8| c == b'\\' || c == b'/';
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) || (b.len() >= 2 && sep(b[0]) && sep(b[1]) && b[0] == b'\\')
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) || (b.len() >= 2 && sep(b[0]) && sep(b[1]) && path.contains('\\'))
 }
 
 /// `path` with its separators written `/` when it is a Windows path ([`windows_style`]); as it is otherwise.
