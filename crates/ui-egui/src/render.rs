@@ -319,6 +319,9 @@ pub struct Renderer {
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
     quick_tried: HashMap<Slot, u64>,
+    /// The tick of the last [`Self::retry_online_only`]: an online-only answer to a request made before it is stale
+    /// (a build of previews or the loupe's download may have finished meanwhile) and is asked again, not remembered.
+    online_only_retried_at: u64,
     /// The camera-preview edge each loupe stand-in ([`Slot::Preview`], [`Slot::QuickAhead`]) was
     /// asked for (0: one that doesn't depend on the size): a stand-in made ahead for a smaller loupe
     /// isn't taken over by a larger one.
@@ -438,6 +441,7 @@ impl Renderer {
             keep_pixels: false,
             stages: HashMap::new(),
             quick_tried: HashMap::new(),
+            online_only_retried_at: 0,
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
@@ -1108,6 +1112,12 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
+    /// Why a grid/filmstrip cell has no thumbnail: the thumbnail's own failure, else (an unedited raw is asked only for
+    /// its quick thumbnail) that its original is online only, the one answer of the quick slot that says so.
+    pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
+        self.failure(Slot::Thumb(id)).or_else(|| self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY))
+    }
+
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after
     /// another, and another photo's error isn't this one's.
     pub fn failure_of(&self, slot: Slot, photo: PhotoId) -> Option<&str> {
@@ -1456,6 +1466,10 @@ impl Renderer {
                 self.pending.remove(&slot);
             }
             slot = self.stand_in_slot(slot, &r);
+            if slot == Slot::Main && r.rendered.is_ok() {
+                // (opening a photo downloads an online-only original: its grid cell can have its thumbnail now)
+                self.retry_online_only(Some(r.photo));
+            }
             // a render that stayed on the GPU: drawn from its texture
             if r.frame.is_some() && r.rendered.is_ok() {
                 changed |= self.show_frame(ctx, slot, &r, look, ms);
@@ -1476,6 +1490,15 @@ impl Renderer {
                         }
                     });
                     x
+                }
+                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && r.request_id < self.online_only_retried_at => {
+                    // asked before the original was fetched or its previews built: the grid asks again
+                    self.decided(|| {
+                        format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
+                    });
+                    self.failed.remove(&slot);
+                    self.quick_tried.remove(&slot);
+                    continue;
                 }
                 Err(e) => {
                     if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
@@ -1666,8 +1689,17 @@ impl Renderer {
     /// Ask again for the thumbnails whose last answer was only that the original is online only and no picture of it
     /// was kept ([`lightcraft_engine::media::ONLINE_ONLY`]): a build of previews fills the thumbnail cache without
     /// changing the catalog, so the failure remembered for the unchanged catalog would keep the cell on its cloud.
-    pub fn retry_online_only(&mut self) {
-        let slots: Vec<Slot> = self.failed.iter().filter(|(_, f)| f.1 == lightcraft_engine::media::ONLINE_ONLY).map(|(s, _)| *s).collect();
+    /// `photo`: only that photo's (it was just opened, so downloaded); `None`: every photo's.
+    pub fn retry_online_only(&mut self, photo: Option<PhotoId>) {
+        let slots: Vec<Slot> = self
+            .failed
+            .iter()
+            .filter(|(_, f)| f.1 == lightcraft_engine::media::ONLINE_ONLY && photo.is_none_or(|p| f.3 == p))
+            .map(|(s, _)| *s)
+            .collect();
+        if photo.is_none() || !slots.is_empty() {
+            self.online_only_retried_at = lightcraft_preview::next_tick();
+        }
         for slot in slots {
             self.failed.remove(&slot);
             self.quick_tried.remove(&slot);

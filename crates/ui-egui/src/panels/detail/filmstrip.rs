@@ -99,7 +99,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     continue;
                 }
                 let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
-                let failed = app.renderer.thumb(*id).is_none() && app.renderer.failure(Slot::Thumb(*id)).is_some();
+                let failed = app.renderer.thumb(*id).is_none() && app.renderer.thumb_failure(*id).is_some();
                 crate::widgets::announce(&resp, film_spoken(app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str()), failed));
                 register(ui, format!("film:{}", id.0), cr);
                 let state = app.session.selection.state_of(*id);
@@ -135,7 +135,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                         crate::thumb::paint_placeholder(p, ph, &t);
                         crate::panels::grid::selection_ring(p, &t, ph, state);
-                        (ph, app.renderer.failure(crate::render::Slot::Thumb(*id)).map(str::to_owned))
+                        (ph, app.renderer.thumb_failure(*id).map(str::to_owned))
                     };
                     let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                     let overlay = crate::thumb::Thumb {

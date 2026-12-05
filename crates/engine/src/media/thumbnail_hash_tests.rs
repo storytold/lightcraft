@@ -501,3 +501,55 @@ fn a_grid_thumbnail_of_an_online_only_original_with_a_decoded_source_reads_nothi
     assert_eq!(job.run().rendered.err().as_deref(), Some(super::ONLINE_ONLY));
     assert_eq!(reads.load(SeqCst), 0, "nothing is read");
 }
+
+/// Build Previews keeps the largest thumbnail size: a grid job for a smaller size of an online-only original shows it
+/// shrunk, rather than the cloud, and still reads nothing.
+#[test]
+fn a_smaller_grid_thumbnail_of_an_online_only_original_shows_the_larger_one_kept() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = crate::Session::new();
+    let r = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        r.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |p| p.starts_with("cloud");
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let largest = s.thumb_job(PhotoId(1), 512).unwrap();
+    assert!(largest.cache_only.is_some_and(|c| c.larger.is_none()), "nothing larger than the largest");
+    let (cache, _) = job.cache.clone().unwrap();
+    let (_, kept) = largest.cache.clone().unwrap();
+    cache.put(kept, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[1, 2, 3, 255]; 512 * 340] }));
+    for image in [s.quick_thumb_job(&job).unwrap().run().rendered.unwrap().image, job.clone().run().rendered.unwrap().image] {
+        assert!(image.width.max(image.height) <= 256, "shrunk to the size asked for");
+    }
+    assert_eq!(reads.load(SeqCst), 0, "nothing is read");
+}
+
+/// The quick thumbnail asks whether the original is online only only when no kept picture answers: a kept camera
+/// preview is shown without looking at the file.
+#[test]
+fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_online_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| None));
+    s.media.online_only = |_| {
+        ASKED.fetch_add(1, SeqCst);
+        true
+    };
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let (cache, key) = job.cache.clone().unwrap();
+    cache.put(super::quick::embedded_thumb_key(key), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
+    assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
+}

@@ -23,10 +23,6 @@ impl crate::Session {
         if let SourceRef::File { reduced, .. } = &mut job.source {
             reduced.clone_from(&self.media.reduced_loader);
         }
-        // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
-        // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
-        // asked where the job runs, whatever source the job holds
-        job.cache_only = Some(self.media.online_only);
         Some(job)
     }
 
@@ -98,7 +94,7 @@ impl crate::Session {
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43);
-        let cache = thumb_bucket.map(|b| {
+        let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
@@ -117,7 +113,16 @@ impl crate::Session {
             if decoder != 0 {
                 k.str("decoder").u64(decoder);
             }
-            (self.media.rendered.clone(), k.finish())
+            k.finish()
+        };
+        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(b)));
+        // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
+        // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
+        // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
+        // answer a smaller one
+        let cache_only = thumb_bucket.map(|b| {
+            let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
+            super::render::CacheOnly { check: self.media.online_only, larger: (b < largest).then(|| thumb_key(largest)) }
         });
         Some(RenderJob {
             request_id: 0,
@@ -141,7 +146,7 @@ impl crate::Session {
             display_fit: None,
             ai_defringe,
             curve_input: None,
-            cache_only: None,
+            cache_only,
         })
     }
 

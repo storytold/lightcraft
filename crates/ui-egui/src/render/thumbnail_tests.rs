@@ -2216,8 +2216,33 @@ fn only_an_online_only_failure_is_asked_again() {
     r.failed.insert(broken, (8, "bad header".into(), r.catalog_rev, PhotoId(2)));
     r.quick_tried.insert(cloud, 7);
     assert!(!r.request_needed(cloud, 7, 5));
-    r.retry_online_only();
+    r.retry_online_only(None);
     assert!(r.request_needed(cloud, 7, 5), "asked again");
     assert!(!r.quick_tried.contains_key(&cloud));
     assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
+}
+
+/// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.
+#[test]
+fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {
+    let mut r = Renderer::default();
+    let (opened, other) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    for (slot, id) in [(opened, 1), (other, 2)] {
+        r.failed.insert(slot, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(id)));
+    }
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.request_needed(opened, 7, 5), "asked again");
+    assert!(!r.request_needed(other, 7, 5), "another photo's cell stays");
+}
+
+/// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
+/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+#[test]
+fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (PhotoId(1), PhotoId(2));
+    r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
+    r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
+    assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
+    assert_eq!(r.thumb_failure(broken), None);
 }
