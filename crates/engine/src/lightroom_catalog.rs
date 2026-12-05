@@ -1278,6 +1278,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
@@ -1411,8 +1412,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             _ => Flag::None,
         };
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
-        if !text(&src.image, "captureTime").is_empty() {
-            p.captured = Some(text(&src.image, "captureTime").into());
+        let capture_time = text(&src.image, "captureTime");
+        if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+            p.captured = Some(capture_time.into());
+        } else if !capture_time.is_empty() {
+            warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
         }
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
@@ -1439,6 +1443,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
         }
+        s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
         let was_local = p.local;
@@ -1460,6 +1465,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if was_local && promoted.insert(p.id) {
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
+            }
+            // a record an earlier release stored with Lightroom's zeroed date keeps it when this
+            // import's value is left out too, and `SetCaptured` would refuse it and the whole batch
+            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
+                warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
+                p.captured = None;
             }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },
