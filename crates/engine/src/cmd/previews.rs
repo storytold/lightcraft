@@ -803,8 +803,7 @@ fn smart_run(
         // shard folder or an older flat file may be a link out of it)
         let confine = confine || through_link(dir, &path);
         // (a proxy that may not be read or written is left, counted and reported, before anything is decoded for it)
-        let refusal =
-            if confine { crate::file_access::check_read(&path).and_then(|()| crate::file_access::check_write(&path)).err() } else { None };
+        let refusal = if confine { crate::file_access::check_read(&path).and_then(|()| crate::file_access::check_write(&path)).err() } else { None };
         if let Some(e) = refusal {
             n.refused += 1;
             n.failed.push(json!([id.0, e]));
@@ -1143,13 +1142,10 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
     // (moving or discarding what the old folder holds writes there, whichever folder it is)
-    // (the library's default folder is its own, unless it is a link: not judged by the roots)
-    let own_current = s.smart_previews_dir.is_none() && !is_link(&current);
-    let own_new = custom.is_none() && !is_link(&new_dir);
-    if !own_current && !matches!(existing, crate::smart::Existing::Leave) {
+    if !matches!(existing, crate::smart::Existing::Leave) {
         crate::file_access::check_write(&current).map_err(|e| bad(C, e))?;
     }
-    let (moved, failed) = crate::smart::migrate_owned(&current, &new_dir, existing, own_current, own_new);
+    let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
     s.save_prefs()?;

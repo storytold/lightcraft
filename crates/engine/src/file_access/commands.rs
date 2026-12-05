@@ -906,6 +906,8 @@ mod tests {
                     "lightroom_backup.rs::extract_inner",
                     // the installed model's folder and this library's correction cache
                     "aidefringe.rs::installed",
+                    // the one read behind `read_model_file` and `read_installed_model`, which judge the path first
+                    "aidefringe.rs::read_checked_model",
                     "aidefringe.rs::install",
                     "aidefringe.rs::remove",
                     "aidefringe.rs::write",

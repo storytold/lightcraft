@@ -382,7 +382,10 @@ fn walk(tag: &str, read: bool, write: bool) -> Vec<String> {
             // A command that reaches the path check has to be refused by the roots, so a missing
             // path and an existing one outside get the same answer. Commands in `REFUSES_EARLIER`
             // fail on a missing id or a non-file parameter first.
-            if (read || write) && reaches_path_check(id, &params, &base, target, read, write) && !(r["result"]["isError"] == true && r.to_string().contains("automation")) {
+            if (read || write)
+                && reaches_path_check(id, &params, &base, target, read, write)
+                && !(r["result"]["isError"] == true && r.to_string().contains("automation"))
+            {
                 found.push(format!("{id} {target}: expected an automation refusal: {r}"));
             }
         }
