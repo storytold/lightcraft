@@ -423,6 +423,30 @@ fn read_only_changed_skips_photos_the_sidecar_does_not_change() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// `onlyChanged` still reports the diagnostics of a sidecar it skips: a photo whose sidecar changes nothing
+/// gets the same warnings a plain read gives.
+#[test]
+fn read_only_changed_keeps_the_warnings_of_unchanged_photos() {
+    let src = temp_dir("only-changed-warnings");
+    write_png(&src.join("faithful.png"), 6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:CameraProfile="Camera Faithful" crs:Exposure2012="1.68"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("faithful.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let undo = s.undo.len();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0], "onlyChanged": true})).unwrap();
+    assert_eq!(r["unchanged"].as_array().unwrap().len(), 1, "the import already took this sidecar: {r}");
+    assert_eq!(s.undo.len(), undo, "{r}");
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["code"] == "cameraProfile" && w["profile"] == "Camera Faithful"), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// `onlyChanged` keeps issue #934's rule for the photos it reads: with auto-write on, the sidecar is not
 /// written back.
 #[test]
