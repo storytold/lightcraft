@@ -34,13 +34,19 @@ pub(crate) enum StemShare {
     /// catalogued file will own it and there is no packet to demote): it stays, and no copy of it goes
     /// along under the new name (issue #4713).
     Sibling,
-    /// This file owns the stem sidecar of its stem (or has no catalogued file of it), and at the new
-    /// name another catalogued file (a raw of that name) will own the stem sidecar there: the packet
-    /// goes along under this file's own `<file>.xmp` name, so it neither lands in that file's sidecar
-    /// nor loses its file the next time this one moves (issue #4713).
+    /// This file owns the stem sidecar of its stem, and at the new name another catalogued file (a raw
+    /// of that name) will own the stem sidecar there: the packet goes along under this file's own
+    /// `<file>.xmp` name, so it neither lands in that file's sidecar nor loses its file the next time
+    /// this one moves (issue #4713).
     Demoted,
-    /// The move back of a [`StemShare::Demoted`] one: the stem sidecar at the old name is another
-    /// file's and stays, and the file's own `<file>.xmp` becomes the stem sidecar again.
+    /// [`StemShare::Alone`] at the old name and [`StemShare::Demoted`] at the new one: no other
+    /// catalogued file has this file's stem, and at the new name a raw will own the stem sidecar. The
+    /// packet goes along under this file's own `<file>.xmp` name, but it is not this file's alone: a
+    /// stem sidecar that another file on disk still shares is copied, not taken away (issue #92).
+    DemotedAlone,
+    /// The move back of a [`StemShare::Demoted`] or [`StemShare::DemotedAlone`] one: the stem sidecar
+    /// at the old name is another file's and stays, and the file's own `<file>.xmp` becomes the stem
+    /// sidecar again.
     Promoted,
 }
 
@@ -48,7 +54,7 @@ impl StemShare {
     /// The share of the move from `b` to `a`, given the share of the move from `a` to `b`.
     pub(crate) fn reversed(self) -> StemShare {
         match self {
-            StemShare::Demoted => StemShare::Promoted,
+            StemShare::Demoted | StemShare::DemotedAlone => StemShare::Promoted,
             StemShare::Promoted => StemShare::Demoted,
             other => other,
         }
@@ -123,13 +129,14 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
         |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
     let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
     // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
-    if share == StemShare::Demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
+    let demoted = matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
+    if demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
         return Err(fail(format!(
             "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
         )));
     }
     // An extensionless destination's own sidecar name is its stem sidecar name, which the file owning that stem reads.
-    if share == StemShare::Demoted
+    if demoted
         && !stem_packets.is_empty()
         && crate::sidecar::sidecar_path(to, SidecarNaming::Full) == crate::sidecar::sidecar_path(to, SidecarNaming::Stem)
     {
@@ -145,7 +152,7 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     let mut remaining = own.into_iter().filter(present).map(|(sc, naming, upper)| {
         // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
         let dst_naming = match (share, naming) {
-            (StemShare::Demoted, SidecarNaming::Stem) => SidecarNaming::Full,
+            (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
             (StemShare::Promoted, SidecarNaming::Full) => SidecarNaming::Stem,
             _ => naming,
         };

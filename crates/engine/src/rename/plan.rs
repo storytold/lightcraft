@@ -365,7 +365,11 @@ impl Session {
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
             {
                 // (with no stem packet to carry along there is nothing to demote, and nothing for undo to promote)
-                share = if has_stem_packet(fs, a) { StemShare::Demoted } else { StemShare::Sibling };
+                share = match (has_stem_packet(fs, a), share) {
+                    (false, _) => StemShare::Sibling,
+                    (true, StemShare::Owner) => StemShare::Demoted,
+                    (true, _) => StemShare::DemotedAlone,
+                };
             }
             shares.insert(share_key(a, b), share);
         }

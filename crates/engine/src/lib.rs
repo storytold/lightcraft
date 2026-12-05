@@ -1011,8 +1011,13 @@ impl Session {
                 }
                 let Some(share) = steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) else { continue };
                 match share {
-                    rename::StemShare::Demoted | rename::StemShare::Promoted => {
-                        net = if net.is_some_and(|n| n != share) { None } else { Some(share) };
+                    rename::StemShare::Demoted | rename::StemShare::DemotedAlone | rename::StemShare::Promoted => {
+                        // (a promotion and a demotion of either kind cancel; the first demotion's kind stands)
+                        net = if net.is_some_and(|n| (n == rename::StemShare::Promoted) != (share == rename::StemShare::Promoted)) {
+                            None
+                        } else {
+                            net.or(Some(share))
+                        };
                     }
                     other => {
                         sibling |= other == rename::StemShare::Sibling;

@@ -911,6 +911,31 @@ fn a_lone_file_with_a_stem_packet_is_demoted_beside_a_raw() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Issue #92 with #4713: a lone library file renamed beside a raw takes its stem packet under its own name, but a
+/// stem sidecar another file on disk (`a.tif`, not in the library) still shares is copied, not taken away.
+#[test]
+fn a_lone_file_copies_a_stem_packet_a_disk_sibling_shares_when_demoted() {
+    let root = crate::tests_xmp::temp_dir("stem-share-lone-copy");
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.xmp", "shared edits"), ("b.dng", "raw")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &root.join("a.jpg").to_string_lossy())) }).unwrap();
+    let mut raw = file_photo(2, &root.join("b.dng").to_string_lossy());
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("a.xmp".to_string(), "shared edits".to_string())), "the disk sibling keeps its sidecar: {after:?}");
+    assert!(after.contains(&("b.jpg.xmp".to_string(), "shared edits".to_string())), "{after:?}");
+    assert!(!after.iter().any(|(name, _)| name == "b.xmp"), "the raw's stem sidecar is not written: {after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.jpg").is_file());
+    assert!(!root.join("b.jpg").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Issue #4713: two renames merged into one undo step, the first an owner's move of its own packet and the
 /// second beside a raw whose stem sidecar it cannot take (nothing to demote), undo as the steps did: the
 /// raw keeps its `c.xmp` and the JPEG gets its own packet back.
