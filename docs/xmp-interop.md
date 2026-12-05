@@ -97,6 +97,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
     other app's time into the catalog so undo can restore it. A catalog time from the original file takes
     precedence over a different sidecar time on reread. If the catalog already has a time, back up the sidecar
     before editing to keep a copy of the other app's time.
+    If `exif:DateTimeOriginal` and `photoshop:DateCreated` differ, Read Metadata from File can bring in only one
+    capture time, so undo after a saved edit can restore only that one. Back up the sidecar before editing
+    to keep a copy of the second date.
   - A library from before catalog format 16 doesn't record which capture times were file-date guesses, so its guesses
     count as times from the file and are written to sidecars, as before (Reload doesn't tell them apart either yet).
   - A sidecar with two `exif:DateTimeOriginal` (or `photoshop:DateCreated`) properties in one description is malformed
