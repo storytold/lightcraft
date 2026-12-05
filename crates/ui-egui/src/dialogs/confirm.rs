@@ -74,6 +74,14 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();
+            // Rename Group records the library it was asked in: another one opened meanwhile can have a group of that name
+            if command == "preset.renameGroup"
+                && let Some(map) = p.as_object_mut()
+                && let Some(library) = map.remove("library")
+                && library.as_u64() != Some(app.session.library_generation())
+            {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was renamed").to_string());
+            }
             p[key.as_str()] = json!(value.trim());
             app.run(command, p)
         }
