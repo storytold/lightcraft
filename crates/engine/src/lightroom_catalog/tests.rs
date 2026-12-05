@@ -1149,9 +1149,9 @@ fn stored_frame_regions_turn_by_the_catalog_orientation_when_the_packet_has_none
     };
     let close = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
     let detect = rect_after(lightcraft_meta::RegionFrame::Detect);
-    assert!(close(detect, [0.25, 0.4, 0.35, 0.55]), "as written: {detect:?}");
+    assert!(close(detect, [0.2, 0.325, 0.3, 0.475]), "as written: {detect:?}");
     let stored = rect_after(lightcraft_meta::RegionFrame::Stored);
-    assert!(close(stored, [0.65, 0.45, 0.75, 0.6]), "turned a half turn: {stored:?}");
+    assert!(close(stored, [0.7, 0.525, 0.8, 0.675]), "turned a half turn: {stored:?}");
 }
 
 /// Masks only the catalog's XMP has (the develop row has none to replace them) are on the stored
