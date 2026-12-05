@@ -9,7 +9,7 @@ mod progress;
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
-use crate::tools::{ToolResult, call_tool, check_args, doc_inspect, tool_definitions};
+use crate::tools::{ToolResult, call_tool, check_args, doc_inspect, resolve_alias, tool_definitions};
 
 /// The MCP revision we implement.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -95,7 +95,7 @@ impl Server {
     }
 
     /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
-    /// Off, every command stays reachable through `run_command`.
+    /// Off, every command stays reachable through `command_run`.
     pub fn with_command_tools(mut self, on: bool) -> Self {
         self.command_tools = on;
         self
@@ -219,10 +219,9 @@ impl Server {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
                 let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+                let (name, args) = resolve_alias(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 check_args(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
-                let long = matches!(name, "export" | "cmd_app_export")
-                    || (name == "command_run" && args["id"] == "app.export")
-                    || (name == "run_command" && args["command"] == "app.export");
+                let long = matches!(name, "export" | "cmd_app_export") || (name == "command_run" && args["id"] == "app.export");
                 let hook = if long && !self.backend.has_ui() { self.progress_hook() } else { None };
                 let result = self.guarded(|b| {
                     b.set_progress(hook);

@@ -118,27 +118,13 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "render_preview",
             "Render preview",
-            "Render a photo with its current develop settings (cropped) and return it as an image (`max_side` is the long edge; does not change selection or save a file).",
+            "Render a photo with its current develop settings (cropped) and return it as an image (`max_side` is the long edge; does not change selection). Only returns an image and never writes a file; use render_photo to also save a file.",
             json!({
                 "id": {"type": "integer", "description": "Photo id (default: the active photo); selection is unchanged"},
                 "max_side": {"type": "integer", "description": "Long edge in pixels (default 1024, max 4096)"},
                 "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Image encoding (default png; jpeg is smaller)"},
             }),
             &[],
-        ),
-        tool(
-            "list_commands",
-            "List commands",
-            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id is also callable as tool `cmd_<id with . replaced by _>` or via run_command.",
-            json!({"filter": {"type": "string", "description": "Only commands whose id or label contains this text (case-insensitive)"}}),
-            &[],
-        ),
-        tool(
-            "run_command",
-            "Run command",
-            "Run any LightCraft command by id with JSON params (see list_commands for ids and parameter docs), e.g. {command: \"photo.rate\", params: {rating: 4}}.",
-            json!({"command": {"type": "string"}, "params": {"type": "object", "description": "Command parameters", "additionalProperties": true}}),
-            &["command"],
         ),
         tool(
             "import",
@@ -152,7 +138,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "backup": {"type": "string", "description": "Copy or move: also copy each file into this folder, under the same folders and name as in the destination, verified like the main copy (off when absent). `backups` lists the copies made; `backupFailed` lists photos imported without one and why (a move keeps their originals). Must be outside the destination"},
                 "organize": {"type": "string", "description": "Copy or move: folders inside the destination — date (YYYY/YYYY-MM-DD, default), month (YYYY/YYYY-MM), flat, or a folder template such as {date:%Y}/{date:%Y%m%d} (→ 2026/20260114; the template's / make the levels, tokens as for rename; relative, no ..). Dated by capture time, else the import time"},
                 "onDeleted": {"type": "string", "enum": ["restore", "skip", "fresh"], "description": "A file that is in Recently Deleted: restore (default) = bring the photo back with its edits (`restored` lists it; relinked to the file when its own is gone); skip = leave it there (the duplicate is reported with existingDeleted); fresh = delete the trashed record and import the file as a new photo"},
-                "rename": {"type": "string", "description": "Copy or move: file-name template, e.g. {date:%Y%m%d_%H%M%S}_{seq:3} (run_command photo.renameTokens lists the tags); the extension is kept"}
+                "rename": {"type": "string", "description": "Copy or move: file-name template, e.g. {date:%Y%m%d_%H%M%S}_{seq:3} (command_run photo.renameTokens lists the tags); the extension is kept"}
             }),
             &["paths"],
         ),
@@ -218,7 +204,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "render_photo",
             "Render photo",
-            "Render a photo with its current develop settings (cropped) and return it as an image so you can look at the result. `path`, when given, is overwritten with the rendered file; a catalogued original or its XMP sidecar is refused instead.",
+            "Render a photo with its current develop settings (cropped) and return it as an image so you can look at the result. To just look, use render_preview, which never writes a file. `path`, when given, is overwritten with the rendered file; a catalogued original or its XMP sidecar is refused instead.",
             json!({
                 "id": {"type": "integer", "description": "Photo id (default: the active photo); selection is unchanged"},
                 "size": {"type": "integer", "description": "Long edge in pixels (default 1024, max 4096)"},
@@ -279,21 +265,20 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
     ];
     if has_ui {
         v.extend([
-            tool("ui_inspect", "Inspect UI", "UI state and selection (same as inspect_ui).", json!({}), &[]),
-            tool("ui_screenshot", "Screenshot", "Return the window as an image without saving a file.",
+            tool("ui_inspect", "Inspect UI", "UI state: view, open panel, window and image rects, active photo, selection, active mask, status.", json!({}), &[]),
+            tool("ui_screenshot", "Screenshot", "Return the window as an image only; it never writes a file. Use screenshot to also save a file.",
                 json!({"maxSize": {"type": "integer"}, "format": {"type": "string", "enum": ["png", "jpeg"]}}), &[]),
             tool(
                 "screenshot",
                 "Screenshot",
-                "Capture the LightCraft window (after pending renders finish) and return it as an image. `path`, when given, is overwritten with the screenshot file; a catalogued original or its XMP sidecar is refused instead.",
+                "Capture the LightCraft window (after pending renders finish) and return it as an image. To just look, use ui_screenshot, which never writes a file. `path`, when given, is overwritten with the screenshot file; a catalogued original or its XMP sidecar is refused instead.",
                 json!({"maxSize": {"type": "integer", "description": "Downscale so the long edge is at most this (default 1600)"}, "format": {"type": "string", "enum": ["png", "jpeg"]}, "path": {"type": "string", "description": "Also save the screenshot here"}}),
                 &[],
             ),
-            tool("inspect_ui", "Inspect UI", "UI state: view, open panel, window and image rects, active photo, selection, active mask, status.", json!({}), &[]),
             tool(
                 "set_ui",
                 "Set UI state",
-                "Merge UI state, e.g. {\"view\": \"detail\"} (photoGrid|squareGrid|detail|compare) (see inspect_ui for fields).",
+                "Merge UI state, e.g. {\"view\": \"detail\"} (photoGrid|squareGrid|detail|compare) (see ui_inspect for fields).",
                 json!({"state": {"type": "object", "additionalProperties": true}}),
                 &["state"],
             ),
@@ -322,7 +307,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             tool(
                 "clipboard",
                 "Cut, copy or paste",
-                "Cut, copy or paste in the focused text field (click one first), as ⌘X / ⌘C / ⌘V do; cut and copy write the system clipboard. `paste` pastes `text`, or what the system clipboard holds without it. inspect_ui → `copied` is the text the app last copied.",
+                "Cut, copy or paste in the focused text field (click one first), as ⌘X / ⌘C / ⌘V do; cut and copy write the system clipboard. `paste` pastes `text`, or what the system clipboard holds without it. ui_inspect → `copied` is the text the app last copied.",
                 json!({"action": {"type": "string", "enum": ["cut", "copy", "paste"]}, "text": {"type": "string"}}),
                 &["action"],
             ),
@@ -453,13 +438,11 @@ fn annotations(name: &str, title: &str) -> Value {
     let read_only = matches!(
         name,
         "command_list"
-            | "list_commands"
             | "doc_inspect"
             | "render_preview"
             | "query_photos"
             | "list_controls"
             | "get_develop"
-            | "inspect_ui"
             | "list_widgets"
             | "ui_inspect"
             | "ui_screenshot"
@@ -782,8 +765,35 @@ fn obj(args: &Value, keys: &[&str]) -> Value {
     Value::Object(m)
 }
 
+/// Unlisted older names kept callable for existing clients: returns the listed tool's name and the
+/// arguments renamed to its keys. Other names pass through unchanged.
+pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str, Value), String> {
+    match name {
+        "list_commands" => Ok(("command_list", args.clone())),
+        "inspect_ui" => Ok(("ui_inspect", args.clone())),
+        "run_command" => {
+            let mut a = args.clone();
+            if let Some(m) = a.as_object_mut()
+                && let Some(c) = m.remove("command")
+            {
+                if m.contains_key("id") {
+                    return Err("run_command: pass `command` or `id`, not both".into());
+                }
+                m.insert("id".into(), c);
+            }
+            Ok(("command_run", a))
+        }
+        _ => Ok((name, args.clone())),
+    }
+}
+
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
+    let (name, args) = match resolve_alias(name, args) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::error(e),
+    };
+    let args = &args;
     let args = if args.is_null() { &json!({}) } else { args };
     if !args.is_object() {
         return ToolResult::error("tool arguments must be an object");
@@ -794,7 +804,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
     }
     match name {
-        "list_commands" | "command_list" => {
+        "command_list" => {
             let filter = s("filter").unwrap_or("").to_lowercase();
             let enabled_only = args.get("enabled_only").and_then(Value::as_bool).unwrap_or(false);
             ToolResult::from(b.call("engine.commands", json!({})).map(|v| {
@@ -855,10 +865,6 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             }
             render_photo(b, &a)
         }
-        "run_command" => match s("command") {
-            Some(c) => ToolResult::from(exec(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
-            None => ToolResult::error("missing `command`"),
-        },
         "import" => {
             let paths: Vec<String> = match args.get("paths") {
                 Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -992,7 +998,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             )
         })),
         "screenshot" | "ui_screenshot" => screenshot(b, args),
-        "inspect_ui" | "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),
+        "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),
         "set_ui" => ToolResult::from(b.call("ui.set", args.get("state").cloned().unwrap_or(json!({})))),
         "list_widgets" => ToolResult::from(b.call("ui.widgets", obj(args, &["filter"]))),
         "click" => {
