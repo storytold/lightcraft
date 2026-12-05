@@ -2283,14 +2283,16 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
 #[test]
 fn the_indent_step_narrows_in_bands() {
     use crate::panels::left::step_for;
-    // (room for the steps: the panel less what a row spends before its levels, a name's 80 pt and the count's 40)
-    assert_eq!(step_for(268.0, 0), INDENT_STEP, "top-level rows only");
-    assert_eq!(step_for(268.0, 5), INDENT_STEP, "five levels fit at full steps");
-    assert_eq!(step_for(268.0, 7), 14.0, "seven levels step in by 14 pt");
-    assert_eq!(step_for(268.0, 8), MIN_INDENT_STEP, "eight levels step in by the floor, 12 pt");
-    assert_eq!(step_for(268.0, 9), MIN_INDENT_STEP, "the 10 pt rung is below the floor, so the floor is drawn");
-    assert_eq!(step_for(268.0, 40), MIN_INDENT_STEP, "never below the floor: the sidebar scrolls instead");
-    assert_eq!(step_for(480.0, 9), INDENT_STEP, "a wide panel keeps full steps");
+    // Give the same room to the indent ladder under the wider Library style.
+    let step = |width, depth| step_for(width, depth, 50.0, 44.0);
+    assert_eq!(step(276.0, 0), INDENT_STEP, "top-level rows only");
+    assert_eq!(step(276.0, 5), INDENT_STEP, "five levels fit at full steps");
+    assert_eq!(step(276.0, 7), 14.0, "seven levels step in by 14 pt");
+    assert_eq!(step(276.0, 8), MIN_INDENT_STEP, "eight levels step in by the floor, 12 pt");
+    assert_eq!(step(276.0, 9), MIN_INDENT_STEP, "the 10 pt rung is below the floor, so the floor is drawn");
+    assert_eq!(step(276.0, 40), MIN_INDENT_STEP, "never below the floor: the sidebar scrolls instead");
+    assert_eq!(step(480.0, 9), INDENT_STEP, "a wide panel keeps full steps");
+    assert!(step_for(276.0, 7, 50.0, 55.0) < step(276.0, 7), "a wider count claims space from the indent");
 }
 
 /// A sidebar that fits needs no sideways scrolling.
@@ -2366,11 +2368,17 @@ fn a_long_name_alone_does_not_make_the_sidebar_scroll() {
 #[test]
 fn the_selection_bar_spans_the_row() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
-    // (tall enough for the whole chain: Recently Deleted is above it now)
-    let mut h = folders_app_sized(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0]);
-    click(&mut h, "source:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    // Keep host-discovered Local places from changing how much of the deep row is on screen.
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = folders_app_with_services(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0], services);
+    let chosen = "/a/b/c/d/e/f/g/h/i/j/k/l";
     let panel = widget(&h, "panel:left_panel");
-    let bar = widget(&h, "highlight:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    let row = widget(&h, &format!("source:libfolder:{chosen}"));
+    let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
+    assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
+    click(&mut h, &format!("source:libfolder:{chosen}"));
+    assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
+    let bar = widget(&h, &format!("highlight:libfolder:{chosen}"));
     let all = widget(&h, "source:all");
     assert!(bar.left() >= panel.left() - 0.5, "the bar {bar:?} starts at the panel {panel:?}");
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");

@@ -381,8 +381,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             next.sort();
             let names: Vec<String> = next.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
-            filter(app, json!({"label": Value::Null, "labels": names}));
+            filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": f.unlabeled_shown()}));
         }
+    }
+    // the photos without a label, one more choice of the same multi-select (#5028)
+    let none_on = f.unlabeled_shown();
+    if toggle(
+        ui,
+        "label-none",
+        none_on,
+        "No label (click labels too to show any of them)",
+        FilterGlyph::Icon { icon: Icon::Circle, tint: Color32::TRANSPARENT },
+    ) {
+        let names: Vec<String> = chosen.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
+        filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": !none_on}));
     }
     ui.add_space(14.0);
 
@@ -402,6 +414,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         [("Edited or not", Value::Null, None), ("Edited", json!(true), Some(true)), ("Unedited", json!(false), Some(false))]
             .into_iter()
             .map(|(l, v, e)| (l.to_string(), json!({"edited": v}), f.edited == e))
+            .collect(),
+    );
+    // originals and their virtual copies, apart from the file type so the two combine (#5029)
+    let copy_label = match f.virtual_copy {
+        None => "Originals and copies",
+        Some(false) => "Originals",
+        Some(true) => "Virtual copies",
+    };
+    picker(
+        app,
+        ui,
+        "virtualCopy",
+        copy_label,
+        f.virtual_copy.is_some(),
+        [("Originals and copies", Value::Null, None), ("Originals", json!(false), Some(false)), ("Virtual copies", json!(true), Some(true))]
+            .into_iter()
+            .map(|(l, v, c)| (l.to_string(), json!({"virtualCopy": v}), f.virtual_copy == c))
             .collect(),
     );
 

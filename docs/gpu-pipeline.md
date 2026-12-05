@@ -216,7 +216,13 @@ walks the drive.
   settings, frame, output size, stage-cache keys), `Frame::sample_plan`, `local::{wb_matrix_for,
   nr_params, plane_sigmas, guided_fast_step, airlight_of}`, `finish::{FinishParams, mask_terms}`,
   `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, resample taps) and the OkLab
-  matrices are uploaded / generated into the WGSL prelude from the CPU values.
+  matrices are uploaded / generated into the WGSL prelude from the CPU values. On Apple ProRAW
+  from process V17 the tone map's Lightroom stages (`proraw::ToneStages`: base operator, Whites,
+  Blacks, profile curve, Contrast) are more tone tables in `aux`, and Highlights / Shadows
+  (`proraw::LrHs`) are their curves sampled on the `proraw::LR_KNOTS` grid in the parameter block:
+  both sides interpolate the same values. A windowed render's Highlights / Shadows neighbourhood
+  comes from the CPU (`local::context_window`, the whole frame at reduced size) and is uploaded as
+  the base plane.
 - Buffers, not textures: images are `array<f32>` with the CPU's interleaved layout (RGB, 1–3
   channels), so upload / readback are plain copies of `Rgb32f` / `Plane` / `Rgba8` data.
 - Kernels (`crates/gpu/src/wgsl/`): `geom` (orientation pixel map, bilinear through the
@@ -389,8 +395,16 @@ On Windows (Radeon 780M iGPU, DX12), a full-size JPEG export of the same raw wit
 1.9–2.0 s on the CPU: the horizontal box pass had each thread slide a running sum over 16 pixels, so
 the threads of a workgroup read pixels 16 apart, and it took 9–15× as long as the vertical pass.
 Summing each pixel's window instead (adjacent threads, adjacent pixels): 1.9–2.0 s, with the GPU's
-NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`LIGHTCRAFT_PROFILE`). The ignored test
-`bench_kernels` (`crates/gpu/src/render.rs`) times the passes on a 24 MP plane.
+NR stage 1.5 → 0.4 s and spatial planes 0.89 → 0.29 s (`LIGHTCRAFT_PROFILE`). Summing the window
+costs 2r + 1 reads per pixel, though: at Dehaze's radius (sigma = 2 % of the long edge) one
+horizontal pass took 1.8 s on an Intel iGPU at 6000 × 4000, and 8.8 s at radius 500. So when any of
+a blur's box radii is 8 or more (`TRANSPOSE_FROM`), all of its horizontal passes run as vertical
+passes on the transposed image (`transpose` in `blur.wgsl`: two transposes, then a running sum with
+coalesced reads), including passes whose own radius is below 8, and the vertical pass's run
+grows with the radius, so the work per pixel is bounded at any radius. Whole blur at sigma 120, before
+→ after: 2482 → 120 ms (one channel) and 9192 → 404 ms (three) on the Intel iGPU; 75.6 → 9.3 ms and
+118 → 46.5 ms on an RTX 4060. The ignored test `bench_kernels` (`crates/gpu/src/render.rs`) times the
+passes on a 24 MP plane.
 
 GPU timings include the readback of the 8-bit result and the histogram. Device creation + kernel
 compilation: ~0.4 s once per process — the desktop app starts it on a background thread at launch
