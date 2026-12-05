@@ -978,8 +978,9 @@ impl Session {
     /// The stem shares of the undo steps `steps` (oldest first) merged into one (issue #4713).
     /// The merged step moves each photo once, between its path now and its path before the
     /// first of the steps that moved it, and that move takes the decision that first step took
-    /// for that photo, read from that step alone: another photo's step can have moved between
-    /// the same two paths.
+    /// for that photo, read from that step alone (another photo's step can have moved between
+    /// the same two paths), except that a packet taken under the file's own name by a later step
+    /// stays a demoted one.
     fn merged_stem_shares(&self, steps: &[UndoEntry]) -> rename::StemShares {
         // per photo: its path before each step that sets it, in order
         let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
@@ -995,14 +996,27 @@ impl Session {
             if *start == now {
                 continue;
             }
-            // the first step that moved the photo: a step that brought it back where it was (a
-            // merged a → b → a) moved nothing and decided nothing
+            // The steps that moved the photo, in order (a step that brought it back where it was, a merged a → b → a,
+            // moved nothing and decided nothing). Taking a packet under the file's own name (Demoted) or back under
+            // the stem (Promoted) carries through the chain; otherwise the first decision stands.
             let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
-            let decided = befores
-                .iter()
-                .zip(afters)
-                .find(|((_, before), after)| before != *after)
-                .and_then(|((i, before), after)| rename::share_of(&steps.get(*i)?.stem_shares, before, after));
+            let mut net: Option<rename::StemShare> = None;
+            let mut first: Option<rename::StemShare> = None;
+            for ((i, before), after) in befores.iter().zip(afters) {
+                if before == after {
+                    continue;
+                }
+                let Some(share) = steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) else { continue };
+                match share {
+                    rename::StemShare::Demoted | rename::StemShare::Promoted => {
+                        net = if net.is_some_and(|n| n != share) { None } else { Some(share) };
+                    }
+                    other => {
+                        first.get_or_insert(other);
+                    }
+                }
+            }
+            let decided = net.or(first);
             if let Some(share) = decided {
                 // (the merged step's move is the first rename's: from where the photo started to where it is now)
                 shares.insert((start.clone(), now), share);
@@ -1149,7 +1163,7 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(&moves);
+        let mut shares = self.stem_shares(fs, &moves);
         rename::overlay_shares(&mut shares, &entry.stem_shares);
         if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);

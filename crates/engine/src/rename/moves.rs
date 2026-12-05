@@ -79,6 +79,11 @@ pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
     }
 }
 
+/// Whether `from` has a stem-named sidecar on `fs`.
+pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
+    sidecars(from).iter().any(|(sc, naming, upper)| *naming == SidecarNaming::Stem && fs.is_file(sc) && (!*upper || fs.listed(sc)))
+}
+
 /// Move `from` to `to` (never over an existing file) together with its sidecars. On error the
 /// moves are undone; whatever can't be undone is named in the error (see [`MoveError`]).
 pub fn move_file(from: &str, to: &str) -> std::result::Result<(), MoveError> {
@@ -110,6 +115,14 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
         .into_iter()
         .filter(|(_, naming, _)| !matches!(share, StemShare::Sibling | StemShare::Promoted) || *naming != SidecarNaming::Stem)
         .collect();
+    // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
+    // stay behind unmoved, so refuse before anything moves.
+    let present_naming = |wanted: SidecarNaming| own.iter().any(|sc| sc.1 == wanted && present(sc));
+    if share == StemShare::Demoted && present_naming(SidecarNaming::Stem) && present_naming(SidecarNaming::Full) {
+        return Err(fail(format!(
+            "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
+        )));
+    }
     let mut packets: Vec<RetainedPacket> = own
         .iter()
         .filter(|sc| present(sc))

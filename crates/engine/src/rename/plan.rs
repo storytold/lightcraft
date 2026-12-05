@@ -1,5 +1,5 @@
 use super::fs::{MoveFs, RealFs, folded_path};
-use super::moves::{BatchMoveError, StemShare, StemShares, move_all_shared, rest_after_move_back, set_file_ops_to, share_key};
+use super::moves::{BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_shared, rest_after_move_back, set_file_ops_to, share_key};
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
 use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
@@ -213,7 +213,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let shares = self.stem_shares(&moves);
+        let shares = self.stem_shares(fs, &moves);
         let steps = self.commits();
         if let Err(e) = move_all_shared(fs, &moves, &shares) {
             let message = self.follow_stuck(&op, e, true).0;
@@ -320,7 +320,7 @@ impl Session {
     /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, moves: &[(String, String)]) -> StemShares {
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> StemShares {
         if moves.is_empty() {
             return StemShares::new();
         }
@@ -361,7 +361,8 @@ impl Session {
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
             if share == StemShare::Owner && !crate::sidecar::same_stem(a, b) && at_destination.as_ref().is_some_and(|stems| !stems.owns(b)) {
-                share = StemShare::Demoted;
+                // (with no stem packet to carry along there is nothing to demote, and nothing for undo to promote)
+                share = if has_stem_packet(fs, a) { StemShare::Demoted } else { StemShare::Sibling };
             }
             shares.insert(share_key(a, b), share);
         }

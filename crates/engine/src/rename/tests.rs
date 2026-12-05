@@ -810,9 +810,82 @@ fn a_round_trip_merged_step_does_not_hide_the_later_decision() {
     assert_eq!(files_under(&root), before);
     s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
     s.merge_undo(2, "Rename Photo");
-    assert!(files_under(&root).contains(&("c.xmp".to_string(), "jpeg edits".to_string())));
+    // (c.dng owns the stem sidecar of c: the packet goes under the JPEG's own name)
+    assert!(files_under(&root).contains(&("c.jpg.xmp".to_string(), "jpeg edits".to_string())));
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4713: two renames merged into one undo step, the first an owner's plain move and the
+/// second a demotion beside a raw, undo as the demotion did: the raw's own `c.xmp` stays.
+#[test]
+fn a_merged_undo_step_keeps_a_later_demotion() {
+    let root = crate::tests_xmp::temp_dir("stem-share-merged-demotion");
+    for (name, bytes) in
+        [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("b.tif", "tiff b"), ("a.xmp", "jpeg edits"), ("c.dng", "raw"), ("c.xmp", "raw edits")]
+    {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    for (id, name) in [(1, "a.jpg"), (2, "a.tif"), (3, "b.tif"), (4, "c.dng")] {
+        let mut p = file_photo(id, &root.join(name).to_string_lossy());
+        if name.ends_with(".dng") {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    for template in ["b", "c"] {
+        s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": template})).unwrap();
+    }
+    s.merge_undo(2, "Rename Photo");
+    let after = files_under(&root);
+    assert!(after.contains(&("c.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    assert!(after.contains(&("c.xmp".to_string(), "raw edits".to_string())), "{after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), after);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4713: a demoted file that has a stem sidecar and its own `<file>.xmp` would send both to one name:
+/// the move is refused, and nothing is moved or reported as done.
+#[test]
+fn a_demotion_with_two_packets_is_refused_before_anything_moves() {
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "Jpeg"), ("/p/a.tif", "Tiff"), ("/p/a.xmp", "stem packet"), ("/p/a.jpg.xmp", "own packet")]);
+    let before = fs.listing();
+    let error = move_file_shared(&fs, "/p/a.jpg", "/p/b.jpg", StemShare::Demoted).unwrap_err();
+    assert!(!error.moved && error.pending_sidecars.is_empty());
+    assert_eq!(fs.listing(), before);
+}
+
+/// Issue #4713: undo of a demotion puts back only a packet the rename took from the stem name: a photo whose
+/// only packet is its own `<file>.xmp` keeps it under that name through rename and undo, and no `a.xmp`
+/// appears for the other file of the stem to read.
+#[test]
+fn undo_leaves_an_own_packet_under_its_own_name() {
+    let root = crate::tests_xmp::temp_dir("stem-share-own-packet");
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.jpg.xmp", "jpeg edits"), ("b.dng", "raw")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &root.join("a.jpg").to_string_lossy())) }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, &root.join("a.tif").to_string_lossy())) }).unwrap();
+    let mut raw = file_photo(3, &root.join("b.dng").to_string_lossy());
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("b.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), after);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
