@@ -254,6 +254,28 @@ fn delete_group_refuses_when_a_preset_was_swapped_since_asking() {
     assert_eq!(group_of(&s, &ids[0]), "Elsewhere", "the preset moved out is not deleted");
 }
 
+/// A preset made in the group named "" puts that group in the panel: it can be starred and renamed
+/// like any other, and "" with no preset in it is still unknown.
+#[test]
+fn a_group_with_an_empty_name_is_a_group() {
+    let mut s = Session::new();
+    assert!(s.execute("preset.favoriteGroup", &json!({"name": ""})).is_err(), "no such group yet");
+    let id = s
+        .add_presets(vec![Preset {
+            id: String::new(),
+            name: "loose".into(),
+            group: String::new(),
+            settings: json!({"light": {"exposure": 0.5}}),
+            favorite: false,
+            builtin: false,
+        }])
+        .remove(0);
+    assert_eq!(s.execute("preset.favoriteGroup", &json!({"name": ""})).unwrap()["favorite"], true);
+    s.execute("preset.renameGroup", &json!({"name": "", "to": "Named"})).unwrap();
+    assert_eq!(group_of(&s, &id), "Named");
+    assert!(s.execute("preset.deleteGroup", &json!({})).is_err(), "a missing name is still refused");
+}
+
 /// A count that can't be read refuses the deletion rather than skipping the check.
 #[test]
 fn delete_group_refuses_an_expect_that_is_not_a_whole_number() {

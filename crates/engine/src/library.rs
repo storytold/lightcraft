@@ -1151,6 +1151,13 @@ impl Session {
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             }
         }
+        let _ = self.save_presets_if_due();
+        Ok(())
+    }
+
+    /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
+    /// written. A failed write stays due, retried by the next command and the frame loop.
+    fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
             return Ok(());
@@ -1168,6 +1175,7 @@ impl Session {
             log::error!("library: presets: {e}");
             lib.presets_error = Some(format!("presets: {e}"));
             lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            return Err(e.to_string());
         } else {
             if lib.presets_error.take().is_some() {
                 log::info!("library: presets written to disk");
@@ -1370,9 +1378,10 @@ impl Session {
         true
     }
 
-    /// Before another library replaces this one: its pending prefs.json / locations.json writes
-    /// (which photos' GPS is LightCraft's, a saved location) are lost once it is replaced, so they
-    /// are tried once more and the open fails if one still can't be written. A prefs.json
+    /// Before another library replaces this one: its pending prefs.json / locations.json /
+    /// presets.json writes (which photos' GPS is LightCraft's, a saved location, a preset or preset
+    /// group) are lost once it is replaced, so they are tried once more and the open fails if one
+    /// still can't be written. A prefs.json
     /// unreadable at open is never written: it doesn't hold the switch back.
     fn save_settings_before_switch(&mut self) -> Result<()> {
         // (its log was flushed just before: ownership of what is in it is confirmed)
@@ -1389,6 +1398,9 @@ impl Session {
             && let Err(e) = self.save_locations()
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
+        }
+        if let Err(e) = self.save_presets_if_due() {
+            return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }
         Ok(())
     }
