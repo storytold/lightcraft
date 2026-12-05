@@ -243,7 +243,7 @@ A raw LightCraft couldn't decode when it was imported is shown from its embedded
 (`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
-`cmd_library_recheckPreviewOnly` (`{all: true}` ignores the version stamps, e.g. to test a decoder
+`command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
 
@@ -347,7 +347,7 @@ can add what](apple-photos.md#how-it-works).
 ## Export progress and cancellation
 
 Headless direct `export`, `command_run` / `run_command` with `app.export`, and `cmd_app_export`
-calls report photo-count progress when `params._meta.progressToken` is a string or number.
+(listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
 means no notifications. `ping` is answered at photo boundaries; other requests wait in order
 until the export ends. EOF lets a pending export finish and preserves queued requests.
