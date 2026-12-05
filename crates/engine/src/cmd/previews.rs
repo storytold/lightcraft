@@ -648,11 +648,14 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
             drop(run);
             Err(std::io::Error::other("no thread (test)"))
         } else {
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || roots.run(|| run_all(jobs, &run.state, run.task.as_ref(), lanes, force)))
+            std::thread::Builder::new()
+                .name("lc-build-previews".into())
+                .spawn(move || roots.run(|| run_all(jobs, &run.state, run.task.as_ref(), lanes, force)))
         };
         #[cfg(not(test))]
-        let started =
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || roots.run(|| run_all(jobs, &run.state, run.task.as_ref(), lanes, force)));
+        let started = std::thread::Builder::new()
+            .name("lc-build-previews".into())
+            .spawn(move || roots.run(|| run_all(jobs, &run.state, run.task.as_ref(), lanes, force)));
         if let Err(e) = started {
             // never started: not left "running", which would hold every later build back, and the
             // build it was to replace carries on
@@ -1408,7 +1411,8 @@ mod smart_provenance_tests {
         for (i, source) in sources.into_iter().enumerate() {
             let target = dir.join(format!("missing-{i}.lcsp"));
             let counts =
-                smart_run(&dir, false, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
+                smart_run(&dir, false, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None)
+                    .unwrap();
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
@@ -1591,7 +1595,8 @@ mod smart_provenance_tests {
                 let origin = Source::File { path: dir.join("original.arw").to_string_lossy().into_owned() };
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
                 let counts =
-                    smart_run(&dir, false, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
+                    smart_run(&dir, false, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None)
+                        .unwrap();
                 assert_ne!(crate::lens_profiles::cache_key(), before);
                 if let Some(bytes) = &existing {
                     assert_eq!(std::fs::read(&target).unwrap(), *bytes, "a reload never replaces the previous destination");
