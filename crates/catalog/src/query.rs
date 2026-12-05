@@ -577,6 +577,13 @@ pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
+/// The key [`cmp_name`] orders by, built once for a sort of many photos: comparing two of these as
+/// `str`s (UTF-8 byte order is code-point order) gives exactly `cmp_name`'s result. Not
+/// `str::to_lowercase`, which maps a final sigma differently and would change the order.
+pub(crate) fn name_key(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -596,7 +603,17 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        v.sort_by(|a, b| sort.order(a, b));
+        if sort.key == SortKey::FileName {
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            // The lower-cased name is built once per photo, not twice per comparison.
+            v.sort_by_cached_key(|p| (name_key(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
+        } else {
+            v.sort_by(|a, b| sort.order(a, b));
+        }
         v.into_iter().map(|p| p.id).collect()
     }
 
