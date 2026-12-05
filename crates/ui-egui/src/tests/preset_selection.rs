@@ -365,3 +365,22 @@ fn a_selected_row_says_so_in_words() {
     click(&mut h, &format!("preset:{}", ids[1]), json!({"cmd": true}));
     assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == "✓").count(), 2, "{:?}", h.painted_text());
 }
+
+/// A group deleted with its selected presets, then made again before the panel is drawn: the
+/// presets come back under the same ids, and none of them is selected or ranges a Shift+click.
+#[test]
+fn presets_made_again_under_deleted_ids_are_not_selected() {
+    let (mut h, ids) = app();
+    click(&mut h, &format!("preset:{}", ids[1]), json!({"cmd": true}));
+    click(&mut h, &format!("preset:{}", ids[0]), json!({"cmd": true}));
+    let again: Vec<Preset> = h.app.session.presets.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
+    h.app.run("preset.deleteGroup", json!({"name": "AAA Mine"})).unwrap();
+    let made = h.app.session.add_presets(again.into_iter().map(|p| Preset { id: String::new(), ..p }).collect());
+    assert_eq!(sorted(&made.iter().collect::<Vec<_>>()), sorted(&ids.iter().collect::<Vec<_>>()), "the same ids again");
+    assert!(selected(&h).is_empty(), "{:?}", selected(&h));
+    assert_eq!(h.app.ui.preset_anchor, None);
+    frames(&mut h);
+    assert!(selected(&h).is_empty(), "not after a panel pass either");
+    click(&mut h, &format!("preset:{}", ids[2]), json!({"shift": true}));
+    assert_eq!(selected(&h), vec![ids[2].clone()], "no range from a deleted preset");
+}
