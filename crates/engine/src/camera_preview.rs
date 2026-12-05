@@ -56,7 +56,7 @@ use proxy::{
 };
 pub(crate) use proxy::{fit_profile, fit_profile_tone, lens_geometry, profile_samples};
 #[cfg(test)]
-use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
+use tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, fit_tone_conditional, highlights};
 
 /// The version of the camera-look fit: how a raw's colour matrix, hue/saturation table and tone
 /// and chroma curves are chosen. Smart previews record it in their header (`look_version`), because
@@ -99,7 +99,9 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 28: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
 /// 29: resolved lens geometry can align CR3 camera-JPEG colour and tone samples against the existing framing fallback.
 /// 30: the bundled NIKON D780, D750 and D90 profiles.
-pub const LOOK_VERSION: u32 = 30;
+/// 31: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
+/// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
+pub const LOOK_VERSION: u32 = 31;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

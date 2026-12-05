@@ -1,5 +1,6 @@
 use super::look_fit::dro_off;
 use super::pairs::{Pairs, displayed, luma};
+use super::proxy::thinned_knots_for_toe;
 use super::{CameraTone, Rgb32f, ToneMap, luminance_2020};
 
 /// How the per-photo tone curve is fitted ([`fit_pairs_ordered`] tries them in order).
@@ -282,4 +283,73 @@ pub(super) fn fit_tone_conditional(mut pairs: Vec<(f64, f64)>) -> Option<CameraT
         i += n;
     }
     CameraTone::new(limit_elasticity(knots, &pairs)?)
+}
+
+/// Display luminance at or below which a curve's first knot already reaches deep shadows (~L* 1.8)
+/// and needs no extrapolated toe.
+const TOE_Y_FLOOR: f32 = 0.002;
+/// Minimum scene-luminance ratio above `knot[0]` (~1/3 stop) used to measure the lower-shadow
+/// log-log slope (elasticity) for [`extend_toe`].
+const TOE_SPAN_FACTOR: f32 = 1.25;
+/// Curves at or below this log-log slope near `knot[0]` are linear or concave (lifted-black
+/// picture styles) and keep their straight chord to black unchanged.
+const TOE_MIN_ELASTICITY: f32 = 1.05;
+/// Upper bound on the extrapolated toe's log-log slope: matches [`TONE_REPAIR_ELASTICITY`]
+/// (gentler than sRGB gamma and well below [`MAX_TONE_ELASTICITY`]).
+const TOE_MAX_ELASTICITY: f32 = TONE_REPAIR_ELASTICITY as f32;
+/// Display luminance (~L* 0.45, about one 8-bit sRGB code above black) down to which [`extend_toe`]
+/// samples the convex toe.
+const TOE_TARGET_Y: f32 = 0.0005;
+/// Lower bound on the scene-luminance ratio extrapolated below `knot[0]` (at most 3 stops).
+const TOE_MIN_RATIO: f32 = 0.125;
+/// Toe knots placed per stop of extension below `knot[0]`.
+const TOE_KNOTS_PER_EV: f32 = 2.5;
+
+/// Continue a fitted curve's own convex shadow toe smoothly below `knot[0]`.
+///
+/// Quantile matching places `knot[0]` at the 1.56th percentile of the 96-pixel proxy, where box
+/// averaging blurs fine dark detail upward; below `knot[0]`, `CameraTone::apply` interpolates on
+/// a straight chord to `(0, 0)` (elasticity 1.0), leaving full-resolution deep shadows 2-9 L*
+/// brighter than the camera JPEG even when a scene's own dark toe is convex (elasticity 1.3-2.0).
+/// Continuing `y0 * (x / x0)^e` down toward black (`TOE_TARGET_Y`, at most 3 stops, elasticity
+/// clamped to `1.05..=2.0`) removes that kink while leaving curves that already reach deep shadow
+/// (`y0 <= 0.002`), narrow low-contrast curves (`< NARROW_TONE_RANGE`), linear curves and
+/// lifted-black styles (`e <= 1.05`) untouched. Interior knots are thinned within `THIN_TOLERANCE`
+/// with knots `0`, `30` and `31` pinned so the highlight shoulder is bit-for-bit unchanged.
+pub(super) fn extend_toe(tone: &CameraTone) -> CameraTone {
+    let own = tone.knots();
+    let (x0, y0) = (own[0][0], own[0][1]);
+    if x0 <= 0.0 || y0 <= TOE_Y_FLOOR || own[31][0] < x0 * NARROW_TONE_RANGE {
+        return *tone;
+    }
+    let j = (1..32).find(|&i| own[i][0] >= x0 * TOE_SPAN_FACTOR).unwrap_or(31);
+    let (xj, yj) = (own[j][0], own[j][1]);
+    if xj <= x0 || yj <= y0 {
+        return *tone;
+    }
+    let elast = ((yj / y0).ln() / (xj / x0).ln()).clamp(1.0, TOE_MAX_ELASTICITY);
+    if !elast.is_finite() || elast <= TOE_MIN_ELASTICITY {
+        return *tone;
+    }
+    let ratio = (TOE_TARGET_Y / y0).powf(1.0 / elast).max(TOE_MIN_RATIO);
+    let x_min = x0 * ratio;
+    let span = (x0 / x_min).log2();
+    if !(span.is_finite() && span > 0.25) {
+        return *tone;
+    }
+    let want = (span * TOE_KNOTS_PER_EV).round().clamp(2.0, 8.0) as usize;
+    let Some((extra, kept)) = (2..=want).rev().find_map(|extra| thinned_knots_for_toe(own, 32 - extra, None).map(|k| (extra, k))) else {
+        return *tone;
+    };
+    let mut knots = [[0.0f32; 2]; 32];
+    for (k, knot) in knots.iter_mut().take(extra).enumerate() {
+        let ev = -span * (extra - k) as f32 / extra as f32;
+        let x = x0 * ev.exp2();
+        let y = y0 * (x / x0).powf(elast);
+        *knot = [x, y];
+    }
+    for (dst, src) in knots[extra..].iter_mut().zip(&kept) {
+        *dst = *src;
+    }
+    CameraTone::new(knots).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(*tone)
 }

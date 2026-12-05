@@ -6,7 +6,7 @@ use super::look_fit::{
 };
 use super::mono::monochrome;
 use super::pairs::{collect_pairs, fit_matrix, luma};
-use super::tone::fit_tone;
+use super::tone::{extend_toe, fit_tone};
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
 /// The embedded preview's long edge must be at least this share of the raw's (and 384 px): a DNG whose preview is a
@@ -715,7 +715,7 @@ fn tone_sample(input: [f32; 3], output: [f32; 3]) -> bool {
 /// Active D-Lighting aside, which it averages). Luminance is taken with negative channels kept, as the render feeds
 /// the curve (raw decoding keeps them, `files::CameraColourModel`).
 pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Option<CameraTone> {
-    fit_tone(samples.iter().map(|(x, y)| (luma(matrix.apply(*x)), *y)).filter(|(x, _)| *x > 0.0).collect())
+    fit_tone(samples.iter().map(|(x, y)| (luma(matrix.apply(*x)), *y)).filter(|(x, _)| *x > 0.0).collect()).map(|tone| extend_toe(&tone))
 }
 
 /// `photo`'s tone curve where its JPEG taught it, `pooled`'s past that: from the photo's last knot it fades over
@@ -778,21 +778,44 @@ pub(super) const THIN_TOLERANCE: f32 = 1.0 / 255.0;
 /// least (`CameraTone::apply` interpolates linearly, so the change peaks at a dropped knot); `None` when that change
 /// would exceed [`THIN_TOLERANCE`].
 fn thinned_knots(knots: &[[f32; 2]; 32], keep: usize) -> Option<Vec<[f32; 2]>> {
+    thinned_knots_inner(knots, keep, false, None)
+}
+
+/// Like [`thinned_knots`], but also keeps knot `30` (so the last segment and its highlight shoulder past knot `31`
+/// stay bit-for-bit identical when prepending toe knots below knot `0`). When `upper` is given, a knot is dropped
+/// only if the replacing chord stays at or below `upper` at every original vertex it spans.
+pub(super) fn thinned_knots_for_toe(knots: &[[f32; 2]; 32], keep: usize, upper: Option<&[[f32; 2]; 32]>) -> Option<Vec<[f32; 2]>> {
+    if keep < 3 || keep > knots.len() {
+        return None;
+    }
+    thinned_knots_inner(knots, keep, true, upper)
+}
+
+fn thinned_knots_inner(knots: &[[f32; 2]; 32], keep: usize, keep_penultimate: bool, upper: Option<&[[f32; 2]; 32]>) -> Option<Vec<[f32; 2]>> {
     let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
     // the change from leaving out every knot strictly between kept indices `a` and `b`
-    let gap = |a: usize, b: usize| {
+    let gap = |a: usize, b: usize| -> Option<f32> {
         let ([x0, y0], [x1, y1]) = (knots[a], knots[b]);
-        (a + 1..b)
-            .map(|i| {
-                let [x, y] = knots[i];
-                let t = if x1 > x0 { (x - x0) / (x1 - x0) } else { 0.0 };
-                (encoded(y0 + t * (y1 - y0)) - encoded(y)).abs()
-            })
-            .fold(0.0f32, f32::max)
+        let mut max_change = 0.0f32;
+        for i in a + 1..b {
+            let [x, y] = knots[i];
+            let t = if x1 > x0 { (x - x0) / (x1 - x0) } else { 0.0 };
+            let chord = y0 + t * (y1 - y0);
+            if let Some(bound) = upper
+                && chord > bound[i][1] + 1e-6
+            {
+                return None;
+            }
+            max_change = max_change.max((encoded(chord) - encoded(y)).abs());
+        }
+        Some(max_change)
     };
+    let min_keep = if keep_penultimate { 3 } else { 2 };
+    let tail_pinned = if keep_penultimate { 2 } else { 1 };
     let mut kept: Vec<usize> = (0..knots.len()).collect();
-    while kept.len() > keep.max(2) {
-        let (i, change) = (1..kept.len() - 1).map(|i| (i, gap(kept[i - 1], kept[i + 1]))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+    while kept.len() > keep.max(min_keep) {
+        let (i, change) =
+            (1..kept.len() - tail_pinned).filter_map(|i| Some((i, gap(kept[i - 1], kept[i + 1])?))).min_by(|a, b| a.1.total_cmp(&b.1))?;
         if change > THIN_TOLERANCE {
             return None;
         }

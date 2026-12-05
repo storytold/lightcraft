@@ -2,7 +2,7 @@ use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{HighlightCheck, ToneFit, highlights_hold};
+use super::tone::{HighlightCheck, ToneFit, extend_toe, highlights_hold};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, Rgb32f, ToneMap, luminance_2020};
 
 /// A fit must cut the held-out squared error to below this share of the fallback's.
@@ -149,25 +149,27 @@ pub(super) fn fit_tone_with_shadows(
     // Sparse or uncorrelated shadow noise cannot teach a toe. Tied JPEG levels share a rank,
     // so a single quantized grey also keeps the original curve.
     if dark < 96 || held.len() < 32 || rank_correlation_ties(&held) < PARTIAL_MIN_RANK_CORRELATION {
-        return original;
+        return original.map(|tone| extend_toe(&tone));
     }
     let training = eligible.iter().filter(|(_, _, held)| !held).map(|(x, y, _)| (*x, *y)).collect();
-    let Some(candidate) = fit.fit(training) else { return original };
+    let Some(candidate) = fit.fit(training) else { return original.map(|tone| extend_toe(&tone)) };
     let error = |tone: &CameraTone| -> f64 {
         held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).powf(1.0 / 2.2) - y[0].powf(1.0 / 2.2)).powi(2)).sum()
     };
     // A wider histogram must also help independent dark pixels, not just redistribute the
-    // knots. The usual held-out gates still check the completed look on the colour pairs.
+    // knots. Compare the raw fits before extending the toe so measured dark pairs are never
+    // rejected in favour of extrapolation. The usual held-out gates still check the completed
+    // look on the colour pairs.
     if let Some(old) = original {
         let (before, after) = (error(&old), error(&candidate));
         if lightcraft_pipeline::profiling() {
             eprintln!("[profile] camera toe: {dark} dark pairs, held-out error {before:.5} -> {after:.5}");
         }
         if !after.is_finite() || after >= before * 0.99 {
-            return original;
+            return Some(extend_toe(&old));
         }
     }
-    Some(candidate)
+    Some(extend_toe(&candidate))
 }
 
 /// Whether a matrix fitted to one photo's camera JPEG can be a camera's colour: in every row the

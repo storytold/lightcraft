@@ -2387,20 +2387,31 @@ fn dro_test_look(xs: &[f32; 32], f: &dyn Fn(f32) -> f32) -> CameraLook {
     }
 }
 
-/// `fixed` (from `fitted`) is `min(fitted, Sony's DRO-off curve)` at every knot but the
+/// `fixed` (from `fitted`) is `min(fitted, Sony's DRO-off curve)` at every knot except the
 /// second-last, which may stay higher (at most the fitted curve) to keep the shoulder past the
-/// last knot below the fitted one; nowhere brighter than `fitted`, colour unchanged.
+/// last knot below the fitted one; when `dro_off` prepends darker toe knots below `fitted[0][0]`,
+/// interior knots of `fitted` may be thinned within [`THIN_TOLERANCE`] while keeping knots `30`
+/// and `31` pinned. Nowhere brighter than `fitted`, colour unchanged.
 fn assert_lowered(fitted: &CameraLook, fixed: &CameraLook, what: &str) {
     let dro_off = sony_dro_off_tone().unwrap();
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
     assert_eq!((fixed.matrix, &fixed.hue_sat, fixed.tone.chroma()), (fitted.matrix, &fitted.hue_sat, fitted.tone.chroma()), "{what}");
-    for (i, (k, own)) in fixed.tone.knots().iter().zip(fitted.tone.knots()).enumerate() {
-        let lowered = own[1].min(dro_off.apply(own[0]));
-        assert_eq!(k[0], own[0], "{what}: knot {i}");
+    let (fk, ok) = (fixed.tone.knots(), fitted.tone.knots());
+    assert_eq!(fk[30][0], ok[30][0], "{what}: knot 30 x pinned");
+    assert_eq!(fk[31][0], ok[31][0], "{what}: knot 31 x pinned");
+    for (i, k) in fk.iter().enumerate() {
+        let fitted_y = fitted.tone.apply(k[0]);
+        let lowered = fitted_y.min(dro_off.apply(k[0]));
         if i == 30 {
-            assert!(k[1] >= lowered && k[1] <= own[1], "{what}: knot {i} {} not in {lowered}..={}", k[1], own[1]);
+            assert!(k[1] >= lowered - 1e-6 && k[1] <= fitted_y + 1e-6, "{what}: knot {i} {} not in {lowered}..={fitted_y}", k[1]);
         } else {
-            assert!((k[1] - lowered).abs() < 1e-6, "{what}: knot {i} {} vs {lowered}", k[1]);
+            assert!((k[1] - lowered).abs() < 1e-5, "{what}: knot {i} at {} is {} vs {lowered}", k[0], k[1]);
         }
+    }
+    for (i, own) in ok.iter().enumerate().take(30) {
+        let target = own[1].min(dro_off.apply(own[0]));
+        let change = (encoded(fixed.tone.apply(own[0])) - encoded(target)).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-4, "{what}: original knot {i} at {} drifted by {change}", own[0]);
     }
     assert!(at_most(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve somewhere");
     // the same check spelled out, from deep shadows to far past the last knot (the shoulder)
@@ -4376,4 +4387,81 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
             assert!(unframed < 0.9, "without the framing the gains are taken at the wrong places: {unframed}");
         }
     }
+}
+
+#[test]
+fn convex_shadow_toe_extends_smoothly_below_first_knot() {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    // A convex camera toe whose training distribution starts at x0 = 0.03 (e.g. a scene whose
+    // 96 px proxy had too few dark pixels for `fit_tone_with_shadows`).
+    let true_curve = |x: f32| 0.92 * (x / (x + 0.14)).powf(1.7);
+    let fitted = sampled(true_curve, 0.03, 0.55).with_chroma([1.2, 1.1, 1.0, 1.0, 0.95, 0.9, 0.7, 0.4]).unwrap();
+    let extended = extend_toe(&fitted);
+
+    assert_eq!(extended.chroma(), fitted.chroma());
+    assert_eq!(extended.apply(0.0), 0.0);
+    assert!(extended.knots()[0][0] < fitted.knots()[0][0], "toe knots added below x0");
+    // Highlight shoulder knots stay bit-for-bit identical.
+    assert_eq!(extended.knots()[30], fitted.knots()[30]);
+    assert_eq!(extended.knots()[31], fitted.knots()[31]);
+    assert_eq!(extended.apply(1.5), fitted.apply(1.5));
+    assert_eq!(extended.apply_rolloff(1.5), fitted.apply_rolloff(1.5));
+    // Below x0, the extended curve moves strictly closer to the true convex toe than the straight chord.
+    for x in [0.004f32, 0.008, 0.015] {
+        let target = true_curve(x);
+        assert!(
+            (extended.apply(x) - target).abs() < (fitted.apply(x) - target).abs() * 0.5,
+            "at {x}: extended {} vs fitted {} (target {target})",
+            extended.apply(x),
+            fitted.apply(x)
+        );
+    }
+    // Over the fitted range, thinning stays within one 8-bit encoded step.
+    for [x, _] in fitted.knots() {
+        let change = (encoded(extended.apply(*x)) - encoded(fitted.apply(*x))).abs();
+        assert!(change <= THIN_TOLERANCE + 1e-5, "at {x}: drifted by {change}");
+    }
+    // Strictly increasing over all luminances.
+    assert!(extended.knots().windows(2).all(|w| w[1][0] > w[0][0] && w[1][1] >= w[0][1]));
+
+    // Linear, lifted-black (concave), already-dark and narrow curves stay completely untouched.
+    let linear = sampled(|x| (2.0 * x).min(0.95), 0.02, 0.40);
+    assert_eq!(extend_toe(&linear), linear, "linear curve stays untouched");
+    let lifted_black = sampled(|x| (0.03 + 1.5 * x).min(0.95), 0.02, 0.40);
+    assert_eq!(extend_toe(&lifted_black), lifted_black, "lifted-black curve stays untouched");
+    let already_dark = sampled(true_curve, 0.003, 0.55);
+    assert!(already_dark.knots()[0][1] <= 0.002);
+    assert_eq!(extend_toe(&already_dark), already_dark, "already-dark curve stays untouched");
+    let narrow = sampled(true_curve, 0.08, 0.115);
+    assert!(narrow.knots()[31][0] < narrow.knots()[0][0] * 1.5);
+    assert_eq!(extend_toe(&narrow), narrow, "narrow curve stays untouched so highlights_hold is not bypassed");
+}
+
+#[test]
+fn dro_off_lowers_shadows_below_the_fitted_curves_first_knot() {
+    let dro_off = sony_dro_off_tone().expect("built-in Sony DRO-off curve is valid");
+    // The built-in DRO-off curve itself includes a real convex dark toe below 0.015.
+    assert!(dro_off.knots()[0][0] < 0.01, "DRO-off first knot must reach shadows: {:?}", dro_off.knots()[0]);
+    assert!(
+        dro_off.apply(0.008) < dro_off.apply(0.016) * 0.5,
+        "DRO-off toe must be convex below 0.016: {} vs half of {}",
+        dro_off.apply(0.008),
+        dro_off.apply(0.016)
+    );
+
+    // A DRO-lifted photo whose first knot begins high (0.025) with a lifted/linear shadow toe:
+    // clamping only at existing knots would leave a straight chord from (0, 0) to (0.025, dro_off(0.025))
+    // far brighter than `dro_off` at 0.004..0.015.
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.025 * 1.105f32.powi(i as i32));
+    let lifted = dro_test_look(&xs, &|x| (0.025 + 1.8 * x).min(0.95));
+    let fixed = with_dro_off_tone(lifted.clone());
+    assert_lowered(&lifted, &fixed, "high-x0 DRO-lifted");
+    assert!(fixed.tone.knots()[0][0] < xs[0], "lower DRO-off toe knots must be prepended");
+    let chord_at_008 = dro_off.apply(xs[0]) * (0.008 / xs[0]);
+    assert!(
+        fixed.tone.apply(0.008) <= dro_off.apply(0.008) + 1e-4 && fixed.tone.apply(0.008) < chord_at_008 * 0.65,
+        "at 0.008: fixed {} vs dro_off {} vs straight chord {chord_at_008}",
+        fixed.tone.apply(0.008),
+        dro_off.apply(0.008)
+    );
 }

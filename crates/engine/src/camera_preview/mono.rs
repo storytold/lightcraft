@@ -6,7 +6,7 @@ use super::pairs::{
     rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
-use super::tone::{HighlightCheck, ToneFit, fit_tone, highlights, highlights_hold};
+use super::tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, highlights, highlights_hold};
 use super::{CameraLook, CameraTransform, D50, D65, HsvTable, Mat3, PROPHOTO, REC2020, RawImage, Rgb32f, ToneMap, bradford, luminance_2020};
 
 /// A camera JPEG pixel's channels may differ by this much (linear) and still count as grey.
@@ -178,9 +178,9 @@ fn fit_tone_only_pairs(
     let tone = if dark {
         // Split this wider set once. The camera toe's separate colour/extra split belongs to
         // the original colour pairs and would put some of these held-out pixels into training.
-        fit_tone(
+        extend_toe(&fit_tone(
             pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(coloured(*x).map(|v| v.max(0.0))), luma(*y))).collect(),
-        )?
+        )?)
     } else {
         fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, coloured)?
     };
