@@ -214,6 +214,10 @@ pub struct ImportReport {
     /// [`OnDeleted::Restore`]: photos brought back from Recently Deleted instead of imported.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<u64>,
+    /// Browsing: photos whose file another app moved to a browsed folder, relinked to it there (found by content)
+    /// instead of a second record of the same picture.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relinked: Vec<u64>,
     /// Move: the originals that were moved (and removed from the source).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moved: Vec<Moved>,

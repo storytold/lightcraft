@@ -65,6 +65,23 @@ fn library(dir: &Scratch) -> Session {
     s
 }
 
+/// `trip` copied to `archive/journey`, outside LightCraft, the originals still in place: browsing the copy then makes
+/// Local records of its files (a browse relinks a photo to a file found by content only once the photo's own file is
+/// gone). [`originals_gone`] then completes the move.
+fn copied_away(dir: &Scratch) -> String {
+    for rel in ["a.png", "day1/b.png"] {
+        let to = dir.0.join("archive/journey").join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(dir.0.join("trip").join(rel), to).unwrap();
+    }
+    dir.path("archive/journey")
+}
+
+/// The originals of [`copied_away`] deleted: `trip` moved away whole.
+fn originals_gone(dir: &Scratch) {
+    std::fs::remove_dir_all(dir.0.join("trip")).unwrap();
+}
+
 /// The folder moved away whole, outside LightCraft: `trip` is now `archive/journey`.
 fn moved_away(dir: &Scratch) -> String {
     std::fs::create_dir_all(dir.0.join("archive")).unwrap();
@@ -399,10 +416,11 @@ fn hostile_parameters_are_refused_not_crashed_on() {
 fn a_new_place_already_browsed_in_local_does_not_bring_its_files_in_twice() {
     let dir = Scratch::new("browsed");
     let mut s = library(&dir);
-    let now = moved_away(&dir);
-    // looking for the photos, the person browsed the folder where they are now
+    let now = copied_away(&dir);
+    // the person browsed the folder where the photos are now, then deleted the originals
     s.execute("library.browse", &json!({"path": now})).unwrap();
     s.execute("library.browse", &json!({"path": dir.path("archive/journey/day1")})).unwrap();
+    originals_gone(&dir);
     let records = s.catalog.len();
     assert!(records > 2, "browsing catalogued the files as Local records");
 
@@ -418,8 +436,9 @@ fn a_new_place_already_browsed_in_local_does_not_bring_its_files_in_twice() {
 fn undo_brings_the_local_records_back_and_work_done_while_browsing_is_not_given_up() {
     let dir = Scratch::new("browsed-undo");
     let mut s = library(&dir);
-    let now = moved_away(&dir);
+    let now = copied_away(&dir);
     s.execute("library.browse", &json!({"path": now})).unwrap();
+    originals_gone(&dir);
     let records = s.catalog.len();
     let local = s.catalog.photos().find(|p| p.local).map(|p| p.id).unwrap();
     // the photo being looked at in Local is one of those that give way
@@ -483,10 +502,11 @@ fn looked(s: &Session, dir: &Scratch, to: &str) -> crate::relocate::Located {
 fn a_new_place_browsed_while_the_files_were_looked_for_still_has_one_record_per_file() {
     let dir = Scratch::new("browsed-meanwhile");
     let mut s = library(&dir);
-    let now = moved_away(&dir);
+    let now = copied_away(&dir);
     let located = looked(&s, &dir, &now);
-    // meanwhile the person clicked the folder in Local
+    // meanwhile the person clicked the folder in Local, then deleted the originals
     s.execute("library.browse", &json!({"path": now})).unwrap();
+    originals_gone(&dir);
     let local = s.catalog.photos().filter(|p| p.local).count();
     assert!(local > 0);
 
@@ -520,8 +540,9 @@ fn a_file_that_became_another_photos_while_the_files_were_looked_for_is_not_shar
 fn a_browsed_record_in_recently_deleted_at_the_new_place_is_not_doubled() {
     let dir = Scratch::new("local-trash");
     let mut s = library(&dir);
-    let now = moved_away(&dir);
+    let now = copied_away(&dir);
     s.execute("library.browse", &json!({"path": now})).unwrap();
+    originals_gone(&dir);
     let local = s.catalog.photos().find(|p| p.local).map(|p| p.id).unwrap();
     s.catalog.apply(Op::SetDeleted { id: local, deleted: true }).unwrap();
 
@@ -851,10 +872,11 @@ fn a_file_only_browsed_in_local_at_a_place_inside_the_folder_gives_way() {
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [dir.path("a")]})).unwrap();
     let photo = at(&s, &dir.path("a/x.png"));
-    // the file went one level down, and the folder it is in now was looked at in Local
+    // the file went one level down (copied, looked at in Local there, then the original deleted)
     std::fs::create_dir_all(dir.0.join("a/b")).unwrap();
-    std::fs::rename(dir.0.join("a/x.png"), dir.0.join("a/b/x.png")).unwrap();
+    std::fs::copy(dir.0.join("a/x.png"), dir.0.join("a/b/x.png")).unwrap();
     s.execute("library.browse", &json!({"path": dir.path("a/b")})).unwrap();
+    std::fs::remove_file(dir.0.join("a/x.png")).unwrap();
     assert_eq!(s.catalog.len(), 2, "the library's photo and the record of having looked");
 
     for blind in [false, true] {
