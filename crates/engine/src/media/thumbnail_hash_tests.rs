@@ -303,7 +303,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         embedded_on_disk: false,
         minimum_embedded_edge: None,
         small: None,
-        cache_only: false,
+        cache_only: None,
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -406,7 +406,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             embedded_on_disk: on_disk,
             minimum_embedded_edge: None,
             small: None,
-            cache_only: false,
+            cache_only: None,
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -423,7 +423,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             embedded_on_disk: on_disk,
             minimum_embedded_edge: None,
             small: None,
-            cache_only: false,
+            cache_only: None,
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");
@@ -473,5 +473,31 @@ fn a_grid_thumbnail_never_reads_an_online_only_original() {
     assert!(s.quick_thumb_job(&local).unwrap().run().rendered.is_ok());
     assert!(reads.load(SeqCst) > 0);
     // a build asked for renders the online-only photo
-    assert!(crate::cmd::previews::jobs_for(&mut s, PhotoId(1), Some(256)).iter().all(|j| !j.cache_only));
+    assert!(crate::cmd::previews::jobs_for(&mut s, PhotoId(1), Some(256)).iter().all(|j| j.cache_only.is_none()));
+}
+
+/// Whether an original is online only decides what a thumbnail job reads, not which source it was built with: an
+/// original that became online-only while its decoded source stayed in the media cache is still not read (its
+/// camera preview neither) when no thumbnail is kept.
+#[test]
+fn a_grid_thumbnail_of_an_online_only_original_with_a_decoded_source_reads_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = crate::Session::new();
+    let r = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        r.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |p| p.starts_with("cloud");
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "cloud/a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let mut job = s.thumb_job(PhotoId(1), 256).unwrap();
+    job.source = super::source::SourceRef::Loaded(Box::new(DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), None)));
+    let quick = s.quick_thumb_job(&job).unwrap();
+    assert!(quick.run().rendered.is_err());
+    assert_eq!(job.run().rendered.err().as_deref(), Some(super::ONLINE_ONLY));
+    assert_eq!(reads.load(SeqCst), 0, "nothing is read");
 }

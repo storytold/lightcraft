@@ -1663,6 +1663,17 @@ impl Renderer {
         any
     }
 
+    /// Ask again for the thumbnails whose last answer was only that the original is online only and no picture of it
+    /// was kept ([`lightcraft_engine::media::ONLINE_ONLY`]): a build of previews fills the thumbnail cache without
+    /// changing the catalog, so the failure remembered for the unchanged catalog would keep the cell on its cloud.
+    pub fn retry_online_only(&mut self) {
+        let slots: Vec<Slot> = self.failed.iter().filter(|(_, f)| f.1 == lightcraft_engine::media::ONLINE_ONLY).map(|(s, _)| *s).collect();
+        for slot in slots {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+        }
+    }
+
     /// Drop the import review thumbnails (a new review, or the dialog closed).
     pub fn forget_imports(&mut self) {
         self.retain_imports(&Default::default());

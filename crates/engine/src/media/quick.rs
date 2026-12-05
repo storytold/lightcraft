@@ -40,9 +40,9 @@ pub struct QuickJob {
     pub minimum_embedded_edge: Option<usize>,
     /// Last resort: run this thumbnail job.
     pub small: Option<Box<RenderJob>>,
-    /// Only kept pictures answer (the cached renders and a kept embedded preview): the file is never read, as for
-    /// an online-only original ([`RenderJob::cache_only`]).
-    pub cache_only: bool,
+    /// The original's path and the check of whether it is online only: then only kept pictures answer (the cached
+    /// renders and a kept embedded preview) and the file is never read ([`RenderJob::cache_only`]).
+    pub cache_only: Option<(super::render::OnlineOnlyCheck, String)>,
 }
 
 impl QuickJob {
@@ -92,14 +92,14 @@ impl QuickJob {
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Cached));
             }
         }
-        let cache_only = self.cache_only;
+        let cache_only = self.cache_only.as_ref().is_some_and(|(online_only, path)| online_only(std::path::Path::new(path)));
         let mut embedded_fallback = None;
         if let Some((path, loader, edge)) = &self.embedded {
             let kept =
                 self.embedded_cache.as_ref().and_then(|(cache, k, _)| if self.embedded_on_disk { cache.get(*k) } else { cache.get_memory(*k) });
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
-                None if self.cache_only => None,
+                None if cache_only => None,
                 None => {
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
@@ -120,7 +120,7 @@ impl QuickJob {
                 embedded_fallback = Some(image);
             }
         }
-        if let Some(job) = self.small.filter(|_| !self.cache_only) {
+        if let Some(job) = self.small.filter(|_| !cache_only) {
             let r = job.run();
             if r.rendered.is_ok() || embedded_fallback.is_none() {
                 return RenderResult { request_id, key, quick: Some(QuickSource::Small), ..r };

@@ -50,11 +50,15 @@ pub struct RenderJob {
     pub ai_defringe: Option<crate::aidefringe::ForRender>,
     /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
     pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
-    /// Only a picture already kept may answer this job (the thumbnail cache): the original is never read. Set for a
-    /// grid thumbnail whose original is online only ([`crate::cloud_files`]), since reading it makes the cloud client
-    /// download it ([`crate::Session::thumb_job`]).
-    pub cache_only: bool,
+    /// Set for a grid thumbnail: when this says the job's original is online only ([`crate::cloud_files`]), only a
+    /// picture already kept (the thumbnail cache) may answer the job and the original is never read, since reading it
+    /// makes the cloud client download it ([`crate::Session::thumb_job`]). It is asked on the worker, and only
+    /// when no picture is kept, so the grid's thread never looks at a file.
+    pub cache_only: Option<OnlineOnlyCheck>,
 }
+
+/// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
+pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
 
 /// Why a [`RenderJob::cache_only`] job without a kept picture has none.
 pub const ONLINE_ONLY: &str = "the original is online only; it isn't downloaded for a thumbnail";
@@ -351,7 +355,9 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        if self.cache_only {
+        if let (Some(online_only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
+            && online_only(std::path::Path::new(path))
+        {
             return self.failed(ONLINE_ONLY.to_string());
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough

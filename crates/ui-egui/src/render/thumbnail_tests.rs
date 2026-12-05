@@ -2205,3 +2205,19 @@ fn stepping_fast_drops_the_queued_before_render() {
         assert!(!app.renderer.is_pending(slot), "{slot:?} still queued");
     }
 }
+
+/// A cell that failed only because its original is online only is asked again after a build of previews (which fills
+/// the thumbnail cache without touching the catalog); a cell that failed for another reason is not.
+#[test]
+fn only_an_online_only_failure_is_asked_again() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    r.failed.insert(cloud, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(1)));
+    r.failed.insert(broken, (8, "bad header".into(), r.catalog_rev, PhotoId(2)));
+    r.quick_tried.insert(cloud, 7);
+    assert!(!r.request_needed(cloud, 7, 5));
+    r.retry_online_only();
+    assert!(r.request_needed(cloud, 7, 5), "asked again");
+    assert!(!r.quick_tried.contains_key(&cloud));
+    assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
+}
