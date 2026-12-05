@@ -70,6 +70,12 @@ pub(super) fn packet_aliases(packets: &[RetainedPacket], fs: &dyn MoveFs, from: 
 }
 
 impl SidecarMove {
+    /// A queued repair of `from` → `to` that has observed nothing yet (tests of what the queue does to the callers).
+    #[cfg(test)]
+    pub(crate) fn planned(from: PathBuf, to: PathBuf) -> Self {
+        Self { from, to, copied: false, owned_stem: false, companions: Vec::new() }
+    }
+
     fn validate_packets(&self, fs: &dyn MoveFs) -> std::result::Result<(), String> {
         for packet in &self.companions {
             packet.validate(fs)?;

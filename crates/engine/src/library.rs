@@ -1244,7 +1244,7 @@ impl Session {
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // the sidecars the last library followed say nothing about this one's files
-        self.sidecar_watch = Default::default();
+        self.reset_sidecar_watch();
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         #[cfg(not(target_arch = "wasm32"))]
         self.drop_follow_ups();
