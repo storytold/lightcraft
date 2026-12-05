@@ -191,6 +191,8 @@ pub struct FileFacts {
     /// The capture time a file import gives it: the file's, else its XMP sidecar's, else the
     /// file's modification time.
     pub captured: Option<String>,
+    /// Whether the capture time is the file's modification time used as a guess.
+    pub captured_is_file_date: bool,
     /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
     /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
     pub orientation: Option<lightcraft_geom::Orientation>,
