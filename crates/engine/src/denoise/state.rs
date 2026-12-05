@@ -54,6 +54,9 @@ impl Pace {
 pub enum PhotoState {
     /// Not a photo denoise applies to (not a raw, offline, a demo).
     NotApplicable,
+    /// A finished picture with no model chosen for finished pictures: nothing can be made (raw photos always have the
+    /// built-in denoiser).
+    NoModel,
     /// Its picture is made: the Amount slider works.
     Ready,
     Queued {
@@ -106,6 +109,8 @@ pub(crate) struct State {
     pub(super) warm_model: Arc<super::model::WarmModel>,
     /// Effective default, sharing its loaded model with the registry.
     pub(crate) active: Option<Active>,
+    /// The default model for finished pictures (`Settings::rgb_model`); `None` when none is chosen.
+    pub(crate) active_rgb: Option<Active>,
     pub(super) registry: std::collections::BTreeMap<String, Active>,
     /// Product names in this library, including those used only by a saved version.
     pub(super) products: super::HashSet<String>,
@@ -142,6 +147,7 @@ impl Default for State {
             loader: default_loader(),
             warm_model: Default::default(),
             active: None,
+            active_rgb: None,
             registry: Default::default(),
             products: Default::default(),
             eviction_epoch: 0,
