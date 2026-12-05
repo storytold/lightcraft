@@ -226,14 +226,16 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, sidecar } = file;
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar } = file;
     p.meta = meta;
     p.captured = captured;
     apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
-    let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), ..sc };
+    // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
+    let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
+    let sc = crate::sidecar::SidecarData { orientation, ..sc };
     crate::sidecar::merge_into(p, &sc, now);
     Some(sc)
 }
@@ -357,9 +359,18 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.set_preview_only(info.preview_only.clone());
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar }, &now)
-                {
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                    },
+                    &now,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
