@@ -1614,28 +1614,53 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 Ok(req) => req,
                 Err(e) => return Some(Err(e)),
             };
-            let path = match p.get("path").and_then(Value::as_str).map(str::to_string) {
-                Some(path) => Some(path),
-                None => {
-                    let req = PickRequest::file(
-                        crate::i18n::tr("Import Lightroom Catalog"),
+            // `paths` (or several chosen in the dialog): imported one after another into the library the first one
+            // goes into, so two catalogs merge into one library
+            // (the whole list is checked first: one bad entry refuses the command, it is not skipped)
+            let listed = match lightroom_catalog_paths(p) {
+                Ok(listed) => listed,
+                Err(e) => return Some(Err(e)),
+            };
+            let paths: Vec<String> = match (listed, p.get("path").and_then(Value::as_str)) {
+                (Some(list), _) => list,
+                (None, Some(path)) => vec![path.to_string()],
+                (None, None) => {
+                    let req = PickRequest::files(
+                        Some(crate::i18n::tr("Import Lightroom Catalog").into()),
                         crate::i18n::tr("Lightroom Classic Catalog"),
                         &["lrcat", "zip"],
                     );
-                    match crate::pick::ask(app, id, p, "path", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
-                        Picked::Now(v) => v.into_iter().next(),
-                        Picked::Later | Picked::Unavailable => None,
+                    // (the dialog's answer comes back under `paths`: a list)
+                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
+                        Picked::Now(v) => v,
+                        Picked::Later | Picked::Unavailable => Vec::new(),
                     }
                 }
             };
-            match path {
-                Some(path) => crate::lightroom_destination::import(app, &path, &req),
+            match paths.split_first() {
+                Some((first, rest)) => crate::lightroom_import::import_batch(app, first, rest, &req),
                 None => Ok(Value::Null),
             }
         }
         _ => return None,
     };
     Some(r)
+}
+
+/// The catalogs `file.importLightroom` names in `paths`: `None` when it is absent (or null), else every entry as
+/// text. A value that isn't a list, or a list with an entry that isn't text, is an error, so no catalog is dropped
+/// without the caller hearing of it.
+fn lightroom_catalog_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
+    match p.get("paths") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.as_str().map(str::to_string).ok_or_else(|| format!("file.importLightroom: `paths[{i}]` must be a string, not {v}")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(v) => Err(format!("file.importLightroom: `paths` must be a list of strings, not {v}")),
+    }
 }
 
 /// Part 11 of 12 of the UI commands; `None` means the id is not one of this part's.
