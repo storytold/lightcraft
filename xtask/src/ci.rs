@@ -67,6 +67,10 @@ fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
     args.iter().copied().chain(TEST_TARGETS).collect()
 }
 
+fn nextest_requested() -> bool {
+    std::env::var_os("LIGHTCRAFT_NEXTEST").is_some_and(|v| v == "1")
+}
+
 /// Whether the tests run under `cargo nextest`: only when `LIGHTCRAFT_NEXTEST=1` asks for it and
 /// nextest is installed. `cargo test` is the default because the demo library's generated scenes
 /// are cached per process: libtest runs a binary's tests in one process and generates each scene
@@ -75,7 +79,7 @@ fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
 fn nextest() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
-        if std::env::var_os("LIGHTCRAFT_NEXTEST").is_none_or(|v| v != "1") {
+        if !nextest_requested() {
             return false;
         }
         let found = cargo()
@@ -188,7 +192,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if (lint || shard.is_some()) && parts > 1 {
         return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
     }
-    if shard.is_some() && nextest() {
+    if shard.is_some() && nextest_requested() {
         eprintln!(
             "note: --shard runs the tests under cargo test (a shard owns module paths, not nextest partitions): LIGHTCRAFT_NEXTEST=1 is ignored"
         );
@@ -334,7 +338,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             None => steps.push(("wasm", Box::new(cmd_wasm))),
         }
     }
-    // the gate's lint leg runs every step but the tests; a test shard runs only the tests
+    // The lint leg keeps feature-enabled HEIF tests; shards only split the workspace test step.
     if lint {
         steps.retain(|(name, _)| *name != "test");
     } else if shard.is_some() {

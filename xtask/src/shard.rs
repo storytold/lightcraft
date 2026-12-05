@@ -266,7 +266,7 @@ const MAX_DEPTH: usize = 4;
 /// The units of one test binary: module paths whose filter is exclusive and whose tests take at
 /// most `budget` seconds (or that can't be split further). `time` measures a path's tests. What no
 /// unit holds (tests at the root, or directly in a split module) is left to shard N.
-fn units(tests: &[String], budget: f64, time: &mut dyn FnMut(&str) -> f64) -> Vec<(String, f64)> {
+fn units(tests: &[String], budget: f64, time: &mut dyn FnMut(&str) -> Result<f64, String>) -> Result<Vec<(String, f64)>, String> {
     let mut out = Vec::new();
     let mut todo: Vec<String> = children(tests, None).into_iter().map(str::to_owned).collect();
     while let Some(path) = todo.pop() {
@@ -279,14 +279,14 @@ fn units(tests: &[String], budget: f64, time: &mut dyn FnMut(&str) -> f64) -> Ve
             }
             continue;
         }
-        let seconds = time(&path);
+        let seconds = time(&path)?;
         if seconds > budget && !deepest {
             todo.extend(below);
         } else {
             out.push((path, seconds));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Cached test times, so a rebalance times only what changed (`--fresh` drops it).
@@ -298,23 +298,37 @@ fn times_file(root: &Path) -> std::path::PathBuf {
 pub(crate) fn cmd_shard_map(args: &[&str]) -> Result<(), String> {
     let root = root();
     let skip_log = std::env::temp_dir().join("lightcraft-shard-map-skips.jsonl");
-    if args == ["--check"] {
-        return check(&root, &skip_log);
+    enum Mode {
+        Check,
+        Write { shards: Option<usize>, fresh: bool },
     }
     let fresh = args.contains(&"--fresh");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--fresh").collect();
-    let shards = match rest.as_slice() {
-        // a map that exists but doesn't parse is an error, not a reason to start over with 4 shards
-        [] if !root.join(MAP_FILE).exists() => 4,
-        [] => load_map(&root)?.shards,
-        ["--shards", n] => n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--shards wants a whole number >= 1, got `{n}`"))?,
+    let mode = match rest.as_slice() {
+        ["--check"] if !fresh => Mode::Check,
+        [] => Mode::Write { shards: None, fresh },
+        ["--shards", n] => {
+            let shards = n.parse().ok().filter(|n| *n >= 1).ok_or_else(|| format!("--shards wants a whole number >= 1, got `{n}`"))?;
+            Mode::Write { shards: Some(shards), fresh }
+        }
         _ => return Err(format!("shard-map: unknown arguments `{}`\n\n{}", args.join(" "), super::USAGE)),
     };
-    // it runs every test binary, some several times: one at a time with ci, so neither skews the
-    // other's times or runs the machine out of memory (ci_lock.rs)
+    // Both modes can compile the workspace. Hold the same slot as `ci` through the build and,
+    // when writing, the timed runs and map update.
     let command = std::iter::once("cargo xtask shard-map").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     let _slot = super::ci_lock::acquire(&root, &command)?;
-    write(&root, shards, fresh, &skip_log)
+    match mode {
+        Mode::Check => check(&root, &skip_log),
+        Mode::Write { shards, fresh } => {
+            let shards = match shards {
+                Some(n) => n,
+                // A map that exists but doesn't parse is an error, not a reason to start over with 4 shards.
+                None if !root.join(MAP_FILE).exists() => 4,
+                None => load_map(&root)?.shards,
+            };
+            write(&root, shards, fresh, &skip_log)
+        }
+    }
 }
 
 /// Time every module path on its own (`RUST_TEST_THREADS=2` unless set, as CI runs), split the
@@ -322,15 +336,27 @@ pub(crate) fn cmd_shard_map(args: &[&str]) -> Result<(), String> {
 fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(), String> {
     let binaries = test_binaries()?;
     let cache_path = times_file(root);
-    let mut cache: BTreeMap<String, f64> = if fresh {
+    // Fingerprint each executable once, not once per filter. Keeping the samples under that
+    // fingerprint also lets us discard the superseded binary's timings as a group.
+    let listed: Vec<_> = binaries
+        .iter()
+        .map(|binary| {
+            let tests = list(root, binary, &[], skip_log)?;
+            let fingerprint = super::file_sha256(Path::new(&binary.exe))?;
+            Ok((binary, tests, format!("{}|{fingerprint}", binary.key)))
+        })
+        .collect::<Result<_, String>>()?;
+    let current: std::collections::BTreeSet<&str> = listed.iter().map(|(_, _, key)| key.as_str()).collect();
+    let mut cache: BTreeMap<String, BTreeMap<String, f64>> = if fresh {
         BTreeMap::new()
     } else {
         std::fs::read_to_string(&cache_path).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     };
-    let mut timed = |binary: &TestBinary, args: Vec<String>, what: &str| -> f64 {
-        let key = format!("{}|{}", binary.key, args.join(" "));
-        if let Some(seconds) = cache.get(&key) {
-            return *seconds;
+    cache.retain(|key, _| current.contains(key.as_str()));
+    let mut timed = |binary: &TestBinary, key: &str, args: Vec<String>, what: &str| -> Result<f64, String> {
+        let filters = args.join(" ");
+        if let Some(seconds) = cache.get(key).and_then(|samples| samples.get(&filters)) {
+            return Ok(*seconds);
         }
         let mut c = test_command(root, binary, skip_log);
         if std::env::var_os("RUST_TEST_THREADS").is_none() {
@@ -338,39 +364,39 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
         }
         c.args(&args).arg("--quiet").stdout(std::process::Stdio::null());
         let t = std::time::Instant::now();
-        if !c.status().is_ok_and(|s| s.success()) {
+        let status = c.status().map_err(|e| format!("{} {what}: failed to spawn: {e}", binary.key))?;
+        if !status.success() {
             eprintln!("note: {} {what} did not pass; its time still counts", binary.key);
         }
         let seconds = t.elapsed().as_secs_f64();
         eprintln!("{seconds:>8.1}s  {} {what}", binary.key);
-        cache.insert(key, seconds);
+        cache.entry(key.to_owned()).or_default().insert(filters, seconds);
         if let Ok(json) = serde_json::to_string(&cache) {
             // a cache: a failed write only costs the next run time
             let _ = std::fs::write(&cache_path, json);
         }
-        seconds
+        Ok(seconds)
     };
     // first every top-level module whose filter matches only its own tests, for the total that sets
     // the split budget (`tests::` also matches every `x::tests::y`: counting it would count most
     // tests twice). Leaving such modules out makes the budget smaller, so paths split a little more,
     // never less.
-    let listed: Vec<(&TestBinary, Vec<String>)> = binaries.iter().map(|b| list(root, b, &[], skip_log).map(|t| (b, t))).collect::<Result<_, _>>()?;
     let mut total = 0.0;
-    for (binary, tests) in &listed {
+    for (binary, tests, key) in &listed {
         for m in children(tests, None).into_iter().filter(|m| exclusive(tests, m)) {
-            total += timed(binary, vec![filter(m)], m);
+            total += timed(binary, key, vec![filter(m)], m)?;
         }
         if tests.iter().any(|t| !t.contains("::")) {
-            total += timed(binary, vec!["--skip".into(), "::".into()], "(tests at the root)");
+            total += timed(binary, key, vec!["--skip".into(), "::".into()], "(tests at the root)")?;
         }
     }
     let budget = total / shards as f64 / 2.0;
     let (mut all, mut rest_seconds) = (Vec::new(), 0.0);
-    for (binary, tests) in &listed {
-        let found = units(tests, budget, &mut |path| timed(binary, vec![filter(path)], path));
+    for (binary, tests, key) in &listed {
+        let found = units(tests, budget, &mut |path| timed(binary, key, vec![filter(path)], path))?;
         let skips: Vec<String> = found.iter().flat_map(|(p, _)| ["--skip".to_owned(), filter(p)]).collect();
         if tests.iter().any(|t| !found.iter().any(|(p, _)| within(t, p))) {
-            rest_seconds += timed(binary, skips, "(the rest)");
+            rest_seconds += timed(binary, key, skips, "(the rest)")?;
         }
         all.extend(found.into_iter().map(|(p, s)| ((binary.key.clone(), p), s)));
     }
@@ -440,7 +466,7 @@ fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
             if !tests.iter().any(|t| within(t, m)) {
                 eprintln!("note: {MAP_FILE} lists `{m}` in {}, which has no tests there", binary.key);
             } else if !exclusive(&tests, m) {
-                eprintln!("note: `{m}::` in {} also matches tests outside it, which then run twice", binary.key);
+                eprintln!("note: `{m}::` in {} also matches tests outside its module", binary.key);
             }
         }
     }
@@ -515,7 +541,7 @@ mod tests {
     fn a_path_whose_filter_reaches_outside_it_is_split_not_listed() {
         let tests = names(&["tests::masking::a", "tests::panels::b", "tests::direct", "i18n::tests::c", "paint::d", "root"]);
         assert!(!exclusive(&tests, "tests") && exclusive(&tests, "tests::masking") && exclusive(&tests, "paint"));
-        let found = units(&tests, 100.0, &mut |_| 1.0);
+        let found = units(&tests, 100.0, &mut |_| Ok(1.0)).unwrap();
         let paths: std::collections::BTreeSet<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["i18n", "paint", "tests::masking", "tests::panels"].into_iter().collect());
     }
@@ -523,7 +549,7 @@ mod tests {
     #[test]
     fn a_path_over_budget_is_split_until_it_fits_or_has_no_submodules() {
         let tests = names(&["big::a::x", "big::b::y", "big::z", "small::w"]);
-        let found = units(&tests, 5.0, &mut |p| if p == "big" { 10.0 } else { 1.0 });
+        let found = units(&tests, 5.0, &mut |p| Ok(if p == "big" { 10.0 } else { 1.0 })).unwrap();
         let paths: std::collections::BTreeSet<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["big::a", "big::b", "small"].into_iter().collect(), "big::z is left to shard N");
     }
