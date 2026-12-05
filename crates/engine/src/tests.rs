@@ -1228,6 +1228,26 @@ fn auto_sync_carries_remove_hot_pixels_off() {
 }
 
 #[test]
+fn auto_sync_carries_a_ring_bokeh_back_to_a_circle() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.bokeh = Bokeh::Ring;
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // a circle is omitted from the stored JSON: going back to it is still a change Auto Sync carries
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.bokeh = Bokeh::Circle;
+    s.set_develop(ids[0], d, "Bokeh").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.bokeh, Bokeh::Circle);
+}
+
+#[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();

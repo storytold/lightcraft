@@ -39,7 +39,7 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise, AI Defringe and Bokeh
     /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
     /// default value when copying it must clear the target's setting. The stored JSON leaves
     /// these defaults out so existing settings keep their hashes.
@@ -57,6 +57,10 @@ impl DevelopSettings {
         if let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
+        }
+        // A Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+        if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            lens_blur.insert("bokeh".into(), serde_json::json!(self.lens_blur.bokeh));
         }
         v
     }
@@ -547,6 +551,18 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
     }
 
     #[test]
