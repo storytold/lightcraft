@@ -232,11 +232,33 @@ fn delete_group_refuses_when_the_group_changed_since_asking() {
     assert_eq!(s.execute("preset.deleteGroup", &json!({"name": "Mine", "expect": 3})).unwrap()["deleted"], 3);
 }
 
+/// The panel's question names the presets it asked about: one swapped for another while it was open
+/// (same count) is not deleted unseen.
+#[test]
+fn delete_group_refuses_when_a_preset_was_swapped_since_asking() {
+    let (mut s, ids) = with_user_presets();
+    let asked = json!({"name": "Mine", "expect": ids});
+    s.execute("preset.move", &json!({"id": ids[0], "group": "Elsewhere"})).unwrap();
+    let other = s.add_presets(vec![Preset {
+        id: String::new(),
+        name: "newcomer".into(),
+        group: "Mine".into(),
+        settings: json!({"light": {"exposure": 0.5}}),
+        favorite: false,
+        builtin: false,
+    }]);
+    assert!(s.execute("preset.deleteGroup", &asked).is_err(), "same count, other presets");
+    assert_eq!(group_of(&s, &other[0]), "Mine", "the newcomer stays");
+    let now = json!({"name": "Mine", "expect": [ids[1], ids[2], other[0]]});
+    assert_eq!(s.execute("preset.deleteGroup", &now).unwrap()["deleted"], 3);
+    assert_eq!(group_of(&s, &ids[0]), "Elsewhere", "the preset moved out is not deleted");
+}
+
 /// A count that can't be read refuses the deletion rather than skipping the check.
 #[test]
 fn delete_group_refuses_an_expect_that_is_not_a_whole_number() {
     let (mut s, ids) = with_user_presets();
-    for expect in [json!(-3), json!(3.5), json!(3.0), json!("3"), json!(null), json!(true)] {
+    for expect in [json!(-3), json!(3.5), json!(3.0), json!("3"), json!(null), json!(true), json!([1, 2, 3])] {
         assert!(s.execute("preset.deleteGroup", &json!({"name": "Mine", "expect": expect})).is_err(), "{expect}");
         assert!(ids.iter().all(|id| group_of(&s, id) == "Mine"), "{expect}");
     }
