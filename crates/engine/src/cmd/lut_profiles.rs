@@ -25,11 +25,36 @@ fn profiles_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"))
 }
 
+/// Register `lut` under `id` for session `s`: its renders find it, and another session's that did not register one do not.
+fn publish(s: &Session, id: &str, lut: lightcraft_pipeline::lut::Lut3d) {
+    lightcraft_pipeline::lut::register_for(s.session_id, id, lut);
+}
+
+/// Take session `s`'s claim on `id` out of the process-wide registry: another session's own registration of the id is
+/// left to it, and `s` itself no longer finds it.
+fn withdraw(s: &Session, id: &str) {
+    lightcraft_pipeline::lut::unregister_for(s.session_id, id);
+}
+
 /// Register every imported profile's LUT with the pipeline (missing files are skipped).
-pub fn register_all(s: &Session) {
+///
+/// `profiles` is the `Profiles/` folder of the library being opened; another file outside the automation roots counts as
+/// missing.
+pub fn register_all(s: &Session, profiles: Option<&Path>) {
     for p in &s.lut_profiles {
-        if let Some(l) = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
-            lightcraft_pipeline::lut::register(&p.id, l);
+        let file = Path::new(&p.file);
+        let allowed = if super::dcp_profiles::library_owned(s, profiles, file) {
+            crate::file_access::reject_other_names(file).is_ok()
+        } else {
+            // (the library may be opening unconfined: a file elsewhere is still judged by the process's roots)
+            crate::file_access::check_read_process(file).is_ok()
+        };
+        let lut = allowed.then(|| std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())).flatten();
+        match lut {
+            Some(l) => publish(s, &p.id, l),
+            // The registry is the whole process's: take out only what this session put there (or nobody did), so
+            // one session's refusal cannot unregister a LUT another session registered under the same id.
+            None => withdraw(s, &p.id),
         }
     }
 }
@@ -43,9 +68,22 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
+        // (a camera profile is asked about, and reported, by its own import)
+        let camera_profile = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
+        if camera_profile {
+            continue;
+        }
+        if let Err(e) = crate::file_access::check_read(p) {
+            failed.push(json!([stem(Path::new(p)), e]));
+            continue;
+        }
         if path.is_dir() {
             let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube"));
             for ep in crate::walk::files_in(path, None, crate::walk::Limits::default(), cube).files {
+                if let Err(e) = crate::file_access::check_read(&ep) {
+                    failed.push(json!([stem(&ep), e]));
+                    continue;
+                }
                 match std::fs::read_to_string(&ep) {
                     Ok(t) => {
                         let group = ep.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
@@ -90,6 +128,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed)
 }
 
+/// Import LUT profiles from the supplied files into the library.
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.import";
     let paths: Vec<String> =
@@ -130,14 +169,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 let f = d.join(format!("{}.cube", id.trim_start_matches("lut:")));
                 // a new file renamed into place: an entry already under the name (a link planted
                 // in the Profiles folder) is replaced, never written through
-                lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| bad(C, format!("{}: {e}", f.display())))?;
+                if let Err(e) = super::dcp_profiles::write_profile(s, d, &f, text.as_bytes()) {
+                    failed.push(json!([name, format!("{}: {e}", f.display())]));
+                    continue;
+                }
                 f.to_string_lossy().to_string()
             }
             // no library on disk: the registered LUT is all this session needs (a copy would only
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        lightcraft_pipeline::lut::register(&id, lut);
+        publish(s, &id, lut);
         s.lut_profiles.push(LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file });
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
@@ -151,6 +193,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"imported": imported, "failed": failed}))
 }
 
+/// The LUT profile commands and their parameter schemas.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -170,11 +213,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else {
                 return Err(bad("profile.deleteImported", format!("no imported profile `{id}`")));
             };
-            let gone = s.lut_profiles.remove(i);
-            if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
-                let _ = std::fs::remove_file(&gone.file);
+            let dir = profiles_dir(s).filter(|d| Path::new(&s.lut_profiles[i].file).starts_with(d));
+            if let Some(d) = &dir {
+                let file = &s.lut_profiles[i].file;
+                // (a refusal keeps the profile; a file that can't be removed does not)
+                let _ =
+                    super::dcp_profiles::remove_profile(s, d, Path::new(file)).map_err(|e| bad("profile.deleteImported", format!("{file}: {e}")))?;
             }
-            lightcraft_pipeline::lut::unregister(&id);
+            s.lut_profiles.remove(i);
+            withdraw(s, &id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))

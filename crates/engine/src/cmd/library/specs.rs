@@ -114,6 +114,7 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The library commands and their parameter schemas.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -1512,6 +1513,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let paths = strs(p, "paths");
                 if paths.is_empty() {
                     return Err(bad("library.importPreview", "no paths"));
+                }
+                for path in &paths {
+                    crate::file_access::check_read(path).map_err(|e| bad("library.importPreview", e))?;
                 }
                 let out = crate::import::scan_report(s, &paths);
                 let dups = out.candidates.iter().filter(|c| c.duplicate.is_some()).count();

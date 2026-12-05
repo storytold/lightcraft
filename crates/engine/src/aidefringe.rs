@@ -139,7 +139,10 @@ pub fn installed(dir: &Path) -> Option<(Manifest, PathBuf)> {
 pub fn inspect(onnx: &Path) -> Result<Manifest, String> {
     let dir = onnx.parent().ok_or("the model file has no folder")?;
     let name = onnx.file_name().and_then(|n| n.to_str()).ok_or("the model file has no name")?;
-    if let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) {
+    crate::file_access::check_read(onnx)?;
+    let beside = dir.join(MANIFEST);
+    crate::file_access::check_read(&beside)?;
+    if let Ok(text) = std::fs::read_to_string(&beside) {
         let m = Manifest::parse(&text)?;
         if m.file == name {
             return Ok(m);
@@ -181,8 +184,10 @@ fn bare(onnx: &Path, name: &str) -> Result<Manifest, String> {
     Manifest::parse(&serde_json::to_string(&m).map_err(|e| e.to_string())?)
 }
 
+/// The bytes of model file `path`, held to the automation roots, the size cap and the SHA-256 in `m`.
 fn read_model_file(path: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    crate::file_access::check_read(path)?;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     // read at most one byte past the limit, whatever the file says its size is
@@ -925,12 +930,15 @@ impl Session {
         arrived
     }
 
+    /// Make the correction of `r` on a worker thread, under the roots in force here, and record it as the running job.
     fn aidefringe_start(&mut self, r: Recipe, name: &str) {
         let (done, total, cancel) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let task = self.activity.start("aidefringe", "AI Defringe", crate::activity::Cancel::Flag(cancel.clone()));
         task.detail(name);
         let (tx, rx) = channel();
         let (d, t, c, key, photo, epoch) = (done.clone(), total.clone(), cancel.clone(), r.key, r.photo, r.publish.at);
+        // the worker has no roots of its own: it reads the original under the ones in force here
+        let roots = crate::file_access::handoff();
         std::thread::Builder::new()
             .name("ai-defringe".into())
             .spawn(move || {
@@ -938,7 +946,7 @@ impl Session {
                     d.store(a, Ordering::Relaxed);
                     t.store(b, Ordering::Relaxed);
                 };
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.make(&progress, &c)))
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| roots.run(|| r.make(&progress, &c))))
                     .unwrap_or_else(|_| Err("AI Defringe stopped unexpectedly".into()));
                 let _ = tx.send(made);
             })

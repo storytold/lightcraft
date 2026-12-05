@@ -255,7 +255,9 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     let (out, checks) = std::thread::scope(|sc| {
         let photos = &photos;
         let labels = &labels;
-        let checks = sc.spawn(move || check_photos(photos, labels, listing, progress));
+        // (the checker thread is under the roots of the thread that asked)
+        let roots = crate::file_access::handoff();
+        let checks = sc.spawn(move || roots.run(|| check_photos(photos, labels, listing, progress)));
         let out = crate::import::scan_files(scan, files, &progress.files);
         // (a check that panicked counts as nothing found; the scan still reports the rest)
         (out, checks.join().unwrap_or_default())
@@ -541,17 +543,20 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listin
         if n > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let found = std::sync::Mutex::new(vec![Check::Nothing; photos.len()]);
+            let roots = crate::file_access::handoff();
             std::thread::scope(|sc| {
                 for _ in 0..n {
                     sc.spawn(|| {
-                        while !cancel.load(Relaxed) {
-                            let i = next.fetch_add(1, Relaxed);
-                            let Some((p, naming)) = photos.get(i) else { break };
-                            let c = check(p, *naming);
-                            if let Some(slot) = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
-                                *slot = c;
+                        roots.run(|| {
+                            while !cancel.load(Relaxed) {
+                                let i = next.fetch_add(1, Relaxed);
+                                let Some((p, naming)) = photos.get(i) else { break };
+                                let c = check(p, *naming);
+                                if let Some(slot) = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                                    *slot = c;
+                                }
                             }
-                        }
+                        })
                     });
                 }
             });
@@ -602,7 +607,9 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarLookup, listing:
     // (a name the listing holds is read for its date next, and one that can't be read is passed
     // over for the next name, as a name that is no file was)
     let found = naming.candidates(path).find_map(|c| {
-        let there = listing.or_ask(listing.is_file(&c), || c.is_file());
+        let there = listing.or_ask(listing.is_file(&c), || crate::file_access::may_probe(&c) && c.is_file());
+        // (a name the roots refuse to be read is passed over for the next name, as one that is no file was)
+        let there = there && crate::file_access::check_read(&c).is_ok();
         let meta = there.then(|| std::fs::metadata(&c).ok()).flatten().filter(std::fs::Metadata::is_file)?;
         Some((c, meta))
     });
@@ -655,6 +662,8 @@ pub struct SyncWork {
     missing: Vec<FolderPhoto>,
     /// (photo, its file, how its sidecar is named)
     sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target)>,
+    /// The roots in force where the synchronize was started: the thread that runs the work has none of its own.
+    scope: crate::file_access::Handoff,
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -719,6 +728,7 @@ impl SyncJob {
             moved: if choice.relink_moved { moved } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
+            scope: crate::file_access::handoff(),
         };
         let commit = SyncCommit {
             opts,
@@ -737,10 +747,16 @@ impl SyncWork {
     /// Do the work, handing each step to `send` (`false`: nobody takes them any more — stop).
     /// Stops before the next piece once `progress.files.cancel` is set; what was handed over
     /// stays handed over.
-    pub fn run(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
+    pub fn run(self, progress: &SyncProgress, send: impl FnMut(SyncStep) -> bool) {
+        let scope = self.scope.clone();
+        scope.run(move || self.run_in_scope(progress, send));
+    }
+
+    /// [`SyncWork::run`], on a thread where the roots of whoever started the synchronize are in force.
+    fn run_in_scope(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let cancel = &progress.files.cancel;
-        let SyncWork { import, moved, missing, sidecars } = self;
+        let SyncWork { import, moved, missing, sidecars, scope: _ } = self;
         let pieces = import.as_ref().map_or(0, |(_, f)| f.len()) + moved.len() + missing.len() + sidecars.len();
         progress.to_check.store(pieces, Relaxed);
         progress.checked.store(0, Relaxed);
@@ -765,8 +781,17 @@ impl SyncWork {
         }
         // still where the scan found it, and still gone from where the photo says
         let checked = moved.len();
-        let relink: Vec<(PhotoId, String)> =
-            moved.into_iter().filter(|m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists()).map(|m| (PhotoId(m.id), m.to)).collect();
+        let relink: Vec<(PhotoId, String)> = moved
+            .into_iter()
+            .filter(|m| {
+                // (a name the roots refuse is not asked about: it counts as neither found nor gone)
+                crate::file_access::may_probe(&m.to)
+                    && crate::file_access::may_probe(&m.from)
+                    && Path::new(&m.to).is_file()
+                    && !Path::new(&m.from).exists()
+            })
+            .map(|m| (PhotoId(m.id), m.to))
+            .collect();
         step(checked);
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
@@ -774,7 +799,8 @@ impl SyncWork {
         if cancel.load(Relaxed) {
             return;
         }
-        let gone: Vec<PhotoId> = missing.iter().filter(|m| !Path::new(&m.path).exists()).map(|m| PhotoId(m.id)).collect();
+        let gone: Vec<PhotoId> =
+            missing.iter().filter(|m| crate::file_access::may_probe(&m.path) && !Path::new(&m.path).exists()).map(|m| PhotoId(m.id)).collect();
         step(missing.len());
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
@@ -796,6 +822,7 @@ impl SyncWork {
 /// Read and parse photo file `path`'s XMP sidecar file.
 fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -> std::result::Result<crate::sidecar::SidecarData, String> {
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
+    crate::file_access::check_read(&file)?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));

@@ -72,6 +72,7 @@ impl LightroomLibraryToken {
             && self.library_dir == s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.clone())
     }
 
+    /// The library folder this token was taken for (`None`: no library on disk).
     pub fn library_dir(&self) -> Option<&Path> {
         self.library_dir.as_deref()
     }
@@ -87,6 +88,8 @@ pub struct PreparedLightroom {
     pub(crate) missing_sources: HashSet<String>,
     pub(crate) update_existing: bool,
     pub(crate) now: String,
+    /// The library folder as it was opened, asked again right before the index is written.
+    library_folder: Option<lightcraft_catalog::OpenedFolder>,
     cancelled: bool,
 }
 
@@ -118,15 +121,31 @@ impl PreparedLightroom {
 pub struct LightroomArchiveFinalization {
     path: Option<PathBuf>,
     bytes: Option<Vec<u8>>,
+    /// The library folder as it was opened: the index is written only while the path still leads to it.
+    folder: Option<lightcraft_catalog::OpenedFolder>,
 }
 
 impl LightroomArchiveFinalization {
+    /// Write the import index, if there is one, once the library folder is still the one that was opened.
     pub fn finish(self) -> crate::Result<()> {
         let (Some(path), Some(bytes)) = (self.path, self.bytes) else { return Ok(()) };
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(error("Lightroom import index exceeds 16 MiB"));
         }
-        lightcraft_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| error(e.to_string()))
+        if let Some(folder) = &self.folder {
+            folder.check().map_err(|e| error(e.to_string()))?;
+        }
+        // through a store recorded for the Interop folder right now, which refuses a write once the name leads elsewhere
+        use lightcraft_catalog::Store;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            return Err(error("the index has no folder"));
+        };
+        // (a folder that is a link is not the library's own Interop folder)
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(error("the library's Interop folder is a link"));
+        }
+        let mut store = lightcraft_catalog::FsStore::open(dir).map_err(|e| error(e.to_string()))?;
+        store.write_atomic(name, &bytes).map_err(|e| error(e.to_string()))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -210,6 +229,8 @@ pub struct LightroomJob {
     import: ImportJob,
     token: LightroomLibraryToken,
     archive_dir: Option<PathBuf>,
+    /// The library folder as it was opened, to tell whether its `Interop` is still the library's own.
+    library_folder: Option<lightcraft_catalog::OpenedFolder>,
     progress: LightroomProgress,
 }
 
@@ -229,7 +250,15 @@ impl LightroomJob {
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
-        Ok(Self { path, update_existing, import, token: LightroomLibraryToken::capture(s), archive_dir, progress })
+        Ok(Self {
+            path,
+            update_existing,
+            import,
+            token: LightroomLibraryToken::capture(s),
+            archive_dir,
+            library_folder: s.library.as_ref().and_then(|l| l.opened_folder()),
+            progress,
+        })
     }
 
     /// The job's progress, to watch from another thread while [`LightroomJob::prepare`] runs.
@@ -250,6 +279,11 @@ impl LightroomJob {
     pub fn prepare(&mut self, cancel: &AtomicBool) -> crate::Result<PreparedLightroom> {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
+        }
+        // (the library's Interop folder is the library's own only while its folder is still the one that was opened: asked
+        // before anything is extracted into it)
+        if let Some(f) = &self.library_folder {
+            f.check().map_err(|e| error(e.to_string()))?;
         }
         // (reading stops with a message when `cancel` is set: the flag says it was cancelled)
         let mut data = lightroom_catalog::read_source(
@@ -277,8 +311,7 @@ impl LightroomJob {
             return Err(cancelled());
         }
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
-        let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
-        let index = lightroom_catalog::load_index(index_path.as_deref())?;
+        let index = lightroom_catalog::load_index(self.archive_dir.as_deref(), self.library_folder.as_ref())?;
         Ok(PreparedLightroom {
             data,
             normal,
@@ -288,6 +321,7 @@ impl LightroomJob {
             missing_sources,
             update_existing: self.update_existing,
             now: self.import.now().to_string(),
+            library_folder: self.library_folder.clone(),
             cancelled: cancel.load(Ordering::Relaxed),
         })
     }
@@ -326,9 +360,12 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             undo0,
         },
     )?;
-    let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
+    let path = prepared.token.library_dir().map(|dir| dir.join("Interop").join(crate::lightroom_catalog::INDEX_FILE));
     let bytes = if path.is_some() { Some(serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?) } else { None };
-    Ok(LightroomCompletion { report: applied.report, finalization: LightroomArchiveFinalization { path, bytes } })
+    Ok(LightroomCompletion {
+        report: applied.report,
+        finalization: LightroomArchiveFinalization { path, bytes, folder: prepared.library_folder.clone() },
+    })
 }
 
 fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(Vec<String>, HashSet<String>)> {
@@ -378,6 +415,7 @@ mod tests {
         }
     }
 
+    /// A prepared import whose job was cancelled, for the tests.
     fn cancelled_prepared(s: &crate::Session) -> PreparedLightroom {
         PreparedLightroom {
             data: empty_data(),
@@ -388,10 +426,12 @@ mod tests {
             missing_sources: HashSet::new(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
+            library_folder: None,
             cancelled: true,
         }
     }
 
+    /// A prepared import of one photo at `path` with `rating`, for the tests.
     fn prepared_for(s: &crate::Session, path: &str, rating: i64) -> PreparedLightroom {
         let mut image = std::collections::BTreeMap::new();
         image.insert("id_local".into(), serde_json::json!(1));
@@ -430,6 +470,7 @@ mod tests {
             missing_sources: [normalize(path)].into_iter().collect(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
+            library_folder: None,
             cancelled: false,
         }
     }
@@ -580,6 +621,7 @@ mod tests {
                 missing_sources: HashSet::new(),
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
+                library_folder: None,
                 cancelled: false,
             };
             let completion = commit_prepared(&mut session, prepared).unwrap();

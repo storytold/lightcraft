@@ -1572,6 +1572,22 @@ mod apple_photos {
         }
     }
 
+    /// Verify that confined exports cannot add files to Apple Photos.
+    #[test]
+    fn photos_is_refused_inside_automation_roots() {
+        let dir = temp_dir("photos-confined");
+        let roots = crate::file_access::AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+        let mut s = Session::with_demo();
+        let (runner, calls) = fake(usize::MAX);
+        s.apple_photos = Some(runner);
+        // what a preset saved on a Mac reads back as, on any platform
+        let on = ExportOptions { add_to_photos: true, ..Default::default() };
+        let e = crate::file_access::confine(Some(&roots), || s.after_export(&on).err().unwrap());
+        assert!(e.contains("another application"), "{e}");
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_add_to_photos_command_needs_a_runner_and_checks_its_input() {
         let mut s = Session::with_demo();
@@ -1892,4 +1908,28 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     let b = s.export_params(&json!({"preset": "Web / Portfolio"})).unwrap();
     assert_eq!((b["format"].as_str(), b["longEdge"].as_u64()), (Some("jpeg"), Some(2048)), "{b}");
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A logo read under automation roots is decoded from the file, never taken from the cache a read made
+/// elsewhere filled: the cache is the whole process's and a hit proves nothing about this path.
+#[test]
+fn a_confined_logo_read_does_not_take_a_decode_another_read_cached() {
+    use crate::file_access::{AutomationRoots, confine};
+    let dir = temp_dir("logo-cache");
+    let path = dir.join("logo.png");
+    let write = |shade: u8| {
+        let img = lightcraft_raster::Rgba8::from_fn(8, 8, |_, _| [shade, 0, 0, 255]);
+        std::fs::write(&path, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_768_370_328);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+    };
+    let text = path.to_string_lossy().to_string();
+    write(200);
+    let first = crate::export::watermark_logo(&text).unwrap();
+    // the file is replaced by another with the same time, as a link's target could be
+    write(40);
+    let roots = AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
+    let confined = confine(Some(&roots), || crate::export::watermark_logo(&text)).unwrap();
+    assert_ne!(confined.data, first.data, "decoded again, not taken from the cache");
+    let _ = std::fs::remove_dir_all(&dir);
 }

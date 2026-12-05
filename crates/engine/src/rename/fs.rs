@@ -34,6 +34,9 @@ pub(crate) trait MoveFs {
     /// case-insensitive volume `a.XMP` "exists" when only `a.xmp` is there; this tells the two
     /// apart. When the folder can't be listed: `true`, so nothing is skipped.
     fn listed(&self, p: &Path) -> bool {
+        if crate::file_access::check_read(p).is_err() {
+            return true;
+        }
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return true };
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
         match std::fs::read_dir(dir) {
@@ -44,6 +47,7 @@ pub(crate) trait MoveFs {
     /// The names in folder `dir`, or `None` when it can't be listed or holds more than `budget`
     /// entries (it stops reading at that many, so a huge folder is never collected).
     fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        crate::file_access::check_read(dir).ok()?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(dir).ok()? {
             if names.len() == budget {
@@ -56,6 +60,7 @@ pub(crate) trait MoveFs {
     /// Content observed in a packet, independent of its pathname or inode. Model volumes
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        crate::file_access::check_read(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -83,17 +88,24 @@ pub(crate) trait MoveFs {
 pub(crate) struct RealFs;
 
 impl MoveFs for RealFs {
+    /// Whether something answers to `p`. A path the automation roots refuse answers `false`, as a path
+    /// that isn't there does, so a probe says nothing of a folder outside them.
     fn exists(&self, p: &Path) -> bool {
-        std::fs::symlink_metadata(p).is_ok()
+        crate::file_access::may_probe(p) && std::fs::symlink_metadata(p).is_ok()
     }
 
+    /// Whether `p` is a file; `false` for a path the automation roots refuse, as for one that isn't there.
     fn is_file(&self, p: &Path) -> bool {
-        p.is_file()
+        crate::file_access::may_probe(p) && p.is_file()
     }
 
+    /// Whether `a` and `b` are one file, by identity; `false` for a path the roots refuse.
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         if a == b {
             return true;
+        }
+        if crate::file_access::check_read(a).is_err() || crate::file_access::check_read(b).is_err() {
+            return false;
         }
         let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
         #[cfg(unix)]
@@ -123,7 +135,10 @@ impl MoveFs for RealFs {
         }
     }
 
+    /// Rename a file without replacing an existing destination.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -141,7 +156,10 @@ impl MoveFs for RealFs {
         }
     }
 
+    /// Copy a file without replacing an existing destination.
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -175,7 +193,9 @@ impl MoveFs for RealFs {
         placed
     }
 
+    /// Remove a file after checking that its path is permitted.
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         std::fs::remove_file(p)
     }
 
@@ -188,6 +208,7 @@ impl MoveFs for RealFs {
 /// `symlink_metadata` of `a` taken before): the path check alone can be outrun by a swap for a
 /// link, whose target the open would follow.
 fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
+    crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // FILE_FLAG_OPEN_REPARSE_POINT: a symbolic link is opened itself, and then refused below
@@ -342,6 +363,8 @@ impl MoveFs for ListedSources<'_> {
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     fs.copy_no_replace(a, b)?;
     if !same_contents(a, b).unwrap_or(false) {
         let _ = std::fs::remove_file(b);
@@ -356,6 +379,8 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
 /// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
 /// a large raw or video is never read into memory whole.
 pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    crate::file_access::check_read(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    crate::file_access::check_read(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     const CHUNK: usize = 1 << 20;
     let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if fa.metadata()?.len() != fb.metadata()?.len() {

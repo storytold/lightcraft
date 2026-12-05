@@ -4800,3 +4800,53 @@ fn a_broken_link_before_dotdot_is_an_error() {
     assert_eq!(crate::import::browse_spelling(&link.join("..")).unwrap(), dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Browsing a folder under automation roots: a folder outside is refused, a link out of the roots is passed over.
+#[cfg(unix)]
+#[test]
+fn browsing_stays_inside_the_automation_roots() {
+    use crate::file_access::{AutomationRoots, confine};
+    let dir = temp_dir("browse-roots");
+    let (root, outside) = (dir.join("root"), dir.join("outside"));
+    write_png(&root.join("a.png"), 1);
+    write_png(&outside.join("secret.png"), 2);
+    std::os::unix::fs::symlink(outside.join("secret.png"), root.join("link.png")).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let mut s = Session::new().with_fs();
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let (inside, away) = (root.to_string_lossy().to_string(), outside.to_string_lossy().to_string());
+    for sub in [false, true] {
+        confine(Some(&roots), || {
+            assert_eq!(names(crate::import::browse_files(&input, &inside, sub).unwrap()), ["a.png"]);
+            assert!(crate::import::browse_files(&input, &away, sub).is_err());
+        });
+    }
+    assert_eq!(names(crate::import::browse_files(&input, &inside, false).unwrap()), ["a.png", "link.png"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The watched-folder listing judges each entry: a link in the folder that leads out of the roots, to a
+/// file that is there or not, is left out, so the listing says nothing of what is outside.
+#[cfg(unix)]
+#[test]
+fn the_auto_import_listing_drops_a_link_that_leads_out_of_the_roots() {
+    use crate::cmd::library::list_auto_import_folder;
+    use crate::file_access::{AutomationRoots, confine};
+    let base = std::env::temp_dir().join(format!("lc-auto-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (watch, outside) = (base.join("root/watch"), base.join("outside"));
+    std::fs::create_dir_all(&watch).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(watch.join("a.png"), b"inside").unwrap();
+    std::fs::write(outside.join("secret.png"), b"outside").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.png"), watch.join("there.png")).unwrap();
+    std::os::unix::fs::symlink(outside.join("nothing.png"), watch.join("gone.png")).unwrap();
+    let roots = AutomationRoots::new(Some(&base.join("root")), Some(&base.join("root"))).unwrap().unwrap();
+    let listed = confine(Some(&roots), || list_auto_import_folder(&watch.to_string_lossy())).unwrap();
+    let names: Vec<_> = listed.iter().map(|(p, _)| std::path::Path::new(p).file_name().unwrap().to_string_lossy().to_string()).collect();
+    assert_eq!(names, ["a.png"], "{listed:?}");
+    let all = list_auto_import_folder(&watch.to_string_lossy()).unwrap();
+    assert!(all.iter().any(|(p, _)| p.ends_with("there.png")), "without roots the link is listed as before: {all:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}

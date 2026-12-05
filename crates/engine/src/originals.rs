@@ -225,11 +225,20 @@ impl crate::Session {
         OriginalGuard::new(&self.catalog)
     }
 
+    /// `Err` when the roots do not let the original of photo `id` be read (a photo with no file of its own always may).
+    pub fn check_original_readable(&self, id: lightcraft_catalog::PhotoId) -> Result<(), String> {
+        match self.catalog.photo(id).map(|p| &p.source) {
+            Some(lightcraft_catalog::Source::File { path }) => crate::file_access::check_read(path),
+            _ => Ok(()),
+        }
+    }
+
     /// `Err` when writing `path` would replace a catalogued photo's original or sidecar, or
     /// create one of its sidecars. A free path that isn't an `.xmp` (the usual case) is answered
     /// without building the guard over the whole library.
     pub fn check_write_target(&self, path: &str) -> Result<(), String> {
         let path = Path::new(path);
+        crate::file_access::check_write(path)?;
         if std::fs::symlink_metadata(path).is_err() {
             // `missing/../IMG_1.jpg` names an existing file once the writer creates `missing`, so a
             // `..` that cannot be resolved now cannot be checked: refuse it.

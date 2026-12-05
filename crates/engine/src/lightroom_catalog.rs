@@ -233,7 +233,9 @@ pub enum Original {
 impl CatalogPhoto {
     /// Whether the original is a file here; only a [`Original::Local`] path is looked at.
     pub fn original_is_file(&self) -> bool {
-        self.original == Original::Local && Path::new(&self.path).is_file()
+        // (a catalog names any path: outside the automation roots a file counts as missing, so
+        // what it names can't be used to ask whether a file exists there)
+        self.original == Original::Local && crate::file_access::check_read(&self.path).is_ok() && Path::new(&self.path).is_file()
     }
 }
 
@@ -296,27 +298,39 @@ pub(crate) struct ImportIndex {
     pub(crate) collection_owners: BTreeMap<String, String>,
 }
 
-pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
-    match path {
-        Some(path) => {
-            let file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
-                Err(e) => return Err(error(e.to_string())),
-            };
-            if file.metadata().map_err(|e| error(e.to_string()))?.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
-            }
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
-            }
-            serde_json::from_slice(&bytes).map_err(|e| error(format!("invalid Lightroom import index: {e}")))
-        }
-        None => Ok(ImportIndex::default()),
+/// The file the import index is kept in, in the library's `Interop` folder.
+pub(crate) const INDEX_FILE: &str = "lightroom-index.json";
+
+/// The import index in `archive_dir`, the library's `Interop` folder (`None`: no library on disk);
+/// empty when there is none yet.
+///
+/// The folder is the operator's library, wherever the roots are, so the file is read without the
+/// agent's read check. A link in its place is judged like any path, and a file with a second name
+/// is refused: neither is the library's own file. Nor is any file once the library folder (`library`, as it was opened)
+/// is not the folder its path names: a link further up could lead anywhere.
+pub(crate) fn load_index(archive_dir: Option<&Path>, library: Option<&lightcraft_catalog::OpenedFolder>) -> crate::Result<ImportIndex> {
+    let Some(dir) = archive_dir else { return Ok(ImportIndex::default()) };
+    let path = dir.join(INDEX_FILE);
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let intact = library.is_none_or(|f| f.check().is_ok());
+    let allowed =
+        if !intact || is_link(dir) || is_link(&path) { crate::file_access::check_read(&path) } else { crate::file_access::reject_other_names(&path) };
+    allowed.map_err(error)?;
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
+        Err(e) => return Err(error(e.to_string())),
+    };
+    if file.metadata().map_err(|e| error(e.to_string()))?.len() > 16 * 1024 * 1024 {
+        return Err(error("Lightroom import index exceeds 16 MiB"));
     }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(error("Lightroom import index exceeds 16 MiB"));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| error(format!("invalid Lightroom import index: {e}")))
 }
 
 pub(crate) struct AppliedImport {
@@ -369,8 +383,12 @@ pub(crate) fn validate_for_job(data: &CatalogImport) -> Result<(), String> {
     validate(data)
 }
 
+/// The whole file at `path`, up to the import limit. The caller has checked the path: it is the catalog
+/// the operator named, or the `-wal` beside an unpacked backup.
 fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    // The caller checked the catalog the operator named. This also reads the `-wal` beside an
+    // unpacked backup, which is a private copy, not a path an agent supplied.
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_FILE {
@@ -504,6 +522,8 @@ pub fn read_source(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<CatalogImport, String> {
+    // The file the operator named, before a backup is unpacked into a private folder.
+    crate::file_access::check_read(path)?;
     // 13 catalog tables plus one validation stage; ImportJob adds one unit per original path.
     total.store(14, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
@@ -530,6 +550,11 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let mut wal_path = path.as_os_str().to_os_string();
     wal_path.push("-wal");
     let wal_path = PathBuf::from(wal_path);
+    // The unpacked copy of a backup lives in a private folder. Its `-wal` is that copy's, not a
+    // path an agent named; the archive itself was checked in `read_source`.
+    if path == source {
+        crate::file_access::check_read(&wal_path)?;
+    }
     let wal_before = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
     let main = FileSource::open(path)?;
     let wal = match std::fs::metadata(&wal_path) {
@@ -996,6 +1021,9 @@ fn strip_xmp_sentinels(value: &mut Value) {
 /// Import into the current library. Existing edited records are preserved unless explicitly
 /// requested; missing originals remain catalogued for later relinking. The source catalog is read-only.
 pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> crate::Result<Value> {
+    crate::file_access::check_read(path).map_err(error)?;
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+    crate::file_access::check_read(&wal_path).map_err(error)?;
     let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?;
     let cancel = AtomicBool::new(false);
     let prepared = job.prepare(&cancel)?;
@@ -1007,11 +1035,12 @@ pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> cra
     Ok(completion.report)
 }
 
+/// Import `data` into `s` in one step, as the job does in several, for the tests.
 #[cfg(test)]
 fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> crate::Result<Value> {
     let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop"));
-    let index_path = archive_dir.as_ref().map(|p| p.join("lightroom-index.json"));
-    let mut index = load_index(index_path.as_deref())?;
+    let index_path = archive_dir.as_ref().map(|p| p.join(INDEX_FILE));
+    let mut index = load_index(archive_dir.as_deref(), s.library.as_ref().and_then(|l| l.opened_folder()).as_ref())?;
     let archive_path = archive_dir.as_ref().map(|dir| crate::lightroom_archive::store(dir, &data).map_err(|e| error(e.to_string()))).transpose()?;
     let undo0 = s.undo.len();
     let existing: HashMap<_, _> =
