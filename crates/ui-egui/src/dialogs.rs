@@ -1966,11 +1966,12 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 
 /// The body of the DeletePresetGroup dialog. Presets have no undo.
 fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::DeletePresetGroup { name, count, .. } = dlg else { return };
-    ui.label(if *count == 1 {
+    let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
         crate::i18n::tr_format!("Delete the group “{name}” and its only preset?", name = name)
     } else {
-        crate::i18n::tr_format!("Delete the group “{name}” and its {n} presets?", name = name, n = *count)
+        crate::i18n::tr_format!("Delete the group “{name}” and its {n} presets?", name = name, n = count)
     });
     ui.label(egui::RichText::new(crate::i18n::tr("This can't be undone. Export presets first to keep a copy.")).color(t.text_dim));
 }
