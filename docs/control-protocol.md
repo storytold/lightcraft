@@ -167,6 +167,11 @@ scrolling pans in both axes and respects the operating system's scrolling direct
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 
+In Detail, `view.clickZoom {"ratio":"lastUsed"}` makes a photo click, Z or Space toggle
+between Fit and the most recent manual percentage, including pinch and wheel zoom.
+The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
+Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
+
 The camera's focus point ([focus-points.md](focus-points.md)) is `meta.focus` in `photo.inspect`: `{rect: {x0, y0,
 x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when the file records none).
 `view.focusPoint {on?}` shows it over the photo (no params toggles; replies `{on}`), and `view.zoomToFocus {on?}`
