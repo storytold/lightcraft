@@ -82,7 +82,8 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let probed = [1, 2].map(|id| {
-        let m = crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), checked: String::new() };
+        let m =
+            crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), checked: String::new(), lookup: String::new() };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
     });
     let mut found = crate::cmd::lens_refresh::apply(&mut s, probed.into()).unwrap();
@@ -146,7 +147,7 @@ fn photos_get_their_profile_when_the_database_arrives() {
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
-    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into(), checked: "stale".into() };
+    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into(), checked: "stale".into(), lookup: String::new() };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
     assert!(crate::cmd::lens_refresh::apply(&mut s, vec![(stale, Ok(ok))]).unwrap().is_empty());
     assert!(s.catalog.photo(PhotoId(3)).unwrap().embedded_lens.is_none(), "a stale probe changes nothing");
@@ -234,7 +235,12 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     s.catalog.apply(Op::SetLensChecked { id: PhotoId(2), checked: "1:old".into() }).unwrap();
-    let miss = |id: u64| crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), checked: "1:new".into() };
+    let miss = |id: u64| crate::cmd::lens_refresh::Missing {
+        id: PhotoId(id),
+        path: format!("/photos/{id}.cr3"),
+        checked: "1:new".into(),
+        lookup: String::new(),
+    };
     let preview = crate::media::ProbeInfo { preview_only: Some("a raw variant we can't decode yet".into()), ..Default::default() };
     crate::cmd::lens_refresh::apply(&mut s, vec![(miss(1), Ok(preview.clone())), (miss(2), Ok(preview))]).unwrap();
     assert!(s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "preview-only: not stamped");
@@ -588,4 +594,45 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     // the guard puts the folder back and removes `root` when it drops
+}
+
+/// CodeRabbit on #5132: a sweep reads files on a worker thread and applies on the UI thread. A reload that changed
+/// the lookup inputs (here through a virtual copy of the shared file) meanwhile cleared the original's stamp; the
+/// sweep's result read the file before that and must not stamp it again, or the next sweep skips a file that needs
+/// another lookup. A result read after the change stamps as usual.
+#[test]
+fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing() {
+    let mut s = Session::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    for p in [raw(1, "50mm F1.8", false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    // the sweep is reading; meanwhile a reload of the copy finds the shared file changed
+    let ph = s.catalog.photo(PhotoId(2)).unwrap().clone();
+    let info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: Some("the editor saved it again".into()),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    let nothing = |m: crate::cmd::lens_refresh::Missing| vec![(m, Ok(crate::media::ProbeInfo::default()))];
+    crate::cmd::lens_refresh::apply(&mut s, nothing(listed[0].clone())).unwrap();
+    for id in [1, 2] {
+        assert!(s.catalog.photo(PhotoId(id)).unwrap().lens_checked.is_empty(), "photo {id}: the result read the old file");
+    }
+    assert_eq!(crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false).len(), 1, "so the next sweep reads it again");
+    // control: a read listed after the change is remembered
+    let fresh = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    crate::cmd::lens_refresh::apply(&mut s, nothing(fresh[0].clone())).unwrap();
+    assert!(!s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "a read of the current file is remembered");
 }

@@ -26,6 +26,25 @@ pub struct Missing {
     /// The database it is looked up in ([`crate::lens_profiles::stamp`]): what the photo is stamped with when its
     /// file gives no profile ([`Photo::lens_checked`]); empty = not stamped.
     pub checked: String,
+    /// What a lookup of this file keys on when it is listed ([`lookup_key`]): a result read before that changed
+    /// (a reload of the photo or of a virtual copy) is stale and stamps nothing.
+    pub lookup: String,
+}
+
+/// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (they share the file, and
+/// a reload of either clears the stamps): the file's content and size, the camera, lens and focal length, and
+/// whether embedded lens data is there. A change to any of them makes a lookup that read the file before it stale.
+pub(crate) fn lookup_key(cat: &Catalog, p: &Photo) -> String {
+    let mut family: Vec<&Photo> = std::iter::once(p).chain(cat.photos().filter(|c| c.copy_of == Some(p.id)).map(|c| &**c)).collect();
+    family.sort_by_key(|p| p.id);
+    family
+        .iter()
+        .map(|p| {
+            let m = &p.meta;
+            format!("{}|{:?}|{}|{}|{}|{:?}|{}", p.id.0, p.content_hash, p.file_size, m.camera, m.lens, m.focal_mm, p.embedded_lens.is_some())
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name (`ids`: only these; virtual
@@ -58,7 +77,9 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
                 Some(_) => again && from_database(p),
             }
         })
-        .filter_map(|p| p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone() }))
+        .filter_map(|p| {
+            p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone(), lookup: lookup_key(cat, p) })
+        })
         .filter(|m| seen.insert(m.id))
         .collect()
 }
@@ -92,6 +113,9 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
             continue;
         }
+        // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
+        // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
+        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p) != item.lookup) && !item.lookup.is_empty();
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
@@ -116,7 +140,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
             // read against this database: remembered when it gave nothing, so the next start doesn't read it again.
             // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
             // database): it stamps nothing, so the file is read again once it can be decoded.
-            let checked = if info.embedded_lens.is_none() && info.preview_only.is_none() { item.checked.as_str() } else { "" };
+            let checked = if info.embedded_lens.is_none() && info.preview_only.is_none() && !stale { item.checked.as_str() } else { "" };
             if p.lens_checked != checked {
                 ops.push(Op::SetLensChecked { id, checked: checked.to_string() });
             }
