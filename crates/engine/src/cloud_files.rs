@@ -57,8 +57,9 @@ pub fn is_placeholder(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Whether `path` is a file whose contents are online only (`false` when it can't be looked at).
+/// Only macOS and Windows mark such files, so elsewhere this asks the file system nothing.
 pub fn path_is_placeholder(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| is_placeholder(&m))
+    cfg!(any(target_os = "macos", windows)) && std::fs::metadata(path).is_ok_and(|m| is_placeholder(&m))
 }
 
 /// Online-only files whose reading was asked for (Reload from Disk, or opening a photo listed

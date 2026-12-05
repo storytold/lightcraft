@@ -98,3 +98,67 @@ fn a_failed_read_on_open_is_tried_again_at_the_next_opening() {
     select(&mut h, sizeless);
     assert!(h.step_until(t, |_| reads.load(Ordering::SeqCst) > after_opening), "opened again: read again, the first read failed");
 }
+
+/// A grid thumbnail never reads an online-only file (#4857). An unedited raw's thumbnail is its
+/// camera JPEG alone ([`Slot::ThumbQuick`](crate::render::Slot)), and the loaders leave a cloud
+/// folder's online-only file alone only for background work; the stand-ins below answer as the
+/// native ones do for such a file (an OS mark Linux and the test machine don't have), so the test
+/// checks that the grid's request is background work and what the tile is told.
+#[test]
+fn a_grid_thumbnail_never_reads_an_online_only_file() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use lightcraft_catalog::{MediaKind, Photo, Source};
+    use lightcraft_engine::cloud_files::{ONLINE_ONLY, is_online_only_error};
+    use lightcraft_engine::memory::is_background;
+
+    let dir = std::env::temp_dir().join(format!("lc-ui-cloud-thumb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("DSC00001.ARW");
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let path = path.to_string_lossy().into_owned();
+
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let id = session.catalog.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: path.clone() }, "DSC00001.ARW", "ARW", 0, 0, "2026-01-01T10:00:00");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    // every read of the file counts: the camera JPEG, a decode of the raw
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    session.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        if is_background() {
+            return None;
+        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    let counted = reads.clone();
+    session.media.file_loader = Some(Arc::new(move |p: &str, _, _| {
+        if is_background() {
+            return Err(format!("{p}: {ONLINE_ONLY}"));
+        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        Err(format!("{p}: read"))
+    }));
+    let counted = reads.clone();
+    session.media.reduced_loader = Some(Arc::new(move |p: &str, _, _| {
+        if is_background() {
+            return Err(format!("{p}: {ONLINE_ONLY}"));
+        }
+        counted.fetch_add(1, Ordering::SeqCst);
+        Err(format!("{p}: read"))
+    }));
+    let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [900.0, 650.0], 1.0);
+    assert_eq!(h.request("ui.set", serde_json::json!({"view": "photoGrid"}), Duration::from_secs(20))["ok"], true);
+    let answered = h.step_until(Duration::from_secs(30), |h| h.app.renderer.thumb_failure(id).is_some());
+    let failure = h.app.renderer.thumb_failure(id).map(str::to_owned);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(answered, "the tile was told why it has no picture");
+    assert!(failure.as_deref().is_some_and(is_online_only_error), "online only, not a failed read: {failure:?}");
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the file was not read");
+}

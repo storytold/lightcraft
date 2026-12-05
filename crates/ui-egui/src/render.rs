@@ -837,7 +837,9 @@ impl Renderer {
         );
         let key = job.key;
         let display = self.display.clone();
-        let background = matches!(slot, Slot::QuickAhead(_));
+        // a grid or filmstrip thumbnail is background work, as `request` makes it: it never reads
+        // (downloads) an online-only file of a cloud folder (#4857)
+        let background = matches!(slot, Slot::QuickAhead(_) | Slot::ThumbQuick(_));
         self.pool.submit(
             slot,
             key,
@@ -1106,6 +1108,14 @@ impl Renderer {
     /// Why the last render for `slot` failed (until a render with another key succeeds).
     pub fn failure(&self, slot: Slot) -> Option<&str> {
         self.failed.get(&slot).map(|f| f.1.as_str())
+    }
+
+    /// Why photo `id` has no thumbnail: its render failed, or its stand-in was left undrawn because
+    /// the file is online only (an unedited raw's camera JPEG is its whole thumbnail, and no render
+    /// of the raw follows it to fail in its turn: #4857).
+    pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
+        self.failure(Slot::Thumb(id))
+            .or_else(|| self.failure(Slot::ThumbQuick(id)).filter(|e| lightcraft_engine::cloud_files::is_online_only_error(e)))
     }
 
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after
