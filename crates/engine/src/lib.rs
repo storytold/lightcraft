@@ -57,7 +57,9 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_sqlite;
+pub mod locations;
 pub mod logging;
+pub mod map;
 pub mod media;
 pub mod memory;
 pub mod merge;
@@ -89,6 +91,7 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub mod tracklog;
 mod view;
 pub mod walk;
 
@@ -290,6 +293,15 @@ pub struct Session {
     /// Identifies the current `visible` list: a new value (unique in the process) every time it
     /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
     visible_gen: u64,
+    /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
+    /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
+    /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
+    /// from the view); the view that sets it clears it when it is left. Ported from PR #819.
+    pub narrow: Option<lightcraft_catalog::RuleSet>,
+    /// The narrowed list, its generation, and what it was narrowed from (base generation, rules).
+    narrowed: Arc<[PhotoId]>,
+    narrowed_gen: u64,
+    narrow_key: Option<(u64, String)>,
     /// Photos in the current source with no filter on (cached like `visible`).
     total: Option<((u64, String), usize, Option<String>)>,
     pub undo: Vec<UndoEntry>,
@@ -385,6 +397,16 @@ pub struct Session {
     pub print: print::template::PrintSettings,
     /// Saved print templates (`print.template.*`), persisted in prefs.json.
     pub print_templates: Vec<print::template::PrintTemplate>,
+    /// Saved locations read from an older `prefs.json` (`savedLocations`) and not yet confirmed
+    /// in `locations.json`: written back to `prefs.json` until they are, never dropped before
+    /// (see [`crate::locations`]).
+    pub(crate) legacy_locations: Vec<serde_json::Value>,
+    /// [`Session::legacy_locations`] were taken into the active list, so writing `locations.json`
+    /// confirms them. `false` when `locations.json` was damaged: the list written then doesn't hold
+    /// them, and they stay in `prefs.json`.
+    pub(crate) legacy_in_locations: bool,
+    /// The map's tile source (persisted in prefs.json), tile cache folder and tile service.
+    pub map: map::MapState,
     /// The Template Browser's folders besides [`print::template::DEFAULT_FOLDER`], sorted by name
     /// (`print.template.folder.*`), persisted in prefs.json.
     pub print_template_folders: Vec<String>,
@@ -410,6 +432,16 @@ pub struct Session {
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
     /// The target album B adds to (`None` = the Quick Collection).
     pub target_album: Option<lightcraft_catalog::AlbumId>,
+    /// Photos whose GPS position was set or cleared by a command in this session (map drops, pins
+    /// moved, Remove GPS Coordinates, the Info panel's GPS field): their sidecars take LightCraft's
+    /// position as it is ([`sidecar::GPS_OWNED`]), so a cleared one (or an undone geotag) is removed
+    /// from the sidecar too. Other photos' sidecar GPS is never removed (LightCraft doesn't read GPS
+    /// from sidecars). Kept with the library's preferences (`prefs.json` `gpsOwned`), so it
+    /// survives a reopen; another library brings its own (photo ids are per library).
+    pub gps_edited: std::collections::HashSet<PhotoId>,
+    /// Of [`Session::gps_edited`], the photos whose GPS change isn't on disk yet: left out of
+    /// `prefs.json` until it is ([`Session::own_gps`]).
+    pub(crate) gps_unconfirmed: std::collections::HashSet<PhotoId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
@@ -519,6 +551,10 @@ impl Session {
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
+            narrow: None,
+            narrowed: Vec::new().into(),
+            narrowed_gen: 0,
+            narrow_key: None,
             total: None,
             undo: Vec::new(),
             commits: 0,
@@ -566,6 +602,9 @@ impl Session {
             export_presets: Vec::new(),
             print: Default::default(),
             print_templates: Vec::new(),
+            legacy_locations: Vec::new(),
+            legacy_in_locations: false,
+            map: map::MapState::default(),
             print_template_folders: Vec::new(),
             metadata_presets: Vec::new(),
             filter_presets: Vec::new(),
@@ -577,6 +616,8 @@ impl Session {
             signatures: Default::default(),
             lut_profiles: Vec::new(),
             target_album: None,
+            gps_edited: Default::default(),
+            gps_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -1435,8 +1476,32 @@ impl Session {
         self.shelved_filter.is_some()
     }
 
-    /// Photos shown in the grid/filmstrip for the current source, filter and sort.
+    /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
+    /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
+        self.visible_unnarrowed();
+        let Some(rules) = &self.narrow else { return &self.visible };
+        let key = (self.visible_gen, format!("{rules:?}"));
+        if self.narrow_key.as_ref() != Some(&key) {
+            lightcraft_catalog::rules::set_now(Some((self.clock)()));
+            let cat = &self.catalog;
+            self.narrowed =
+                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
+            self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.narrow_key = Some(key);
+        }
+        &self.narrowed
+    }
+
+    /// The photos for the current source, filter and sort before [`Session::narrow`], with their
+    /// generation (as [`Session::visible_shared`]): what the Map view pins and counts.
+    pub fn visible_base_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible_unnarrowed();
+        (self.visible_gen, self.visible.clone())
+    }
+
+    /// The current source, filter and sort's photos, without [`Session::narrow`].
+    fn visible_unnarrowed(&mut self) -> &[PhotoId] {
         let mut key =
             (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
@@ -1520,7 +1585,7 @@ impl Session {
                 // an empty grid under the name of a folder that is gone from the sidebar
                 self.source = LibrarySource::All;
                 self.library_folder = None;
-                return self.visible();
+                return self.visible_unnarrowed();
             }
             if matches!(self.source, LibrarySource::Album(_))
                 && self.sort.key == lightcraft_catalog::SortKey::CaptureDate
@@ -1688,7 +1753,7 @@ impl Session {
     /// whatever it derives from the list under that number.
     pub fn visible_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
         self.visible();
-        (self.visible_gen, self.visible.clone())
+        if self.narrow.is_some() { (self.narrowed_gen, self.narrowed.clone()) } else { (self.visible_gen, self.visible.clone()) }
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].

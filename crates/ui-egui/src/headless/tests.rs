@@ -1618,6 +1618,26 @@ fn filter_bar_labels_from_label_and_labels() {
     h.settle(SETTLE);
 }
 
+/// No label is one more choice of the label multi-select: a swatch clicked after it keeps it on, and clicking it again
+/// leaves the swatches as they were (#5028).
+#[test]
+fn filter_bar_no_label_combines_with_the_swatches() {
+    use lightcraft_catalog::ColorLabel;
+    let mut h = demo([1400.0, 800.0]);
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "view.filterBar"}), t);
+    for (w, labels, unlabeled) in
+        [("filter:label-none", vec![], true), ("filter:label-red", vec![ColorLabel::Red], true), ("filter:label-none", vec![ColorLabel::Red], false)]
+    {
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": w}), t);
+        assert_eq!(r["ok"], true, "{w}: {r}");
+        let f = h.app.session.filter.clone();
+        assert_eq!((f.label, f.labels, f.unlabeled), (None, labels, unlabeled), "after {w}");
+    }
+    h.settle(SETTLE);
+}
+
 /// The filter bar drives `library.filter` and saves the view as a smart album.
 #[test]
 fn filter_bar_filters_and_saves_a_smart_album() {
