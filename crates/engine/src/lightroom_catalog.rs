@@ -1247,6 +1247,41 @@ fn stage_collections(
     Ok(albums.len())
 }
 
+/// What the catalog row says about the file an XMP packet is merged onto.
+#[derive(Clone, Copy)]
+struct XmpShape {
+    orientation: Orientation,
+    stored_aspect: f64,
+    /// the record has no file to probe: its size is the catalog's, as stored
+    offline: bool,
+}
+
+fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
+    let XmpShape { orientation, stored_aspect, offline } = shape;
+    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    // regions read as drawn on the stored photo turn by the orientation the catalog gives it when the
+    // packet states none (merge_into turns them only with an orientation)
+    if sc.stored_regions && sc.orientation.is_none() {
+        sc.orientation = Some(orientation);
+    }
+    // merge_into takes the photo's size as the upright one, and an offline record has the file's, as stored: give it
+    // the upright size for the region step, so the stored shape it derives is the file's. The mask fit and merge_into
+    // refit the radials by the same size, so it stands for both.
+    let upright = offline && sc.stored_regions && orientation.swaps_axes();
+    if upright {
+        std::mem::swap(&mut p.width, &mut p.height);
+    }
+    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
+        strip_xmp_sentinels(partial);
+        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+    }
+    crate::sidecar::merge_into(p, &sc, now);
+    if upright {
+        std::mem::swap(&mut p.width, &mut p.height);
+    }
+    Ok(())
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1397,29 +1432,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
-            match crate::sidecar::parse_sidecar_with(&src.xmp, crate::crs::Target::for_photo(&p), s.xmp.region_frame) {
-                Ok(mut sc) => {
-                    // regions read as drawn on the stored photo turn by the orientation the catalog gives it when the
-                    // packet states none (merge_into turns them only with an orientation)
-                    if sc.stored_regions && sc.orientation.is_none() {
-                        sc.orientation = Some(orientation);
-                    }
-                    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
-                        strip_xmp_sentinels(partial);
-                        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
-                    }
-                    // merge_into takes the photo's size as the upright one, and an offline record has the file's, as
-                    // stored: give it the upright size for the region step, so the stored shape it derives is the file's
-                    let upright = offline && sc.stored_regions && orientation.swaps_axes();
-                    if upright {
-                        std::mem::swap(&mut p.width, &mut p.height);
-                    }
-                    crate::sidecar::merge_into(&mut p, &sc, &now);
-                    if upright {
-                        std::mem::swap(&mut p.width, &mut p.height);
-                    }
-                }
-                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
+            let stored_frame = s.xmp.region_frame;
+            let shape = XmpShape { orientation, stored_aspect, offline };
+            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
+                warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
         }
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;

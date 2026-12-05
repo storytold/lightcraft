@@ -1170,6 +1170,8 @@ fn stored_frame_regions_of_an_offline_photo_turn_as_those_of_a_photo_in_the_libr
         data.photos.truncate(1);
         data.photos[0].image.remove("masterImage");
         data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
         data.photos[0].xmp = packet.into();
         let mut s = crate::Session::new();
         s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
@@ -1189,6 +1191,44 @@ fn stored_frame_regions_of_an_offline_photo_turn_as_those_of_a_photo_in_the_libr
     let in_library = rect_after(true);
     assert!(close(offline, in_library), "offline {offline:?}, in the library {in_library:?}");
     assert!(!close(offline, [0.2, 0.325, 0.3, 0.475]), "the boxes were turned: {offline:?}");
+}
+
+/// Reading the boxes as drawn on the stored photo does not change the masks an offline photo gets: the radial is fitted
+/// to the same size by the mask step and by the merge (issue #4935).
+#[test]
+fn stored_frame_does_not_reshape_the_masks_of_an_offline_photo() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:LocalExposure2012="-0.25">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/CircularGradient" crs:Left="0.3" crs:Right="0.5" crs:Top="0.3" crs:Bottom="0.6" crs:Flipped="true" crs:Version="2"/>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let radii_after = |frame: lightcraft_meta::RegionFrame| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = packet.into();
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = frame;
+        apply(&mut s, data, false).unwrap();
+        let p = s.catalog.photos().next().unwrap();
+        let radial = serde_json::to_value(&p.develop.masks).unwrap()[0]["components"][0]["shape"].clone();
+        [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9)
+    };
+    let detect = radii_after(lightcraft_meta::RegionFrame::Detect);
+    let stored = radii_after(lightcraft_meta::RegionFrame::Stored);
+    assert_eq!(stored, detect, "the radial keeps its shape under the stored frame");
 }
 
 /// Masks only the catalog's XMP has (the develop row has none to replace them) are on the stored
