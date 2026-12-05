@@ -130,9 +130,9 @@ fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `faces.remove {id?, index, rect}`: delete the face region at `index`, as one undo step. `rect` must name the box
-/// found at that index, so a list that shifted between listing and deletion cannot remove a different face. A photo
-/// without that face (a missing photo, a missing index, a region that is not a face, or a box that no longer
-/// matches) is refused and changes nothing.
+/// found at that index, so a list that shifted between listing and deletion cannot remove a face with a different
+/// box; two faces with the same box cannot be told apart. A photo without that face (a missing photo, a missing
+/// index, a region that is not a face, or a box that no longer matches) is refused and changes nothing.
 fn remove_face(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.remove";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
@@ -1291,7 +1291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face",
             [],
             None,
-            "{id?, index, rect: [x, y, w, h]} → {id, index, removed} — delete the face region at `index` whose box is `rect` (a stale index after an earlier removal is refused); refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
+            "{id?, index, rect: [x, y, w, h]} → {id, index, removed} — delete the face region at `index` whose box is `rect` (a stale index is refused unless the face now at it has the same box); refused when the photo, the index, the region kind or the box is not that face, and then nothing changes; undoable; the sidecar is not touched",
             super::always,
             remove_face
         ),
