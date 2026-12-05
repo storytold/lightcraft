@@ -1232,6 +1232,36 @@ fn auto_sync_carries_only_the_changed_settings() {
 }
 
 #[test]
+fn auto_sync_carries_depth_on_off_but_leaves_each_photos_depth_map() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::DepthMap;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let own = DepthMap::from_bytes(2, 2, &[0, 85, 170, 255]);
+    let mut d = (*s.develop_of(ids[1]).unwrap()).clone();
+    d.lens_blur.depth = true;
+    d.lens_blur.depth_map = own.clone();
+    s.set_develop(ids[1], d, "Setup").unwrap();
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth = true;
+    s.set_develop(ids[0], d, "Setup").unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // the active photo has no map: switching depth off carries, the other photo's map stays
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth = false;
+    s.set_develop(ids[0], d, "Use Depth").unwrap();
+    let other = s.develop_of(ids[1]).unwrap();
+    assert!(!other.lens_blur.depth);
+    assert_eq!(other.lens_blur.depth_map, own);
+    // a map made for the active photo stays with it
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth_map = DepthMap::from_bytes(2, 2, &[255, 170, 85, 0]);
+    s.set_develop(ids[0], d, "Depth Map").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.depth_map, own);
+}
+
+#[test]
 fn auto_sync_carries_remove_hot_pixels_off() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();
