@@ -13,8 +13,8 @@
 //! - Read access is permitted inside either root; write access only inside the write root.
 //!
 //! Roots are in force on a thread inside [`confine`], and in the whole process after
-//! [`confine_process`] (`lightcraft-cli mcp`), except inside [`unconfined`]. Without roots
-//! nothing is checked.
+//! [`confine_process`] (`lightcraft-cli mcp`), except inside [`unconfined`]. Process roots win over
+//! the roots of a [`confine`] scope, whichever was set first. Without roots nothing is checked.
 //!
 //! [`Session::execute`](crate::Session::execute) also checks the paths among a command's
 //! parameters before it runs, and refuses a command that isn't classified: see [`commands`].
@@ -279,7 +279,7 @@ pub(crate) fn handoff() -> Handoff {
     Handoff(current(), lightcraft_pipeline::lut::current_scope())
 }
 
-/// The roots in force in every thread outside [`confine`] and [`unconfined`].
+/// The roots in force in every thread outside [`unconfined`], also inside a [`confine`] scope that asked for others.
 static PROCESS: OnceLock<Arc<AutomationRoots>> = OnceLock::new();
 
 /// Put `roots` in force in the whole process, for good. `false` when other roots were in force
