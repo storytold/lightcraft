@@ -485,12 +485,15 @@ fn show_in_finder_reveals_the_selection() {
     // several files at once where the host supports it
     let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let captured = shown.clone();
-    photos.services.reveal_many = Some(Box::new(move |paths: &[String]| {
+    photos.services.reveal_many = Some(std::sync::Arc::new(move |paths: &[String]| {
         captured.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
     assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
+    let ctx = egui::Context::default();
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    assert_eq!(r["background"], true, "the reveal runs off the UI thread");
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
     let mut got = shown.lock().unwrap().clone();
     got.sort();
     let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];
@@ -506,8 +509,18 @@ fn show_in_finder_reveals_the_selection() {
         Ok(())
     }));
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
-    assert_eq!(single.lock().unwrap().len(), 1);
-    assert!(expected.contains(&r["path"].as_str().unwrap_or_default().to_string()));
+    let active_path = match photos.session.active().and_then(|id| photos.session.catalog.photo(id)).map(|p| p.source.clone()) {
+        Some(lightcraft_engine::catalog::Source::File { path }) => path,
+        other => panic!("the active photo has a file: {other:?}"),
+    };
+    assert_eq!(single.lock().unwrap().as_slice(), [active_path.clone()]);
+    assert_eq!(r["path"].as_str(), Some(active_path.as_str()));
+    // a reveal that fails after it started (no opener, no file manager) is toasted, not lost
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Err("opening the folder failed: exit status: 1".to_string())));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.as_ref().is_some_and(|t| t.0.contains("opening the folder failed")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

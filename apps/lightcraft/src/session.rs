@@ -97,7 +97,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .and_then(|s| if s.success() || cfg!(target_os = "windows") { Ok(()) } else { Err(format!("reveal failed: {s}")) })
         })),
         reveal_many: if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            Some(Box::new(|paths: &[String]| super::platform::linux_reveal_files(paths)))
+            Some(std::sync::Arc::new(|paths: &[String]| super::platform::linux_reveal_files(paths)))
         } else {
             None
         },

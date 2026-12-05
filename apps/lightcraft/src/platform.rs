@@ -97,14 +97,15 @@ pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
 /// Open `dir` with the default handler (`xdg-open`), as the reveal fallback did before #4652.
 /// Only called on Linux/FreeBSD (see `linux_reveal_one`); kept unconditional so the Windows and
 /// macOS builds still reference the reveal helpers (runtime `cfg!` dispatch in `session`).
-/// Never waits for the file manager (issue #4658): the old `.status()` blocked the command until
-/// its window closed. The child is reaped on a thread so no zombie is left behind.
+/// Waits for the opener, so a failure is reported (review on #4653) — safe because the reveal
+/// runs on a worker thread (`Services::reveal_many`), never the UI thread (issue #4658: the old
+/// `.status()` on the UI thread froze the window until the file manager closed).
 fn xdg_open_dir(dir: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("xdg-open").arg(dir).spawn().map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .status()
+        .map_err(|e| e.to_string())
+        .and_then(|s| if s.success() { Ok(()) } else { Err(format!("opening the folder failed: {s}")) })
 }
 
 /// The folder a reveal falls back to opening when selection fails (issue #4652): the file's

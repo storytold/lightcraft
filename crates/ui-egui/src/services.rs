@@ -20,8 +20,10 @@ pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 
 /// Reveal several files at once (Linux `FileManager1.ShowItems` selects them in one window).
-/// None where the host only reveals one path via [`Services::reveal`].
-pub type RevealManyFn = Box<dyn FnMut(&[String]) -> Result<(), String>>;
+/// Runs on a worker thread (the D-Bus call and a fallback opener can each take seconds), so it
+/// is thread-safe; the UI shows its error as a toast. None where the host only reveals one path
+/// via [`Services::reveal`].
+pub type RevealManyFn = std::sync::Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
 /// Open a URL in the user's browser.
 pub type OpenUrlFn = Box<dyn FnMut(&str) -> Result<(), String>>;
