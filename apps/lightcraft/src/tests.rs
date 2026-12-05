@@ -1,11 +1,33 @@
 use super::*;
 
+mod settings_keyboard_contract;
+
+#[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
 #[test]
 fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
         PrefsWriter::default(),
         None,
+        NightlyExit::none(),
         #[cfg(target_os = "macos")]
         None,
     );
@@ -16,11 +38,224 @@ fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     }
 }
 
+/// The launch profile hands the files over after `--` (launch_profile::parse): a file named like
+/// an option stays a file, and nothing after `--` is read as an option again.
+#[test]
+fn the_launch_profile_hands_files_over_after_a_double_dash() {
+    let args = ["--", "--version", "--library", "--control", "-h", "photo with spaces.dng"].map(String::from);
+    assert_eq!(
+        app_command(&args, true).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--version", "--library", "--control", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            seed_demo: true,
+            ..AppOptions::default()
+        })
+    );
+    // Stable and Nightly share the parser: Nightly consumes and ignores --control with its port.
+    assert_eq!(
+        app_command(&["--control".to_string(), "7000".to_string()], true).unwrap(),
+        AppCommand::Start(AppOptions { seed_demo: true, ..AppOptions::default() })
+    );
+    assert_eq!(
+        app_command(&["--control".to_string(), "7000".to_string()], false).unwrap(),
+        AppCommand::Start(AppOptions { control: Some("7000".into()), seed_demo: true, ..AppOptions::default() })
+    );
+    // The queries stay queries, and an unknown option stays a usage error.
+    assert_eq!(app_command(&["--version".to_string()], true).unwrap(), AppCommand::Version);
+    assert_eq!(app_command(&["-h".to_string()], true).unwrap(), AppCommand::Help);
+    assert!(app_command(&["--bogus".to_string()], true).unwrap_err().contains("unknown option `--bogus`"));
+}
+
+/// Regression test for the Launcher hand-off from `launch_profile::prepare` through `app_command`:
+/// forwarded filenames spelled like options (`--library`, `--memory`, `--control`, etc.) must stay
+/// positional file paths, while direct Nightly launches keep normal CLI option parsing.
+#[test]
+fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command() {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let root = base.join(format!("lc-launcher-forwarded-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root_str = root.to_string_lossy().into_owned();
+
+    let launcher_argv = [
+        "--launch-profile",
+        craft_nightly::NIGHTLY_V1_CONTRACT,
+        "--profile-root",
+        &root_str,
+        "--",
+        "--library",
+        "--memory",
+        "--control",
+        "--version",
+        "-h",
+        "photo with spaces.dng",
+    ]
+    .map(std::ffi::OsString::from);
+
+    let launch = launch_profile::prepare(launch_profile::BuildFlavor::NightlyV1, launcher_argv).unwrap();
+    assert!(launch.has_launcher_separator());
+    let args = launch_app_args(&launch);
+    assert_eq!(args.first().map(String::as_str), Some("--"));
+    assert_eq!(
+        app_command(&args, launch.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--library", "--memory", "--control", "--version", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            library: None,
+            in_memory: false,
+            control: None,
+            seed_demo: true,
+            skip_update_check: false,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Direct Nightly launches (no Launcher `--` header) still parse CLI options normally.
+    let direct_argv = ["--library", "/tmp/custom-lib", "--no-demo", "--memory", "photo.dng"].map(std::ffi::OsString::from);
+    let direct = craft_nightly::parse_startup(
+        launch_profile::BuildFlavor::NightlyV1,
+        &profile_root::app_profile_spec(),
+        direct_argv,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(!direct.has_launcher_separator());
+    assert_eq!(
+        app_command(&launch_app_args(&direct), direct.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: vec!["photo.dng".to_string()],
+            library: Some(std::path::PathBuf::from("/tmp/custom-lib")),
+            in_memory: true,
+            control: None,
+            seed_demo: false,
+            skip_update_check: false,
+        })
+    );
+}
+
 fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("lc-app-prefs-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+fn startup_headless(
+    tag: &str,
+    startup_view: lightcraft_ui_egui::state::StartupView,
+    seed_demo: bool,
+) -> (std::path::PathBuf, lightcraft_ui_egui::headless::Headless) {
+    let root = dir(tag);
+    let mut session = Session::new().with_fs();
+    session.open_library(root.join("library"), seed_demo).unwrap();
+    let mut app = LightcraftApp::new(session, Services::default());
+    let mut ui = UiState::default();
+    ui.settings.startup_view = startup_view;
+    app.ui = ui.sanitized();
+    (root, lightcraft_ui_egui::headless::Headless::new(app, [1000.0, 700.0], 1.0))
+}
+
+fn startup_png(path: &std::path::Path, seed: u8) -> Vec<u8> {
+    let image = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[seed, 40, 90, 255]; 64] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn start_launch_photo(h: &mut lightcraft_ui_egui::headless::Headless, path: &std::path::Path) {
+    start_launch_files(&mut h.app, vec![path.to_string_lossy().into_owned()]);
+    assert!(h.settle(std::time::Duration::from_secs(30)), "launch import did not settle");
+    assert!(h.app.import.is_none(), "launch import completed");
+}
+
+fn assert_launch_photo(h: &lightcraft_ui_egui::headless::Headless, name: &str) -> u64 {
+    let id = h.app.session.selection.active.expect("launch import selects a photo");
+    let photo = h.app.session.catalog.photo(id).expect("selected photo is in the catalog");
+    assert_eq!(photo.file_name, name);
+    id.0
+}
+
+#[test]
+fn startup_view_detail_with_new_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-detail-new", StartupView::Detail, false);
+    let file = root.join("new.png");
+    let original = startup_png(&file, 25);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "new.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_detail_with_existing_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-detail-existing", StartupView::Grid, false);
+    let file = root.join("existing.png");
+    let original = startup_png(&file, 75);
+    start_launch_photo(&mut h, &file);
+    let original_id = assert_launch_photo(&h, "existing.png");
+
+    let mut ui = h.app.ui.clone();
+    ui.settings.startup_view = StartupView::Detail;
+    h.app.ui = ui.sanitized();
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.session.catalog.photos().count(), 1, "an existing launch argument is not duplicated");
+    assert_eq!(assert_launch_photo(&h, "existing.png"), original_id);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_grid_with_file() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-grid-file", StartupView::Grid, false);
+    let file = root.join("grid.png");
+    let original = startup_png(&file, 120);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "grid.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_without_files_preserves_preferences() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-no-files", StartupView::Detail, true);
+    assert!(h.app.session.catalog.photos().count() > 0, "the launch library is populated");
+    start_launch_files(&mut h.app, Vec::new());
+    assert!(h.app.import.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn startup_view_last_with_files_preserves_current_policy() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    let (root, mut h) = startup_headless("startup-last-file", StartupView::Last, false);
+    let file = root.join("last.png");
+    let original = startup_png(&file, 170);
+
+    start_launch_photo(&mut h, &file);
+
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_launch_photo(&h, "last.png");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Issue #374: launch arguments that would walk a whole drive or home folder are reported,
@@ -276,8 +511,8 @@ fn docking_survives_native_settings_file_reload() {
     restored_app.ui = restored.unwrap();
     restored_app.run("ui.dock", serde_json::json!({"operation":"open", "panel":"tools"})).unwrap();
     assert_eq!(
-        restored_app.ui.docking.as_ref().unwrap().layout.floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
-        [70.0, 80.0, 310.0, 500.0]
+        restored_app.ui.docking.as_ref().unwrap().layout().floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
+        egui::Rect::from_min_size(egui::pos2(70.0, 80.0), egui::vec2(310.0, 500.0))
     );
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -511,12 +746,15 @@ fn ui_json_is_written_atomically() {
 #[test]
 fn the_window_opens_as_it_was() {
     use lightcraft_ui_egui::window_place::{DEFAULT_SIZE, WindowPlace};
-    let fresh = as_remembered(egui::ViewportBuilder::default(), None);
+    let fresh = as_remembered(egui::ViewportBuilder::default(), None, false);
     assert_eq!((fresh.inner_size, fresh.position, fresh.maximized), (Some(egui::Vec2::from(DEFAULT_SIZE)), None, None));
-    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }));
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }), false);
     assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, Some(true)));
+    // Windows: built at its size, maximized once it shows
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true }), true);
+    assert_eq!((b.inner_size, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None));
     // (not asked to un-zoom: macOS would then resize a window that fills its screen)
-    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false }));
+    let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false }), false);
     assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, None));
 }
 
@@ -604,6 +842,7 @@ fn on_exit_ends_the_process_on_macos() {
             app,
             PrefsWriter::default(),
             None,
+            NightlyExit::none(),
             #[cfg(target_os = "macos")]
             None,
         );
@@ -637,6 +876,7 @@ fn on_exit_removes_the_lock_owner_note() {
             LightcraftApp::new(session, Services::default()),
             PrefsWriter::default(),
             None,
+            NightlyExit::none(),
             #[cfg(target_os = "macos")]
             None,
         );
@@ -658,4 +898,101 @@ fn on_exit_removes_the_lock_owner_note() {
     assert!(!dir.join("catalog.lock.owner").exists(), "the owner note was left behind");
     assert!(lightcraft_engine::Session::new().open_library(&dir, false).is_ok(), "the library is still locked");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
+/// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
+/// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
+/// process-wide. (`shutdown`, not `on_exit`: this runs on macOS too, where `on_exit` ends the process.)
+#[test]
+fn quitting_waits_for_a_warm_up_past_the_exit_wait() {
+    if std::env::var_os("LIGHTCRAFT_TEST_QUIT_WARM_UP").is_some() {
+        let hold = lightcraft_engine::gpu::hold_warm_up_for_test().expect("the warm-up gate is open");
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let quitting = std::thread::spawn(move || {
+            // (built here: the app is not `Send`)
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            tx.send("quitting").unwrap();
+            // no time at all for renders: only the warm-up wait can hold this up
+            app.shutdown(std::time::Duration::ZERO);
+            tx.send("quit").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quitting");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "quitting returned while a warm-up was in flight"
+        );
+        drop(hold);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quit");
+        quitting.join().unwrap();
+        println!("quit after the warm-up");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::quitting_waits_for_a_warm_up_past_the_exit_wait", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_QUIT_WARM_UP", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("quit after the warm-up"), "the child didn't run the test: {stdout}");
+}
+
+/// The host reports an ordinary render still running at its deadline, but an idle shutdown is quiet.
+#[test]
+fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
+    use lightcraft_engine::media::SourceRef;
+    use lightcraft_ui_egui::render::Slot;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const TEST: &str = "tests::quit_warns_when_an_ordinary_render_outlasts_the_deadline";
+    const CHILD: &str = "LIGHTCRAFT_TEST_QUIT_RENDER_TIMEOUT";
+    if std::env::var_os(CHILD).is_some() {
+        // The app shutdown gate and logger are process-global. No driver is used: a real
+        // render-pool worker waits in its source loader and is released before this child returns.
+        logging::install().expect("logger in a fresh test child").no_file();
+        let mut session = Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let mut job = session.render_job(id, 32, 32, false, false).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        job.source = SourceRef::File {
+            path: "held-render-fixture".into(),
+            max_edge: 32,
+            loader: Some(Arc::new(move |_, _, _| {
+                entered_tx.send(()).unwrap();
+                // The sender also drops during unwinding, so a failed assertion won't strand the worker.
+                let _ = release_rx.lock().unwrap().recv();
+                Err("fixture render released".into())
+            })),
+            fallback: None,
+            denoise: None,
+            camera_profile: None,
+            outliers: false,
+            reduced: None,
+        };
+        app.renderer.request(Slot::Main, job, 1);
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the real render worker entered its loader");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        drop(release_tx);
+        assert!(app.renderer.shutdown(Duration::from_secs(30)), "released render drained");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .env("LIGHTCRAFT_GPU", "0")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .env("LIGHTCRAFT_LOG", "warn")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }

@@ -379,6 +379,78 @@ impl SidecarData {
         self
     }
 
+    /// Overlay fields supplied by `other` onto `self`: any field present in `other`
+    /// replaces the one in `self`.
+    pub fn override_with(&mut self, other: SidecarData) {
+        if other.rating.is_some() {
+            self.rating = other.rating;
+            if self.flag == Some(Flag::Reject) && other.flag.is_none() {
+                self.flag = Some(Flag::None);
+            }
+        }
+        if other.flag.is_some() {
+            self.flag = other.flag;
+        }
+        if other.label.is_some() {
+            self.label = other.label;
+            self.label_text = other.label_text;
+        }
+        if other.title.is_some() {
+            self.title = other.title;
+        }
+        if other.caption.is_some() {
+            self.caption = other.caption;
+        }
+        if other.copyright.is_some() {
+            self.copyright = other.copyright;
+        }
+        if other.copyright_marked.is_some() {
+            self.copyright_marked = other.copyright_marked;
+        }
+        if other.usage_terms.is_some() {
+            self.usage_terms = other.usage_terms;
+        }
+        if other.copyright_url.is_some() {
+            self.copyright_url = other.copyright_url;
+        }
+        if other.creator.is_some() {
+            self.creator = other.creator;
+        }
+        if other.location.is_some() {
+            self.location = other.location;
+        }
+        if other.city.is_some() {
+            self.city = other.city;
+        }
+        if other.state.is_some() {
+            self.state = other.state;
+        }
+        if other.country.is_some() {
+            self.country = other.country;
+        }
+        if other.alt_text.is_some() {
+            self.alt_text = other.alt_text;
+        }
+        if other.extended_description.is_some() {
+            self.extended_description = other.extended_description;
+        }
+        if other.keywords.is_some() {
+            self.keywords = other.keywords;
+        }
+        if other.regions.is_some() {
+            self.regions = other.regions;
+        }
+        if other.captured.is_some() {
+            self.captured = other.captured;
+        }
+        if other.develop.is_some() {
+            self.develop = other.develop;
+            self.warnings = other.warnings;
+        } else {
+            self.warnings.extend(other.warnings);
+        }
+    }
+
     /// Take the orientation of the photo file at `original` (LightCraft shows the photo turned by it, and the packet
     /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`]).
     /// Only then is the file read ([`file_orientation`]).
@@ -730,6 +802,11 @@ pub const OWNED: &[&str] = &[
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
+/// GPS properties added to [`OWNED`] for a photo whose position was set or cleared in LightCraft
+/// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
+/// removed from the sidecar instead of the old value staying (ported from PR #810).
+pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
+
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     lightcraft_catalog::safe_file::write_atomic(path, data)
@@ -773,7 +850,7 @@ pub struct SidecarSaved {
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
-fn sidecar_contents(path: &Path, fresh: String, stamp: &str) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
@@ -783,7 +860,8 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str) -> std::io::Result<
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let rules = lightcraft_meta::MergeRules { owned: OWNED, owned_if_present: OWNED_IF_STATED };
+    let owned: Vec<&str> = OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).copied().collect();
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
             Ok(merged) => return Ok((merged, true, None)),
@@ -1168,7 +1246,8 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (data, merged, backup) = sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)()).map_err(err)?;
+        let (data, merged, backup) =
+            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), self.gps_edited.contains(&id)).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -1625,7 +1704,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t").is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1640,7 +1719,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t").unwrap();
+        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false).unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1660,7 +1739,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t").is_err());
+        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
