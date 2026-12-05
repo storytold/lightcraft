@@ -102,7 +102,7 @@ The release packages ship `lightcraft-cli` alongside the desktop app, so no buil
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightCraft\lightcraft-cli.exe` by default (`C:\Program Files\ArtCraft\LightCraft\lightcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightcraft-cli` |
-| macOS | the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app, so ArtCraft Launcher finds it), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
