@@ -306,11 +306,26 @@ impl LightcraftApp {
         // UI passes still counts as changed)
         self.selection_changes();
         let r = self.run_command(id, params);
+        self.forget_gone_presets();
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
         r
+    }
+
+    /// Presets gone from the list (deleted, a group with them) leave the preset selection and stop
+    /// being its anchor as soon as a command is done, whether or not the Presets panel is drawn: a
+    /// preset made later under the same id would otherwise come back selected, and a plain click
+    /// would end a selection nobody sees.
+    pub(crate) fn forget_gone_presets(&mut self) {
+        if !self.ui.preset_selection.is_empty() {
+            let exists: std::collections::HashSet<&str> = self.session.presets.iter().map(|p| p.id.as_str()).collect();
+            self.ui.preset_selection.retain(|id| exists.contains(id.as_str()));
+        }
+        if self.ui.preset_anchor.as_ref().is_some_and(|a| !self.session.presets.iter().any(|p| &p.id == a)) {
+            self.ui.preset_anchor = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and

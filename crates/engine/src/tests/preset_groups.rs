@@ -362,6 +362,22 @@ fn delete_many_removes_user_presets_and_keeps_built_in_ones() {
     assert!(s.execute("preset.deleteMany", &json!({})).is_err());
 }
 
+/// The three commands acting on many presets answer ids that name none the same way: refused.
+#[test]
+fn bulk_commands_refuse_ids_naming_no_preset() {
+    let (mut s, _) = with_user_presets();
+    let generation = s.presets.generation();
+    for (command, extra) in
+        [("preset.deleteMany", json!({})), ("preset.moveMany", json!({"group": "Other"})), ("preset.copy", json!({"group": "Other"}))]
+    {
+        let mut p = extra;
+        p["ids"] = json!(["no.such.preset", "nor.this"]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("none of these presets exist"), "{command}: {e}");
+    }
+    assert_eq!(s.presets.generation(), generation, "nothing changed");
+}
+
 #[test]
 fn move_many_moves_user_presets_only() {
     let (mut s, ids) = with_user_presets();

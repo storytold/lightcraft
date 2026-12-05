@@ -74,13 +74,20 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();
-            // Rename Group records the library it was asked in: another one opened meanwhile can have a group of that name
-            if command == "preset.renameGroup"
-                && let Some(map) = p.as_object_mut()
-                && let Some(library) = map.remove("library")
-                && library.as_u64() != Some(app.session.library_generation())
+            // Rename Group and the New Group… of Copy/Move to Group record the library they were asked in: another one
+            // opened meanwhile can have a group of that name, or presets under those ids
+            // (a number: another command's own `library` parameter, a flag, goes through)
+            if let Some(map) = p.as_object_mut()
+                && let Some(library) = map.get("library").and_then(serde_json::Value::as_u64)
+                && map.remove("library").is_some()
+                && library != app.session.library_generation()
             {
-                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was renamed").to_string());
+                return Err(match command.as_str() {
+                    "preset.copy" => crate::i18n::tr("Another library was opened since you were asked: nothing was copied"),
+                    "preset.moveMany" => crate::i18n::tr("Another library was opened since you were asked: nothing was moved"),
+                    _ => crate::i18n::tr("Another library was opened since you were asked: nothing was renamed"),
+                }
+                .to_string());
             }
             p[key.as_str()] = json!(value.trim());
             app.run(command, p)

@@ -280,3 +280,88 @@ fn a_right_click_inside_the_selection_copies_all_of_it_into_an_empty_group() {
     assert_eq!(copies, 2);
     assert_eq!(h.app.session.presets.iter().filter(|p| p.group == "AAA Mine").count(), 3, "the originals stay");
 }
+
+/// A preset deleted by a command leaves the selection and stops being its anchor at once, without
+/// waiting for the panel to be drawn: a preset made later under its id isn't selected, and a
+/// Shift+click doesn't range from it.
+#[test]
+fn a_deleted_preset_leaves_the_selection_and_its_anchor_at_once() {
+    let (mut h, ids) = app();
+    click(&mut h, &format!("preset:{}", ids[1]), json!({"cmd": true}));
+    click(&mut h, &format!("preset:{}", ids[0]), json!({"cmd": true}));
+    assert_eq!(h.app.ui.preset_anchor.as_deref(), Some(ids[0].as_str()));
+    h.app.run("preset.deleteMany", json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(selected(&h), vec![ids[1].clone()], "before any frame");
+    assert_eq!(h.app.ui.preset_anchor, None);
+    frames(&mut h);
+    click(&mut h, &format!("preset:{}", ids[2]), json!({"shift": true}));
+    assert_eq!(selected(&h), sorted(&[&ids[1], &ids[2]]), "no range from the deleted preset");
+}
+
+/// A preset deleted outside a command, before the rows read the selection: a plain click on another
+/// one applies it, as with nothing selected.
+#[test]
+fn a_plain_click_after_the_only_selected_preset_is_gone_applies() {
+    let (mut h, ids) = app();
+    click(&mut h, &format!("preset:{}", ids[0]), json!({"cmd": true}));
+    h.app.session.execute("preset.deleteMany", &json!({"ids": [ids[0]]})).unwrap();
+    let undo = undo_len(&h);
+    click(&mut h, &format!("preset:{}", ids[1]), json!({}));
+    assert_eq!(undo_len(&h), undo + 1, "applied");
+}
+
+/// Another setting changed through `ui.set` leaves the presets selected.
+#[test]
+fn ui_set_keeps_the_preset_selection() {
+    let (mut h, ids) = app();
+    click(&mut h, &format!("preset:{}", ids[0]), json!({"cmd": true}));
+    click(&mut h, &format!("preset:{}", ids[1]), json!({"cmd": true}));
+    req(&mut h, "ui.set", json!({"presetThumbs": true}));
+    assert_eq!(selected(&h), sorted(&[&ids[0], &ids[1]]));
+    assert_eq!(h.app.ui.preset_anchor.as_deref(), Some(ids[1].as_str()));
+}
+
+/// A refused deletion (another library opened since it was asked) says why as the question closes.
+#[test]
+fn a_refused_bulk_deletion_says_why() {
+    let (mut h, ids) = app();
+    let library = h.app.session.library_generation() + 1;
+    h.app.ui.dialog = Some(Dialog::DeletePresets { ids: ids.clone(), builtin: 0, library });
+    frames(&mut h);
+    click(&mut h, "button:dialogOk", json!({}));
+    assert!(h.app.ui.dialog.is_none(), "the question closes");
+    assert!(h.painted_text().iter().any(|t| t.contains("nothing was deleted")), "{:?}", h.painted_text());
+    assert!(ids.iter().all(|id| h.app.session.presets.iter().any(|p| &p.id == id)));
+}
+
+/// The New Group… prompt of Copy or Move to Group, answered after another library opened, copies
+/// and moves nothing; answered in its own library, it does.
+#[test]
+fn a_new_group_prompt_from_another_library_copies_and_moves_nothing() {
+    let (mut h, ids) = app();
+    let library = h.app.session.library_generation();
+    let prompt = |command: &str, library: u64| Dialog::TextPrompt {
+        title: "Copy to New Group".into(),
+        hint: "Group name".into(),
+        value: "AAA Elsewhere".into(),
+        command: command.into(),
+        params: json!({"ids": ids[..2], "library": library}),
+        key: "group".into(),
+    };
+    for command in ["preset.copy", "preset.moveMany"] {
+        let e = crate::dialogs::confirm_dialog(&mut h.app, &prompt(command, library + 1)).unwrap_err();
+        assert!(e.contains("nothing was"), "{command}: {e}");
+    }
+    assert!(!h.app.session.presets.iter().any(|p| p.group == "AAA Elsewhere"));
+    crate::dialogs::confirm_dialog(&mut h.app, &prompt("preset.moveMany", library)).unwrap();
+    assert_eq!(h.app.session.presets.iter().filter(|p| p.group == "AAA Elsewhere").count(), 2);
+}
+
+/// A preset in the selection says so in words too, not only by its tint.
+#[test]
+fn a_selected_row_says_so_in_words() {
+    let (mut h, ids) = app();
+    click(&mut h, &format!("preset:{}", ids[0]), json!({"cmd": true}));
+    click(&mut h, &format!("preset:{}", ids[1]), json!({"cmd": true}));
+    assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == "✓").count(), 2, "{:?}", h.painted_text());
+}
