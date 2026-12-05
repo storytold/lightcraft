@@ -2,73 +2,345 @@
 //! flyout rows, bordered buttons. Every interactive widget registers an automation id + rect
 //! ([`register`]) so the control channel can find and click it by name.
 
-use egui::{Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
 use lightcraft_develop::{ControlSpec, Track};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 
-/// Standard dropdown chevrons, including settings, import/export and rule editors.
-pub fn combo_box(id: impl egui::AsIdSalt) -> egui::ComboBox {
-    egui::ComboBox::from_id_salt(id).icon(|ui, rect, visuals, _| {
-        paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, visuals.fg_stroke.color);
-    })
+/// Whether this run draws nothing the user can reach: a sizing or measuring run registers no automation name and
+/// takes no pick.
+fn measuring(ui: &Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
-/// A native button with a vector arrow beside its text; egui reserves the icon's space.
-pub fn arrow_button<'a>(ui: &mut Ui, text: impl egui::IntoAtoms<'a>, icon: Icon, leading: bool) -> Response {
-    let id = ui.next_auto_id().with("arrow");
-    let mut atoms = text.into_atoms();
-    let arrow = egui::Atom::custom(id, vec2(16.0, 16.0));
-    if leading {
-        atoms.push_left(arrow);
-    } else {
-        atoms.push_right(arrow);
+/// A framework dropdown (`Select`) named `label` over `entries`, showing `current` (or `placeholder` while `current` is
+/// none of them), registered as `name` with its real response. `width` fixes the field's width; without it the field
+/// is as wide as its widest entry. Returns the entry picked in this pass when it differs from `current`.
+pub(crate) fn select<T: craft::behavior::Value>(
+    ui: &mut Ui,
+    name: &str,
+    label: &str,
+    current: T,
+    entries: &[craft::ui::contract::Entry<T>],
+    placeholder: Option<String>,
+    width: Option<f32>,
+) -> Option<T> {
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    use craft::ui::pickers::Select;
+    let mut select = Select::new(label.to_owned(), Bind::given(current.clone()), entries).id_salt(("lc-select", name));
+    if let Some(text) = placeholder {
+        select = select.placeholder(text);
     }
-    let r = egui::Button::new(atoms).atom_ui(ui);
-    if let Some(rect) = r.rect(id) {
-        paint(ui.painter(), rect, icon, ui.style().interact(&r.response).fg_stroke.color);
+    let shown = match width {
+        Some(width) => {
+            let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width()).max(1.0), 24.0));
+            select.show_at(ui, rect)
+        }
+        None => select.show(ui),
+    };
+    if measuring(ui) {
+        return None;
     }
-    r.response
+    register_response(name, shown.response.rect, &shown.response);
+    shown.events.committed().cloned().filter(|next| ui.is_enabled() && *next != current)
 }
 
-/// Keep egui's submenu interaction and layout, using our vector chevron instead of a font glyph.
-pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    if !egui::containers::menu::is_in_menu(ui) {
-        return ui.menu_button(atoms, contents);
+/// A framework dropdown whose list is a menu of rows the caller fills (choices with automation names of their own,
+/// actions after a divider): a field showing `face`, named `label`, registered as `name` with its real response;
+/// `rows` runs while the menu is open. `width` fixes the field's width.
+pub(crate) fn dropdown_menu(ui: &mut Ui, name: &str, label: &str, face: &str, width: Option<f32>, rows: impl FnMut(&mut Ui)) -> Response {
+    dropdown_menu_sized(ui, name, label, face, width, craft::theme::ControlSize::Md, rows)
+}
+
+/// [`dropdown_menu`] at a control size: the small one for a dropdown that shares a line with its caption.
+pub(crate) fn dropdown_menu_sized(
+    ui: &mut Ui,
+    name: &str,
+    label: &str,
+    face: &str,
+    width: Option<f32>,
+    size: craft::theme::ControlSize,
+    mut rows: impl FnMut(&mut Ui),
+) -> Response {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::Menu;
+    let button = Button::new(label.to_owned())
+        .painted(face.to_owned())
+        .trailing_icon(craft::ui::controls::disclosure::DisclosureGlyph::dropdown())
+        .size(size)
+        .id_salt(("lc-dropdown", name));
+    let shown = match width {
+        Some(width) => {
+            let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width()).max(1.0), 24.0));
+            button.show_at(ui, rect)
+        }
+        None => {
+            // (measured, then shown at the room it takes: see the bottom bar's dropdown face)
+            let mut button = button;
+            let ctx = ui.ctx().clone();
+            let size = craft::ui::runtime::measure::run(&ctx, || button.measure_in(ui, craft::behavior::Proposal::Ideal));
+            let (_, room) = ui.allocate_space(size);
+            button.show_at(ui, room)
+        }
+    };
+    if !measuring(ui) {
+        register_response(name, shown.response.rect, &shown.response);
     }
-    let button = egui::Button::new(atoms.into_atoms()).right_text("    ");
-    let (response, inner) = egui::containers::menu::SubMenuButton::from_button(button).ui(ui, contents);
-    let center = pos2(response.rect.right() - ui.spacing().button_padding.x - 8.0, response.rect.center().y);
-    paint(ui.painter(), Rect::from_center_size(center, vec2(16.0, 16.0)), Icon::ChevronRight, ui.style().interact(&response).fg_stroke.color);
-    egui::InnerResponse::new(inner.map(|r| r.inner), response)
+    Menu::new(label.to_owned()).id_salt(("lc-dropdown-menu", name)).values().opened_by(&shown.response, Trigger::Click).show(ui, |ui, _| rows(ui));
+    shown.response
+}
+
+/// One row of a [`dropdown_menu`], checked when it is the current choice, with `tooltip` on hover, registered as
+/// `name` when it has one. True when it ran in a real run.
+pub(crate) fn menu_row(
+    ui: &mut Ui,
+    salt: impl egui::AsIdSalt,
+    name: Option<&str>,
+    label: &str,
+    tooltip: Option<&str>,
+    checked: bool,
+    enabled: bool,
+) -> bool {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+    let mut item = MenuItem::new(label.to_owned()).id_salt(salt).entry_checked(checked).enabled(enabled);
+    if let Some(tooltip) = tooltip {
+        item = item.tooltip(tooltip.to_owned());
+    }
+    let row = item.show(ui);
+    let real = !measuring(ui);
+    if real && let Some(name) = name {
+        register_response(name, row.response.rect, &row.response);
+    }
+    real && enabled && row.ran
+}
+
+/// A divider between groups of [`dropdown_menu`] rows.
+pub(crate) fn menu_divider(ui: &mut Ui) {
+    use craft::ui::contract::Show as _;
+    craft::ui::display::Divider::horizontal().show(ui);
+}
+
+/// A button with a vector arrow beside its text, on the framework pipeline; the arrow takes the room an egui button
+/// gives an icon atom (16 points and the icon gap), and the face follows the ui's button visuals.
+pub fn arrow_button(ui: &mut Ui, text: &str, icon: Icon, leading: bool) -> HitAreaOutput {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER);
+    let padding = ui.spacing().button_padding;
+    let gap = ui.spacing().icon_spacing;
+    let content = vec2(galley.size().x + gap + 16.0, galley.size().y.max(16.0));
+    let size = (content + padding * 2.0).max(ui.spacing().interact_size);
+    let (id, rect) = ui.allocate_space(size);
+    let resp = HitArea::new(text.to_owned(), id).show_at(ui, rect);
+    if ui.is_rect_visible(rect) {
+        let visuals = *ui.style().interact(&resp);
+        let painter = ui.painter();
+        painter.rect(rect.expand(visuals.expansion), visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, StrokeKind::Inside);
+        // the content sits centred as one run: the text, the gap, the arrow (or the arrow first)
+        let left = rect.center().x - content.x / 2.0;
+        let (text_x, arrow_x) = if leading { (left + 16.0 + gap, left) } else { (left, left + galley.size().x + gap) };
+        let centre_y = rect.center().y;
+        painter.galley_with_override_text_color(pos2(text_x, centre_y - galley.size().y / 2.0), galley, visuals.fg_stroke.color);
+        paint(painter, Rect::from_min_size(pos2(arrow_x, centre_y - 8.0), vec2(16.0, 16.0)), icon, visuals.fg_stroke.color);
+        // the face fills the leaf's focus ring: it goes under it, not over it
+        resp.face_under_ring();
+    }
+    resp
+}
+
+/// A context menu on `response`, as `Response::context_menu` gives, that a right-click moves
+/// (#1877). egui closes a menu on any click once it was open on the previous frame, and judges
+/// that by the menu's id: a right-click elsewhere on the same widget while its menu is open
+/// reopened the menu at the pointer and closed it again on the same frame, a one-frame flash.
+/// The click that opens (or moves) the menu is not the one that closes it.
+///
+/// While photos are carried (dragged from the grid, the primary button still held) a right-click
+/// opens nothing here: a menu is not what the person is doing with the pointer.
+pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
+    if response.secondary_clicked() && carrying(&response.ctx) {
+        return None;
+    }
+    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(add_contents)
+}
+
+/// Record whether photos are being carried as the frame starts, for [`context_menu`] to read. A
+/// drag left over without its button (full screen skips the code that ends it) is not carrying.
+pub fn set_carrying(ctx: &egui::Context, carrying: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("lc-carrying"), carrying));
+}
+
+pub(crate) fn carrying(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("lc-carrying"))).unwrap_or(false)
+}
+
+/// How a context menu on `response` closes this frame: `default`, except on the frame of the
+/// right-click that opens or moves it, which must not close it (see [`context_menu`]).
+pub fn context_menu_close(response: &Response, default: egui::PopupCloseBehavior) -> egui::PopupCloseBehavior {
+    if response.secondary_clicked() { egui::PopupCloseBehavior::IgnoreClicks } else { default }
 }
 
 // ------------------------------------------------------------------ automation registry
 
-#[derive(Clone, Default)]
-pub struct Registry(pub Vec<(String, Rect)>);
+/// The real egui widget that owns a registered automation rectangle.
+///
+/// Automation ids are names for scripts; egui hit-tests widget [`egui::Id`]s in a [`egui::LayerId`].
+/// [`register`] records a small non-interactive probe with the registered rect so the control
+/// channel can ask egui itself whether that rectangle owns the pointer, rather than guessing from
+/// unrelated interactive rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetHit {
+    pub id: egui::Id,
+    pub layer_id: egui::LayerId,
+    /// The widget's clipped interaction rectangle in its layer's local coordinates, recorded in
+    /// the same pass as the registration. Delivery checks this instead of calling
+    /// `Context::read_response` before the next pass: at that point `read_response` can still see
+    /// the pass before the registry that was just published.
+    pub interact_rect: Rect,
+}
 
-/// Record a widget's automation id and screen rect for this frame.
-pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
+#[derive(Clone, Default)]
+pub struct Registry {
+    pub rects: Vec<(String, Rect)>,
+    pub hits: Vec<(String, WidgetHit)>,
+    /// How many times each automation id was registered in this pass (for stable duplicate probe
+    /// ids). A map keeps registration linear; scanning `rects` would make a pass O(N²).
+    occurrences: std::collections::HashMap<String, usize>,
+}
+
+/// Record a widget's automation id and screen rect for this frame, and register a hover probe at
+/// the same rectangle in the current UI layer.
+///
+/// The probe senses hover only (no click or drag), so it never takes a click from the widget it
+/// describes. It records the current UI layer and its clipped `Response::interact_rect` in the
+/// same pass, and the control channel asks egui for the top-most interactable layer at the point.
+/// A probe below a non-modal foreground/dim overlay is therefore refused without ever pressing the
+/// overlay. A point below the top modal dialog is instead left to egui's modal routing: the dialog
+/// consumes it, or a click on the backdrop closes the dialog, and no background widget is pressed.
+pub fn register(ui: &egui::Ui, id: impl Into<String>, rect: Rect) {
+    register_with_tooltip(ui, id, rect, None);
+}
+
+/// Adds guidance to the existing hover-only automation probe; never creates a second hit owner.
+pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: Rect, hint: Option<&str>) {
+    let ctx = ui.ctx();
+    let registry = egui::Id::unique("lc-registry");
     let id = id.into();
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0.push((id, rect)));
+    // Stable across frames even when unrelated widgets come and go: the probe id names the
+    // automation id (and a duplicate occurrence of the same id in this pass), not its position.
+    let duplicate = ctx.data_mut(|d| {
+        let registry = d.get_temp_mut_or_default::<Registry>(registry);
+        let occurrence = registry.occurrences.entry(id.clone()).or_insert(0);
+        let duplicate = *occurrence;
+        *occurrence = occurrence.saturating_add(1);
+        duplicate
+    });
+    let hit = rect.is_finite().then(|| {
+        let id = egui::Id::unique(("lc-automation-hit", id.as_str(), duplicate));
+        let response = ui.interact(rect, id, egui::Sense::hover());
+        if let Some(hint) = hint {
+            craft::ui::contract::tooltip::attach(&response, &hint.to_owned().into());
+        }
+        WidgetHit { id, layer_id: response.layer_id, interact_rect: response.interact_rect }
+    });
+    ctx.data_mut(|d| {
+        let registry = d.get_temp_mut_or_default::<Registry>(registry);
+        registry.rects.push((id.clone(), rect));
+        if let Some(hit) = hit {
+            registry.hits.push((id, hit));
+        }
+    });
+}
+
+/// Record a widget whose real egui [`egui::Response`] is available. More precise than
+/// [`register`]'s hover probe: the response carries the widget's own id, layer and clipped
+/// geometry, and remains a valid automation target when disabled (`ui.clickWidget` on a disabled
+/// control is a successful no-op, which is the documented automation semantics).
+pub fn register_response(id: impl Into<String>, rect: Rect, response: &egui::Response) {
+    let id = id.into();
+    let ctx = response.ctx.clone();
+    ctx.data_mut(|d| {
+        let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
+        registry.rects.push((id.clone(), rect));
+        registry.hits.push((id, WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+    });
+}
+
+/// Whether `response` sits on a layer that takes input: a menu body still fading out after it closed does not, and
+/// publishes no automation targets.
+pub(crate) fn on_live_layer(response: &egui::Response) -> bool {
+    egui::AreaState::load(&response.ctx, response.layer_id.id).is_none_or(|state| state.interactable)
+}
+
+/// A click pressed and released within this one pass on `response` (a host that delivers a whole click in one batch).
+/// The framework's own gesture needs to see the press before the release; egui still reports such a click.
+/// An assistive technology's Click on the response's own node counts too.
+pub(crate) fn same_pass_click(response: &egui::Response) -> bool {
+    let ctx = &response.ctx;
+    if !response.enabled() {
+        return false;
+    }
+    let at = |pressed: bool| {
+        ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: p, .. } if *p == pressed => Some(*pos),
+                _ => None,
+            })
+        })
+    };
+    let pointer = match (at(true), at(false)) {
+        (Some(down), Some(up)) => {
+            response.interact_rect.contains(down)
+                && response.interact_rect.contains(up)
+                && ctx.layer_id_at(down) == Some(response.layer_id)
+                // The press and the release alone would also accept a drag that ends back on the widget: egui drops
+                // a click whose pointer travelled past its click distance (or was held past its click time) before
+                // the release. Only a click it recognized is a click.
+                && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
+        }
+        _ => false,
+    };
+    pointer || ctx.input(|i| i.has_accesskit_action_request(response.id, egui::accesskit::Action::Click))
+}
+
+/// Adds `response` (its id, layer and clipped rect) as a second hit owner of the widget registered as `id`, without a
+/// second rectangle: for a widget whose own response and one of its parts both name it (a text field and its text).
+pub(crate) fn add_hit(id: &str, response: &egui::Response) {
+    response.ctx.data_mut(|d| {
+        let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
+        registry.hits.push((id.to_owned(), WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+    });
+}
+
+/// Record painted geometry that has no interactive egui widget of its own (a preview image, a
+/// drop card). `ui.clickWidget` will not press it: there is no widget hit to own the press.
+pub fn register_geometry(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
+    let id = id.into();
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.push((id, rect)));
 }
 
 /// Esc was handled this frame by something nested (an open popup closed on it): containers such
 /// as dialogs shouldn't close too. Keyed to the frame, so it lapses by itself on the next one.
 pub fn take_escape(ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("lc-escape-taken"), frame));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("lc-escape-taken"), frame));
 }
 
 /// Whether [`take_escape`] was called this frame.
 pub fn escape_taken(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<u64>(egui::Id::new("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
 
+/// Take this pass's registered rectangles and their egui hit owners. The app publishes both only
+/// for a completed, nondiscarded pass.
+pub fn take_registries(ctx: &egui::Context) -> (Vec<(String, Rect)>, Vec<(String, WidgetHit)>) {
+    let registry = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"))));
+    (registry.rects, registry.hits)
+}
+
+/// Take only the registered rectangles (for unit tests that inspect layout).
 pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
-    ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0))
+    take_registries(ctx).0
 }
 
 // ------------------------------------------------------------------ preview-only raws
@@ -108,7 +380,7 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                let (_, ir) = ui.allocate_space(vec2(16.0, 16.0));
                 paint(ui.painter(), ir, Icon::Info, t.caution);
                 ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(t.semibold(12.5)).color(t.text));
             });
@@ -119,8 +391,8 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
         })
         .response;
     let r = r.on_hover_text(crate::i18n::tr_format!("Decoder: {reason}", reason = reason));
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, crate::i18n::tr("Preview only: editing the camera's embedded JPEG")));
-    register(ui.ctx(), format!("notice:previewOnly:{key}"), r.rect);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr("Preview only: editing the camera's embedded JPEG")));
+    register(ui, format!("notice:previewOnly:{key}"), r.rect);
     reload
 }
 
@@ -168,39 +440,6 @@ fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     })
 }
 
-fn paint_track(ui: &Ui, rect: Rect, track: &Track, t: &Tokens, thumb_x: f32, ring: f32) {
-    let p = ui.painter();
-    let y = rect.center().y;
-    let h = 1.0;
-    if let Some(stops) = track_stops(track) {
-        // gradient: segments between stops
-        let n = stops.len().max(2) - 1;
-        let steps = 48;
-        for i in 0..steps {
-            let (a, b) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
-            let seg = (a * n as f32).floor() as usize;
-            let local = a * n as f32 - seg as f32;
-            let c = lerp(stops[seg.min(n)], stops[(seg + 1).min(n)], local);
-            let x0 = rect.left() + rect.width() * a;
-            let x1 = rect.left() + rect.width() * b;
-            p.rect_filled(Rect::from_min_max(pos2(x0, y - h - 0.5), pos2(x1 + 0.5, y + h + 0.5)), 0.0, c);
-        }
-    } else {
-        p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - h), pos2(rect.right(), y + h)), 1.0, t.track);
-    }
-    // gap around the hollow thumb
-    p.rect_filled(Rect::from_center_size(pos2(thumb_x, y), vec2(ring * 2.0 + 4.0, 6.0)), 0.0, t.chrome);
-}
-
-/// Result of a slider interaction this frame.
-#[derive(Default, Debug, Clone, Copy)]
-pub struct SliderOut {
-    pub value: Option<f64>,
-    pub drag_started: bool,
-    pub drag_stopped: bool,
-    pub reset: bool,
-}
-
 /// What a value typed into a slider asks for (issue #322): a number such as `0.5`, `+12`, `-1,5`
 /// (comma or point) or `5600 K`, on the control's steps and clamped to its range. `None` when it
 /// isn't a finite number, so the slider keeps its value.
@@ -218,360 +457,38 @@ pub(crate) fn shown_value(spec: &ControlSpec, v: f64) -> String {
     if shown == "+0" || shown == "-0" { "0".to_string() } else { shown }
 }
 
-/// Pointer travel (points, sideways from the press) that turns a press on a slider's value into a
-/// scrub rather than a click that types a value.
-const SCRUB_START: f32 = 3.0;
-
-/// The radius of a slider's hollow ring thumb.
-const THUMB_RING: f32 = 7.0;
-
-/// A Lightroom slider row (label + value above a track with a hollow ring thumb).
-/// Double-click the label or thumb to reset (hovering either says so). Shift-drag = fine adjustment.
-/// Scroll sideways over it to nudge it. Click the value to type one: Return or clicking away applies it,
-/// Esc keeps the old one. Drag the value sideways to scrub it, as if dragging the thumb (Shift: a tenth
-/// as far).
-pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>) -> SliderOut {
-    let t = Tokens::get(ui.ctx());
-    let w = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(vec2(w, t.slider_row_h), Sense::hover());
-    let pad_l = 24.0;
-    let pad_r = 22.0;
-    let label_rect = Rect::from_min_size(pos2(row.left() + pad_l, row.top() + 4.0), vec2(w - pad_l - pad_r, 18.0));
-    let track_rect = Rect::from_min_max(pos2(row.left() + pad_l, row.top() + 22.0), pos2(row.right() - pad_r, row.top() + 40.0));
-    let id = ui.id().with(spec.id);
-    let resp = ui.interact(track_rect.expand2(vec2(8.0, 2.0)), id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
-    // A click selects the slider for arrow/wheel adjustments. Keep scroll-to-adjust
-    // opt-in so hovering an unfocused slider still scrolls the containing panel.
-    // Tab reaching the slider selects it as a click does: the arrow keys then adjust it
-    if enabled && resp.gained_focus() {
-        ui.data_mut(|d| d.insert_temp(focused_slider_key(), id));
-    }
-    if enabled && (resp.clicked() || resp.drag_started()) {
-        resp.request_focus();
-        ui.data_mut(|d| d.insert_temp(focused_slider_key(), id));
-    }
-    // screen readers: a slider named after its control, with its value
-    let label_text = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
-    resp.widget_info(|| egui::WidgetInfo::slider(enabled, value, label_text.clone()));
-    // and its range, step and the value as shown ("+0.50", "5600")
-    let shown = shown_value(spec, value);
-    ui.ctx().accesskit_node_builder(resp.id, |node| {
-        node.set_min_numeric_value(spec.min);
-        node.set_max_numeric_value(spec.max);
-        node.set_numeric_value_step(spec.step);
-        node.set_value(shown);
-        if enabled {
-            node.add_action(egui::accesskit::Action::Increment);
-            node.add_action(egui::accesskit::Action::Decrement);
-        }
-    });
-    // the name: double-click it to reset, as the thumb (a disabled slider's name is only text)
-    let label_resp = ui.interact(label_rect, id.with("label"), if enabled { Sense::click() } else { Sense::hover() });
-    // say how to reset (issue #1436: the double-click was hard to discover), as the curve channels do
-    let reset_hint = crate::i18n::tr_format!("{name} — double-click to reset it", name = label_text);
-    let label_resp = if enabled { label_resp.on_hover_text(reset_hint.as_str()) } else { label_resp };
-    crate::widgets::announce(&label_resp, crate::i18n::tr_format!("Reset {name}", name = label_text.clone()));
-    register(ui.ctx(), format!("sliderLabel:{}", spec.id), label_rect);
-    register(ui.ctx(), format!("slider:{}", spec.id), track_rect);
-    // the value: click it to type an exact one, drag it sideways to scrub (over the label, so it
-    // takes the click)
-    let value_rect = Rect::from_min_max(pos2(label_rect.right() - 64.0, label_rect.top()), label_rect.max);
-    let value_resp = ui.interact(value_rect, id.with("value"), if enabled { Sense::click_and_drag() } else { Sense::hover() });
-    crate::widgets::announce(&value_resp, format!("{label_text}: {}", crate::i18n::tr("Click to type a value, drag to change it")));
-    register(ui.ctx(), format!("sliderValue:{}", spec.id), value_rect);
-    // say that an exact value can be typed here (issue #534: an exact crop angle was hard to find)
-    let value_resp = if enabled { value_resp.on_hover_text(crate::i18n::tr("Click to type a value, drag to change it")) } else { value_resp };
-    let typing_id = id.with("typing");
-    // Keep the short focus-acquisition guard, but let an explicit Return/Escape end the edit.
-    let mut typing: Option<(String, u8, bool)> = ui.data(|m| m.get_temp(typing_id));
-    // A scrub: the unrounded track position (0..1) it has reached, so a slow drag adds up instead
-    // of rounding back to the same step every frame.
-    let scrub_id = id.with("scrub-pos");
-    let mut scrub: Option<f64> = if value_resp.dragged() || value_resp.drag_stopped() { ui.data(|m| m.get_temp(scrub_id)) } else { None };
-    let mut scrub_started = false;
-    if enabled
-        && scrub.is_none()
-        && value_resp.dragged()
-        && let (Some(origin), Some(p)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
-        && (p.x - origin.x).abs() >= SCRUB_START
-    {
-        // a press on the value that moves sideways scrubs: the edit the press opened is dropped
-        typing = None;
-        ui.data_mut(|m| m.remove::<(String, u8, bool)>(typing_id));
-        ui.memory_mut(|m| m.surrender_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
-        // the travel so far counts, so the value doesn't lag the pointer by the start distance
-        let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
-        scrub = Some((spec.position(value) + f64::from((p.x - origin.x) / track_rect.width()) * fine).clamp(0.0, 1.0));
-        scrub_started = true;
-    }
-    if scrub.is_none() {
-        ui.data_mut(|m| m.remove::<f64>(scrub_id));
-    }
-    let value_pressed = value_resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-    // Focus on the owned primary press before fast typing; retain the readout's click activation.
-    if enabled && typing.is_none() && (value_resp.clicked() || value_pressed) {
-        typing = Some((shown_value(spec, value).trim_start_matches('+').to_string(), 0, value_pressed));
-    }
-    let value_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-    // The opening press must complete the readout's original click before the edit continues.
-    if value_released && typing.as_ref().is_some_and(|(_, _, pressed)| *pressed) && !value_resp.clicked() {
-        typing = None;
-        ui.data_mut(|m| m.remove::<(String, u8, bool)>(typing_id));
-        ui.memory_mut(|m| m.surrender_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
-    }
-    let mut out = SliderOut::default();
-    // value ↔ track position: linear, except for the Kelvin temperature (`ControlSpec::position`)
-    let to_x = |v: f64| track_rect.left() + spec.position(v) as f32 * track_rect.width();
-    let from_x = |x: f32| spec.value_at(f64::from((x - track_rect.left()) / track_rect.width()));
-    // the thumb: a click there doesn't move the value, and resting on it says how to reset (the rest
-    // of the track, which is clicked and dragged, gets no tooltip)
-    let on_thumb = |p: egui::Pos2| (p.x - to_x(value)).abs() <= THUMB_RING + 1.0;
-    if enabled && !resp.dragged() && resp.hover_pos().is_some_and(on_thumb) {
-        resp.clone().on_hover_text(reset_hint.as_str());
-    }
-    let mut v = value;
-    if let Some(mut pos) = scrub {
-        // scrubbing the value moves it as dragging the thumb would: the pointer's sideways travel
-        // over the track's width (a tenth with Shift), on the control's steps
-        if !scrub_started && value_resp.dragged() {
-            let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
-            let dx = ui.input(|i| i.pointer.delta().x);
-            pos = (pos + f64::from(dx / track_rect.width()) * fine).clamp(0.0, 1.0);
-        }
-        let step = spec.step.max(1e-9);
-        let nv = ((spec.value_at(pos) / step).round() * step).clamp(spec.min, spec.max);
-        if (nv - value).abs() > 1e-12 {
-            out.value = Some(nv);
-            v = nv;
-        }
-        out.drag_started = scrub_started;
-        if value_resp.drag_stopped() {
-            out.drag_stopped = true;
-            ui.data_mut(|m| m.remove::<f64>(scrub_id));
-        } else {
-            ui.data_mut(|m| m.insert_temp(scrub_id, pos));
-        }
-    } else if let Some((mut text, frames, pressed)) = typing.take() {
-        // Keep the owned opening release focused without restarting its draft or selection.
-        // egui gives that release's click to the readout, so the field under it gives up the focus
-        // whatever frame it lands on (issue #1362): the field takes it back after drawing too.
-        let opening_release = pressed && value_released;
-        if opening_release {
-            ui.memory_mut(|m| m.request_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
-        }
-        let pressed = pressed && !value_released;
-        // a child over the value, so the field never moves the rows around it
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(value_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        // the old value is selected when the field takes the focus, so typing replaces it
-        let field = crate::text_field::TextField::singleline(&format!("sliderField:{}", spec.id), &mut text)
-            .font(t.font(12.5))
-            .horizontal_align(egui::Align::RIGHT)
-            .width(value_rect.width())
-            .margin(egui::Margin::ZERO)
-            .select_on_focus(true)
-            .begin_edit(frames == 0)
-            .show(&mut child);
-        if (frames < 2 || opening_release) && !matches!(field.ending, Some(crate::text_field::Ending::Return | crate::text_field::Ending::Escape)) {
-            field.response.request_focus();
-            let frames = frames.saturating_add(1);
-            typing = Some((text.clone(), frames, pressed));
-            ui.data_mut(|m| m.insert_temp(typing_id, (text, frames, pressed)));
-        } else if field.ending.is_some() || !field.editing || !enabled {
-            // Esc (or the slider turning off) keeps the old value; Return or clicking away applies
-            let cancelled = !enabled || field.cancelled();
-            if let Some(nv) = typed_value(spec, &text).filter(|nv| !cancelled && (nv - value).abs() > 1e-12) {
-                out.value = Some(nv);
-                out.drag_started = true;
-                out.drag_stopped = true;
-                v = nv;
-            }
-            ui.data_mut(|m| m.remove::<(String, u8, bool)>(typing_id));
-        } else {
-            typing = Some((text.clone(), frames, pressed));
-            ui.data_mut(|m| m.insert_temp(typing_id, (text, frames, pressed)));
-        }
-    } else if resp.double_clicked() || label_resp.double_clicked() {
-        out.reset = true;
-        out.value = Some(spec.default);
-        v = spec.default;
-    } else {
-        if resp.drag_started() {
-            out.drag_started = true;
-        }
-        if (resp.dragged() || resp.drag_started())
-            && let Some(p) = resp.interact_pointer_pos()
-        {
-            let fine = ui.input(|i| i.modifiers.shift);
-            let step = spec.step.max(1e-9);
-            let nv = if fine {
-                // a tenth of the pointer's movement along the track; the unrounded position is kept, so a
-                // slow drag adds up instead of rounding back to the same step every frame
-                let fine_id = id.with("fine-pos");
-                let dx = ui.input(|i| i.pointer.delta().x);
-                let kept = ui.data(|m| m.get_temp::<f64>(fine_id)).filter(|&p| ((spec.value_at(p) / step).round() * step - value).abs() < step / 2.0);
-                let pos = (kept.unwrap_or_else(|| spec.position(value)) + f64::from(dx / track_rect.width()) * 0.1).clamp(0.0, 1.0);
-                ui.data_mut(|m| m.insert_temp(fine_id, pos));
-                spec.value_at(pos)
-            } else {
-                from_x(p.x)
-            };
-            let nv = ((nv / step).round() * step).clamp(spec.min, spec.max);
-            if (nv - value).abs() > 1e-12 {
-                out.value = Some(nv);
-                v = nv;
-            }
-        } else if resp.clicked()
-            && let Some(p) = resp.interact_pointer_pos()
-            // a click on the thumb leaves it there, so the first click of a double-click on it isn't a
-            // history step of its own before the reset
-            && !on_thumb(p)
-        {
-            let step = spec.step.max(1e-9);
-            let nv = ((from_x(p.x) / step).round() * step).clamp(spec.min, spec.max);
-            out.value = Some(nv);
-            v = nv;
-            out.drag_started = true;
-            out.drag_stopped = true;
-        }
-        if resp.drag_stopped() {
-            out.drag_stopped = true;
-        }
-        // a screen reader's increment / decrement (VoiceOver: Ctrl-Option-Up / Down)
-        let (inc, dec) = ui.input(|i| {
-            i.events.iter().fold((false, false), |(inc, dec), e| match e {
-                egui::Event::AccessKitActionRequest(r) if r.target_node == resp.id.accesskit_id() => {
-                    (inc || r.action == egui::accesskit::Action::Increment, dec || r.action == egui::accesskit::Action::Decrement)
-                }
-                _ => (inc, dec),
-            })
-        });
-        // Arrow keys work with either a hovered or a focused slider.
-        if enabled && out.value.is_none() && typing.is_none() && (ui.rect_contains_pointer(row) || resp.has_focus() || inc || dec) {
-            let (up, down, shift) = ui.input_mut(|i| {
-                let shift = i.modifiers.shift;
-                let m = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
-                (i.consume_key(m, egui::Key::ArrowUp), i.consume_key(m, egui::Key::ArrowDown), shift)
-            });
-            let (up, down) = (up || inc, down || dec);
-            if up || down {
-                let nv = nudged(spec, value, if up { 1.0 } else { -1.0 } * if shift { 5.0 } else { 1.0 });
-                if (nv - value).abs() > 1e-12 {
-                    out.value = Some(nv);
-                    out.drag_started = true;
-                    out.drag_stopped = true;
-                    v = nv;
-                }
-            }
-        }
-        // Sideways scrolling (a trackpad swipe, a tilting wheel, Shift+wheel) adjusts the slider under
-        // the pointer, selected or not: the panel only scrolls vertically, so nothing else wants it.
-        // Only a mostly sideways movement counts, so a slightly diagonal swipe that scrolls the panel
-        // leaves the sliders it passes alone. Right raises the value, as dragging the thumb right does.
-        let side_id = id.with("side-rem");
-        let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
-        if !enabled || typing.is_some() || out.value.is_some() || !ui.rect_contains_pointer(row) || dx.abs() <= dy.abs() {
-            ui.data_mut(|m| m.remove::<f32>(side_id));
-        } else {
-            // the vertical part would scroll the panel and move the slider out from under the pointer
-            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-            let mut remainder = ui.data(|m| m.get_temp::<f32>(side_id)).unwrap_or(0.0);
-            let steps = wheel_nudges(&mut remainder, dx);
-            ui.data_mut(|m| m.insert_temp(side_id, remainder));
-            let nv = nudged(spec, value, steps);
-            if steps != 0.0 && (nv - value).abs() > 1e-12 {
-                out.value = Some(nv);
-                out.drag_started = true;
-                out.drag_stopped = true;
-                v = nv;
-            }
-        }
-        // Wheel nudges require an explicitly selected slider, unlike regular panel scrolling.
-        // Consume only the vertical component so a trackpad's horizontal scroll still works.
-        let wheel_id = id.with("wheel-rem");
-        if !resp.has_focus() {
-            ui.data_mut(|m| m.remove::<f32>(wheel_id));
-        } else if enabled && typing.is_none() && out.value.is_none() && ui.rect_contains_pointer(row) {
-            let delta = ui.input_mut(|i| {
-                let dy = i.smooth_scroll_delta.y;
-                if dy != 0.0 {
-                    i.smooth_scroll_delta.y = 0.0;
-                }
-                dy
-            });
-            if delta != 0.0 {
-                let mut remainder = ui.data(|m| m.get_temp::<f32>(wheel_id)).unwrap_or(0.0);
-                let steps = wheel_nudges(&mut remainder, delta);
-                ui.data_mut(|m| m.insert_temp(wheel_id, remainder));
-                if steps != 0.0 {
-                    let nv = nudged(spec, value, steps);
-                    if (nv - value).abs() > 1e-12 {
-                        out.value = Some(nv);
-                        out.drag_started = true;
-                        out.drag_stopped = true;
-                        v = nv;
-                    }
-                }
-            }
-        }
-    }
-    // paint
-    let hovered = resp.hovered() || resp.dragged();
-    let text_c = if enabled { t.text_label } else { t.text_disabled };
-    let p = ui.painter();
-    p.text(label_rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label_override.unwrap_or(spec.label)), t.font(12.5), text_c);
-    if typing.is_none() {
-        p.text(label_rect.right_center(), Align2::RIGHT_CENTER, shown_value(spec, v), t.font(12.5), text_c);
-        // the scrub pointer, as over Lightroom's values: a drag here changes the value
-        if enabled && (value_resp.hovered() || scrub.is_some()) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-    }
-    let ring = THUMB_RING;
-    let tx = to_x(v);
-    paint_track(ui, track_rect, &spec.track, &t, tx, ring);
-    let p = ui.painter();
-    let ring_c = if !enabled {
-        t.text_disabled
-    } else if hovered {
-        t.thumb_hover
-    } else {
-        t.thumb
-    };
-    p.circle_filled(pos2(tx, track_rect.center().y), ring, t.chrome);
-    p.circle_stroke(pos2(tx, track_rect.center().y), ring, Stroke::new(2.0, ring_c));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
-    out
-}
-
-/// Convert vertical wheel movement to bounded slider steps, keeping sub-notch
-/// trackpad movement between frames without amplifying a single large event. One mouse-wheel
-/// notch ([`crate::theme::WHEEL_LINE_POINTS`]) is one step.
-fn wheel_nudges(remainder: &mut f32, delta: f32) -> f64 {
-    const POINTS_PER_STEP: f32 = crate::theme::WHEEL_LINE_POINTS;
-    let total = (*remainder + delta).clamp(-10.0 * POINTS_PER_STEP, 10.0 * POINTS_PER_STEP);
-    let steps = (total / POINTS_PER_STEP).trunc();
-    *remainder = total - steps * POINTS_PER_STEP;
-    f64::from(steps)
+/// Native keyboard nudge in model units, before any value-dependent rounding or clamping.
+pub(crate) fn nudge_unit(spec: &ControlSpec) -> f64 {
+    let step = spec.step.max(1e-9);
+    if spec.id == "wb.temp" { 50.0 } else { (((spec.max - spec.min) / 200.0 / step).round().max(1.0)) * step }
 }
 
 /// `value` moved by `steps` keyboard nudges: one nudge is about 1/200 of the range, a whole
 /// number of the control's steps (exposure 0.05, most sliders 1, temperature 50 K).
 pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     let step = spec.step.max(1e-9);
-    let unit = if spec.id == "wb.temp" { 50.0 } else { (((spec.max - spec.min) / 200.0 / step).round().max(1.0)) * step };
+    let unit = nudge_unit(spec);
     (((value + unit * steps) / step).round() * step).clamp(spec.min, spec.max)
 }
 
-/// Collapsible section header ("› Light"). Returns the response (click toggles).
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>) -> (Response, Option<bool>) {
+/// Announce a disclosure row with AccessKit's real `Expanded` state.
+///
+/// egui 0.37's `WidgetInfo::selected` maps to AccessKit `Toggled`; a custom disclosure row must
+/// publish `Expanded` instead (the built-in `CollapsingHeader` does this through
+/// `accesskit_node_builder`). Use one helper so section headers, flyouts and fold titles agree.
+pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded: bool, label: impl ToString) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, enabled, label.to_string()));
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_expanded(expanded));
+}
+
+/// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
+/// clicked, the new state of the section's switch.
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    register(ui.ctx(), format!("section:{id}"), r);
+    let (_, r) = ui.allocate_space(vec2(w, 52.0));
+    let resp = HitArea::new(title.to_string(), ui.scope_id().with(("section", id))).widget(format!("section:{id}")).expanded(open).show_at(ui, r);
     let p = ui.painter();
     if ui.rect_contains_pointer(r) {
         p.rect_filled(r, 0.0, t.chrome.gamma_multiply(1.06));
@@ -579,6 +496,8 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     let chev = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(16.0, 16.0));
     paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_label);
     p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(14.0), t.text);
+    // the face fills the leaf's focus ring: it goes under it, not over it
+    resp.face_under_ring();
     let mut toggled = None;
     // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
     // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
@@ -587,13 +506,15 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
         && (ui.rect_contains_pointer(r) || !on)
     {
         let eye = Rect::from_center_size(pos2(r.right() - 34.0, r.center().y), vec2(18.0, 18.0));
-        let er = ui.interact(eye, ui.id().with(("eye", id)), Sense::click());
-        crate::widgets::announce_selected(&er, crate::i18n::tr("Show / hide"), on);
-        register(ui.ctx(), format!("sectionEye:{id}"), eye);
+        let er = HitArea::new(crate::i18n::tr("Show / hide").to_string(), ui.scope_id().with(("eye", id)))
+            .widget(format!("sectionEye:{id}"))
+            .selected(on)
+            .show_at(ui, eye);
         paint(ui.painter(), eye, Icon::Eye, if on { t.icon } else { t.text_disabled });
         if !on {
             ui.painter().line_segment([eye.left_bottom(), eye.right_top()], Stroke::new(1.5, t.text_disabled));
         }
+        er.face_under_ring();
         if er.clicked() {
             toggled = Some(!on);
         }
@@ -605,20 +526,18 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
 pub fn divider(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    let (_, r) = ui.allocate_space(vec2(w, 1.0));
     ui.painter().rect_filled(r, 0.0, t.divider);
 }
 
 /// A flyout row inside a section (Curve, Color Mixer, Color Grading…): inset dark box with icon tile.
-pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> Response {
+pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> HitAreaOutput {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (outer, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let (_, outer) = ui.allocate_space(vec2(w, 40.0));
     let r = Rect::from_min_max(pos2(outer.left() + 16.0, outer.top() + 4.0), pos2(outer.right() - 16.0, outer.bottom() - 4.0));
-    let resp = ui.interact(r, ui.id().with(("flyout", id)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    register(ui.ctx(), format!("flyout:{id}"), r);
+    let resp = HitArea::new(title.to_string(), ui.scope_id().with(("flyout", id))).widget(format!("flyout:{id}")).expanded(open).show_at(ui, r);
     let p = ui.painter();
     p.rect_filled(r, 4.0, if resp.hovered() { t.hover.gamma_multiply(0.8) } else { t.inset });
     let tile = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(r.height() - 8.0, r.height() - 8.0));
@@ -631,30 +550,28 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
         if open { Icon::ChevronDown } else { Icon::ChevronLeft },
         t.text_label,
     );
+    // the face fills the leaf's focus ring: it goes under it, not over it
+    resp.face_under_ring();
     resp
 }
 
-/// A small bordered text button (Auto, B&W, HDR…).
-pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response {
-    let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
+/// A small bordered text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
+/// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
+/// opened by its response with `Trigger::Click`.
+pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, active)
+}
+
+/// The width of a [`text_button`] whose label is `text_width` wide.
+fn text_button_width(text_width: f32) -> f32 {
+    (text_width + 18.0).max(37.0)
+}
+
+/// The width [`text_button`] takes for `label` (translated as it would be), to plan a row before drawing it.
+pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let font = t.semibold(11.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, t.text);
-    let size = vec2((galley.size().x + 18.0).max(37.0), 24.0);
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
-    register(ui.ctx(), format!("button:{id}"), r);
-    let fill = if active {
-        t.pressed
-    } else if resp.hovered() {
-        t.hover
-    } else {
-        t.button
-    };
-    let p = ui.painter();
-    p.rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-    p.galley(r.center() - galley.size() / 2.0, galley, t.text);
-    resp
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), t.semibold(11.5), t.text);
+    text_button_width(galley.size().x)
 }
 
 /// A segmented control: `labels` share the available width equally, `per_row` per row. Each segment is
@@ -672,9 +589,11 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
             for (j, (label, key)) in row.iter().enumerate() {
                 let label = crate::i18n::tr(label);
                 let i = row_i * per_row + j;
-                let (r, resp) = ui.allocate_exact_size(vec2(seg_w, 24.0), Sense::click());
-                crate::widgets::announce_selected(&resp, label.to_string(), active == Some(i));
-                register(ui.ctx(), format!("button:{id}-{key}"), r);
+                let (_, r) = ui.allocate_space(vec2(seg_w, 24.0));
+                let resp = HitArea::new(label.to_string(), ui.scope_id().with(("segment", id, *key)))
+                    .widget(format!("button:{id}-{key}"))
+                    .selected(active == Some(i))
+                    .show_at(ui, r);
                 let fill = if active == Some(i) {
                     t.pressed
                 } else if resp.hovered() {
@@ -685,6 +604,8 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
                 let p = ui.painter();
                 p.rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
                 p.text(r.center(), Align2::CENTER_CENTER, label, t.semibold(11.5), t.text);
+                // the face fills the leaf's focus ring: it goes under it, not over it
+                resp.face_under_ring();
                 if resp.clicked() {
                     clicked = Some(i);
                 }
@@ -694,88 +615,147 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     clicked
 }
 
-/// An icon-only button. `active` draws the selected background (tool strip).
-pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> Response {
-    let tooltip = crate::i18n::tr(tooltip);
-    let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, tooltip));
-    register(ui.ctx(), format!("icon:{id}"), r);
-    let p = ui.painter();
-    let sq = Rect::from_center_size(r.center(), vec2(32.0f32.min(size.x), 32.0f32.min(size.y)));
-    if active {
-        p.rect_filled(sq, 4.0, t.tool_active);
-    } else if resp.hovered() && enabled {
-        p.rect_filled(sq, 4.0, t.hover.gamma_multiply(0.7));
-    }
-    let c = if !enabled {
-        t.text_disabled
-    } else if active {
-        t.pick
-    } else if resp.hovered() {
-        t.text
-    } else {
-        t.icon
-    };
-    let glyph = (size.x.min(size.y) * 0.62).min(22.0);
-    paint(p, Rect::from_center_size(r.center(), vec2(glyph, glyph)), icon, c);
-    if !tooltip.is_empty() { resp.on_hover_text(tooltip) } else { resp }
+/// Splits a tooltip that ends in its key hint ("Edit (E)", "Import Photos… (⌘⇧I)") into the label
+/// and the hint: `("Edit", Some("E"))`. A tooltip without one is all label. The Japanese and
+/// Traditional Chinese catalogs write the hint in full-width brackets without a space ("編集（E）").
+fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
+    let split =
+        tip.strip_suffix(')').and_then(|body| body.rsplit_once(" (")).or_else(|| tip.strip_suffix('）').and_then(|body| body.rsplit_once('（')));
+    let Some((label, hint)) = split else { return (tip, None) };
+    let label = label.trim_end();
+    if label.is_empty() || hint.is_empty() { (tip, None) } else { (label, Some(hint)) }
 }
 
-/// Star rating row (5 stars); returns a new rating when clicked (clicking the current rating clears).
-pub fn stars(ui: &mut Ui, id: &str, rating: u8, size: f32) -> Option<u8> {
-    let t = Tokens::get(ui.ctx());
-    let mut out = None;
-    let mut hover_n = None;
-    let mut rects = [Rect::NOTHING; 5];
-    for (i, slot) in (0..5u8).zip(rects.iter_mut()) {
-        let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-        crate::widgets::announce_selected(&resp, format!("{} ★", i + 1), i < rating);
-        register(ui.ctx(), format!("star:{id}:{}", i + 1), r);
-        if resp.hovered() {
-            hover_n = Some(i + 1);
-        }
-        if resp.clicked() {
-            out = Some(if rating == i + 1 { 0 } else { i + 1 });
-        }
-        *slot = r;
-    }
-    // Hover previews the rating a click would set: stars 1..=hovered light up. The hovered star also gets the
-    // icon_button hover square, so hovering the current rating (where the preview looks the same) still shows feedback.
-    for (i, r) in (0..5u8).zip(rects) {
-        if hover_n == Some(i + 1) {
-            ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
-        }
-        let filled = star_lit(i, rating, hover_n);
-        paint(ui.painter(), r.shrink(size * 0.12), if filled { Icon::StarFilled } else { Icon::Star }, if filled { t.star } else { t.icon });
-    }
-    out
-}
-
-/// Whether the star at zero-based index `i` is drawn filled: the hovered star's rating previews over the current one.
-fn star_lit(i: u8, rating: u8, hover: Option<u8>) -> bool {
-    i < hover.unwrap_or(rating)
+/// An icon-only SDK button. `active` keeps the selected tool-strip face.
+pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
+    icon_button::show(ui, id, icon, size, active, enabled, tooltip)
 }
 
 /// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
-pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32) -> Response {
+pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32) -> HitAreaOutput {
     dropdown_within(ui, id, text, font, color, f32::INFINITY)
 }
 
 /// [`dropdown`] at most `max` wide, chevron included: a longer `text` is cut short with …, and
 /// shown in full on hover.
-pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, max: f32) -> Response {
+pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, max: f32) -> HitAreaOutput {
     let t = Tokens::get(ui.ctx());
     let galley = one_line(ui.painter(), text, font, color, max - 20.0);
     let elided = galley.elided;
     let size = vec2(galley.size().x + 20.0, galley.size().y.max(20.0));
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, text));
-    register(ui.ctx(), format!("dropdown:{id}"), r);
+    let (_, r) = ui.allocate_space(size);
+    let resp = HitArea::new(text.to_owned(), ui.scope_id().with(("dropdown", id)))
+        .widget(format!("dropdown:{id}"))
+        .role(craft::ui::contract::Role::COMBO_BOX)
+        .show_at(ui, r);
     let c = if resp.hovered() { t.text } else { color };
     ui.painter().galley(pos2(r.left(), r.center().y - galley.size().y / 2.0), galley, c);
     paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(16.0, 16.0)), Icon::ChevronDown, c);
+    // the label and chevron fill the leaf's focus ring: they go under it, not over it
+    resp.face_under_ring();
     if elided { resp.on_hover_text(text) } else { resp }
+}
+
+/// A row of `label` and a [`dropdown`] beside it, as White Balance has: the panel way to pick one
+/// of several modes, where a row of buttons for each would take more room than the choice is
+/// worth. `items` are (value, menu label, key); the closed dropdown names the item whose value is
+/// `current`, or the first when none is, so put first what happens with nothing chosen. It is as
+/// wide as that item, `hint` (when not empty) shows on hover, and screen readers hear `label` as
+/// its name and the item as its value. The dropdown registers as `dropdown:{id}` and each menu item
+/// as `{id}:{key}`. Returns the value chosen this frame.
+pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim));
+        menu_dropdown(ui, id, label, hint, items, current)
+    })
+    .inner
+}
+
+/// The borderless dropdown of [`labeled_dropdown`] without its caption, for a labelled dialog row.
+pub(crate) fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
+    value_dropdown(ui, id, label, hint, items, current, None)
+}
+
+/// The same value menu with a boxed face. Registers `combo:{id}` and each live row as `{id}:{key}`.
+pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    width: f32,
+) -> Option<T> {
+    value_dropdown(ui, id, label, "", items, current, Some(width))
+}
+
+fn value_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    hint: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    box_width: Option<f32>,
+) -> Option<T> {
+    use craft::ui::contract::overlay::{Trigger, opened_from};
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+
+    let name = crate::i18n::tr(label);
+    let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
+    let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
+    let r = if let Some(width) = box_width {
+        let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width().max(1.0)), 24.0));
+        if measuring(ui) {
+            return None;
+        }
+        let r = menu_field(ui, rect, id, name, shown);
+        register_response(format!("combo:{id}"), r.rect, &r);
+        r
+    } else {
+        let t = Tokens::get(ui.ctx());
+        dropdown(ui, id, shown, t.font(12.5), t.text_label).response
+    };
+    // A sizing or measuring run publishes no menu or pick. In particular, speculative rows must not consume
+    // the real menu's state for this pass.
+    if measuring(ui) {
+        return None;
+    }
+    let r = if hint.is_empty() { r } else { r.on_hover_text(crate::i18n::tr(hint)) };
+    let mut rows = Vec::new();
+    let mut chosen = None;
+    // The SDK owns navigation, the checked row's appearance, dismissal and focus restoration.
+    Menu::new(name.to_owned()).id_salt(("labeled-dropdown", id)).values().opened_by(&r, Trigger::Click).show(ui, |ui, _| {
+        for (i, (v, l, key)) in items.iter().enumerate() {
+            let mut row =
+                MenuItem::new(crate::i18n::tr(l).replace('&', "&&")).id_salt(("labeled-dropdown-item", id, *key)).entry_checked(i == active);
+            if i == active {
+                row = row.default_stop();
+            }
+            let out = row.show(ui);
+            if !measuring(ui) {
+                rows.push((format!("{id}:{key}"), out.response.clone()));
+                if out.ran {
+                    chosen = Some(*v);
+                }
+            }
+        }
+    });
+    let open = opened_from(ui.ctx(), r.id);
+    // A closing menu may still paint its rows; only the open menu has live automation hits.
+    if open {
+        for (name, response) in &rows {
+            register_response(name.clone(), response.rect, response);
+        }
+    }
+    ui.ctx().accesskit_node_builder(r.id, |node| {
+        node.set_role(egui::accesskit::Role::ComboBox);
+        node.set_label(name.to_owned());
+        node.set_value(shown.to_owned());
+        node.set_expanded(open);
+    });
+    if ui.is_enabled() { chosen } else { None }
 }
 
 #[cfg(test)]
@@ -795,14 +775,32 @@ mod tests {
         assert!(preview_only_explanation("unsupported CR3").contains("unsupported CR3"));
     }
 
-    /// Issue #647: hovering a star previews the rating a click would set.
     #[test]
-    fn hovered_star_previews_its_rating() {
-        let lit = |rating, hover| (0..5u8).filter(|&i| star_lit(i, rating, hover)).count();
-        assert_eq!(lit(2, None), 2, "no hover shows the rating");
-        assert_eq!(lit(2, Some(4)), 4);
-        assert_eq!(lit(5, Some(1)), 1);
-        assert_eq!(lit(0, Some(3)), 3);
+    fn a_trailing_key_hint_leaves_the_name() {
+        assert_eq!(split_key_hint("Edit (E)"), ("Edit", Some("E")));
+        assert_eq!(split_key_hint("Presets (Shift+P)"), ("Presets", Some("Shift+P")));
+        assert_eq!(split_key_hint("Import Photos… (⌘⇧I)"), ("Import Photos…", Some("⌘⇧I")));
+        assert_eq!(split_key_hint("Filmstrip (/)"), ("Filmstrip", Some("/")));
+        assert_eq!(split_key_hint("Square Grid (G toggles)"), ("Square Grid", Some("G toggles")));
+        // nothing to split: no hint, an empty hint, no label before it, the hint not at the end
+        for tip in ["Export", "Edit ()", "(E)", " (E)", "Edit (E) now", "Edit(E)", ""] {
+            assert_eq!(split_key_hint(tip), (tip, None), "{tip:?}");
+        }
+    }
+
+    /// Every language's tooltip for an icon-only button splits into the bare label and its hint,
+    /// whatever brackets the catalog writes it in (Japanese and Traditional Chinese use full-width ones).
+    #[test]
+    fn every_language_names_an_icon_button_by_its_label() {
+        assert_eq!(split_key_hint("編集（E）"), ("編集", Some("E")));
+        for locale in crate::i18n::Locale::ALL {
+            for tip in ["Edit (E)", "Presets (Shift+P)", "Photo Grid (G)", "Filmstrip (/)"] {
+                let translated = locale.tr(tip);
+                let (label, hint) = split_key_hint(translated);
+                assert!(hint.is_some_and(|h| !h.is_empty()), "{locale:?}: {translated:?} keeps its hint in the name");
+                assert!(!label.contains(['(', ')', '（', '）']), "{locale:?}: {label:?} is the bare label");
+            }
+        }
     }
 
     #[test]
@@ -824,36 +822,16 @@ mod tests {
         assert_eq!(nudged(&spec("light.contrast", -100.0, 100.0, 1.0), 99.0, 5.0), 100.0, "clamped");
     }
 
-    #[test]
-    fn wheel_steps_accumulate_small_movements_and_preserve_direction() {
-        // one mouse-wheel notch is one step, whatever a notch scrolls
-        let notch = crate::theme::WHEEL_LINE_POINTS;
-        let mut remainder = 0.0;
-        assert_eq!(wheel_nudges(&mut remainder, notch * 0.375), 0.0);
-        assert_eq!(wheel_nudges(&mut remainder, notch * 0.625), 1.0);
-        assert_eq!(remainder, 0.0);
-        assert_eq!(wheel_nudges(&mut remainder, -notch * 2.5), -2.0);
-        assert_eq!(wheel_nudges(&mut remainder, -notch * 0.5), -1.0);
-        assert_eq!(remainder, 0.0);
-        assert_eq!(wheel_nudges(&mut remainder, notch), 1.0, "a single notch is a single nudge");
-        assert_eq!(remainder, 0.0);
-        assert_eq!(wheel_nudges(&mut remainder, notch * 50.0), 10.0, "a single huge event is capped");
-    }
-
     /// Shift-drag moves a tenth of the pointer's way along the track, also on the Kelvin track (where a pixel of
     /// fine drag near the centre is about 4 K): a pointer creeping a pixel a frame still adds up to steps.
     #[test]
     fn a_slow_shift_drag_adds_up() {
-        let ctx = egui::Context::default();
+        // the framework's runtime senses and routes the slider's input
+        let ctx = crate::headless::HeadlessView::new().ctx;
         let temp = lightcraft_develop::controls::find("wb.temp").unwrap();
         let mut value = 7000.0;
         let frame = |time: f64, events: Vec<egui::Event>, value: f64| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 120.0))),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
+            let input = crate::headless::HeadlessView::raw_input(vec2(320.0, 120.0), 1.0, time, events);
             let mut out = SliderOut::default();
             ctx.run_ui(input, |ui| out = slider(ui, temp, value, true, None)).textures_delta.clear();
             let track = take_registry(&ctx).into_iter().find(|(id, _)| id == "slider:wb.temp").unwrap().1;
@@ -904,8 +882,8 @@ mod access_tests {
     /// by label or tooltip.
     #[test]
     fn custom_widgets_describe_themselves() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
+        // the framework's runtime builds the controls' accessibility nodes
+        let ctx = crate::headless::HeadlessView::new().ctx;
         ctx.enable_accesskit();
         let spec = lightcraft_develop::controls::find("light.exposure").unwrap();
         let mut found = Vec::new();
@@ -947,16 +925,63 @@ pub(crate) fn screen_reader_name(ctx: &egui::Context, id: egui::Id, name: &str) 
     ctx.accesskit_node_builder(id, |node| node.set_label(name.to_string()));
 }
 
+/// Names the part of the window `ui` draws for screen readers: a toolbar, or a landmark (VoiceOver's
+/// rotor lists the landmarks and jumps to one). Set on the node the `Ui` already has, so nothing is
+/// laid out differently. The node gets the `Ui`'s area as its bounds, so a screen reader's cursor
+/// lands on the part and not on an empty spot.
+pub(crate) fn announce_region(ui: &Ui, role: egui::accesskit::Role, name: impl Into<String>) {
+    let name = name.into();
+    let r = ui.max_rect();
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(role);
+        node.set_label(name);
+        node.set_bounds(egui::accesskit::Rect { x0: f64::from(r.min.x), y0: f64::from(r.min.y), x1: f64::from(r.max.x), y1: f64::from(r.max.y) });
+    });
+}
+
 /// A hand-drawn clickable area (an icon, a tile, a row) announced as a button named `name`.
 pub(crate) fn announce(resp: &egui::Response, name: impl Into<String>) {
     let name = name.into();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), name.clone()));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name.clone()));
 }
 
-/// The same for one that is on or off (a toggle, a selected row or swatch).
-pub(crate) fn announce_selected(resp: &egui::Response, name: impl Into<String>, selected: bool) {
-    let name = name.into();
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, resp.enabled(), selected, name.clone()));
+/// What a window with its own title and buttons is, to a screen reader.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Modal {
+    /// One that interrupts to say something that needs an answer (the quit prompt, a library that
+    /// couldn't be opened) and stops the rest of the application: an alert dialog (AT-SPI and
+    /// Windows tell it from a dialog; macOS reads both alike).
+    Alert,
+    /// A dialog that leaves the rest of the application reachable (the update check's answer).
+    Window,
+}
+
+/// Announces the window `response` drew as a dialog (an alert dialog for [`Modal::Alert`]), and for
+/// [`Modal::Alert`] as modal, instead of as a group that carries the title: the platform's
+/// accessibility layer then sees a dialog and that the rest of the application is blocked while it
+/// is open. [`Modal::Window`] leaves the rest reachable, so it is a dialog that is not modal.
+pub(crate) fn announce_dialog(ctx: &egui::Context, response: &Response, kind: Modal) {
+    ctx.accesskit_node_builder(response.id, |node| {
+        node.set_role(if kind == Modal::Alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
+        if kind != Modal::Window {
+            node.set_modal();
+        }
+    });
+}
+
+/// Gives the dialog `response` drew the words it says as its accessible description, for an alert
+/// whose content (the task names, the error) is drawn as separate labels: a screen reader then
+/// has what the alert is about when it announces the alert, not only its title.
+pub(crate) fn describe_dialog(ctx: &egui::Context, response: &Response, text: &str) {
+    ctx.accesskit_node_builder(response.id, |node| node.set_description(text));
+}
+
+/// Makes the text `resp` shows a polite live region, for a status that changes away from focus (a
+/// background job's state): screen readers read the new text when it changes, and the focus stays
+/// where it is. The platform adapters compare each frame's tree with the one before, so text that
+/// stays the same is not read again.
+pub(crate) fn announce_live(resp: &egui::Response) {
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 /// `r`, named `name` for screen readers: a plain egui field or slider whose caption is drawn
@@ -1001,20 +1026,43 @@ pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> S
     "…".to_string()
 }
 
+pub mod album_picker;
+pub mod button;
+pub mod date_picker;
+mod menu_field;
+pub(crate) use menu_field::{menu_field, menu_field_with_id};
+mod hit_area;
+mod icon_button;
 #[cfg(test)]
 #[path = "widgets/tests_numeric_entry.rs"]
 mod numeric_entry_tests;
+pub mod progress;
+pub mod rating;
+mod slider;
+pub use hit_area::{HitArea, HitAreaOutput};
+pub use icon_button::IconButtonOutput;
+pub(crate) use slider::{Row as SliderRow, field as slider_field, slider_row, slider_salted};
+pub use slider::{SliderOut, slider, slider_named};
+mod text_button;
+pub mod text_field;
+pub use text_button::TextButtonOutput;
 
 #[cfg(test)]
 #[path = "widgets/tests_slider_reset.rs"]
 mod slider_reset_tests;
 
 fn focused_slider_key() -> egui::Id {
-    egui::Id::new("lightcraft-focused-slider")
+    egui::Id::unique("lightcraft-focused-slider")
 }
 
-/// Whether the widget with keyboard focus is a develop slider a click selected. It owns only the
-/// arrow keys (and the wheel): every other shortcut still works, as in Lightroom after a drag.
+/// Adopt the actual egui focus root of a framework slider track. Numeric text parts do not
+/// call this: they keep the full text-edit shortcut barrier.
+pub(crate) fn note_slider_focus(ctx: &egui::Context, root: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(focused_slider_key(), root));
+}
+
+/// Whether the widget with keyboard focus is a develop slider selected by a click, drag or Tab.
+/// It owns only the arrow keys: every other shortcut still works. Wheel selection is separate.
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))

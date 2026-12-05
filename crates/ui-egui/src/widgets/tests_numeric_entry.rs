@@ -62,6 +62,9 @@ fn opening_release_honors_return_and_escape_immediately() {
             Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
         ]);
         assert_eq!(out.value, (key == Key::Enter).then_some(2.0));
+        // The key came in the pass that opened the field, before the field had the keyboard; it gives it back on the
+        // next pass (no hand presses another key within that frame).
+        assert_eq!(h.frame(vec![]).value, None, "the empty frame applies nothing");
         assert!(!h.view.ctx.egui_wants_keyboard_input());
         assert!(h.key(Key::Enter).value.is_none(), "no retired draft can commit later");
     }
@@ -99,6 +102,25 @@ fn typing_after_a_released_click_still_edits() {
     assert!(h.view.ctx.egui_wants_keyboard_input(), "the field keeps the keyboard after the click");
     h.frame(vec![Event::Text("2".into())]);
     assert_eq!(h.key(Key::Enter).value, Some(2.0));
+}
+
+#[test]
+fn escape_after_typing_restores_the_value_and_gives_the_keyboard_back() {
+    // a click, a typed value, then Escape on a frame of its own: the old value stays and the readout shows it again
+    let mut h = Harness::new();
+    let pos = h.rect.center();
+    let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![button(true)]);
+    h.frame(vec![button(false)]);
+    h.frame(vec![]);
+    assert!(h.view.ctx.egui_wants_keyboard_input(), "the click opens the field");
+    h.frame(vec![Event::Text("2".into())]);
+    assert_eq!(h.key(Key::Escape).value, None, "Escape keeps the old value");
+    h.frame(vec![]);
+    assert_eq!(h.value, 0.71);
+    assert!(!h.view.ctx.egui_wants_keyboard_input(), "Escape gives the keyboard back");
+    assert!(h.key(Key::Enter).value.is_none(), "no retired draft can commit later");
 }
 
 impl Harness {
@@ -175,4 +197,171 @@ fn a_disabled_value_does_not_scrub() {
     let width = h.track_width();
     assert!(h.scrub(width / 5.0, 10, false).iter().all(|o| o.value.is_none() && !o.drag_started));
     assert_eq!(h.value, 0.71);
+}
+
+#[test]
+fn a_long_click_keeps_the_field_open() {
+    // A press held past egui's click time (here a second and a half) used to close the field on
+    // release; it stays open for typing.
+    let mut h = Harness::new();
+    let pos = h.rect.center();
+    let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![button(true)]);
+    for _ in 0..75 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.frame(vec![button(false)]).value, None);
+    h.frame(vec![]);
+    assert!(h.view.ctx.egui_wants_keyboard_input(), "the field keeps the keyboard after a long click");
+    h.frame(vec![Event::Text("2".into())]);
+    assert_eq!(h.key(Key::Enter).value, Some(2.0));
+}
+
+#[test]
+fn leaving_a_slider_disarms_wheel_edits_until_it_is_selected_again() {
+    let mut h = Harness::new();
+    let inside = h.track.center();
+    let outside = egui::pos2(5.0, 80.0);
+    let button = |pressed| Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let wheel = || Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(inside)]);
+    h.frame(vec![button(true)]);
+    h.frame(vec![button(false)]);
+    let selected = h.value;
+    h.frame(vec![wheel()]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert!(h.value > selected, "selecting a slider enables wheel nudges");
+    h.frame(vec![Event::PointerMoved(outside)]);
+    let before_return = h.value;
+    h.frame(vec![Event::PointerMoved(inside), wheel()]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.value, before_return, "scrolling back over a previously selected slider must not edit it");
+    h.frame(vec![Event::PointerMoved(outside)]);
+    let before_arrow = h.value;
+    h.key(Key::ArrowUp);
+    assert!(h.value > before_arrow, "leaving must preserve keyboard arrows");
+    // Sideways scrolling remains independent of vertical wheel selection (#1465).
+    let before_sideways = h.value;
+    h.frame(vec![
+        Event::PointerMoved(inside),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(120.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    let after_sideways = h.value;
+    assert!(after_sideways > before_sideways, "a disarmed slider still accepts sideways nudges");
+    h.frame(vec![wheel()]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.value, after_sideways, "sideways nudges do not re-arm vertical wheel edits");
+    h.frame(vec![Event::PointerMoved(inside)]);
+    h.frame(vec![button(true)]);
+    h.frame(vec![button(false)]);
+    let selected_again = h.value;
+    h.frame(vec![wheel()]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert!(h.value > selected_again, "selecting it again restores wheel nudges");
+}
+
+#[test]
+fn leaving_the_row_during_a_drag_keeps_dragging_but_release_disarms_the_wheel() {
+    let mut h = Harness::new();
+    let inside = h.track.center();
+    let outside = egui::pos2(h.track.right() - 20.0, 80.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(inside)]);
+    h.frame(vec![button(inside, true)]);
+    let initial = h.value;
+    h.frame(vec![Event::PointerMoved(outside)]);
+    // the framework's drag begins on the pass the pointer first moves and proposes from the next one
+    h.frame(vec![]);
+    assert!(h.value > initial, "an owned drag keeps editing outside the row");
+    h.frame(vec![button(outside, false)]);
+    let released = h.value;
+    h.frame(vec![
+        Event::PointerMoved(inside),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.value, released, "releasing outside disarms subsequent wheel edits");
+}
+
+#[test]
+fn a_drag_that_leaves_and_ends_back_in_the_row_disarms_the_wheel() {
+    let mut h = Harness::new();
+    let inside = h.track.center();
+    let outside = egui::pos2(h.track.right() - 20.0, 80.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(inside)]);
+    h.frame(vec![button(inside, true)]);
+    h.frame(vec![Event::PointerMoved(outside)]);
+    h.frame(vec![Event::PointerMoved(inside)]);
+    h.frame(vec![button(inside, false)]);
+    let released = h.value;
+    h.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..40 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.value, released, "the drag left the row, so the wheel needs a fresh selection");
+}
+
+#[test]
+fn leaving_and_returning_within_one_frame_still_disarms_the_wheel() {
+    let wheel = || Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    // a slow frame merges the moves out of the row and back (or out of the window and back)
+    for away in [Event::PointerMoved(egui::pos2(5.0, 80.0)), Event::PointerGone] {
+        let mut h = Harness::new();
+        let inside = h.track.center();
+        let button = |pressed| Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(inside)]);
+        h.frame(vec![button(true)]);
+        h.frame(vec![button(false)]);
+        let selected = h.value;
+        h.frame(vec![away.clone(), Event::PointerMoved(inside), wheel()]);
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        assert_eq!(h.value, selected, "the pointer left the row between two frames ({away:?})");
+    }
 }
