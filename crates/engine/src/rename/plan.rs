@@ -261,7 +261,10 @@ impl Session {
         let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
             Err(e) => {
+                // the sidecars of the files that stayed moved went with them: LightCraft's own work, not another app's change
+                let stuck: Vec<String> = e.stuck.iter().map(|m| m.1.clone()).collect();
                 let message = self.follow_stuck(&op, e, true).0;
+                self.note_own_sidecars_of(stuck.iter().map(String::as_str));
                 self.keep_stem_shares(steps, shares);
                 return Err(EngineError::Other(message));
             }
