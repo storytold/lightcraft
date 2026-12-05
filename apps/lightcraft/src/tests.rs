@@ -711,6 +711,160 @@ fn explorer_select_quotes_the_path() {
     assert_eq!(args, [r#"/select,"C:\My Photos\a.jpg""#]);
 }
 
+/// A native absolute path under the temp dir that nothing creates: `/photos/...` is rooted but
+/// not absolute on Windows, where the helpers would prepend the current drive.
+fn reveal_fixture(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(name)
+}
+
+/// Issue #4652: reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file manager
+/// selects the file instead of opening its folder. The exact spelling is POSIX.
+#[cfg(unix)]
+#[test]
+fn file_uris_encode_for_show_items() {
+    assert_eq!(file_uri("/photos/IMG_0001.CR3"), "file:///photos/IMG_0001.CR3");
+    assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
+    assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
+    assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+}
+
+/// Platform-neutral part of the URI contract: a native absolute path stays a `file://` URI whose
+/// reserved bytes are percent-encoded, so no space, `#` or non-ASCII byte reaches D-Bus raw.
+#[test]
+fn file_uris_escape_reserved_bytes_for_native_paths() {
+    let path = reveal_fixture("lc-uri-fixture").join("My Photos").join("a#b café.jpg");
+    let uri = file_uri(&path.to_string_lossy());
+    assert!(uri.starts_with("file://"), "got {uri}");
+    assert!(uri.ends_with("a%23b%20caf%C3%A9.jpg"), "got {uri}");
+    assert!(uri.contains("My%20Photos"), "got {uri}");
+    assert!(uri.is_ascii() && !uri.contains(' ') && !uri.contains('#'), "got {uri}");
+}
+
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). A missing file still resolves (no
+/// `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(!uri.starts_with("file://settings"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.len() > "file://settings/logs/lightcraft.log".len(), "the working directory must be prepended, got {uri}");
+    assert!(uri.ends_with("lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(!missing.starts_with("file://nowhere"), "missing file must still resolve, got {missing}");
+    assert!(missing.contains("nowhere-lightcraft-relative"), "got {missing}");
+    assert!(missing.ends_with("a%20b.jpg"), "got {missing}");
+    #[cfg(unix)]
+    {
+        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/lightcraft.log"), "got {uri}");
+        assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+    }
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    let resolved = |dir: &str| {
+        let dir = std::path::Path::new(dir);
+        dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative")
+    };
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0]);
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0]);
+}
+
+/// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
+/// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
+/// would otherwise cost two reply timeouts on one UI command).
+#[test]
+fn batch_reveal_falls_back_without_a_second_show_items() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::{Cell, RefCell};
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let folder = reveal_fixture("nowhere-lightcraft-batch");
+    let paths = [folder.join("a.jpg"), folder.join("b.jpg")].map(|p| p.to_string_lossy().to_string());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
+    assert_eq!(opened.borrow().as_slice(), [folder.to_string_lossy().to_string()]);
+}
+
+/// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+#[test]
+fn single_reveal_selects_or_falls_back_to_its_parent() {
+    use platform::{parent_dir_for, reveal_one_with};
+    use std::cell::{Cell, RefCell};
+    let file = reveal_fixture("nowhere-lightcraft-single").join("a.jpg").to_string_lossy().to_string();
+    // success: selected, no folder opened
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert!(opened.borrow().is_empty());
+    // failure: one attempt, then the parent opens
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&file)]);
+}
+
 #[test]
 fn a_control_port_that_is_not_a_number_is_ignored() {
     assert_eq!(control_port_from("--control", Some("7980".into())), Some(7980));

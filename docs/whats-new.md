@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in your file manager (Dolphin,
+  Nautilus, Thunar…) instead of opening only its folder; a file manager that can't select opens the folder as before.
+  The window no longer freezes while the file manager starts or stays open, and a file manager that fails to open
+  shows an error (issue #4652, #4658).
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
