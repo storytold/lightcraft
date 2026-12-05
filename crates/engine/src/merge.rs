@@ -508,10 +508,8 @@ impl Session {
                 if *deleted {
                     return false;
                 }
-                let bytes = match &self.media.file_bytes {
-                    Some(read) => read(path).ok(),
-                    None => crate::file_access::check_read(path).ok().and_then(|_| std::fs::read(path).ok()),
-                };
+                // (a host's reader is asked under the roots too, like the disk)
+                let bytes = read_file(self.media.file_bytes.as_ref(), path).ok();
                 bytes.is_some_and(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string() == output_hash)
             })
             .cloned();

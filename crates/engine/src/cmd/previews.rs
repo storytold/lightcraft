@@ -853,8 +853,9 @@ fn smart_run(
                         crate::smart::encode_with_lens_key(&src.image, Some(&info), lens_key)
                     })
                     .and_then(|b| {
-                        // (the proxy is judged where it will lie, under the roots of the thread that builds it)
-                        if confine {
+                        // (the proxy is judged where it will lie, under the roots of the thread that builds it; a link may
+                        // have appeared while the original was decoded)
+                        if confine || through_link(dir, &path) {
                             crate::file_access::check_write(&path)?;
                         }
                         let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
