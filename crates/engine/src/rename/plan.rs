@@ -237,7 +237,10 @@ impl Session {
         let shares = self.stem_shares(fs, &moves);
         let steps = self.commits();
         if let Err(e) = move_all_shared(fs, &moves, &shares) {
+            // the sidecars of the files that stayed moved went with them: LightCraft's own work, not another app's change
+            let stuck: Vec<String> = e.stuck.iter().map(|m| m.1.clone()).collect();
             let message = self.follow_stuck(&op, e, true).0;
+            self.note_own_sidecars_of(stuck.iter().map(String::as_str));
             self.keep_stem_shares(steps, shares);
             return Err(EngineError::Other(message));
         }

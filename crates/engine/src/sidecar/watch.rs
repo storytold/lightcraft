@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{file_path, sidecar_candidates};
+use super::file_path;
 use crate::{Result, Session};
 
 /// How long a sidecar's (size, mtime) must stay the same before it is read.
@@ -44,6 +44,10 @@ struct Watched {
     /// outlives a listing that was taken before the file existed (a worker thread lists, then LightCraft's own
     /// write lands, then the old listing arrives).
     gone_since: Option<f64>,
+    /// Reads of this `seen` that failed, and the earliest time (the caller's clock) to try again: the file may
+    /// have been unreachable for a moment.
+    failures: u32,
+    retry_at: f64,
 }
 
 /// The sidecars being followed, by path.
@@ -110,23 +114,28 @@ impl Session {
             return;
         }
         let Some(f) = std::fs::metadata(path).ok().and_then(|m| fingerprint(&m)) else { return };
-        let w = Watched { seen: f, since: 0.0, handled: Some(f), reported: false, gone_since: None };
+        let w = Watched { seen: f, since: 0.0, handled: Some(f), reported: false, gone_since: None, failures: 0, retry_at: 0.0 };
         self.sidecar_watch.files.insert(path.to_string_lossy().to_string(), w);
     }
 
     /// Remember the sidecars that LightCraft itself moved or copied next to `files` (the photos' new paths): a
     /// rename, a move to another folder, an undo of one, an import that places a photo with its sidecars. The
     /// packets are the ones the library already has (or deliberately left alone): reading them again as another
-    /// app's change could put an older sidecar over edits that were never written.
+    /// app's change could put an older sidecar over edits that were never written. Only the library photos at
+    /// those paths count, and only the names each of them reads (not the stem sidecar a sibling owns).
     pub(crate) fn note_own_sidecars_of<'a>(&mut self, files: impl IntoIterator<Item = &'a str>) {
         if !self.xmp.reread_changed {
             return;
         }
-        for file in files {
-            for c in sidecar_candidates(file, self.xmp.naming) {
-                self.note_own_sidecar(&c);
-            }
-        }
+        let files: HashSet<&str> = files.into_iter().collect();
+        let ids: Vec<u64> = self
+            .catalog
+            .photos()
+            .filter(|p| p.copy_of.is_none())
+            .filter(|p| file_path(p).is_some_and(|f| files.contains(f)))
+            .map(|p| p.id.0)
+            .collect();
+        self.note_own_sidecars_of_photos(&ids);
     }
 
     /// [`Session::note_own_sidecars_of`] for the library's photos stored in `dir` or below (a folder renamed or
@@ -135,23 +144,33 @@ impl Session {
         if !self.xmp.reread_changed {
             return;
         }
-        let files: Vec<String> =
-            self.catalog.photos().filter_map(|p| file_path(p)).filter(|f| Path::new(f).starts_with(dir)).map(str::to_string).collect();
-        self.note_own_sidecars_of(files.iter().map(String::as_str));
+        let ids: Vec<u64> = self
+            .catalog
+            .photos()
+            .filter(|p| p.copy_of.is_none())
+            .filter(|p| file_path(p).is_some_and(|f| Path::new(f).starts_with(dir)))
+            .map(|p| p.id.0)
+            .collect();
+        self.note_own_sidecars_of_photos(&ids);
     }
 
-    /// [`Session::note_own_sidecars_of`] for the photos `ids` (just imported: the import read their sidecars).
+    /// Remember the sidecars of the photos `ids` (just imported: the import read their sidecars), by the names
+    /// each photo reads: a photo that does not own its stem sidecar (`a.JPG` beside `a.CR3`) never has it noted.
     pub(crate) fn note_own_sidecars_of_photos(&mut self, ids: &[u64]) {
         if !self.xmp.reread_changed {
             return;
         }
-        let files: Vec<String> = ids
-            .iter()
-            .filter_map(|id| self.catalog.photo(lightcraft_catalog::PhotoId(*id)))
-            .filter_map(|p| file_path(p))
-            .map(str::to_string)
-            .collect();
-        self.note_own_sidecars_of(files.iter().map(String::as_str));
+        let ids: Vec<lightcraft_catalog::PhotoId> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+        let lookups = self.sidecar_lookups(&ids);
+        let mut paths = Vec::new();
+        for (id, lookup) in ids.iter().zip(lookups) {
+            if let Some(f) = self.catalog.photo(*id).and_then(|p| file_path(p)) {
+                paths.extend(lookup.candidates(f));
+            }
+        }
+        for c in paths {
+            self.note_own_sidecar(&c);
+        }
     }
 
     /// One pass of the sidecar watch over `listing` (path, size, mtime µs), at `at` seconds on the caller's
@@ -168,13 +187,15 @@ impl Session {
         w.primed = true;
         let listed: HashSet<&str> = listing.iter().map(|(p, ..)| p.as_str()).collect();
         // a file the listings stop showing is forgotten after a while, not at once: the listing may be older than
-        // the sidecar LightCraft wrote or moved meanwhile ([`Session::note_own_sidecar`])
+        // the sidecar LightCraft wrote or moved meanwhile ([`Session::note_own_sidecar`]). One that was read or
+        // written is kept (a few bytes): a folder that was away and comes back unchanged is not news, while a
+        // different (size, mtime) still settles and is read.
         w.files.retain(|p, e| {
             if listed.contains(p.as_str()) {
                 e.gone_since = None;
                 return true;
             }
-            at - *e.gone_since.get_or_insert(at) <= 2.0 * SETTLE_SECS
+            e.handled.is_some() || at - *e.gone_since.get_or_insert(at) <= 2.0 * SETTLE_SECS
         });
         let mut due: Vec<&str> = Vec::new();
         let mut waiting = 0;
@@ -186,14 +207,16 @@ impl Session {
                 handled: (!primed).then_some(f),
                 reported: false,
                 gone_since: None,
+                failures: 0,
+                retry_at: 0.0,
             });
             if entry.seen != f {
-                *entry = Watched { seen: f, since: at, handled: entry.handled, reported: false, gone_since: None };
+                *entry = Watched { seen: f, since: at, handled: entry.handled, reported: false, gone_since: None, failures: 0, retry_at: 0.0 };
             }
             if entry.handled == Some(f) {
                 continue;
             }
-            if at - entry.since >= SETTLE_SECS {
+            if at - entry.since >= SETTLE_SECS && at >= entry.retry_at {
                 due.push(path);
             } else {
                 waiting += 1;
@@ -201,26 +224,31 @@ impl Session {
         }
         result["waiting"] = json!(waiting);
         due.sort_unstable();
-        due.truncate(MAX_PER_SCAN);
         if due.is_empty() {
             return Ok(result);
         }
 
-        // the photos behind the due sidecars: only photos in a due folder are looked at
+        // the photos behind the due sidecars, by the names each reads (a raw owns `a.xmp`, its JPEG reads
+        // `a.JPG.xmp`): only photos in a due folder are looked at
         let due_set: HashSet<&str> = due.iter().copied().collect();
         let dirs: HashSet<&Path> = due.iter().filter_map(|p| Path::new(p).parent()).collect();
+        let near: Vec<(lightcraft_catalog::PhotoId, &str)> = self
+            .catalog
+            .photos()
+            .filter(|p| p.copy_of.is_none())
+            .filter_map(|p| Some((p.id, file_path(p)?)))
+            .filter(|(_, f)| Path::new(f).parent().is_some_and(|d| dirs.contains(d)))
+            .collect();
+        let lookups = self.sidecar_lookups(&near.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         let mut photos: Vec<(lightcraft_catalog::PhotoId, Vec<&str>)> = Vec::new();
-        for p in self.catalog.photos().filter(|p| p.copy_of.is_none()) {
-            let Some(orig) = file_path(p).filter(|f| Path::new(f).parent().is_some_and(|d| dirs.contains(d))) else { continue };
-            let paths: Vec<&str> =
-                sidecar_candidates(orig, self.xmp.naming).filter_map(|c| c.to_str().and_then(|c| due_set.get(c).copied())).collect();
+        for ((id, orig), lookup) in near.iter().zip(lookups) {
+            let paths: Vec<&str> = lookup.candidates(orig).filter_map(|c| c.to_str().and_then(|c| due_set.get(c).copied())).collect();
             if !paths.is_empty() {
-                photos.push((p.id, paths));
+                photos.push((*id, paths));
             }
         }
         photos.sort_unstable_by_key(|(id, _)| id.0);
 
-        let mut read_ids = Vec::new();
         let mut skipped = Vec::new();
         // paths with a skipped photo stay due (and are mentioned once)
         let mut held: HashSet<&str> = HashSet::new();
@@ -230,16 +258,21 @@ impl Session {
                 if paths.iter().any(|p| self.sidecar_watch.files.get(*p).is_some_and(|w| !w.reported)) {
                     skipped.push(id.0);
                 }
-            } else {
-                read_ids.push(id.0);
             }
         }
+        // the limit counts what can be read: paths that are held must not use it up
+        let chosen: HashSet<&str> = due.iter().copied().filter(|p| !held.contains(p)).take(MAX_PER_SCAN).collect();
+        let read_photos: Vec<&(lightcraft_catalog::PhotoId, Vec<&str>)> =
+            photos.iter().filter(|(id, paths)| !self.unsaved_sidecars.contains(id) && paths.iter().any(|p| chosen.contains(p))).collect();
+        let read_ids: Vec<u64> = read_photos.iter().map(|(id, _)| id.0).collect();
+        let mut before: HashMap<&str, Option<Fingerprint>> = HashMap::new();
         for path in &due {
             if let Some(w) = self.sidecar_watch.files.get_mut(*path) {
                 if held.contains(path) {
                     w.reported = true;
-                } else {
-                    // read below, or no photo of the library: either way this version is dealt with
+                } else if chosen.contains(path) {
+                    // read below, or no photo of the library: either way this version is dealt with (unless the read fails)
+                    before.insert(path, w.handled);
                     w.handled = Some(w.seen);
                 }
             }
@@ -248,7 +281,25 @@ impl Session {
         if read_ids.is_empty() {
             return Ok(result);
         }
-        let r = crate::cmd::xmp::read(self, &json!({"ids": read_ids, "onlyChanged": true}))?;
+        let r = crate::cmd::xmp::read(self, &json!({"ids": read_ids, "onlyChanged": true}));
+        // a read that failed (the file unreachable for a moment, a partial copy) is tried again, later each time
+        let failed_ids: HashSet<u64> = match &r {
+            Ok(r) => r["failed"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_u64()).collect(),
+            Err(_) => read_ids.iter().copied().collect(),
+        };
+        for (id, paths) in read_photos {
+            if !failed_ids.contains(&id.0) {
+                continue;
+            }
+            for path in paths.iter().filter(|p| chosen.contains(*p)) {
+                if let (Some(w), Some(prev)) = (self.sidecar_watch.files.get_mut(*path), before.get(path)) {
+                    w.handled = *prev;
+                    w.failures += 1;
+                    w.retry_at = at + (SETTLE_SECS * f64::from(1u32 << w.failures.min(7))).min(300.0);
+                }
+            }
+        }
+        let r = r?;
         let ids = |k: &str| r[k].as_array().into_iter().flatten().filter_map(|e| e["id"].as_u64()).collect::<Vec<_>>();
         result["updated"] = json!(ids("read"));
         result["unchanged"] = json!(ids("unchanged").len());

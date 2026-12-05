@@ -109,7 +109,12 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
         next.auto_write = v.as_bool().ok_or_else(|| bad(C, "`autoWrite` must be true or false"))?;
     }
     if let Some(v) = given("rereadChanged") {
-        next.reread_changed = v.as_bool().ok_or_else(|| bad(C, "`rereadChanged` must be true or false"))?;
+        let r = v.as_bool().ok_or_else(|| bad(C, "`rereadChanged` must be true or false"))?;
+        if s.xmp.reread_changed != r {
+            // what was followed while it was on (or off) says nothing about what changed meanwhile: start from what is there
+            s.sidecar_watch = Default::default();
+        }
+        next.reread_changed = r;
     }
     if let Some(n) = text("naming", "stem|full")? {
         next.naming = match n {
