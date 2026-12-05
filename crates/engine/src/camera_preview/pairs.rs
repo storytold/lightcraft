@@ -152,13 +152,19 @@ pub(super) fn fit_tone_with_shadows(
         return original.map(|tone| extend_toe(&tone));
     }
     let training = eligible.iter().filter(|(_, _, held)| !held).map(|(x, y, _)| (*x, *y)).collect();
-    let Some(candidate) = fit.fit(training) else { return original.map(|tone| extend_toe(&tone)) };
     let error = |tone: &CameraTone| -> f64 {
         held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).powf(1.0 / 2.2) - y[0].powf(1.0 / 2.2)).powi(2)).sum()
     };
+    let extend_if_helpful = |tone: CameraTone| -> CameraTone {
+        let extended = extend_toe(&tone);
+        let after = error(&extended);
+        if after.is_finite() && after < error(&tone) { extended } else { tone }
+    };
+    let Some(candidate) = fit.fit(training) else { return original.map(extend_if_helpful) };
     // A wider histogram must also help independent dark pixels, not just redistribute the
     // knots. Compare the raw fits before extending the toe so measured dark pairs are never
-    // rejected in favour of extrapolation. The usual held-out gates still check the completed
+    // rejected in favour of extrapolation, then accept `extend_toe` only if it lowers the
+    // independent dark holdout error further. The usual held-out gates still check the completed
     // look on the colour pairs.
     if let Some(old) = original {
         let (before, after) = (error(&old), error(&candidate));
@@ -166,10 +172,10 @@ pub(super) fn fit_tone_with_shadows(
             eprintln!("[profile] camera toe: {dark} dark pairs, held-out error {before:.5} -> {after:.5}");
         }
         if !after.is_finite() || after >= before * 0.99 {
-            return Some(extend_toe(&old));
+            return Some(extend_if_helpful(old));
         }
     }
-    Some(extend_toe(&candidate))
+    Some(extend_if_helpful(candidate))
 }
 
 /// Whether a matrix fitted to one photo's camera JPEG can be a camera's colour: in every row the

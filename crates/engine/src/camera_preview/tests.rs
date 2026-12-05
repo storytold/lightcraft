@@ -2419,22 +2419,9 @@ fn assert_lowered(fitted: &CameraLook, fixed: &CameraLook, what: &str) {
         let x = 0.001 * 1.005f32.powi(i);
         assert!(fixed.tone.apply(x) <= fitted.tone.apply(x) + 1e-5, "{what} at {x}: {} > {}", fixed.tone.apply(x), fitted.tone.apply(x));
     }
-    // V5's shoulder stays below too whenever the lowered last segment's slope over its squared gap to
-    // white is at most the fitted one's (`dro_off` doesn't enforce it, so V1 to V4 keep their curve;
-    // issue #1632)
-    if v5_bounded(&fixed.tone, &fitted.tone) {
-        assert!(v5_below(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve under V5");
-    }
-}
-
-/// Whether the last segment of `a`, over its squared gap to white, is at most `b`'s: then `a`'s V5
-/// shoulder ([`CameraTone::apply_rolloff`]) is nowhere above `b`'s (issue #1632).
-fn v5_bounded(a: &CameraTone, b: &CameraTone) -> bool {
-    let rate = |t: &CameraTone| {
-        let k = t.knots();
-        ((k[31][1] - k[30][1]) / (k[31][0] - k[30][0])).max(0.0) / (1.0 - k[31][1]).powi(2)
-    };
-    rate(a) <= rate(b)
+    // V5's shoulder stays below the fitted curve unconditionally as well (`dro_off` constrains
+    // knot 30 to both the V1-V4 and V5 shoulder bounds; issue #1632).
+    assert!(v5_below(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve under V5");
 }
 
 /// Whether `a`'s V5 curve is nowhere brighter than `b`'s, from deep shadows to far past the last knot.
@@ -2520,6 +2507,24 @@ fn the_lowered_curve_stays_below_the_fitted_one_past_its_last_knot() {
     assert_lowered(&fitted, &fixed, "NEX-5T");
     assert!((fitted.tone.apply(0.63) - 0.7405).abs() < 1e-3 && fixed.tone.apply(0.63) <= fitted.tone.apply(0.63));
     assert_ne!(fixed.tone, fitted.tone, "the lifted mid-tones still come down");
+    // A flat last segment whose penultimate knot sits slightly above Sony's DRO-off curve while its
+    // last knot sits below must keep its flat slope so V5 `apply_rolloff` never brightens highlights.
+    let mut flat_tail: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 0.01 * (0.38 / 0.01f32).powf(i as f32 / 29.0);
+        [x, (0.73 * (x / 0.38)).min(0.73)]
+    });
+    flat_tail[30] = [0.3861, 0.74];
+    flat_tail[31] = [0.39, 0.74];
+    let flat_fitted =
+        CameraLook { tone: CameraTone::new(flat_tail).unwrap(), ..dro_test_look(&std::array::from_fn(|i| 0.01 + i as f32 * 0.01), &|x| x) };
+    let flat_fixed = with_dro_off_tone(flat_fitted.clone());
+    assert_lowered(&flat_fitted, &flat_fixed, "flat-tail");
+    assert!(
+        flat_fixed.tone.apply_rolloff(1.56) <= flat_fitted.tone.apply_rolloff(1.56) + 1e-5,
+        "V5 shoulder brightened on flat tail: {} > {}",
+        flat_fixed.tone.apply_rolloff(1.56),
+        flat_fitted.tone.apply_rolloff(1.56)
+    );
     // curves that end at all kinds of scene luminances, slopes and heights relative to Sony's
     let dro_off = sony_dro_off_tone().unwrap();
     let mut seed = 0x9e37_79b9_u32;
@@ -4463,5 +4468,37 @@ fn dro_off_lowers_shadows_below_the_fitted_curves_first_knot() {
         "at 0.008: fixed {} vs dro_off {} vs straight chord {chord_at_008}",
         fixed.tone.apply(0.008),
         dro_off.apply(0.008)
+    );
+}
+
+#[test]
+fn toe_extrapolation_keeps_the_unextended_fit_when_held_out_shadows_disagree() {
+    // 120 linear shadow samples (< 1/32 of 9216, so bin 0's median still sits in the convex
+    // midtones above them) paired with 9096 convex midtone samples: the independent dark holdout
+    // measures y = x and must reject convex toe extrapolation below knot[0].
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 120 {
+            let x = 0.002 + (i as f32 / 119.0) * 0.012;
+            *src = [x; 3];
+            *dst = [x; 3];
+        } else {
+            let t = ((i - 120) * 7919 % 9096) as f32 / 9095.0;
+            let x = 0.015 + t * 0.40;
+            let y = (0.015 * (x / 0.015).powf(1.8)).min(0.84);
+            *src = [x; 3];
+            *dst = [y; 3];
+        }
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, f32::NEG_INFINITY, None, false).unwrap();
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+    let extended = extend_toe(&selected);
+    assert_ne!(extended, selected, "unconstrained extend_toe would bend the curve below knot[0]");
+    assert!(
+        (selected.apply(0.006) - 0.006).abs() < (extended.apply(0.006) - 0.006).abs() * 0.5,
+        "held-out linear shadows must keep the unextended fit at 0.006: selected {} vs extended {}",
+        selected.apply(0.006),
+        extended.apply(0.006)
     );
 }
