@@ -193,8 +193,11 @@ impl Backend for Live {
             }
             Route::Headless(session) => {
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-                // this call's hook, or none: a hook from an earlier export must not stay
-                session.set_progress(self.progress.take());
+                // the tool call's hook stays with the session until its export takes it: an export
+                // of one photo first selects it, a call that must not drop the hook
+                if let Some(hook) = self.progress.take() {
+                    session.set_progress(Some(hook));
+                }
                 session.call(method, params)
             }
         }
@@ -210,6 +213,12 @@ impl Backend for Live {
     }
 
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
+        // the end of a tool call: a hook its export didn't take (it failed before) doesn't stay
+        if hook.is_none()
+            && let Some(Route::Headless(session)) = self.shared.current()
+        {
+            session.lock().unwrap_or_else(PoisonError::into_inner).set_progress(None);
+        }
         self.progress = hook;
     }
 
@@ -421,6 +430,31 @@ mod tests {
         ALLOWED.store(false, Ordering::SeqCst);
         assert!(live.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
         assert_eq!(OPENED.load(Ordering::SeqCst), 1, "a second session replaced the first");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An export of one photo by `id` on the session without a window reports its progress: the
+    /// tool first selects the photo, and that call must not drop the export's hook.
+    #[test]
+    fn an_export_by_id_keeps_its_progress_hook() {
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = temp("export-progress");
+        let mut cfg = LiveConfig::new(dir.clone(), Box::new(|| Ok(Headless::demo())));
+        cfg.allowed = || false;
+        let mut live = Live::new(cfg);
+        let photos = live.call("engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})).unwrap();
+        let id = photos.pointer("/photos/0/id").or_else(|| photos.pointer("/0/id")).and_then(Value::as_u64);
+        let id = id.unwrap_or_else(|| panic!("a demo photo: {photos}"));
+        live.set_progress(Some(Box::new(|_, _, _| {
+            REPORTS.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let r = crate::call_tool(&mut live, "export", &json!({"id": id, "dir": out.to_string_lossy(), "longEdge": 64})).to_value();
+        assert_eq!(r["isError"], json!(false), "{r}");
+        assert!(REPORTS.load(Ordering::SeqCst) > 0, "the export ran without its progress hook");
+        live.set_progress(None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
