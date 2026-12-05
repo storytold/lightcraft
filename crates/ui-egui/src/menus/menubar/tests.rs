@@ -513,7 +513,7 @@ fn show_in_finder_reveals_the_selection() {
         Some(lightcraft_engine::catalog::Source::File { path }) => path,
         other => panic!("the active photo has a file: {other:?}"),
     };
-    assert_eq!(single.lock().unwrap().as_slice(), [active_path.clone()]);
+    assert_eq!(single.lock().unwrap().as_slice(), std::slice::from_ref(&active_path));
     assert_eq!(r["path"].as_str(), Some(active_path.as_str()));
     // a reveal that fails after it started (no opener, no file manager) is toasted, not lost
     photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Err("opening the folder failed: exit status: 1".to_string())));
