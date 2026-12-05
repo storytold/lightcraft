@@ -298,6 +298,8 @@ pub(crate) struct ImportIndex {
     pub(crate) collection_owners: BTreeMap<String, String>,
 }
 
+/// Read the Lightroom import index at `path`, after a read check. No path, or no file there,
+/// gives an empty index; an index over 16 MiB or one that doesn't parse is an error.
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     match path {
         Some(path) => {
@@ -374,6 +376,7 @@ pub(crate) fn validate_for_job(data: &CatalogImport) -> Result<(), String> {
     validate(data)
 }
 
+/// Read the whole file at `path` (a catalog's `-wal`), refusing one larger than [`MAX_FILE`].
 fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     // The caller checked the catalog the operator named. This also reads the `-wal` beside an

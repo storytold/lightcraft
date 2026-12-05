@@ -95,6 +95,7 @@ impl MoveFs for RealFs {
         p.is_file()
     }
 
+    /// Whether `a` and `b` are one file. `false` when either may not be read or looked at.
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         if a == b {
             return true;

@@ -324,6 +324,7 @@ pub(crate) fn reject_other_names(path: &Path) -> Result<(), String> {
     one_name(path)
 }
 
+/// Refuse `path` if it is a file with more than one name, or if its names cannot be counted.
 fn one_name(path: &Path) -> Result<(), String> {
     match has_other_names(path) {
         Ok(false) => Ok(()),
