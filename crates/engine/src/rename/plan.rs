@@ -225,6 +225,9 @@ impl Session {
         {
             let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
             let moved_back = move_all_shared(fs, &back, &shares);
+            // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
+            // decisions; a step that was not committed is not there to take them)
+            self.keep_stem_shares(steps, shares);
             if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
                 && let Some(rest) = self.undo.last().map(|step| step.op.clone())
             {
