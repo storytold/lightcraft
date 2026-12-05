@@ -229,20 +229,86 @@ pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, Strin
     start_final(app, &opts)
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewedBracket {
+    pub photos: Vec<PhotoId>,
+    pub included: bool,
+}
+
+pub fn open_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    let plan = app.session.hdr_batch_plan(&ids);
+    let count = plan.sets.len();
+    let unmatched = plan.unmatched.len();
+    let sets = plan.sets.into_iter().map(|photos| ReviewedBracket { photos, included: true }).collect();
+    app.ui.dialog = Some(crate::state::Dialog::MergeHdrBatch { ids, sets, unmatched, library: app.session.library_generation() });
+    Ok(json!({"sets": count, "unmatched": unmatched}))
+}
+
+pub fn batch_body(app: &mut LightcraftApp, ui: &mut egui::Ui, sets: &mut [ReviewedBracket], unmatched: usize) {
+    use crate::i18n::{tr, tr_format};
+    if sets.is_empty() {
+        ui.label(tr("No HDR bracket sets were found. Select photo stacks or photos taken close together at different exposures."));
+        return;
+    }
+    if unmatched > 0 {
+        ui.label(tr_format!("Selected photos outside any bracket set: {unmatched}", unmatched = unmatched));
+    }
+    for (index, set) in sets.iter_mut().enumerate() {
+        if index > 0 {
+            ui.separator();
+        }
+        let number = index + 1;
+        let count = set.photos.len();
+        ui.push_id(number, |ui| {
+            let id = format!("hdr-batch:set:{number}");
+            let label = tr_format!("Bracket set {number} ({count} photos)", number = number, count = count);
+            let shown = Checkbox::new(Bind::bound(&mut set.included)).id_salt(&id).label(label).show(ui);
+            if !measuring(ui) {
+                crate::widgets::register_response(id, shown.response.interact_rect, &shown.response);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for &id in &set.photos {
+                    batch_source(app, ui, id);
+                }
+            });
+        });
+    }
+}
+
+fn batch_source(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id) else { return };
+    let name = photo.file_name.clone();
+    let caption_height = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
+    let height = 64.0 + ui.spacing().item_spacing.y + caption_height;
+    ui.allocate_ui_with_layout(egui::vec2(100.0, height), egui::Layout::top_down(egui::Align::Center), |ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 64.0), egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            crate::panels::grid::request_thumb(app, id, 192, 10);
+            if let Some(texture) = app.renderer.thumb(id) {
+                let size = egui::vec2(texture.size[0] as f32, texture.size[1] as f32);
+                let fit = (rect.width() / size.x).min(rect.height() / size.y);
+                let dest = egui::Rect::from_center_size(rect.center(), size * fit);
+                ui.place(dest, egui::Image::from_texture((texture.id(), dest.size())).alt_text(&name));
+            }
+        }
+        ui.add_sized([96.0, caption_height], egui::Label::new(&name).truncate()).on_hover_text(&name);
+    });
+}
+
 /// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
 /// the other, with the options last used for HDR (the defaults the first time).
 pub fn start_batch(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }
-    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
-    let sets = app.session.catalog.bracket_sets(&ids);
-    if sets.is_empty() {
-        return Err(lightcraft_engine::merge::NO_BRACKET_SETS.into());
-    }
+    let sets = app.session.hdr_batch_sets(p).map_err(|e| e.to_string())?;
     let n = sets.len();
     app.merge.batch = sets.into();
-    next_in_batch(app)?;
+    if let Err(error) = next_in_batch(app) {
+        app.merge.batch.clear();
+        return Err(error);
+    }
     Ok(json!({"started": true, "sets": n}))
 }
 
