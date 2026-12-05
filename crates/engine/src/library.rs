@@ -161,9 +161,8 @@ pub struct Library {
     /// What presets.json holds (see [`PresetsSaved`]).
     presets_saved: PresetsSaved,
     view_written: Vec<u8>,
-    /// Settings files that were unreadable or damaged when the library opened, a lock that couldn't be taken, and an
-    /// upgrade from an older catalog format (`library.info` → `settingsWarnings`; shown by the UI once, see
-    /// [`Session::take_library_warnings`]).
+    /// Settings files that were unreadable or damaged when the library opened (`library.info` →
+    /// `settingsWarnings`; shown by the UI once, see [`Session::take_library_warnings`]).
     pub settings_warnings: Vec<String>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
@@ -953,7 +952,8 @@ impl Session {
             self.tidy_thumbnail_cache();
         }
         let view_written = self.view_json();
-        let upgraded = upgraded_warning(&report);
+        // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store keeps no snapshot for the log to go with)
+        let kept = kept_note(&report.kept, report.damaged.as_ref().filter(|_| report.upgraded_from.is_some() && report.kept_files));
         self.library = Some(Library {
             dir,
             on_disk,
@@ -970,7 +970,7 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: upgraded.into_iter().chain(unlocked_warning(lock.as_ref())).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(kept).chain(settings.warnings).collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             folder,
@@ -1439,9 +1439,8 @@ impl Session {
         written.map_err(EngineError::Other)
     }
 
-    /// Warnings about the open library not handed out yet: its settings files, a lock that
-    /// couldn't be taken, and an upgrade from an older catalog format that older builds can't
-    /// open (the UI shows each once; the CLI and MCP print them on stderr).
+    /// Warnings about the open library not handed out yet: its settings files, and a lock that
+    /// couldn't be taken (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
         let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
@@ -1524,31 +1523,6 @@ fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
          a time, or changes made in one of them can be lost."
             .to_string()
     })
-}
-
-/// The notice for a library written in an older catalog format, which opening it has just rewritten in this build's
-/// ([`LoadReport::upgraded_from`]): older LightCraft builds refuse it from now on, so the user must learn that once,
-/// when it happens. A library already in this format (or a new one) gets none.
-fn upgraded_warning(report: &LoadReport) -> Option<String> {
-    // (a store that keeps nothing an upgrade replaces — the browser's — has no copy of the library as it was to
-    // go back to, so there is nothing to tell: no warning at all)
-    let from = report.upgraded_from.filter(|_| report.kept_files)?;
-    let from = if from == 0 { "an early catalog format".to_string() } else { format!("catalog format v{from}") };
-    let mut warning = format!(
-        "This library was upgraded from {from} to v{} so this version of LightCraft can save to it. Older versions of LightCraft can no longer open it.",
-        lightcraft_catalog::journal::VERSION
-    );
-    // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an
-    // upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store
-    // keeps no snapshot for the log to go with)
-    let kept: Vec<&str> = report.kept.iter().map(String::as_str).chain(report.damaged.as_deref()).collect();
-    if !kept.is_empty() {
-        warning += &format!(
-            " The library as it was is kept beside it as {}: delete it once the earlier version is no longer wanted (docs/catalog-persistence.md, \"Going back to an older version\").",
-            kept.join(" and ")
-        );
-    }
-    Some(warning)
 }
 
 #[cfg(test)]
