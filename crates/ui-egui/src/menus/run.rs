@@ -1936,10 +1936,10 @@ fn find_missing_timeout(p: &Value) -> Result<std::time::Duration, String> {
 }
 
 /// The toast for a finished search, and the result it leaves for a caller that waits.
-fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<lightcraft_engine::cmd::missing::FindPlan, String>) {
+fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<lightcraft_engine::cmd::missing::VerifiedFind, String>) {
     // relinked under the session as it is now: photos relinked meanwhile and files
     // now in use are skipped
-    let r = plan.and_then(|plan| app.run("library.findMissing", plan.to_json()));
+    let r = plan.and_then(|plan| plan.apply(&mut app.session).map_err(|e| e.to_string()));
     match r {
         Ok(v) => {
             let n = v["found"].as_array().map_or(0, Vec::len);
@@ -2021,6 +2021,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
             std::thread::sleep(d);
         }
         lightcraft_engine::cmd::missing::plan_find_missing_within(&candidates, &folder, within.as_deref())
+            .map(|plan| lightcraft_engine::cmd::missing::VerifiedFind::prepare(plan, &candidates))
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;

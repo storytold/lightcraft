@@ -930,6 +930,52 @@ fn find_missing_relinks_virtual_copies_in_one_undo_step() {
     assert_eq!(s.execute("library.missing", &json!({})).unwrap().as_array().unwrap().len(), 1);
 }
 
+/// Applying a completed UI search must not read shared image contents on the caller's thread.
+/// The path can be replaced while the result is in flight, even with its length and mtime preserved.
+#[test]
+fn find_missing_applies_worker_hashes_without_reading_images_on_the_ui_thread() {
+    use crate::cmd::missing::{HASH_READS, VerifiedFind, find_candidates, plan_find_missing};
+    let (dir, mut s, _cleanup) = renamed_and_ambiguous_scene("missing-worker-hash");
+    let original = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let before = s.catalog.photo(copy).unwrap().clone();
+    let folder = dir.join("moved");
+    let target = folder.join("Trip-001.png");
+    let candidates = find_candidates(&s.catalog);
+    let search = || {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let plan = plan_find_missing(&candidates, &folder.to_string_lossy()).unwrap();
+                    VerifiedFind::prepare(plan, &candidates)
+                })
+                .join()
+                .unwrap()
+        })
+    };
+
+    let pending = search();
+    let reads = HASH_READS.get();
+    let r = pending.apply(&mut s).unwrap();
+    assert!(r["found"].as_array().unwrap().iter().any(|f| f["id"] == copy.0), "{r}");
+    assert_eq!(HASH_READS.get(), reads, "applying the worker result read image contents");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap(), &before);
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), before.library_file());
+
+    let pending = search();
+    let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&target).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::rename(&target, dir.join("old.png")).unwrap();
+    std::fs::write(&target, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&target).unwrap().set_modified(modified).unwrap();
+    let r = pending.apply(&mut s).unwrap();
+    assert!(!r["found"].as_array().unwrap().iter().any(|f| f["id"] == copy.0), "{r}");
+    assert_eq!(s.catalog.photo(copy).unwrap(), &before);
+}
+
 /// A located sibling may share its file; unrelated ownership blocks both new and stale plans.
 #[test]
 fn find_missing_virtual_copies_can_use_a_relinked_sibling_but_not_an_unrelated_photo() {

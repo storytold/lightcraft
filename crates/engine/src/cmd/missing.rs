@@ -3,6 +3,9 @@
 //! searching a folder for files with the same name and size, or the same content
 //! (`library.findMissing`).
 
+mod verified;
+pub use verified::VerifiedFind;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -157,8 +160,15 @@ pub(crate) fn file_hash(path: &str) -> Option<String> {
     hash_reader(file.take(meta.len()))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static HASH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The content hash of what `r` gives, read in pieces (the hash import computes of the whole).
 pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
+    #[cfg(test)]
+    HASH_READS.set(HASH_READS.get() + 1);
     let mut hasher = lightcraft_preview::Hasher128::new();
     let mut piece = vec![0u8; 1 << 16];
     loop {
@@ -319,7 +329,7 @@ pub struct FoundFile {
 impl FoundFile {
     /// An original-based match follows its original's live location. A hash-based match
     /// must still identify the current file before it can share another family member's path.
-    fn can_share(&self, photo: &Photo, hashes: &mut HashMap<String, Option<String>>) -> bool {
+    fn can_share(&self, photo: &Photo, hash_of: &mut impl FnMut(&str) -> Option<String>) -> bool {
         if self.by == MatchBy::Original {
             return true;
         }
@@ -327,7 +337,7 @@ impl FoundFile {
         if self.by == MatchBy::Name && self.verified_name_hash.as_deref() != Some(expected) {
             return false;
         }
-        hashes.entry(self.to.clone()).or_insert_with(|| file_hash(&self.to)).as_deref() == Some(expected)
+        hash_of(&self.to).as_deref() == Some(expected)
     }
 }
 
@@ -574,7 +584,7 @@ pub fn plan_find_missing_within(candidates: &[FindCandidate], folder: &str, with
 /// Related originals and copies may share it; duplicate plan entries never relink a photo twice.
 /// A copy matched through its original is skipped if that original was moved or removed meanwhile.
 /// `missing` is the plan's count, corrected for what changed among the photos the plan names.
-fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
+fn commit_find(s: &mut Session, mut plan: FindPlan, mut hash_of: impl FnMut(&str) -> Option<String>) -> Result<Value> {
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     let mut owners = FileOwners::default();
     for p in s.catalog.photos() {
@@ -588,6 +598,7 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
     plan.found.sort_by_key(|f| matches!(f.by, MatchBy::Original));
     let mut accepted_originals = HashMap::new();
     let mut shared_hashes = HashMap::new();
+    let mut shared_hash = |path: &str| shared_hashes.entry(path.to_owned()).or_insert_with(|| hash_of(path)).clone();
     let mut found: Vec<FoundFile> = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -608,7 +619,7 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
         if !file_matches
             || !original_still_matches
             || !owners.available(&f.to, master)
-            || (!owners.unclaimed(&f.to) && !f.can_share(p, &mut shared_hashes))
+            || (!owners.unclaimed(&f.to) && !f.can_share(p, &mut shared_hash))
         {
             missing = missing.saturating_add(1);
             continue;
@@ -637,12 +648,13 @@ fn commit_find(s: &mut Session, mut plan: FindPlan) -> Result<Value> {
 /// thread returned, as `{found, missing, ambiguous}`), only the relinking is done.
 fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissing";
-    if p.get("found").is_some_and(Value::is_array) {
-        return commit_find(s, FindPlan::from_json(p));
-    }
-    let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
-    let plan = plan_find_missing(&find_candidates(&s.catalog), folder).map_err(|e| bad(C, e))?;
-    commit_find(s, plan)
+    let plan = if p.get("found").is_some_and(Value::is_array) {
+        FindPlan::from_json(p)
+    } else {
+        let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
+        plan_find_missing(&find_candidates(&s.catalog), folder).map_err(|e| bad(C, e))?
+    };
+    commit_find(s, plan, file_hash)
 }
 
 /// Missing-file queries and the undoable locate/find commands shared by every frontend.
