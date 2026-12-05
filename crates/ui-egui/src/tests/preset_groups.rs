@@ -87,13 +87,13 @@ fn a_stale_group_deletion_deletes_nothing() {
     let (mut h, ids) = app();
     let library = h.app.session.library_generation();
     for stale in [
-        Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 3, library: library + 1 },
-        Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 2, library },
+        Dialog::DeletePresetGroup { name: "AAA Mine".into(), ids: ids.clone(), library: library + 1 },
+        Dialog::DeletePresetGroup { name: "AAA Mine".into(), ids: ids[..2].to_vec(), library },
     ] {
         assert!(crate::dialogs::confirm_dialog(&mut h.app, &stale).is_err());
         assert!(h.app.session.presets.iter().any(|p| p.id == ids[0]), "the presets stay");
     }
-    let asked = Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 3, library };
+    let asked = Dialog::DeletePresetGroup { name: "AAA Mine".into(), ids: ids.clone(), library };
     crate::dialogs::confirm_dialog(&mut h.app, &asked).unwrap();
     assert!(!h.app.session.presets.iter().any(|p| p.id == ids[0]));
 }
@@ -103,7 +103,7 @@ fn a_stale_group_deletion_deletes_nothing() {
 fn a_refused_group_deletion_says_why() {
     let (mut h, ids) = app();
     let library = h.app.session.library_generation();
-    h.app.ui.dialog = Some(Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 3, library: library + 1 });
+    h.app.ui.dialog = Some(Dialog::DeletePresetGroup { name: "AAA Mine".into(), ids: ids.clone(), library: library + 1 });
     frames(&mut h);
     click(&mut h, "button:dialogOk", json!({}));
     assert!(h.app.ui.dialog.is_none(), "the question closes");
@@ -141,7 +141,7 @@ fn renaming_a_padded_group_unchanged_keeps_its_name() {
 fn deleting_a_group_of_one_preset_says_so() {
     let (mut h, _) = app();
     let library = h.app.session.library_generation();
-    h.app.ui.dialog = Some(Dialog::DeletePresetGroup { name: "AAA Mine".into(), count: 1, library });
+    h.app.ui.dialog = Some(Dialog::DeletePresetGroup { name: "AAA Mine".into(), ids: vec!["one".into()], library });
     frames(&mut h);
     assert!(h.painted_text().iter().any(|t| t.contains("its only preset")), "{:?}", h.painted_text());
     assert!(!h.painted_text().iter().any(|t| t.contains("1 presets")));
@@ -153,7 +153,7 @@ fn deleting_a_group_with_presets_asks_and_built_in_groups_offer_no_delete() {
     let (mut h, _) = app();
     click(&mut h, "presetGroup:AAA Mine", json!({"button": "right"}));
     click(&mut h, "presetGroupMenu:delete", json!({}));
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::DeletePresetGroup { name, count: 3, .. }) if name == "AAA Mine"));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::DeletePresetGroup { name, ids: asked, .. }) if name == "AAA Mine" && asked.len() == 3));
     h.app.ui.dialog = None;
     frames(&mut h);
 

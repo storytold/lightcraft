@@ -98,11 +98,7 @@ fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // what the person was asked about: presets moved in since then aren't deleted unseen
     if let Some(expect) = p.get("expect") {
-        // a count that can't be read must not turn the check off
-        let expected = expect.as_u64().ok_or_else(|| bad(C, "expect must be a whole number"))?;
-        if expected != held as u64 {
-            return Err(bad(C, format!("the group now holds {held} presets, not {expected}")));
-        }
+        expect_holds(s, &name, held, expect)?;
     }
     if held > 0 {
         s.presets.retain(|x| x.group != name);
@@ -110,6 +106,28 @@ fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
     s.presets.remove_created_group(&name);
     s.presets.set_favorite_group(&name, false);
     Ok(json!({"deleted": held}))
+}
+
+/// `expect` against what group `name` holds now: the ids of the presets it should hold, or how many. A preset
+/// swapped for another leaves the count as it was, so the ids are what the panel sends. One that can't be
+/// read refuses rather than turning the check off.
+fn expect_holds(s: &Session, name: &str, held: usize, expect: &Value) -> Result<()> {
+    const C: &str = "preset.deleteGroup";
+    if let Some(ids) = expect.as_array() {
+        let mut expected = ids.iter().map(|v| v.as_str().ok_or_else(|| bad(C, "expect must list preset ids"))).collect::<Result<Vec<_>>>()?;
+        let mut now: Vec<&str> = s.presets.iter().filter(|x| x.group == name).map(|x| x.id.as_str()).collect();
+        expected.sort_unstable();
+        now.sort_unstable();
+        if expected != now {
+            return Err(bad(C, "the group's presets changed since you were asked"));
+        }
+        return Ok(());
+    }
+    let expected = expect.as_u64().ok_or_else(|| bad(C, "expect must be a whole number or a list of preset ids"))?;
+    if expected != held as u64 {
+        return Err(bad(C, format!("the group now holds {held} presets, not {expected}")));
+    }
+    Ok(())
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -146,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Preset Group",
             [],
             None,
-            "{name, expect?: how many presets it should hold} → {deleted} — the group and the user presets in it; refused for a group holding built-in presets, and when `expect` is given and wrong",
+            "{name, expect?: the ids of the presets it should hold, or how many} → {deleted} — the group and the user presets in it; refused for a group holding built-in presets, and when `expect` is given and wrong",
             always,
             delete_group
         ),
