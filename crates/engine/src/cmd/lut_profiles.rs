@@ -82,9 +82,9 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                 Ok(t) => out.push((stem(path), t, None)),
                 Err(e) => failed.push(json!([stem(path), e.to_string()])),
             }
-        } else if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp")) {
-            // (a .dcp is a camera profile: `dcp_profiles::import_files` takes it)
-            failed.push(json!([stem(path), "not a .cube, .dcp or .zip file"]));
+        } else if !super::dcp_profiles::is_camera_profile_file(path) {
+            // (a .dcp, .icc or .icm is a camera profile: `dcp_profiles::import_files` takes it)
+            failed.push(json!([stem(path), "not a .cube, .dcp, .icc or .zip file"]));
         }
     }
     (out, failed)
@@ -141,7 +141,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.lut_profiles.push(LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file });
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
-    // camera profiles (.dcp) among them
+    // camera profiles (.dcp, camera .icc / .icm) among them
     let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
     imported.extend(cameras);
     failed.extend(camera_failed);
@@ -158,13 +158,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel}], failed}",
+            "{paths: [.cube / .dcp / .icc file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded; so do camera ICC profiles (.icc / .icm, device class input, matrix with linear curves; icc: ids), whose matrix develops the raw's white-balanced RGB while white balance stays the file's (display and colour-space profiles such as sRGB or Adobe RGB are refused: they are export and display settings) → {imported: [{id, name, group | cameraModel}], failed}",
             always,
             import
         ),
-        cmd!("profile.deleteImported", "Delete Imported Profile", [], None, "{id: lut:… | dcp:…}", always, |s, p| {
+        cmd!("profile.deleteImported", "Delete Imported Profile", [], None, "{id: lut:… | dcp:… | icc:…}", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.deleteImported", "missing id"))?.to_string();
-            if super::dcp_profiles::is_dcp_id(&id) {
+            if super::dcp_profiles::is_camera_profile_id(&id) {
                 return s.execute("profile.deleteCamera", p);
             }
             let Some(i) = s.lut_profiles.iter().position(|x| x.id == id) else {
