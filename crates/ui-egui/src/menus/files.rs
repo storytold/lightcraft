@@ -55,15 +55,63 @@ pub fn reveal_label() -> &'static str {
 /// attached to a report without hunting for the settings folder (#260).
 pub(super) fn open_log_folder(app: &mut LightcraftApp) -> Result<Value, String> {
     let path = app.services.log_file.clone().ok_or("this session keeps no log file")?;
-    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
-    reveal(&path)?;
-    Ok(json!({"path": path}))
+    #[cfg(target_os = "linux")]
+    {
+        let service = app.services.reveal.take().ok_or("not available here")?;
+        let sent = path.clone();
+        spawn_linux_reveal(
+            app,
+            service,
+            move |mut service| {
+                let result = service(&sent);
+                (service, result)
+            },
+            |app, service| app.services.reveal = Some(service),
+            json!({"path": path, "background": true}),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+        reveal(&path)?;
+        Ok(json!({"path": path}))
+    }
+}
+
+/// Linux file-manager reveal runs on a background task: the D-Bus round trip can take up to the
+/// 2 s method timeout on a cold start, and must not stop the window (issue #4658). A definitive
+/// failure (neither the file manager nor `xdg-open` worked) toasts on completion instead of
+/// reporting success (reviews on #4653 and #4661); the command result only says asked.
+#[cfg(target_os = "linux")]
+fn spawn_linux_reveal<S: Send + 'static>(
+    app: &mut LightcraftApp,
+    service: S,
+    work: impl FnOnce(S) -> (S, Result<(), String>) + Send + 'static,
+    restore: impl FnOnce(&mut LightcraftApp, S) + Send + 'static,
+    ok: Value,
+) -> Result<Value, String> {
+    crate::tasks::spawn(
+        app,
+        "Show in File Manager",
+        Some("reveal"),
+        move || work(service),
+        move |app, ctx, outcome| {
+            let (service, result) = outcome;
+            restore(app, service);
+            if let Err(e) = result {
+                app.toast_error(ctx, e);
+            }
+        },
+    )?;
+    Ok(ok)
 }
 
 /// Reveal the selected photos' originals in the system file manager (issue #4652).
 /// `{ids}` / `{id}` or, when omitted, the selection: on hosts with `reveal_many` (Linux
 /// `FileManager1.ShowItems`) every file is selected in one window, otherwise the active photo
-/// is revealed as before (macOS `open -R`, Windows `explorer /select`).
+/// is revealed as before (macOS `open -R`, Windows `explorer /select`). On Linux the reveal runs
+/// on a background task (see `spawn_linux_reveal`): the result only says asked, and a failure
+/// toasts.
 pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let ids = app.session.targets(p).map_err(|e| e.to_string())?;
     if ids.is_empty() {
@@ -78,10 +126,21 @@ pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value
     if paths.is_empty() {
         return Err("none of the selected photos has a file (demo scene)".into());
     }
-    if let Some(reveal_many) = app.services.reveal_many.as_mut() {
-        reveal_many(&paths)?;
+    #[cfg(target_os = "linux")]
+    if app.services.reveal_many.is_some() {
+        let service = app.services.reveal_many.take().ok_or("not available here")?;
         let first = paths.first().cloned().unwrap_or_default();
-        return Ok(json!({"path": first, "paths": paths}));
+        let sent = paths.clone();
+        return spawn_linux_reveal(
+            app,
+            service,
+            move |mut service| {
+                let result = service(&sent);
+                (service, result)
+            },
+            |app, service| app.services.reveal_many = Some(service),
+            json!({"path": first, "paths": paths, "background": true}),
+        );
     }
     let active_path = app
         .session
@@ -94,9 +153,35 @@ pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value
         .filter(|active| paths.contains(active))
         .or_else(|| paths.into_iter().next())
         .ok_or("no photo selected")?;
-    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
-    reveal(&active_path)?;
-    Ok(json!({"path": active_path}))
+    #[cfg(target_os = "linux")]
+    if app.services.reveal.is_some() {
+        let service = app.services.reveal.take().ok_or("not available here")?;
+        let sent = active_path.clone();
+        return spawn_linux_reveal(
+            app,
+            service,
+            move |mut service| {
+                let result = service(&sent);
+                (service, result)
+            },
+            |app, service| app.services.reveal = Some(service),
+            json!({"path": active_path, "background": true}),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    return Err("not available here".into());
+    #[cfg(not(target_os = "linux"))]
+    if let Some(reveal_many) = app.services.reveal_many.as_mut() {
+        reveal_many(&paths)?;
+        let first = paths.first().cloned().unwrap_or_default();
+        return Ok(json!({"path": first, "paths": paths}));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+        reveal(&active_path)?;
+        Ok(json!({"path": active_path}))
+    }
 }
 
 /// The folder the active photo was imported from, as the sidebar's Folders section counts it (a

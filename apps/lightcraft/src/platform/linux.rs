@@ -74,15 +74,25 @@ pub(crate) fn parent_dir_for(path: &str) -> String {
 /// cold start) rather than missing: the manager may yet show the files, so the caller treats
 /// the request as asked and skips the `xdg-open` fallback, which would otherwise open a second
 /// window next to the manager's own (review on #4653).
+///
+/// A terminal `org.freedesktop.DBus.Error.TimedOut` reply is different: the bus dropped the
+/// queued `ShowItems` without delivering it, so no window opens (review on #4661). That failure
+/// carries its D-Bus error name, so match on the name, not only on "timed out" text: only a
+/// timeout without the terminal name counts as still pending.
 fn is_activation_timeout(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("timeout") || lower.contains("timed out")
+    if !(lower.contains("timeout") || lower.contains("timed out")) {
+        return false;
+    }
+    !error.contains("org.freedesktop.DBus.Error.TimedOut")
 }
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
 /// session bus. A folder opens as before; a file is selected once, then its parent opens.
-/// An activation timeout counts as asked (no fallback): the manager is starting and may yet
-/// show the file, and opening the parent as well would leave two windows.
+/// A still-pending activation timeout counts as asked (no fallback): the manager is starting
+/// and may yet show the file, and opening the parent as well would leave two windows. A terminal
+/// `TimedOut` reply falls back to the parent instead: the bus dropped the request, so no window
+/// opens (review on #4661).
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -103,8 +113,9 @@ pub(crate) fn reveal_one_with(
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
 /// call selects them in the same window; when that fails the first file's folder opens
 /// directly. The fallback never retries `ShowItems` for the first file, so an unresponsive
-/// file manager costs at most one reply timeout on one UI command. An activation timeout
-/// counts as asked (see `is_activation_timeout`): no fallback, no second window.
+/// file manager costs at most one reply timeout on one UI command. A still-pending activation
+/// timeout counts as asked (see `is_activation_timeout`): no fallback, no second window; a
+/// terminal `TimedOut` reply falls back like any other failure.
 pub(crate) fn reveal_files_with(
     paths: &[String],
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -131,31 +142,24 @@ pub(crate) fn reveal_files_with(
 }
 
 /// Reveal one path: a folder opens as before, a file is selected in the file manager and only
-/// falls back to opening its parent folder (issue #4652). The D-Bus round trip (connect plus
-/// up to the 2 s `ShowItems` method timeout) runs on a short-lived thread, as `xdg_open_dir`
-/// already does for its wait (review on #4653): a slowly starting file manager must not stop
-/// the window, and the timeout fallback is skipped there too so no second window opens. The
-/// result therefore means "asked", which is all it can know.
+/// falls back to opening its parent folder (issue #4652). Blocking: the D-Bus round trip
+/// (connect plus up to the 2 s `ShowItems` method timeout) runs on the UI thread only through
+/// the background task in `show_in_finder`/`open_log_folder` (reviews on #4653 and #4661), so a
+/// slowly starting file manager never stops the window. The `Result` is definitive again: a
+/// worker failure reaches the UI as a toast instead of a discarded `let _`.
 pub(crate) fn reveal_one(path: &str) -> Result<(), String> {
-    let path = path.to_owned();
-    std::thread::spawn(move || {
-        let _ = reveal_one_with(&path, show_items, xdg_open_dir);
-    });
-    Ok(())
+    reveal_one_with(path, show_items, xdg_open_dir)
 }
 
 /// Reveal several files: one `ShowItems` call selects them in the same window; without the
 /// service it opens the first file's folder, as a single reveal did before (issue #4652).
-/// Runs on a short-lived thread like `reveal_one`, so the command never waits on D-Bus.
+/// Blocking like `reveal_one`, for the same background task to run: the command never waits on
+/// D-Bus on the UI thread.
 pub(crate) fn reveal_files(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no photo selected".into());
     }
-    let paths = paths.to_owned();
-    std::thread::spawn(move || {
-        let _ = reveal_files_with(&paths, show_items, xdg_open_dir);
-    });
-    Ok(())
+    reveal_files_with(paths, show_items, xdg_open_dir)
 }
 
 /// Open a URL in the default browser.
@@ -249,8 +253,10 @@ mod tests {
     }
 
     /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
-    /// An activation timeout (a slowly starting file manager, review on #4653) counts as asked:
-    /// no fallback, so the manager's own window is not doubled by the parent folder.
+    /// A still-pending activation timeout (a slowly starting file manager, review on #4653)
+    /// counts as asked: no fallback, so the manager's own window is not doubled by the parent
+    /// folder. A terminal `TimedOut` reply is a different failure: the bus dropped the request,
+    /// so it falls back (see `terminal_activation_timeout_falls_back_to_the_folder`).
     #[test]
     fn single_reveal_selects_or_falls_back_to_its_parent() {
         use std::cell::{Cell, RefCell};
@@ -313,5 +319,39 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert!(opened.borrow().is_empty());
+    }
+
+    /// Review on #4661: a terminal `org.freedesktop.DBus.Error.TimedOut` reply means the bus
+    /// dropped the queued `ShowItems` without delivering it, so no window opens — unlike a
+    /// still-pending activation timeout, it falls back to the folder. The D-Bus error name (not
+    /// only "timed out" text) decides.
+    #[test]
+    fn terminal_activation_timeout_falls_back_to_the_folder() {
+        use std::cell::RefCell;
+        // single reveal opens the parent, not nothing
+        let opened = RefCell::new(Vec::new());
+        let ok = reveal_one_with(
+            "/nowhere-lightcraft-terminal/a.jpg",
+            |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+            |dir: &str| {
+                opened.borrow_mut().push(dir.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-terminal/a.jpg")]);
+        // batch reveal opens the first file's folder
+        let opened = RefCell::new(Vec::new());
+        let paths = ["/nowhere-lightcraft-terminal/a.jpg", "/nowhere-lightcraft-terminal/b.jpg"].map(String::from);
+        let ok = reveal_files_with(
+            &paths,
+            |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+            |dir: &str| {
+                opened.borrow_mut().push(dir.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(opened.borrow().as_slice(), ["/nowhere-lightcraft-terminal"]);
     }
 }

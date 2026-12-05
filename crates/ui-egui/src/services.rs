@@ -16,12 +16,14 @@ pub type PngEncode = Box<dyn Fn(&lightcraft_raster::Rgba8) -> Vec<u8>>;
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 
 /// Reveal a file in the system file manager (Finder / Explorer / the folder on Linux).
-/// Single path: a file to select, or a folder to open.
-pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+/// Single path: a file to select, or a folder to open. `Send` so Linux can run the blocking
+/// D-Bus round trip on a background task (reviews on #4653 and #4661).
+pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 
 /// Reveal several files at once (Linux `FileManager1.ShowItems` selects them in one window).
-/// None where the host only reveals one path via [`Services::reveal`].
-pub type RevealManyFn = Box<dyn FnMut(&[String]) -> Result<(), String>>;
+/// None where the host only reveals one path via [`Services::reveal`]. `Send` for the same
+/// background task.
+pub type RevealManyFn = Box<dyn FnMut(&[String]) -> Result<(), String> + Send>;
 
 /// Open a URL in the user's browser.
 pub type OpenUrlFn = Box<dyn FnMut(&str) -> Result<(), String>>;
