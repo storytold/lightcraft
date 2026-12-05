@@ -26,6 +26,8 @@ pub enum Policy {
 
 /// The commands with paths among their parameters (`app.export` is the MCP server's own).
 const PATHS: &[(&str, &[(&str, Access)])] = &[
+    ("aiDefringe.models.inspect", &[("path", Read)]),
+    ("aiDefringe.models.install", &[("path", Read)]),
     ("app.export", &[("path", Write), ("dir", Write), ("watermark.image", Read)]),
     ("curve.exportPresets", &[("path", Write)]),
     ("curve.importPresets", &[("path", Read), ("paths", Read)]),
@@ -59,6 +61,7 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
     ("merge.hdr", &[("previewPath", Write)]),
     ("merge.hdrPanorama", &[("previewPath", Write)]),
     ("merge.panorama", &[("previewPath", Write)]),
+    ("map.trackLog", &[("path", Read)]),
     ("metadata.downloadPlaceNames", &[("dataset", Write)]),
     ("metadata.placeNamesStatus", &[("dataset", Read)]),
     ("metadata.reverseGeocode", &[("dataset", Read)]),
@@ -86,6 +89,13 @@ const REFUSED: &[(&str, &str)] =
 const NO_PATHS: &[&str] = &[
     "activity.cancel",
     "activity.list",
+    "aiDefringe.clear",
+    "aiDefringe.make",
+    "aiDefringe.models.remove",
+    "aiDefringe.pump",
+    "aiDefringe.retry",
+    "aiDefringe.status",
+    "aiDefringe.toggle",
     "album.addPhotos",
     "album.clearQuick",
     "album.create",
@@ -133,6 +143,8 @@ const NO_PATHS: &[&str] = &[
     "denoise.models.remove",
     "denoise.models.select",
     "denoise.models.test",
+    "denoise.photo.info",
+    "denoise.photo.model",
     "denoise.pump",
     "denoise.queue",
     "denoise.settings",
@@ -273,6 +285,20 @@ const NO_PATHS: &[&str] = &[
     "library.toggleFilters",
     "library.up",
     "library.xmpPreferences",
+    "map.cacheInfo",
+    "map.clearCache",
+    "map.filterPhotos",
+    "map.location.add",
+    "map.location.photos",
+    "map.location.remove",
+    "map.location.update",
+    "map.locations",
+    "map.providers",
+    "map.savedLocations.create",
+    "map.savedLocations.delete",
+    "map.savedLocations.list",
+    "map.setEsriKey",
+    "map.tileSource",
     "mask.add",
     "mask.addComponent",
     "mask.adjust",
@@ -310,6 +336,7 @@ const NO_PATHS: &[&str] = &[
     "photo.addToLibrary",
     "photo.allMetadata",
     "photo.analyze",
+    "photo.clearGps",
     "photo.clearLabel",
     "photo.convertToDng",
     "photo.copyMetadata",
@@ -326,6 +353,7 @@ const NO_PATHS: &[&str] = &[
     "photo.increaseRating",
     "photo.inspect",
     "photo.label",
+    "photo.moveToBurst",
     "photo.pasteMetadata",
     "photo.pick",
     "photo.rate",
@@ -333,6 +361,7 @@ const NO_PATHS: &[&str] = &[
     "photo.readMetadataFromFile",
     "photo.reject",
     "photo.reload",
+    "photo.removeGps",
     "photo.removeRegion",
     "photo.rename",
     "photo.renamePreview",
@@ -342,6 +371,7 @@ const NO_PATHS: &[&str] = &[
     "photo.rotateRight",
     "photo.saveMetadataToFile",
     "photo.setCaptureTime",
+    "photo.setGps",
     "photo.setMeta",
     "photo.setRegion",
     "photo.smartPreview",
@@ -374,7 +404,11 @@ const NO_PATHS: &[&str] = &[
     "prefs.backgroundPrep",
     "prefs.setBackgroundPrep",
     "print.template.delete",
+    "print.template.folder.create",
+    "print.template.folder.delete",
+    "print.template.folder.rename",
     "print.template.list",
+    "print.template.move",
     "print.template.save",
     "profile.deleteCamera",
     "profile.deleteImported",
@@ -389,6 +423,7 @@ const NO_PATHS: &[&str] = &[
     "segment.model.download",
     "segment.model.status",
     "segment.prepare",
+    "segment.settings",
     "slideshow.exportStatus",
     "slideshow.layout",
     "slideshow.playback",
@@ -537,7 +572,15 @@ mod tests {
 
     /// Parameters the documentation calls by a path's name that aren't paths: an album's
     /// `folder?: bool`, a keyword's `into`, the `{folder}` token of a rename template.
-    const NOT_PATHS: &[&str] = &["album.create", "keyword.merge", "photo.rename", "photo.renamePreview"];
+    const NOT_PATHS: &[&str] = &[
+        "album.create",
+        "keyword.merge",
+        "photo.rename",
+        "photo.renamePreview",
+        // `folder` is a Template Browser label, not a path
+        "print.template.move",
+        "print.template.save",
+    ];
 
     /// The input half of a command's parameter text names a path parameter.
     fn documents_a_path(params: &str) -> bool {
@@ -711,7 +754,11 @@ mod tests {
         "lens_profiles.rs",
         "lensfun_download.rs",
         "lightroom_archive.rs",
+        // test fixtures (`#[cfg(test)]` in lib.rs)
+        "lightroom_fixture.rs",
         "lightroom_sqlite.rs",
+        // the map tile cache, in the app's own cache folder
+        "map/cache.rs",
         "memory.rs",
         "model_download.rs",
         "preset_import.rs",
@@ -855,6 +902,22 @@ mod tests {
                 const LIBRARY_OR_PRIVATE: &[&str] = &[
                     "lightroom_catalog.rs::bytes",
                     "lightroom_backup.rs::sweep",
+                    "lightroom_backup.rs::extract_inner",
+                    // the installed model's folder and this library's correction cache
+                    "aidefringe.rs::installed",
+                    "aidefringe.rs::install",
+                    "aidefringe.rs::remove",
+                    "aidefringe.rs::write",
+                    "aidefringe.rs::read",
+                    "aidefringe.rs::aidefringe_clear",
+                    // the app's own AI mask settings
+                    "segment.rs::set_run_on",
+                    // smart preview headers and folder markers; a custom folder's proxies are checked by the caller
+                    "smart.rs::complete_header",
+                    "smart.rs::marker",
+                    "smart.rs::mark",
+                    "smart.rs::mark_look_checked_with_lens_key",
+                    "smart.rs::invalidate_look_check_for_write",
                     "lightroom_backup.rs::drop",
                     "import_move.rs::link_or_copy",
                     "cmd/face_recognize.rs::finished",

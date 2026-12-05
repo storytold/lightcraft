@@ -47,6 +47,7 @@ pub(crate) trait MoveFs {
     /// The names in folder `dir`, or `None` when it can't be listed or holds more than `budget`
     /// entries (it stops reading at that many, so a huge folder is never collected).
     fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        crate::file_access::check_read(dir).ok()?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(dir).ok()? {
             if names.len() == budget {

@@ -83,6 +83,7 @@ fn is_catalog_entry(name: &str) -> bool {
 
 /// Opens `path` as a bounded seekable ZIP archive without buffering payloads in memory.
 fn open_archive(path: &Path) -> Result<SeekableArchive<File>, String> {
+    crate::file_access::check_read(path)?;
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let archive = SeekableArchive::open(
         file,
