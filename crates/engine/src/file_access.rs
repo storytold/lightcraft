@@ -29,7 +29,7 @@ pub mod commands;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, OnceLock};
 
 pub use commands::check_command;
@@ -46,6 +46,8 @@ pub enum Access {
 pub struct AutomationRoots {
     read: Option<Root>,
     write: Option<Root>,
+    /// Which roots these are, among all that were made in this process: never reused, unlike an address.
+    generation: usize,
 }
 
 /// An existing filesystem root folder with its canonical path and display path.
@@ -60,11 +62,14 @@ struct Root {
 impl Root {
     /// The folder at `path`, which must exist.
     fn open(path: &Path, access: Access) -> Result<Self, String> {
-        reject_unsafe_prefix(path)?;
         let kind = match access {
             Access::Read => "read",
             Access::Write => "write",
         };
+        // The operator's own choice may be a share; a device is no folder to confine to.
+        if unsafe_prefix(path).is_some_and(|p| !matches!(p, Prefix::UNC(..) | Prefix::VerbatimUNC(..))) {
+            return Err(format!("cannot open the automation {kind} root `{}`: network and device paths are not allowed", path.display()));
+        }
         let resolved = std::fs::canonicalize(path)
             .and_then(|p| if p.is_dir() { Ok(p) } else { Err(std::io::ErrorKind::NotADirectory.into()) })
             .map_err(|e| format!("cannot open the automation {kind} root `{}`: {e}", path.display()))?;
@@ -81,7 +86,9 @@ impl AutomationRoots {
         }
         let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
         let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
-        Ok(Some(Arc::new(Self { read, write })))
+        static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(Arc::new(Self { read, write, generation })))
     }
 
     /// The read root, absolute with its links followed.
@@ -113,9 +120,26 @@ impl AutomationRoots {
         let placed = placed.as_ref();
         self.check_location(path, Access::Write)?;
         self.check_location(placed, Access::Write)?;
+        // one entry named twice is no pair: its other name, if it has one, is somebody else's
+        // (a link to the source is judged below as one: it is a link, not a second name, whatever it resolves to)
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let one_entry = path == placed
+            || (!is_link(path)
+                && !is_link(placed)
+                && std::fs::canonicalize(path).ok().is_some_and(|a| std::fs::canonicalize(placed).ok() == Some(a)));
+        if one_entry {
+            return one_name(path);
+        }
         let same = lightcraft_catalog::safe_file::same_file_strict(path, placed)
             .map_err(|e| format!("automation path rejected: cannot verify the placed file pair ({path:?}, {placed:?}): {e}"))?;
         if same {
+            // two names of one file, not a link to it: the count follows links, and a link left standing
+            // when the source goes would point at nothing
+            for name in [path, placed] {
+                if std::fs::symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("automation path rejected: the placed file pair is a link, not a second name: {}", name.display()));
+                }
+            }
             match lightcraft_catalog::safe_file::link_count(path) {
                 Ok(2) => Ok(()),
                 Ok(count) => Err(format!("automation path rejected: the placed file pair has {count} names, not two: {}", path.display())),
@@ -144,10 +168,11 @@ impl AutomationRoots {
             };
         }
         let in_roots = |p: &Path| roots.iter().any(|r| inside(p, &r.resolved));
-        let resolved = match resolve(path) {
+        let resolved = match self.resolve(path) {
             Ok(found) => found,
-            Err(e) if kept_refusal(&e) || dangling_link_inside(path, &in_roots) => return Err(e),
-            Err(_) => return Err(outside_error(access, path)),
+            Err(Unresolved::Named(e)) => return Err(e),
+            Err(Unresolved::Hidden(e)) if self.dangling_link_inside(path, &in_roots) => return Err(e),
+            Err(Unresolved::Hidden(_)) => return Err(outside_error(access, path)),
         };
         let mut allowed = in_roots(&resolved);
         // Writing to a link replaces, renames or removes the link where it stands, whatever it points to.
@@ -155,7 +180,7 @@ impl AutomationRoots {
             && access == Access::Write
             && let Some(folder) = folder_of_link(path)
         {
-            allowed = resolve(folder).is_ok_and(|found| in_roots(&found));
+            allowed = self.resolve(folder).is_ok_and(|found| in_roots(&found));
         }
         if allowed {
             return Ok(());
@@ -170,10 +195,10 @@ impl AutomationRoots {
         let Some(root) = &self.write else {
             return Err(format!("automation filesystem access is not granted: write authority is absent: {}", path.display()));
         };
-        let resolved = match resolve(path) {
+        let resolved = match self.resolve(path) {
             Ok(found) => found,
-            Err(e) if kept_refusal(&e) => return Err(e),
-            Err(_) => return Err(outside_error(Access::Write, path)),
+            Err(Unresolved::Named(e)) => return Err(e),
+            Err(Unresolved::Hidden(_)) => return Err(outside_error(Access::Write, path)),
         };
         if inside(&resolved, &root.resolved) {
             // The destination is a folder; its link count is not an extra file name.
@@ -193,15 +218,23 @@ fn outside_error(access: Access, path: &Path) -> String {
     format!("automation path rejected: outside the {kind} root: {}", path.display())
 }
 
-/// Refusals that do not depend on whether a folder exists (an empty path, a device name).
-fn kept_refusal(error: &str) -> bool {
-    error.contains("path is empty") || error.contains("reserved device names") || error.contains("network and device paths")
+/// Why [`AutomationRoots::resolve`] gave no path.
+enum Unresolved {
+    /// A fault of the path as written (empty, a device name, another computer): the same whether
+    /// or not anything is there, so it is told as it is.
+    Named(String),
+    /// A fault that depends on what exists below the path. A client is told only that the path is
+    /// outside the roots, so it can't probe for folders with it.
+    Hidden(String),
 }
 
-/// `path` is a symlink standing in a root, so "a link that leads nowhere" does not describe an outside path.
-fn dangling_link_inside(path: &Path, in_roots: &impl Fn(&Path) -> bool) -> bool {
-    let Some(folder) = folder_of_link(path) else { return false };
-    resolve(folder).is_ok_and(|found| in_roots(&found))
+impl AutomationRoots {
+    /// Is `path` a link standing in a root? Then "a link that leads nowhere" says what is wrong, and does not
+    /// describe an outside path.
+    fn dangling_link_inside(&self, path: &Path, in_roots: &impl Fn(&Path) -> bool) -> bool {
+        let Some(folder) = folder_of_link(path) else { return false };
+        self.resolve(folder).is_ok_and(|found| in_roots(&found))
+    }
 }
 
 /// Where the roots are in force on a thread ([`confine`], [`unconfined`]).
@@ -214,6 +247,30 @@ enum Scope {
 thread_local! {
     /// This thread's scope; `None`: the process's roots ([`confine_process`]).
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+}
+
+/// The roots in force on one thread, to put in force on another: a thread started inside [`confine`]
+/// has no scope of its own, so work handed to a worker takes this with it ([`Handoff::run`]). Roots
+/// set for the whole process ([`confine_process`]) need none.
+#[derive(Clone, Default)]
+pub(crate) struct Handoff(Option<Arc<AutomationRoots>>, Option<u64>);
+
+impl Handoff {
+    /// Which roots these are: the same number for the same roots, and none for no roots.
+    pub(crate) fn id(&self) -> usize {
+        self.0.as_ref().map_or(0, |r| r.generation)
+    }
+
+    /// Run `f` with the roots (and the session's LUT scope) that were in force when this was made.
+    pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        // (and the session whose LUTs its renders find)
+        lightcraft_pipeline::lut::in_scope(self.1, || confine(self.0.as_ref(), f))
+    }
+}
+
+/// The roots in force on this thread now, ready to hand to a worker.
+pub(crate) fn handoff() -> Handoff {
+    Handoff(current(), lightcraft_pipeline::lut::current_scope())
 }
 
 /// The roots in force in every thread outside [`confine`] and [`unconfined`].
@@ -297,9 +354,37 @@ pub fn check_read(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Read))
 }
 
+/// Like [`check_read`], but judged by the process's roots when this thread is [`unconfined`] (the
+/// library the operator chose is open): a file that is not the library's own, such as a LUT or
+/// profile the library names elsewhere, is no more the operator's choice than any other path.
+pub(crate) fn check_read_process(path: impl AsRef<Path>) -> Result<(), String> {
+    effective_roots().map_or(Ok(()), |r| r.check(path, Access::Read))
+}
+
+/// The roots that judge a path that is not the operator's own choice: this thread's, or the process's when this thread is
+/// [`unconfined`].
+fn effective_roots() -> Option<Arc<AutomationRoots>> {
+    match SCOPE.with(|s| s.borrow().clone()) {
+        Some(Scope::Confined(r)) => Some(r),
+        Some(Scope::Unconfined) | None => PROCESS.get().cloned(),
+    }
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))
+}
+
+/// Is `path` in a place `access` allows? Only the place: a file with a second name passes, as it
+/// may be asked about, though not read or changed. For a look at the disk before the real check, so
+/// a path outside the roots gets one answer there or not. Always, without roots in force.
+pub(crate) fn check_place(path: impl AsRef<Path>, access: Access) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_location(path.as_ref(), access))
+}
+
+/// May the disk be asked whether `path` is there? Yes when [`check_place`] allows a read.
+pub(crate) fn may_probe(path: impl AsRef<Path>) -> bool {
+    check_place(path, Access::Read).is_ok()
 }
 
 /// May a new file be created inside this folder, following a folder link to its target?
@@ -307,24 +392,39 @@ pub fn check_write_container(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_container(path))
 }
 
+/// May `from` be renamed to another place? Under roots, a link is not: a relative target is read from where the link
+/// stands, so moving it changes where it leads, outside the roots or nowhere. Always, without roots in force.
+pub(crate) fn check_movable(from: impl AsRef<Path>) -> Result<(), String> {
+    let from = from.as_ref();
+    if current().is_some() && std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("automation path rejected: a link is not moved, its target is read from where it stands: {}", from.display()));
+    }
+    Ok(())
+}
+
 /// Check source removal when its only other name may be the move's verified destination.
 pub fn check_write_pair(path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_write_pair(path, placed))
+}
+
+/// Refuse `path` when it is a file with another name, even if its folder is the library's own.
+///
+/// Location is not checked: a library copy outside the automation roots is still the operator's
+/// file, but a second name of it may not be. Always, without roots in force: the rule is about
+/// what an agent could reach, and a library may hold files with a second name. With the process's roots in force, an
+/// unconfined thread (the operator's library opening) is judged by them.
+pub(crate) fn reject_other_names(path: &Path) -> Result<(), String> {
+    // (the library the operator chose opens unconfined, but the process's roots still say what a second name may be)
+    if effective_roots().is_none() {
+        return Ok(());
+    }
+    one_name(path)
 }
 
 /// Reject `path` when it is a file with another name, or when that count cannot be read.
 ///
 /// `Ok(())` when the path has one name, names a directory, or does not exist yet. A directory is
 /// not counted: its link count includes `.`, `..` and child directories.
-/// Refuse `path` when it is a file with another name, even if its folder is the library's own.
-///
-/// Location is not checked: a library copy outside the automation roots is still the operator's
-/// file, but a second name of it may not be.
-pub(crate) fn reject_other_names(path: &Path) -> Result<(), String> {
-    one_name(path)
-}
-
-/// Refuse `path` if it is a file with more than one name, or if its names cannot be counted.
 fn one_name(path: &Path) -> Result<(), String> {
     match has_other_names(path) {
         Ok(false) => Ok(()),
@@ -365,66 +465,149 @@ fn folder_of_link(path: &Path) -> Option<&Path> {
     Some(path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")))
 }
 
-/// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
-/// existing folder's links followed and the rest appended.
-fn resolve(path: &Path) -> Result<PathBuf, String> {
-    if path.as_os_str().is_empty() {
-        return Err("automation path rejected: path is empty".into());
-    }
-    reject_unsafe_prefix(path)?;
-    // Checked as given: making `…\NUL` absolute gives the device path `\\.\NUL` on Windows.
-    if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if n.to_str().is_none_or(is_device_name))) {
-        return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
-    }
-    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {}: {e}", path.display()))?;
-    // The names below the nearest existing folder, last first.
-    let mut missing: Vec<OsString> = vec![];
-    let mut at = absolute.as_path();
-    loop {
-        match std::fs::canonicalize(at) {
-            Ok(mut found) => {
-                found.extend(missing.iter().rev());
-                return Ok(found);
-            }
-            Err(e) => match std::fs::symlink_metadata(at) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("automation path rejected: a link that leads nowhere: {}", path.display()));
+impl AutomationRoots {
+    /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
+    /// existing folder's links followed and the rest appended.
+    fn resolve(&self, path: &Path) -> Result<PathBuf, Unresolved> {
+        if path.as_os_str().is_empty() {
+            return Err(Unresolved::Named("automation path rejected: path is empty".into()));
+        }
+        // Checked as given, and first: making `…\NUL` absolute gives the device path `\\.\NUL` on Windows,
+        // which the prefix check would refuse for the wrong reason.
+        if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if n.to_str().is_none_or(is_device_name))) {
+            return Err(Unresolved::Named(format!("automation path rejected: reserved device names are not allowed: {}", path.display())));
+        }
+        self.reject_unsafe_prefix(path)?;
+        let absolute =
+            std::path::absolute(path).map_err(|e| Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display())))?;
+        // before any link on the way is followed: following one that leads to another computer contacts it
+        if self.link_leads_to_network(&absolute, MAX_LINK_HOPS) {
+            return Err(Unresolved::Named(format!("automation path rejected: network and device paths are not allowed: {}", path.display())));
+        }
+        // The names below the nearest existing folder, last first.
+        let mut missing: Vec<OsString> = vec![];
+        let mut at = absolute.as_path();
+        loop {
+            match std::fs::canonicalize(at) {
+                Ok(mut found) => {
+                    found.extend(missing.iter().rev());
+                    return Ok(found);
                 }
-                // There, yet its real path can't be had (no permission): nothing to compare.
-                Ok(_) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
-            },
+                Err(e) => match std::fs::symlink_metadata(at) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(Unresolved::Hidden(format!("automation path rejected: a link that leads nowhere: {}", path.display())));
+                    }
+                    // There, yet its real path can't be had (no permission): nothing to compare.
+                    Ok(_) => return Err(Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display()))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display()))),
+                },
+            }
+            let parent = at.parent();
+            match (at.components().next_back(), parent) {
+                (Some(Component::Normal(name)), Some(parent)) => {
+                    missing.push(name.to_os_string());
+                    at = parent;
+                }
+                (Some(Component::ParentDir), _) => {
+                    return Err(Unresolved::Hidden(format!(
+                        "automation path rejected: parent traversal below a folder that doesn't exist: {}",
+                        path.display()
+                    )));
+                }
+                // Down to the root (or drive) and it doesn't exist either.
+                _ => {
+                    let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+                    return Err(Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display())));
+                }
+            }
         }
-        let parent = at.parent();
-        match (at.components().next_back(), parent) {
-            (Some(Component::Normal(name)), Some(parent)) => {
-                missing.push(name.to_os_string());
-                at = parent;
+    }
+
+    /// Refuse a path that leads to another computer or a device before anything opens it. Opening
+    /// `\\host\share\x` contacts `host` and offers it this account's credentials, whatever the roots
+    /// would say afterwards, so the path is judged as written. A drive is let through, and so is a
+    /// share one of the roots is on.
+    fn reject_unsafe_prefix(&self, path: &Path) -> Result<(), Unresolved> {
+        let refused = || Unresolved::Named(format!("automation path rejected: network and device paths are not allowed: {}", path.display()));
+        if cfg!(windows) && is_nt_path(path) {
+            return Err(refused());
+        }
+        // (making a path absolute opens nothing; a relative path takes the working folder's prefix)
+        let absolute = std::path::absolute(path).ok();
+        if [Some(path), absolute.as_deref()].into_iter().flatten().any(|p| self.prefix_is_refused(p)) {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    /// Does `path` start on another computer or a device that no root is on?
+    fn prefix_is_refused(&self, path: &Path) -> bool {
+        unsafe_prefix(path).is_some_and(|prefix| {
+            let shares = self.read.iter().chain(self.write.iter()).filter_map(|r| unsafe_prefix(&r.resolved));
+            !prefix_allowed(prefix, shares)
+        })
+    }
+
+    /// Is a link on the way to `path` one whose target is another computer or a device that no root
+    /// is on? Looked at without following it: following one (`canonicalize`) contacts the host, so
+    /// the targets are read from the links themselves, down a bounded chain of them. A chain longer
+    /// than that is refused, not trusted: its end is out of sight. Windows only.
+    fn link_leads_to_network(&self, path: &Path, hops: u8) -> bool {
+        if !cfg!(windows) {
+            return false;
+        }
+        let mut at = PathBuf::new();
+        for component in path.components() {
+            at.push(component);
+            if !matches!(component, Component::Normal(_)) || !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
             }
-            (Some(Component::ParentDir), _) => {
-                return Err(format!("automation path rejected: parent traversal below a folder that doesn't exist: {}", path.display()));
+            if hops == 0 {
+                return true;
             }
-            // Down to the root (or drive) and it doesn't exist either.
-            _ => {
-                let e = std::io::Error::from(std::io::ErrorKind::NotFound);
-                return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display()));
+            let Ok(target) = std::fs::read_link(&at) else { continue };
+            // a target with a root and no drive (`\x`) or a drive and no root (`C:x`) is read from the working folder of
+            // that drive, which the link does not say: refused, not rebased
+            if !target.is_absolute() && (target.has_root() || matches!(target.components().next(), Some(Component::Prefix(_)))) {
+                return true;
+            }
+            // a relative target is read from the folder the link stands in
+            let target = if target.is_relative() { at.parent().map_or(target.clone(), |folder| folder.join(&target)) } else { target };
+            if self.prefix_is_refused(&target) || self.link_leads_to_network(&target, hops - 1) {
+                return true;
             }
         }
+        false
     }
 }
 
-/// Refuse Windows network and device namespaces before path resolution can contact them.
-fn reject_unsafe_prefix(path: &Path) -> Result<(), String> {
-    #[cfg(not(windows))]
-    let _ = path;
-    #[cfg(windows)]
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && matches!(prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) | std::path::Prefix::DeviceNS(..))
-    {
-        return Err(format!("automation path rejected: network and device paths are not allowed: {}", path.display()));
+/// How many links in a row are read for a target; a longer chain is refused.
+const MAX_LINK_HOPS: u8 = 8;
+
+/// The prefix of `path` when it is not a plain drive (`C:` or `\\?\C:`); only Windows paths have one.
+fn unsafe_prefix(path: &Path) -> Option<Prefix<'_>> {
+    match path.components().next() {
+        Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => Some(p.kind()),
+        _ => None,
     }
-    Ok(())
+}
+
+/// Is a prefix that is no drive one of the `shares` a root is on? A share is the same server and
+/// share name in either case, in the plain or the `\\?\UNC\` spelling. A device (`\\.\`) or any other
+/// verbatim name (`\\?\GLOBALROOT`) is never one.
+fn prefix_allowed<'a>(prefix: Prefix<'_>, mut shares: impl Iterator<Item = Prefix<'a>>) -> bool {
+    let (Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)) = prefix else { return false };
+    shares.any(|root| match root {
+        Prefix::UNC(s, n) | Prefix::VerbatimUNC(s, n) => server.eq_ignore_ascii_case(s) && share.eq_ignore_ascii_case(n),
+        _ => false,
+    })
+}
+
+/// Does `path` start with `\\??\`, which Windows takes as a raw system path and [`Path`] does not parse?
+fn is_nt_path(path: &Path) -> bool {
+    let text = path.as_os_str().to_string_lossy();
+    text.starts_with(r"\??\") || text.starts_with("/??/")
 }
 
 /// Is `path` (resolved) `root` or inside it, component by component? Exactly, on Windows too: what
@@ -435,9 +618,9 @@ fn inside(path: &Path, root: &Path) -> bool {
     root.components().all(|r| path.next() == Some(r))
 }
 
-/// A Windows device name (`CON`, `NUL`, `COM1`… also with an extension), which names no file.
+/// A Windows device name (`CON`, `NUL`, `COM1`… also with an extension or a stream, as in `NUL.txt` and `NUL:x`), which names no file.
 fn is_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
+    let stem = component.split(['.', ':']).next().unwrap_or(component).trim_end_matches(' ').to_ascii_uppercase();
     let numbered =
         |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
@@ -691,6 +874,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A second name is refused only while roots are in force, for the library's own files too.
+    #[test]
+    fn a_second_name_is_refused_for_a_library_file_only_while_roots_are_in_force() {
+        let (base, roots) = folders("second-name");
+        let (file, other) = (base.join("out/profile.dcp"), base.join("outside/also.dcp"));
+        std::fs::write(&file, b"x").unwrap();
+        if std::fs::hard_link(&file, &other).is_err() {
+            lightcraft_testkit::skip!(System, "this volume has no hard links");
+            return;
+        }
+        assert_eq!(reject_other_names(&file), Ok(()), "no roots: the library's file is read as it always was");
+        let e = confine(Some(&roots), || reject_other_names(&file)).unwrap_err();
+        assert!(e.contains("more than one name"), "{e}");
+        assert_eq!(confine(Some(&roots), || unconfined(|| reject_other_names(&file))), Ok(()), "unconfined: the operator's own open");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A file with another name is refused, inside the root or not: the other name may lie outside it.
     /// A file with one name, a missing name, and a directory that has child folders all pass.
     #[test]
@@ -764,7 +964,7 @@ mod tests {
     /// Device names.
     #[test]
     fn device_names() {
-        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.jpg", "NUL ", "COM¹", "lpt³.txt"] {
+        for d in ["CON", "nul", "Com1", "LPT9.txt", "aux.jpg", "NUL ", "COM¹", "lpt³.txt", "COM1:", "NUL:x", "con:stream.txt"] {
             assert!(is_device_name(d), "{d}");
         }
         for f in ["console", "com10", "COM0", "lpt", "a.jpg", "nul-x"] {
@@ -772,13 +972,169 @@ mod tests {
         }
     }
 
-    /// Network and device prefixes are refused without trying to resolve them.
+    /// A share is let through only when a root is on it, and a device or other verbatim name never.
+    #[test]
+    fn a_prefix_is_a_drive_or_a_roots_share() {
+        use std::ffi::OsStr;
+        let unc = |server, share| Prefix::UNC(OsStr::new(server), OsStr::new(share));
+        let allowed = |prefix, roots: Vec<Prefix<'static>>| prefix_allowed(prefix, roots.into_iter());
+        assert!(!allowed(unc("203.0.113.5", "s"), vec![]), "no root is on a share");
+        assert!(!allowed(unc("203.0.113.5", "s"), vec![unc("host", "s")]));
+        assert!(!allowed(Prefix::VerbatimUNC(OsStr::new("203.0.113.5"), OsStr::new("s")), vec![]));
+        assert!(!allowed(unc("host@SSL", "s"), vec![unc("host", "s")]), "another server");
+        assert!(!allowed(unc("host", "other"), vec![unc("host", "s")]), "another share");
+        assert!(allowed(unc("HOST", "S"), vec![Prefix::VerbatimUNC(OsStr::new("host"), OsStr::new("s"))]), "same share, other case and spelling");
+        assert!(!allowed(Prefix::DeviceNS(OsStr::new("pipe")), vec![unc("host", "s")]));
+        assert!(!allowed(Prefix::Verbatim(OsStr::new("GLOBALROOT")), vec![unc("host", "s")]));
+        assert!(unsafe_prefix(Path::new("/data/x")).is_none() && unsafe_prefix(Path::new("")).is_none());
+        assert!(is_nt_path(Path::new(r"\??\UNC\203.0.113.5\s\x")) && is_nt_path(Path::new("/??/C:/x")));
+        assert!(!is_nt_path(Path::new("/data/??/x")));
+    }
+
+    /// A path to another computer or a device is refused for what it says, without a look for it:
+    /// opening it would contact the host, and an address that answers nothing would make the look
+    /// slow and end in a resolve error instead.
     #[cfg(windows)]
     #[test]
-    fn network_and_device_prefixes_are_refused_before_resolution() {
-        for path in [r"\\server\share\file", r"\\?\UNC\server\share\file", r"\\.\NUL"] {
-            assert!(reject_unsafe_prefix(Path::new(path)).is_err(), "{path}");
+    fn a_network_path_is_refused_before_it_is_opened() {
+        let (base, roots) = folders("network");
+        for (path, prefix) in [
+            (r"\\203.0.113.5\s\x.dng", r"\\203.0.113.5\s"),
+            ("//203.0.113.5/s/x.dng", "//203.0.113.5/s"),
+            (r"\\?\UNC\203.0.113.5\s\x.dng", r"\\?\UNC\203.0.113.5\s"),
+            (r"\\host@SSL\s\x.dng", r"\\host@SSL\s"),
+            (r"\\.\pipe\x", r"\\.\pipe"),
+            (r"\\.\NUL", r"\\.\NUL"),
+            (r"\\?\GLOBALROOT\x", r"\\?\GLOBALROOT"),
+            (r"\??\UNC\203.0.113.5\s\x", r"\??\"),
+        ] {
+            for access in [Access::Read, Access::Write] {
+                let e = roots.check(path, access).unwrap_err();
+                assert!(e.contains("network and device paths are not allowed") && e.contains(prefix), "{path}: {e}");
+                assert!(!e.contains("cannot resolve") && !e.contains("outside the"), "{path}: {e}");
+            }
         }
-        assert!(reject_unsafe_prefix(Path::new(r"C:\photos\file.jpg")).is_ok());
+        assert!(roots.check(s(base.join("in/a.jpg")), Access::Read).is_ok(), "a drive path still passes");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A link is not moved under roots: its relative target would be read from the new place.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_movable_under_roots() {
+        let (base, roots) = folders("movable");
+        let (file, link) = (base.join("out/a.xmp"), base.join("out/link.xmp"));
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink("a.xmp", &link).unwrap();
+        assert_eq!(check_movable(&link), Ok(()), "no roots in force: as it always was");
+        confine(Some(&roots), || {
+            assert_eq!(check_movable(&file), Ok(()), "a file is");
+            let refused = check_movable(&link).unwrap_err();
+            assert!(refused.contains("a link is not moved"), "{refused}");
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A pair counts as two names of one file only when neither is a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_source_is_not_its_placed_second_name() {
+        let (base, roots) = folders("pair-link");
+        let (file, extra, placed_link, placed_name) =
+            (base.join("out/a.xmp"), base.join("out/b.xmp"), base.join("out/c.xmp"), base.join("out/d.xmp"));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::hard_link(&file, &extra).unwrap();
+        std::os::unix::fs::symlink(&file, &placed_link).unwrap();
+        let e = roots.check_write_pair(&file, &placed_link).unwrap_err();
+        assert!(e.contains("is a link, not a second name"), "{e}");
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::hard_link(&file, &placed_name).unwrap();
+        assert_eq!(roots.check_write_pair(&file, &placed_name), Ok(()), "two hard-link names are a pair");
+        let refused = roots.check_write_pair(&file, &file).unwrap_err();
+        assert!(refused.contains("more than one name"), "one entry named twice is no pair, whatever its link count: {refused}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Roots made later are never taken for roots that were dropped: an address can be reused, a generation number is not.
+    #[test]
+    fn new_roots_never_share_the_number_of_dropped_ones() {
+        let dir = std::env::temp_dir().join(format!("lc-roots-generation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let roots = AutomationRoots::new(Some(&dir), None).unwrap().unwrap();
+            assert!(seen.insert(confine(Some(&roots), || handoff().id())), "a number was handed out twice");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is handed to another thread puts the roots in force there; a thread that is handed nothing has none.
+    #[test]
+    fn a_handoff_puts_the_roots_in_force_on_another_thread() {
+        let (base, roots) = folders("handoff");
+        let hand = confine(Some(&roots), handoff);
+        let outside = s(base.join("outside/secret.jpg"));
+        let (o1, o2) = (outside.clone(), outside);
+        let (with, without) = std::thread::scope(|sc| {
+            let with = sc.spawn(|| hand.run(|| check_read(&o1).is_err()));
+            let without = sc.spawn(|| check_read(&o2).is_err());
+            (with.join().unwrap(), without.join().unwrap())
+        });
+        assert!(with, "the handed roots refuse an outside path");
+        assert!(!without, "a thread started inside the scope has no roots of its own");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A chain of links too long to read to its end is refused, though every link in it is local.
+    #[cfg(windows)]
+    #[test]
+    fn a_chain_of_links_longer_than_the_budget_is_refused() {
+        let (base, roots) = folders("link-chain");
+        let real = base.join("in/real");
+        std::fs::create_dir_all(&real).unwrap();
+        let mut last = real;
+        for i in 1..=MAX_LINK_HOPS + 2 {
+            let link = base.join(format!("in/hop{i}"));
+            if let Err(e) = std::os::windows::fs::symlink_dir(&last, &link) {
+                lightcraft_testkit::skip!(System, "a symbolic link could not be made: {e}");
+                return;
+            }
+            last = link;
+        }
+        assert!(roots.check(s(last.join("x.jpg")), Access::Read).is_err(), "a chain past the budget is refused");
+        assert!(roots.check(s(base.join("in/hop1/x.jpg")), Access::Read).is_ok(), "a short one is followed");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A link on the way that leads to another computer is refused from what it says, without being followed.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_refused_without_following_it() {
+        let (base, roots) = folders("link-network");
+        let link = base.join("in/remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\share", &link) {
+            lightcraft_testkit::skip!(System, "a symbolic link could not be made: {e}");
+            return;
+        }
+        for access in [Access::Read, Access::Write] {
+            let e = roots.check(s(link.join("x.jpg")), access).unwrap_err();
+            assert!(e.contains("network and device paths are not allowed") && !e.contains("cannot resolve"), "{access:?}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A refusal that doesn't depend on what exists can't be forged with text in the path: a name
+    /// that says "path is empty" below a folder that is there and below one that isn't give one answer.
+    #[test]
+    fn a_path_cannot_forge_a_refusal_that_shows_what_exists() {
+        let (base, roots) = folders("forged");
+        let ask = |dir: &str| {
+            let path = s(base.join(dir).join("../path is empty"));
+            roots.check(&path, Access::Read).unwrap_err().replace(&path, "P")
+        };
+        let (there, gone) = (ask("outside"), ask("outside/no-such-folder"));
+        assert_eq!(there, gone, "{there} / {gone}");
+        assert!(there.contains("outside the read root"), "{there}");
+        let _ = std::fs::remove_dir_all(base);
     }
 }

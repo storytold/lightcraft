@@ -383,6 +383,10 @@ pub struct Session {
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
     pub(crate) library_identity: Arc<()>,
+    /// This session's number, stable for its life; tells whose registrations in process-wide registries are whose.
+    pub(crate) session_id: u64,
+    /// The folder of the library being opened, while its profiles are registered (it is not `library` yet).
+    pub(crate) opening_folder: Option<lightcraft_catalog::OpenedFolder>,
     /// XMP sidecar preferences (persisted with the library).
     pub xmp: sidecar::XmpPrefs,
     /// Parameters of the last export (`app.export` params, minus targets), persisted in prefs.json.
@@ -521,6 +525,12 @@ pub struct Session {
     pub apple_photos_background: bool,
 }
 
+/// A fresh session number (never reused within the process).
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Default for Session {
     fn default() -> Self {
         Session::new()
@@ -528,10 +538,12 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The generation of the library this session has open (bumped on every open).
     pub fn library_generation(&self) -> u64 {
         self.library_generation
     }
 
+    /// An empty session with its own number and no library.
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -597,6 +609,8 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
+            session_id: next_session_id(),
+            opening_folder: None,
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),
@@ -730,12 +744,17 @@ impl Session {
         self.run_command(id, None, f)
     }
 
+    /// Run `f` as command `id` with the guard, the auto versions, the sidecar auto-write and the durable save (see
+    /// [`Session::execute_fn`]), journaling `journal` when given.
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         let log_start = self.pending_log.len();
         let was_active = self.active();
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
-        let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        // (renders this command makes find the LUTs of this session)
+        let session = self.session_id;
+        let r = guard::catch(&format!("`{id}`"), || lightcraft_pipeline::lut::in_scope(Some(session), || f(self)))
+            .unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;

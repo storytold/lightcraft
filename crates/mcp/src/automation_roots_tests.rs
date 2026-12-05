@@ -62,7 +62,8 @@ fn call(server: &mut Server, name: &str, args: Value) -> (bool, String, Value) {
     let result = &reply["result"];
     let text =
         result["content"].as_array().map(|arr| arr.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-    (result["isError"] == true, text, reply)
+    // a reply with a top-level `error` has no `result`: that is a failed call too
+    (result["isError"] == true || reply.get("error").is_some(), text, reply)
 }
 
 /// Call a tool that has to succeed; its text.
@@ -77,6 +78,18 @@ fn refused(server: &mut Server, name: &str, args: Value, why: &str) {
     let (error, text, _) = call(server, name, args.clone());
     assert!(error && text.contains(why), "{name} {args} should be refused ({why}): {text}");
     assert!(!text.contains(SECRET), "{name}: {text} leaked secret!");
+}
+
+/// A client's `initialize` reply says which roots are set, never where they are: the folders are
+/// for the operator's log.
+#[test]
+fn initialize_does_not_name_the_roots() {
+    let (mut server, base) = confined("initialize", true, true);
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}).to_string();
+    let reply = server.handle_line(&line).unwrap();
+    assert!(reply.contains("read root set, write root set"), "{reply}");
+    assert!(!reply.contains("lc-mcp-roots-initialize"), "{reply}");
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A preset's watermark is held to the roots like one in the call: the export is refused, not
@@ -300,6 +313,7 @@ fn symlink_directory_outside_read_root_is_not_traversed() {
     assert!(!error, "import {in_dir}: {text}");
     let imported = reply["result"]["structuredContent"]["imported"].as_array().expect("import response must contain imported photo ids");
     assert_eq!(imported.len(), 1, "Must not import photo through symlink directory: {reply}");
+    assert!(!reply.to_string().contains("secret.png"), "the reply must not name the file out there: {reply}");
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -1982,6 +1982,7 @@ fn originals_on_other_computers_are_never_looked_at_or_added() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An optional table over the size limit is skipped with a warning, not read.
 #[test]
 fn oversized_optional_table_warns_and_is_skipped() {
     let mut main = vec![0u8; 2 * 512];
@@ -2115,4 +2116,59 @@ fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
     let warned = second["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
     assert!(warned, "{second}");
+}
+
+/// The import index of a library outside the roots is read, as the operator chose that library;
+/// the same file as a link, or with a second name, is judged like any path.
+#[test]
+fn the_import_index_of_a_library_outside_the_roots_is_read() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_xmp::temp_dir("lightroom-index");
+    let (root, interop, outside) = (base.join("root"), base.join("library/Interop"), base.join("outside"));
+    for d in [&root, &interop, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let mut index = ImportIndex::default();
+    index.photos.insert("a.jpg".into(), 7);
+    let file = interop.join(INDEX_FILE);
+    std::fs::write(&file, serde_json::to_vec(&index).unwrap()).unwrap();
+    let read = confine(Some(&roots), || load_index(Some(&interop), None)).unwrap();
+    assert_eq!(read.photos.get("a.jpg"), Some(&7));
+    assert!(confine(Some(&roots), || load_index(None, None)).unwrap().photos.is_empty());
+    std::fs::remove_file(&file).unwrap();
+    assert!(confine(Some(&roots), || load_index(Some(&interop), None)).unwrap().photos.is_empty(), "none yet is an empty index");
+    #[cfg(unix)]
+    {
+        let elsewhere = outside.join("index.json");
+        std::fs::write(&elsewhere, serde_json::to_vec(&index).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let refused = confine(Some(&roots), || load_index(Some(&interop), None)).err().unwrap().to_string();
+        assert!(refused.contains("automation"), "{refused}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::hard_link(&elsewhere, &file).unwrap();
+        let refused = confine(Some(&roots), || load_index(Some(&interop), None)).err().unwrap().to_string();
+        assert!(refused.contains("more than one name"), "{refused}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The import index is not read as the library's own once an ancestor of the library folder has been swapped for a link.
+#[cfg(unix)]
+#[test]
+fn the_import_index_is_not_the_librarys_own_after_its_folder_is_swapped() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_xmp::temp_dir("lightroom-index-swap");
+    let (root, lib, elsewhere) = (base.join("root"), base.join("lib"), base.join("elsewhere"));
+    for d in [&root, &lib.join("Interop"), &elsewhere.join("Interop")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(elsewhere.join("Interop").join(INDEX_FILE), serde_json::to_vec(&ImportIndex::default()).unwrap()).unwrap();
+    let opened = lightcraft_catalog::OpenedFolder::at(&lib).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    std::fs::rename(&lib, base.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &lib).unwrap();
+    let refused = confine(Some(&roots), || load_index(Some(&lib.join("Interop")), Some(&opened))).err().unwrap().to_string();
+    assert!(refused.contains("automation"), "{refused}");
+    let _ = std::fs::remove_dir_all(base);
 }

@@ -42,7 +42,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
             .flatten()
             .filter(|e| !crate::walk::is_hidden_entry(e))
             .map(|e| e.path())
-            .filter(|f| f.is_file() && is_supported(f))
+            .filter(|f| crate::file_access::check_read(f).is_ok() && f.is_file() && is_supported(f))
             .map(|f| f.to_string_lossy().to_string())
             .collect();
         v.sort();
@@ -95,7 +95,12 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
         .filter(|p| match &p.source {
             // a file left out of the listing is checked on disk: another spelling of its path, or
             // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            Source::File { path } => {
+                in_folder(path, dir, subfolders)
+                    && !listed.contains(path.as_str())
+                    && crate::file_access::may_probe(path)
+                    && !Path::new(path).exists()
+            }
             Source::Demo { .. } => false,
         })
         .map(|p| p.id)
@@ -292,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::file_access::check_write(&from).map_err(|e| bad("folder.move", e))?;
                 let from = rewrite_case_only_library_path(s, &from);
                 let into = str_param(p, "into").ok_or_else(|| bad("folder.move", "missing into"))?;
-                crate::file_access::check_write(into).map_err(|e| bad("folder.move", e))?;
+                crate::file_access::check_write_container(into).map_err(|e| bad("folder.move", e))?;
                 let into = spelling_in_open_library(s, into, false).map_err(|e| bad("folder.move", e))?;
                 let name = Path::new(&from).file_name().ok_or_else(|| bad("folder.move", "bad path"))?;
                 let to = Path::new(&into).join(name).to_string_lossy().to_string();
@@ -346,6 +351,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// a temporary name). Missing parents of `to` are created.
 pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
     crate::file_access::check_write(from)?;
+    crate::file_access::check_movable(from)?;
     crate::file_access::check_write(to)?;
     let (src, dst) = (Path::new(from), Path::new(to));
     if !src.is_dir() {
@@ -380,6 +386,7 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
 pub(crate) fn folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
     if !from.is_empty() {
         crate::file_access::check_write(from)?;
+        crate::file_access::check_movable(from)?;
     }
     if !to.is_empty() {
         crate::file_access::check_write(to)?;
@@ -447,7 +454,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
-    crate::file_access::check_write(folder).map_err(|e| bad(C, e))?;
+    crate::file_access::check_write_container(folder).map_err(|e| bad(C, e))?;
     let dir = Path::new(folder);
     if !dir.is_dir() {
         return Err(bad(C, format!("{folder} is not a folder (create it first with folder.create)")));
@@ -472,10 +479,11 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             continue; // a virtual copy of a photo already moving
         }
         let src = Path::new(path);
+        // before the file is looked at: an original outside the roots gets one answer, there or not
+        crate::file_access::check_write(path).map_err(|e| bad(C, e))?;
         if !src.is_file() {
             return Err(bad(C, format!("{path} is missing or offline: find it first (Find Missing Photos)")));
         }
-        crate::file_access::check_write(path).map_err(|e| bad(C, e))?;
         let Some(file) = src.file_name() else { return Err(bad(C, format!("{path}: no file name"))) };
         if src.parent() == Some(dir) {
             continue; // already there
@@ -708,6 +716,7 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<usize, String> {
     crate::file_access::check_write(from)?;
+    crate::file_access::check_movable(from)?;
     crate::file_access::check_write(to)?;
     let src = Path::new(from);
     if !src.is_dir() {

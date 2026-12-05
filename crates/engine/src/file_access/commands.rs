@@ -17,7 +17,8 @@ pub enum Policy {
     /// (`docs/mcp.md`).
     NoPaths,
     /// These parameters name files or folders. A dot goes into an object; a value may be one string
-    /// or a list of them, at any depth.
+    /// or a list of them, at any depth. A name ending in `[0]` is a list of rows whose first cell is
+    /// the path, as in `[[path, size]]`; the other cells are not paths.
     Paths(&'static [(&'static str, Access)]),
     /// Refused while roots are in force, for this reason.
     Refused(&'static str),
@@ -43,7 +44,7 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
     ("keyword.export", &[("path", Write)]),
     ("keyword.import", &[("path", Read)]),
     ("library.autoImport", &[("folder", Read)]),
-    ("library.autoImportScan", &[("listing", Read)]),
+    ("library.autoImportScan", &[("listing[0]", Read)]),
     ("library.browse", &[("path", Read)]),
     ("library.findMissing", &[("folder", Read)]),
     ("library.import", &[("paths", Read), ("destination", Write)]),
@@ -73,7 +74,7 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
     ("print.template.import", &[("path", Read)]),
     ("profile.import", &[("paths", Read)]),
     ("slideshow.export", &[("path", Write)]),
-    ("slideshow.overlays", &[("identityPlate.image", Read)]),
+    ("slideshow.overlays", &[("identityPlate.image", Read), ("watermark.image", Read)]),
     ("slideshow.preview", &[("path", Write)]),
     ("slideshow.templates.export", &[("path", Write)]),
     ("slideshow.templates.import", &[("path", Read)]),
@@ -448,16 +449,53 @@ pub fn check_command(id: &str, params: &Value) -> Result<(), String> {
         Some(Policy::NoPaths) => Ok(()),
         Some(Policy::Paths(paths)) => {
             for (name, access) in paths {
+                let (name, first_cells) = name.strip_suffix("[0]").map_or((*name, false), |n| (n, true));
                 let mut at = Some(params);
                 for part in name.split('.') {
                     at = at.and_then(|v| v.get(part));
                 }
-                if let Some(value) = at {
-                    check_value(value, *access, MAX_DEPTH)?;
+                match (at, first_cells) {
+                    // a folder that new files are made in: a link to one is judged by where it leads
+                    (Some(Value::String(dir)), false) if CONTAINERS.contains(&(id, name)) => {
+                        if !dir.is_empty() {
+                            super::check_write_container(dir)?;
+                            let trimmed = dir.trim();
+                            if trimmed != dir && !trimmed.is_empty() {
+                                super::check_write_container(trimmed)?;
+                            }
+                        }
+                    }
+                    (Some(rows), true) => check_rows(rows, *access)?,
+                    (Some(value), false) => check_value(value, *access, MAX_DEPTH)?,
+                    (None, _) => {}
                 }
             }
             Ok(())
         }
+    }
+}
+
+/// Parameters (command, name) that name a folder new files are made in, checked as one rather than as a file to write:
+/// a link to a folder is judged by where it leads, so an alias of the write root is the write root.
+pub const CONTAINERS: &[(&str, &str)] = &[
+    ("library.import", "destination"),
+    ("app.export", "dir"),
+    ("folder.create", "parent"),
+    ("folder.move", "into"),
+    ("photo.moveToFolder", "folder"),
+    ("photo.editExternal", "dir"),
+];
+
+/// Check the first cell of each row of `rows`, a list of `[path, …]`: the cells after it (a size) are
+/// not paths. A row that isn't a list with a path in front is refused, not skipped.
+fn check_rows(rows: &Value, access: Access) -> Result<(), String> {
+    match rows {
+        Value::Null => Ok(()),
+        Value::Array(rows) => rows.iter().try_for_each(|row| match row.as_array().and_then(|cells| cells.first()) {
+            Some(path) => check_value(path, access, MAX_DEPTH),
+            None => Err("automation command refused: a row must start with a path".into()),
+        }),
+        _ => Err("automation command refused: a path list must be a list".into()),
     }
 }
 
@@ -547,8 +585,11 @@ mod tests {
         (base, roots)
     }
 
-    /// `params` with the value at the dotted `name` set to `value`.
+    /// `params` with the value at the dotted `name` set to `value` (a name ending in `[0]`: the
+    /// first cell of the only row, which also holds a size).
     fn with_param(name: &str, value: Value) -> Value {
+        let (name, rows) = name.strip_suffix("[0]").map_or((name, false), |n| (n, true));
+        let value = if rows { json!([[value, 123]]) } else { value };
         name.rsplit('.').fold(value, |inner, part| json!({ part: inner }))
     }
 
@@ -568,6 +609,44 @@ mod tests {
                     assert!(check_command(id, &with_param(name, json!([[outside]]))).is_err(), "{id} {name} in a list");
                     assert!(check_command(id, &with_param(name, json!(format!(" {outside}")))).is_err(), "{id} {name} with a blank");
                 }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A listing of `[path, size]` rows is judged by its paths: a valid one passes, an outside path in any row is refused.
+    #[test]
+    fn a_listing_is_judged_by_its_path_column() {
+        let (base, roots) = roots("listing");
+        let (inside, outside) = (base.join("in/a.jpg").to_string_lossy().into_owned(), base.join("outside/x.jpg").to_string_lossy().into_owned());
+        confine(Some(&roots), || {
+            let scan = |listing: Value| check_command("library.autoImportScan", &json!({"listing": listing}));
+            assert!(scan(json!([[inside, 123], [inside, 0]])).is_ok());
+            assert!(scan(json!([])).is_ok() && scan(Value::Null).is_ok());
+            let refused = scan(json!([[inside, 123], [outside, 456]])).unwrap_err();
+            assert!(refused.contains("automation"), "{refused}");
+            assert!(scan(json!([[]])).unwrap_err().contains("start with a path"));
+            assert!(scan(json!([123])).unwrap_err().contains("start with a path"));
+            assert!(scan(json!("a path")).unwrap_err().contains("must be a list"));
+            assert!(scan(json!([[123, inside]])).is_err(), "a size where the path goes is not a path");
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder that new files are made in may be named by a link to the write root, and not by one that leads out of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_folder_may_alias_the_write_root() {
+        let (base, roots) = roots("container-alias");
+        let (alias, away) = (base.join("outside/alias"), base.join("outside/away"));
+        std::os::unix::fs::symlink(base.join("out"), &alias).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), &away).unwrap();
+        confine(Some(&roots), || {
+            for (id, name) in CONTAINERS {
+                let at = |dir: &std::path::Path| with_param(name, json!(dir.to_string_lossy()));
+                assert!(check_command(id, &at(&alias)).is_ok(), "{id}.{name}: an alias of the write root");
+                let refused = check_command(id, &at(&away)).unwrap_err();
+                assert!(refused.contains("automation"), "{id}.{name}: {refused}");
             }
         });
         let _ = std::fs::remove_dir_all(&base);
@@ -632,7 +711,6 @@ mod tests {
         "lens_profiles.rs",
         "lensfun_download.rs",
         "lightroom_archive.rs",
-        "lightroom_job.rs",
         "lightroom_sqlite.rs",
         "memory.rs",
         "model_download.rs",
@@ -648,6 +726,8 @@ mod tests {
             "std::fs::write(",
             "std::fs::remove_file(",
             "std::fs::remove_dir(",
+            "std::fs::remove_dir_all(",
+            "std::fs::hard_link(",
             "std::fs::rename(",
             "std::fs::copy(",
             "std::fs::create_dir(",
@@ -660,6 +740,8 @@ mod tests {
             "fs::write(",
             "fs::remove_file(",
             "fs::remove_dir(",
+            "fs::remove_dir_all(",
+            "fs::hard_link(",
             "fs::rename(",
             "fs::copy(",
             "fs::create_dir(",
@@ -767,10 +849,15 @@ mod tests {
             }
             for (func, body) in functions(code) {
                 let qualified = format!("{name}::{func}");
-                // Library smart previews, a private backup unpack, and a staging file this process created.
+                // Library smart previews, a private backup unpack (its sweep, and the folder it removes when dropped),
+                // a staging file this process created, the link or copy of a source `place` has already checked, and a helper of
+                // the face tests' nested module, which the cut at the first test module misses.
                 const LIBRARY_OR_PRIVATE: &[&str] = &[
                     "lightroom_catalog.rs::bytes",
                     "lightroom_backup.rs::sweep",
+                    "lightroom_backup.rs::drop",
+                    "import_move.rs::link_or_copy",
+                    "cmd/face_recognize.rs::finished",
                     "slideshow_export.rs::drop",
                     "smart.rs::check_writable",
                     "smart.rs::files",

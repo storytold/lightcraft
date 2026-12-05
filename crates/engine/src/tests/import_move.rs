@@ -898,3 +898,141 @@ fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
     assert!(card.join("a.png").is_file(), "the original stays: {r}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A placed pair is judged by its paths before either file is opened: a source swapped for a link out
+/// of the roots is refused outright, not compared with the copy, so no answer says whether the
+/// bytes outside match.
+#[cfg(unix)]
+#[test]
+fn finish_checks_the_paths_before_comparing_the_bytes() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::import_move::{finish, place};
+    let base = temp_dir("finish-paths-first");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    let (src, dst_dir) = (root.join("card/a.png"), root.join("library"));
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    write_png(&src, 1);
+    let sidecar = src.with_extension("png.xmp");
+    std::fs::write(&sidecar, xmp(1)).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png")).unwrap();
+    // the source photo becomes a link to a file outside whose bytes differ
+    let secret = outside.join("secret.png");
+    write_png(&secret, 2);
+    std::fs::remove_file(&src).unwrap();
+    std::os::unix::fs::symlink(&secret, &src).unwrap();
+    let e = confine(Some(&roots), || finish(&placed)).unwrap_err();
+    assert!(e.contains("automation") && !e.contains("missing or changed"), "{e}");
+    assert!(secret.is_file() && src.symlink_metadata().is_ok(), "nothing was removed");
+    // a sidecar swapped the same way is kept, and the reason is the refusal
+    let (src2, dst2) = (root.join("card2/b.png"), root.join("library2"));
+    std::fs::create_dir_all(&dst2).unwrap();
+    write_png(&src2, 3);
+    let sidecar2 = src2.with_extension("png.xmp");
+    std::fs::write(&sidecar2, xmp(2)).unwrap();
+    let placed2 = confine(Some(&roots), || place(&src2, &dst2, "b.png")).unwrap();
+    let secret_xmp = outside.join("secret.xmp");
+    std::fs::write(&secret_xmp, "not the same").unwrap();
+    std::fs::remove_file(&sidecar2).unwrap();
+    std::os::unix::fs::symlink(&secret_xmp, &sidecar2).unwrap();
+    let kept = confine(Some(&roots), || finish(&placed2)).unwrap();
+    assert!(kept.len() == 1 && kept[0].1.contains("automation") && !kept[0].1.contains("missing or changed"), "{kept:?}");
+    assert!(secret_xmp.is_file());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An original outside the roots gets one answer from a sidecar save and a move to a folder, whether the
+/// file is there or not: neither says what is outside.
+#[test]
+fn an_original_outside_the_roots_is_refused_the_same_whether_or_not_it_is_there() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = temp_dir("probe-original");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(root.join("dest")).unwrap();
+    let photo = outside.join("a.png");
+    write_png(&photo, 1);
+    let mut s = session();
+    let id = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let dest = root.join("dest").to_string_lossy().to_string();
+    let ask = |s: &mut Session| {
+        let sidecar = confine(Some(&roots), || s.save_sidecar(lightcraft_catalog::PhotoId(id))).expect_err("a sidecar outside").to_string();
+        let moved = confine(Some(&roots), || s.execute("photo.moveToFolder", &json!({"ids": [id], "folder": dest}))).expect_err("a move outside");
+        (sidecar, moved.to_string())
+    };
+    let there = ask(&mut s);
+    std::fs::remove_file(&photo).unwrap();
+    let gone = ask(&mut s);
+    assert_eq!(there, gone, "{there:?} / {gone:?}");
+    assert!(there.0.contains("outside the") && there.1.contains("outside the"), "{there:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The rename planner asks the disk whether a name is taken: below a folder outside the roots it
+/// hears "no", whether or not the name is there, and inside them it hears the truth.
+#[test]
+fn rename_probes_say_nothing_of_a_folder_outside_the_roots() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::rename::{MoveFs, RealFs};
+    let base = temp_dir("probe-names");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(&root).unwrap();
+    write_png(&outside.join("there.png"), 1);
+    write_png(&root.join("here.png"), 2);
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    confine(Some(&roots), || {
+        for name in ["there.png", "gone.png"] {
+            assert!(!RealFs.exists(&outside.join(name)) && !RealFs.is_file(&outside.join(name)), "{name}");
+        }
+        assert!(RealFs.exists(&root.join("here.png")) && RealFs.is_file(&root.join("here.png")));
+        assert!(!RealFs.exists(&root.join("gone.png")));
+    });
+    assert!(RealFs.exists(&outside.join("there.png")), "without roots the disk answers");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A photo and a sibling with one stem share a sidecar. Moving the first gives the sidecar a second name, its placed
+/// copy: moving the sibling after it is the same two names, not a third, and goes through.
+#[test]
+fn a_confined_move_of_two_photos_with_one_sidecar_goes_through() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::import_move::{finish, place};
+    let base = temp_dir("move-shared-sidecar");
+    let (root, card, library) = (base.join("root"), base.join("root/card"), base.join("root/library"));
+    std::fs::create_dir_all(&library).unwrap();
+    let (raw, jpg, sidecar) = (card.join("a.png"), card.join("a.jpg"), card.join("a.xmp"));
+    write_png(&raw, 1);
+    write_png(&jpg, 2);
+    std::fs::write(&sidecar, xmp(1)).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let first = confine(Some(&roots), || place(&raw, &library, "a.png")).unwrap();
+    let kept = confine(Some(&roots), || finish(&first)).unwrap();
+    assert_eq!(kept.len(), 1, "the sidecar stays beside the photo that still uses it: {kept:?}");
+    assert!(sidecar.exists() && library.join("a.xmp").exists());
+    let second = confine(Some(&roots), || place(&jpg, &library, "a.jpg")).unwrap_or_else(|e| panic!("the sibling's move: {e}"));
+    let kept = confine(Some(&roots), || finish(&second)).unwrap();
+    assert!(kept.is_empty(), "{kept:?}");
+    assert!(!raw.exists() && !jpg.exists() && !sidecar.exists(), "both photos and the sidecar left the card");
+    assert!(library.join("a.png").exists() && library.join("a.jpg").exists() && library.join("a.xmp").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A name a sidecar could have is a candidate only inside the roots: outside them it is never asked
+/// about, which on Windows would contact the host a link there leads to.
+#[test]
+fn a_sidecar_name_outside_the_roots_is_not_a_candidate() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::sidecar::{SidecarLookup, SidecarNaming};
+    let base = temp_dir("sidecar-candidates");
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
+    let lookup = SidecarLookup { naming: SidecarNaming::Full, owns_stem: true };
+    let count = |dir: &Path| lookup.candidates(&dir.join("a.png").to_string_lossy()).count();
+    assert!(confine(Some(&roots), || count(&root)) > 0, "inside the roots the names are candidates");
+    assert_eq!(confine(Some(&roots), || count(&outside)), 0, "outside them none is");
+    assert!(count(&outside) > 0, "without roots every name is");
+    let _ = std::fs::remove_dir_all(&base);
+}

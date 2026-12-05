@@ -73,7 +73,7 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecar_candidates(original, naming).find(|p| p.is_file())
+    sidecar_candidates(original, naming).find(|p| crate::file_access::may_probe(p) && p.is_file())
 }
 
 /// Where to look for a catalogued photo's sidecar: how the library names it, and whether the photo
@@ -92,7 +92,10 @@ impl SidecarLookup {
     /// [`sidecar_candidates`], without the shared stem sidecar when the photo does not own it.
     pub(crate) fn candidates(self, original: &str) -> impl Iterator<Item = PathBuf> {
         let shared = (!self.owns_stem).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
-        sidecar_candidates(original, self.naming).filter(move |p| shared.as_ref().is_none_or(|shared| !shared.contains(p)))
+        // (a name outside the roots is never asked about: on Windows a link to a share would be contacted)
+        sidecar_candidates(original, self.naming)
+            .filter(move |p| shared.as_ref().is_none_or(|shared| !shared.contains(p)))
+            .filter(|p| crate::file_access::may_probe(p))
     }
 
     /// [`find_sidecar`], except that a photo that does not own its stem sidecar never reads it.
@@ -1225,6 +1228,8 @@ impl Session {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
         }
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
+        // before anything looks at the file: an original outside the roots gets one answer, there or not
+        crate::file_access::check_place(orig, crate::file_access::Access::Read).map_err(EngineError::Other)?;
         // A relative path would be taken from the working directory.
         if Path::new(orig).is_relative() || !Path::new(orig).is_file() {
             return Err(EngineError::Other(format!("{}: the original {orig} is missing; no XMP sidecar is written", p.file_name)));
@@ -1249,7 +1254,8 @@ impl Session {
         // On a case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder
         // lists comes first, so the atomic write doesn't rename the packet.
         use crate::rename::MoveFs;
-        let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
+        // (a name outside the roots is not asked about: it is refused below when it is the one chosen)
+        let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| crate::file_access::may_probe(path) && path.is_file()).collect();
         let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
         let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;

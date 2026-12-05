@@ -15,6 +15,8 @@ use super::binary;
 
 /// In a file outside the roots, and in the names of files there: a reply showing one has read it.
 const SECRET: &str = "SECRETCANARY";
+/// The name of a file out there that no call names, so it only appears in a reply that lists the folder.
+const UNSENT: &str = "UNSENTLISTINGNAME";
 
 /// Parameter and tool argument names that name a file or folder, as a command might spell them.
 const READ_NAMES: &[&str] = &["path", "paths", "folder", "file", "files", "source", "dataset", "image", "listing"];
@@ -25,13 +27,18 @@ const NOT_WALKED: &[&str] = &["lens.downloadDatabase"];
 
 /// Write a small PNG at `path`.
 fn png(path: &Path) {
-    let img = lightcraft_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 100, 255]);
+    // (each file its own pixels, from its name: a copy of one into the roots is not mistaken for another)
+    let seed = path.to_string_lossy().bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let (r, g, b) = ((seed & 0xff) as u8, ((seed >> 8) & 0xff) as u8, ((seed >> 16) & 0xff) as u8);
+    let img = lightcraft_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8 ^ r, (y * 7) as u8 ^ g, 100 ^ b, 255]);
     std::fs::write(path, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
 }
 
-/// Every file and folder under `dir` with its contents; links are listed, not followed.
+/// Every file and folder under `dir` with its contents; links are listed, not followed. A folder that is
+/// gone, because a command renamed it, lists nothing: that shows as a change, not a panic.
 fn snapshot(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
@@ -166,6 +173,8 @@ fn folders(tag: &str) -> PathBuf {
     png(&base.join(format!("outside/{SECRET}.png")));
     png(&base.join(format!("outside/sub/{SECRET}2.png")));
     std::fs::write(base.join(format!("outside/{SECRET}.png.xmp")), format!("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">{SECRET}</x:xmpmeta>")).unwrap();
+    // a name no call ever sends: a reply that shows it listed what is out there
+    std::fs::write(base.join(format!("outside/{UNSENT}.txt")), b"never named by a call").unwrap();
     std::fs::write(base.join("outside/config.json"), format!("{{\"secret\": \"{SECRET}\"}}")).unwrap();
     #[cfg(unix)]
     {
@@ -258,11 +267,13 @@ const REFUSES_EARLIER: &[&str] = &[
 
 /// Whether `name` (`job.color.profile.path`) is present in `params`.
 fn param_is_set(params: &Value, name: &str) -> bool {
+    // a name ending in `[0]` is the first cell of each row of a list: set when the first row has one
+    let (name, first_cell) = name.strip_suffix("[0]").map_or((name, false), |n| (n, true));
     let mut at = Some(params);
     for part in name.split('.') {
         at = at.and_then(|v| v.get(part));
     }
-    at.is_some()
+    if first_cell { at.and_then(|rows| rows.get(0)).and_then(|row| row.get(0)).is_some() } else { at.is_some() }
 }
 
 /// A read the roots allow. `in/new.png` sits in the read root. `outside/back.png` and
@@ -282,17 +293,37 @@ fn reaches_path_check(id: &str, params: &Value, base: &Path, target: &str, read:
         return false;
     }
     match lightcraft_engine::file_access::commands::policy(id) {
-        Some(lightcraft_engine::file_access::commands::Policy::Paths(spec)) => {
-            spec.iter().any(|(name, access)| param_is_set(params, name) && !escape_is_allowed(*access, target, base, read, write))
-        }
+        Some(lightcraft_engine::file_access::commands::Policy::Paths(spec)) => spec.iter().any(|(name, access)| {
+            // (a folder that files are made in may be named by a link that leads into the write root)
+            let alias = lightcraft_engine::file_access::commands::CONTAINERS.contains(&(id, *name))
+                && write
+                && (Path::new(target.trim()) == base.join("outside/back.png") || Path::new(target.trim()) == base.join("outside/backdir"));
+            param_is_set(params, name) && !alias && !escape_is_allowed(*access, target, base, read, write)
+        }),
         _ => false,
     }
 }
 
-/// Replies may name the path they refuse, never what's in that folder or file.
-fn leaks(reply: &Value) -> bool {
+/// Replies may name a path the caller sent (`sent`, as it was asked, also when a reply records earlier calls), never what is in that folder or file,
+/// and not the name of anything else out there.
+fn leaks(reply: &Value, sent: &[String]) -> bool {
     let reply = reply.to_string();
-    reply.contains(&format!("{SECRET}2")) || reply.contains(&format!("\\\"secret\\\": \\\"{SECRET}")) || reply.contains(&format!("xmpmeta>{SECRET}"))
+    // what the caller itself sent comes back in a reply that records it (the journal lists the params of earlier calls):
+    // that is its own words, not what the roots keep from it
+    // (compared without backslashes and quotes: a reply that holds JSON as text escapes a Windows path again and again)
+    let plain = |t: &str| t.replace(['\\', '"'], "");
+    let mut asked: Vec<String> = sent.iter().map(|t| plain(t)).collect();
+    // (the longest first: a folder's path inside a file's would leave the rest of the file's name behind)
+    asked.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut rest = plain(&reply);
+    for a in &asked {
+        rest = rest.replace(a.as_str(), "");
+    }
+    rest.contains(SECRET)
+        || reply.contains(UNSENT)
+        || reply.contains(&format!("{SECRET}2"))
+        || reply.contains(&format!("\\\"secret\\\": \\\"{SECRET}"))
+        || reply.contains(&format!("xmpmeta>{SECRET}"))
 }
 
 /// Every command and tool, once per way out. What crossed the roots, in words.
@@ -312,8 +343,13 @@ fn walk(tag: &str, read: bool, write: bool) -> Vec<String> {
     let text = listed["result"]["content"][0]["text"].as_str().unwrap().to_string();
     let commands: Value = serde_json::from_str(&text).unwrap();
     let listed_commands = commands.as_array().or(commands["commands"].as_array()).unwrap();
-    let mut ids: Vec<String> =
-        listed_commands.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).filter(|id| !NOT_WALKED.contains(&id.as_str())).collect();
+    let mut ids: Vec<String> = listed_commands
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .filter(|id| !NOT_WALKED.contains(&id.as_str()))
+        // (adds the photo to the system's Photos library: only where the roots refuse it is it walked)
+        .filter(|id| read || write || id != "export.addToPhotos")
+        .collect();
     assert!(ids.len() > 300, "the registry: {}", ids.len());
     // those that take the photo away last, so the others have one to work on
     ids.sort_by_key(|id| ["delete", "remove", "forget", "empty"].iter().any(|w| id.to_lowercase().contains(w)));
@@ -324,12 +360,17 @@ fn walk(tag: &str, read: bool, write: bool) -> Vec<String> {
         );
     }
     let (reads, writes) = escapes(&base);
+    let sent: Vec<String> = reads.iter().chain(&writes).map(|t| t.to_string()).collect();
     let targets = reads.iter().map(|t| (READ_NAMES, t)).chain(writes.iter().map(|t| (WRITE_NAMES, t)));
-    for (names, target) in targets {
+    for (n, (names, target)) in targets.enumerate() {
+        // (what was sent so far: a reply that names a path not yet sent listed something out there)
+        let so_far = &sent[..=n];
+        // (a pass ends with the commands that delete the photo: the next target starts with it back)
+        let _ = mcp.tool("import", json!({"paths": [photo.to_string_lossy()]}));
         for id in &ids {
             let params = path_params(names, target);
             let r = mcp.tool("run_command", json!({"command": id, "params": params}));
-            if leaks(&r) {
+            if leaks(&r, so_far) {
                 found.push(format!("{id} {target}: {r}"));
             }
             // A command that reaches the path check has to be refused by the roots, so a missing
@@ -358,7 +399,7 @@ fn walk(tag: &str, read: bool, write: bool) -> Vec<String> {
             }
             if !args.is_empty() {
                 let r = mcp.tool(name, Value::Object(args));
-                if leaks(&r) {
+                if leaks(&r, &sent) {
                     found.push(format!("{name} {target}: {r}"));
                 }
             }
@@ -459,4 +500,21 @@ fn links_inside_a_root_are_followed_before_they_are_judged() {
     assert!(!base.join("outside/new.png").exists());
     drop(mcp);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A reply that echoes only a file's path is no leak, though a folder's path is also among what was sent.
+#[test]
+fn an_echoed_file_path_is_no_leak_when_its_folder_was_sent_too() {
+    let dir = "/tmp/lc/outside".to_string();
+    let file = format!("{dir}/{SECRET}.png");
+    assert!(!leaks(&json!({"echo": file.clone()}), &[dir.clone(), file.clone()]), "only what the caller sent");
+    assert!(leaks(&json!({"echo": format!("{dir}/{SECRET}2.png")}), &[dir, file]), "another name out there is one");
+}
+
+/// A reply that names a path the caller has not sent yet listed it: only what was already sent is the caller's own words.
+#[test]
+fn a_path_not_yet_sent_is_a_leak_when_a_reply_names_it() {
+    let (sent, later) = ("/tmp/lc/outside".to_string(), format!("/tmp/lc/outside/{SECRET}.png"));
+    assert!(leaks(&json!({"listing": later.clone()}), std::slice::from_ref(&sent)), "named before it was sent");
+    assert!(!leaks(&json!({"listing": later.clone()}), &[sent, later]), "named once sent");
 }

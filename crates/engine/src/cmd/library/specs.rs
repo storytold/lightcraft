@@ -114,7 +114,7 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Describe the library commands and their parameter schemas.
+/// The library commands and their parameter schemas.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort

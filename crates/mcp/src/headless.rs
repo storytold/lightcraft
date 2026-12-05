@@ -87,6 +87,8 @@ impl Headless {
     /// Render `id` (or the active photo) so its long edge is at most `size` pixels.
     pub fn render(&mut self, p: &Value, default_size: u64) -> Result<Rgba8, String> {
         let id = self.photo_or_active(p)?;
+        // (the original is read, or its cached stand-in is used: either is the original's content, so it is asked about first)
+        self.session.check_original_readable(id)?;
         let size = p.get("size").or(p.get("longEdge")).and_then(Value::as_u64).unwrap_or(default_size).clamp(16, 16384) as usize;
         Ok(self.session.render_now(id, size, size)?.image)
     }
@@ -208,16 +210,17 @@ impl Backend for Headless {
         false
     }
 
-    /// Describe this backend and its configured automation roots.
+    /// What this backend is, for the `initialize` reply a client reads: which access it has, never
+    /// where the roots are (the operator's log has those).
     fn describe(&self) -> String {
         match &self.roots {
             Some(r) => {
                 let mut parts = vec!["headless".to_string()];
-                if let Some(read) = r.read_root() {
-                    parts.push(format!("read: {}", read.display()));
+                if r.read_root().is_some() {
+                    parts.push("read root set".to_string());
                 }
-                if let Some(write) = r.write_root() {
-                    parts.push(format!("write: {}", write.display()));
+                if r.write_root().is_some() {
+                    parts.push("write root set".to_string());
                 }
                 parts.join(", ")
             }
