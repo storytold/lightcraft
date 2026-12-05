@@ -484,7 +484,8 @@ fn find_missing_and_locate() {
 }
 
 // Regression test for #49: the in-window menu headings (File, Edit, ...) sat only egui's default
-// 8 px apart, too close to read or aim at.
+// 8 px apart, too close to read or aim at. The framework bar's titles pad their captions on both
+// sides, so they are targets with room around the caption and no overlap.
 #[test]
 fn in_window_menu_headings_are_spaced_apart() {
     let mut a = app();
@@ -496,7 +497,10 @@ fn in_window_menu_headings_are_spaced_apart() {
     let titles: Vec<_> = ["File", "Edit", "View", "Photo", "Window", "Help"].iter().map(|t| rect(&format!("menu:{t}"))).collect();
     for pair in titles.windows(2) {
         let gap = pair[1].left() - pair[0].right();
-        assert!(gap >= 24.0 - 0.5, "headings {:?} and {:?} are only {gap} px apart", pair[0], pair[1]);
+        assert!(gap >= -0.5, "headings {:?} and {:?} overlap by {} px", pair[0], pair[1], -gap);
+    }
+    for title in &titles {
+        assert!(title.width() >= 30.0 && title.height() >= 20.0, "{title:?} is a target with room around its caption");
     }
 }
 
@@ -1010,6 +1014,51 @@ fn edit_menu_places_the_select_and_paste_rows_with_their_kin() {
     assert!(pos("app.settings") > pos("library.selectOnlyActive"), "Settings… stays after them");
     let after = &nodes[pos("app.settings") + 1..];
     assert!(!after.iter().any(|n| matches!(n, MenuNode::Item { .. })), "no row follows Settings… but a submenu: {after:?}");
+}
+
+/// Show in Map is present in Photo menu and Window contains a Map submenu with map controls.
+#[test]
+fn show_in_map_and_window_map_menu() {
+    let mut a = app();
+    let bar = menu_bar(&a);
+
+    // Verify photo.showInMap is in Photo menu
+    let photo_nodes = &bar.iter().find(|(title, _)| title == "Photo").unwrap().1;
+    assert!(find(photo_nodes, "photo.showInMap").is_some(), "photo.showInMap must be in Photo menu");
+
+    // Verify @Map is in Window menu and has items
+    let window_nodes = &bar.iter().find(|(title, _)| title == "Window").unwrap().1;
+    assert!(find(window_nodes, "panel.map").is_some(), "panel.map must be in Window>Map");
+    assert!(find(window_nodes, "map.navigator").is_some(), "map.navigator must be in Window>Map");
+    assert!(find(window_nodes, "map.filterBar").is_some(), "map.filterBar must be in Window>Map");
+    assert!(find(window_nodes, "map.legend").is_some(), "map.legend must be in Window>Map");
+    assert!(find(window_nodes, "map.lockMarkers").is_some(), "Lock Markers must be in Window>Map");
+    assert!(find(window_nodes, "map.fit").is_some(), "the Map view's commands must be in Window>Map");
+
+    // Test running map.navigator toggles navigator_open
+    let nav_before = a.ui.map.navigator_open;
+    run_item(&mut a, "map.navigator", Value::Null).unwrap();
+    assert_eq!(a.ui.map.navigator_open, !nav_before);
+
+    // Test running map.filterBar toggles show_filter_bar
+    let bar_before = a.ui.map.show_filter_bar;
+    run_item(&mut a, "map.filterBar", Value::Null).unwrap();
+    assert_eq!(a.ui.map.show_filter_bar, !bar_before);
+
+    // Test running map.legend toggles legend_open
+    let legend_before = a.ui.map.legend_open;
+    run_item(&mut a, "map.legend", Value::Null).unwrap();
+    assert_eq!(a.ui.map.legend_open, !legend_before);
+
+    // Test running map.lock toggles locked
+    let lock_before = a.ui.map.locked;
+    run_item(&mut a, "map.lock", Value::Null).unwrap();
+    assert_eq!(a.ui.map.locked, !lock_before);
+
+    // Test running panel.map switches to ViewMode::Map
+    a.ui.view = ViewMode::PhotoGrid;
+    run_item(&mut a, "panel.map", Value::Null).unwrap();
+    assert_eq!(a.ui.view, ViewMode::Map);
 }
 
 /// The interface language is chosen in Settings ▸ General (one choice per language), so Edit has no

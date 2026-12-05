@@ -80,7 +80,6 @@ pub use dialogs::merge;
 pub use dialogs::print_view;
 pub use dialogs::slideshow_export;
 pub use dialogs::updates_ui;
-pub use menus::menu_level;
 pub use menus::menubar;
 pub use state::UiState;
 pub use widgets::album_picker;
@@ -183,6 +182,7 @@ pub struct LightcraftApp {
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.
     pub(crate) notice_input: panels::notices::PromptInput,
+    smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
     control_rx: Option<Receiver<ControlRequest>>,
@@ -243,6 +243,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// Escape seen before the framework routes the input away from egui.
+    drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
     /// A gesture was canceled after its synthetic pointer press reached egui. The next
@@ -286,6 +288,14 @@ pub struct LightcraftApp {
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
+    /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
+    pub map_drawn: panels::map::MapDrawn,
+    /// The Map view's pins: the current list's positions, projected once per change of the list.
+    pub map_points: panels::map::Points,
+    /// What the Info panel's map drew this frame (`map.state` → `miniMap`); reset every frame.
+    pub mini_map: Option<panels::map::MiniShown>,
+    /// What the Map view draws of the track log (simplified levels, clipped lines, marks).
+    pub map_tracks: panels::map::tracks::TrackState,
     /// Widget registry from the last completed, nondiscarded frame (automation ids → rects).
     pub widgets: Vec<(String, egui::Rect)>,
     /// Egui hit owners for [`Self::widgets`] from the same completed pass. A press is delivered
@@ -355,8 +365,12 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
-    /// A completed import result waiting for another modal dialog to close.
-    pub(crate) lightroom_result: Option<state::Dialog>,
+    /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
+    /// the ones still to import, bound to the import they follow ([`lightroom_import::Batch`]).
+    pub lightroom_queue: Option<lightroom_import::Batch>,
+    /// Completed import results waiting for another modal dialog to close, oldest first: each catalog of a
+    /// batch keeps its own.
+    pub(crate) lightroom_results: Vec<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
     /// The folders that review's scan listed; they become [`Self::review_listed`] when the review opens.
@@ -516,6 +530,8 @@ impl ShotGeometry {
 /// A synthetic-input control request waiting for a fresh layout and for its last event to be
 /// consumed by a completed UI pass.
 struct PendingGesture {
+    /// Stable presentation-completion identity and own-output claim, never semantic payload.
+    completion: std::sync::Arc<std::sync::atomic::AtomicU8>,
     method: String,
     params: Value,
     reply: Sender<ControlResponse>,
@@ -562,7 +578,7 @@ struct PendingShot {
     /// Bytes this request reserves until it is drained or cancelled.
     reserved: usize,
     /// The one-shot completion slot; only the app owns the strong reference.
-    slot: Option<craft_ui::capture::CaptureSlot>,
+    slot: Option<craft::ui::runtime::windows::ScreenshotSlot>,
     /// The geometry and document generation the issued command was bound to.
     issued: Option<ShotGeometry>,
     /// Library generation at issue (a different library changed mid-capture).

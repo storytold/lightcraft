@@ -40,6 +40,29 @@ fn drag(h: &mut Headless, id: &str, dx: f32, dy: f32) {
     h.settle(T);
 }
 
+/// Scrolls the settings pane until `id` shows (its middle is inside its clipped hit area), as a person scrolls to a
+/// control below the pane's edge: the framework's settings rows are taller, and Page Setup starts below the fold of a
+/// 900 pt window.
+fn reveal(h: &mut Headless, id: &str) {
+    for _ in 0..16 {
+        let target = rect(h, id);
+        let seen = h.app.widget_hits.iter().rev().find(|(w, _)| w == id).map(|(_, hit)| hit.interact_rect).expect("a registered hit");
+        if seen.contains(target.center()) {
+            return;
+        }
+        // below the pane's edge: scroll down; above it: up
+        let dy = if target.center().y > seen.center().y { -60.0 } else { 60.0 };
+        // the wheel over the pane's column, halfway down the window
+        let at = egui::pos2(target.center().x, h.size.y * 0.5);
+        let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+    }
+    panic!("{id} never scrolled into view");
+}
+
 fn cmd(h: &mut Headless, id: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": id, "params": params}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
@@ -90,17 +113,15 @@ fn style_buttons_and_checkboxes_run_print_set() {
     click(&mut h, "check:printZoomFill");
     click(&mut h, "check:printStroke");
     assert!(h.app.session.print.image.zoom_to_fill && h.app.session.print.image.stroke_enabled);
-    // (the page settings are below the Template Browser: the settings column is scrolled to them)
-    let column = rect(&h, "check:printStroke").center();
-    h.request("ui.move", json!({"x": column.x, "y": column.y}), T);
-    h.request("ui.scroll", json!({"dy": -200.0}), T);
-    h.settle(T);
+    reveal(&mut h, "button:printOrientation-1");
     click(&mut h, "button:printOrientation-1");
     assert_eq!(h.app.session.print.layout.page.orientation, lightcraft_engine::print::layout::Orientation::Landscape);
     let p = rect(&h, "print:page");
     assert!(p.width() > p.height(), "the page is drawn landscape");
+    reveal(&mut h, "button:printUnits-2");
     click(&mut h, "button:printUnits-2");
     assert_eq!(h.app.session.print.guides.units, lightcraft_engine::print::layout::Unit::Millimeters);
+    reveal(&mut h, "check:printShowGrid");
     click(&mut h, "check:printShowGrid");
     assert!(h.app.session.print.guides.show_page_grid);
 }
@@ -290,7 +311,7 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
     assert_eq!(h.app.session.print_template_folders, ["Weddings"]);
     assert!(h.app.ui.print.folder_edit.is_none());
     assert!(has(&h, "printTemplateFolder-1"));
-    assert_eq!(h.app.ui.print.save_folder.as_deref(), Some("Weddings"), "a new folder is where Save goes");
+    assert_eq!(h.app.ui.print.save_folder, SaveFolder::Named("Weddings".into()), "a new folder is where Save goes");
     // a name taken is refused, and the field stays open
     click(&mut h, "button:printTemplateNewFolder");
     h.app.ui.print.folder_edit.as_mut().unwrap().name = "weddings".into();
@@ -302,7 +323,8 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
 
     h.app.ui.print.template_name = "Sheet".into();
     click(&mut h, "button:printSaveTemplate");
-    h.app.ui.print.save_folder = None;
+    // nothing picked: Save puts this one where it belongs on its own, User Templates
+    h.app.ui.print.save_folder = SaveFolder::Unpicked;
     h.app.ui.print.template_name = "Plain".into();
     click(&mut h, "button:printSaveTemplate");
     assert_eq!(template_folders(&h), [("Sheet".into(), Some("Weddings".into())), ("Plain".into(), None)]);
@@ -639,3 +661,4 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+use crate::dialogs::print_view::SaveFolder;
