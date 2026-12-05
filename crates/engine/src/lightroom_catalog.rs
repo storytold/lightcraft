@@ -1433,7 +1433,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
-            let shape = XmpShape { orientation, stored_aspect, offline };
+            // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
+            // is the catalog's own size for the file, and only a turned photo's shown size differs from it
+            let stored_sized = offline
+                || (orientation.swaps_axes()
+                    && p.width != p.height
+                    && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
+            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
             if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }

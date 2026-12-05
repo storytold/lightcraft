@@ -1193,6 +1193,41 @@ fn stored_frame_regions_of_an_offline_photo_turn_as_those_of_a_photo_in_the_libr
     assert!(!close(offline, [0.2, 0.325, 0.3, 0.475]), "the boxes were turned: {offline:?}");
 }
 
+/// An offline photo imported again keeps its stored-frame boxes turned: the record the first import left still has the
+/// file's size as stored, which the second read must not take for an upright one (issue #4935).
+#[test]
+fn stored_frame_regions_of_an_offline_photo_turn_again_on_reimport() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource" stDim:w="20" stDim:h="10" stDim:unit="pixel"/><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let data = || {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!("DA"));
+        data.photos[0].image.insert("fileWidth".into(), json!(20));
+        data.photos[0].image.insert("fileHeight".into(), json!(10));
+        data.photos[0].xmp = packet.into();
+        data
+    };
+    let mut s = crate::Session::new();
+    s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+    let rect = |s: &crate::Session| {
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        let r = regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    apply(&mut s, data(), true).unwrap();
+    let first = rect(&s);
+    apply(&mut s, data(), true).unwrap();
+    let again = rect(&s);
+    assert!(first.iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-9), "first {first:?}, reimport {again:?}");
+}
+
 /// Reading the boxes as drawn on the stored photo does not change the masks an offline photo gets: the radial is fitted
 /// to the same size by the mask step and by the merge (issue #4935).
 #[test]
