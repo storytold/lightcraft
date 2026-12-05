@@ -31,11 +31,24 @@ pub struct Missing {
     pub lookup: String,
 }
 
-/// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (they share the file, and
-/// a reload of either clears the stamps): the file's content and size, the camera, lens and focal length, and
-/// whether embedded lens data is there. A change to any of them makes a lookup that read the file before it stale.
-pub(crate) fn lookup_key(cat: &Catalog, p: &Photo) -> String {
-    let mut family: Vec<&Photo> = std::iter::once(p).chain(cat.photos().filter(|c| c.copy_of == Some(p.id)).map(|c| &**c)).collect();
+/// Each photo's virtual copies, gathered in one pass over the catalog.
+fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> {
+    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
+    for p in cat.photos() {
+        if let Some(original) = p.copy_of {
+            copies.entry(original).or_default().push(p.id);
+        }
+    }
+    copies
+}
+
+/// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (`copies`, from
+/// [`copies_of`]; they share the file, and a reload of either clears the stamps): the file's content and size, the
+/// camera, lens and focal length, and whether embedded lens data is there. A change to any of them makes a lookup
+/// that read the file before it stale.
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<PhotoId, Vec<PhotoId>>) -> String {
+    let mut family: Vec<&Photo> =
+        std::iter::once(p).chain(copies.get(&p.id).into_iter().flatten().filter_map(|id| cat.photo(*id)).map(|c| &**c)).collect();
     family.sort_by_key(|p| p.id);
     family
         .iter()
@@ -64,6 +77,7 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
     let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
     let checked = crate::lens_profiles::stamp(db);
     let sweep = ids.is_none() && !again;
+    let copies = copies_of(cat);
     cat.photos()
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id) || p.copy_of.is_some_and(|c| ids.contains(&c))))
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
@@ -78,7 +92,7 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
             }
         })
         .filter_map(|p| {
-            p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone(), lookup: lookup_key(cat, p) })
+            p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone(), lookup: lookup_key(cat, p, &copies) })
         })
         .filter(|m| seen.insert(m.id))
         .collect()
@@ -101,12 +115,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     let mut found = Vec::new();
     let mut changed = Vec::new();
     // each photo's virtual copies, gathered once for the whole batch (the catalog doesn't change until it's applied)
-    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
-    for p in s.catalog.photos() {
-        if let Some(original) = p.copy_of {
-            copies.entry(original).or_default().push(p.id);
-        }
-    }
+    let copies = copies_of(&s.catalog);
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
@@ -115,7 +124,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         }
         // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
         // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
-        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p) != item.lookup) && !item.lookup.is_empty();
+        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, &copies) != item.lookup) && !item.lookup.is_empty();
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
