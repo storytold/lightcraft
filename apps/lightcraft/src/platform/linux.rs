@@ -70,8 +70,19 @@ pub(crate) fn parent_dir_for(path: &str) -> String {
     std::path::Path::new(path).parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or_else(|| ".".into())
 }
 
+/// A `ShowItems` failure that means the file manager is still starting (D-Bus activation on a
+/// cold start) rather than missing: the manager may yet show the files, so the caller treats
+/// the request as asked and skips the `xdg-open` fallback, which would otherwise open a second
+/// window next to the manager's own (review on #4653).
+fn is_activation_timeout(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("timeout") || lower.contains("timed out")
+}
+
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
 /// session bus. A folder opens as before; a file is selected once, then its parent opens.
+/// An activation timeout counts as asked (no fallback): the manager is starting and may yet
+/// show the file, and opening the parent as well would leave two windows.
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -82,16 +93,18 @@ pub(crate) fn reveal_one_with(
         return open_dir(&resolved);
     }
     let uri = file_uri(&resolved);
-    if show_items(std::slice::from_ref(&uri)).is_ok() {
-        return Ok(());
+    match show_items(std::slice::from_ref(&uri)) {
+        Ok(()) => Ok(()),
+        Err(error) if is_activation_timeout(&error) => Ok(()),
+        Err(_) => open_dir(&parent_dir_for(&resolved)),
     }
-    open_dir(&parent_dir_for(&resolved))
 }
 
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
 /// call selects them in the same window; when that fails the first file's folder opens
 /// directly. The fallback never retries `ShowItems` for the first file, so an unresponsive
-/// file manager costs at most one reply timeout on one UI command.
+/// file manager costs at most one reply timeout on one UI command. An activation timeout
+/// counts as asked (see `is_activation_timeout`): no fallback, no second window.
 pub(crate) fn reveal_files_with(
     paths: &[String],
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -105,25 +118,44 @@ pub(crate) fn reveal_files_with(
     }
     let resolved: Vec<String> = paths.iter().map(|path| absolute_for_reveal(path)).collect();
     let uris: Vec<String> = resolved.iter().map(|path| file_uri(path)).collect();
-    if show_items(&uris).is_ok() {
-        return Ok(());
+    match show_items(&uris) {
+        Ok(()) => Ok(()),
+        Err(error) if is_activation_timeout(&error) => Ok(()),
+        Err(_) => {
+            if std::path::Path::new(&resolved[0]).is_dir() {
+                return open_dir(&resolved[0]);
+            }
+            open_dir(&parent_dir_for(&resolved[0]))
+        }
     }
-    if std::path::Path::new(&resolved[0]).is_dir() {
-        return open_dir(&resolved[0]);
-    }
-    open_dir(&parent_dir_for(&resolved[0]))
 }
 
 /// Reveal one path: a folder opens as before, a file is selected in the file manager and only
-/// falls back to opening its parent folder (issue #4652).
+/// falls back to opening its parent folder (issue #4652). The D-Bus round trip (connect plus
+/// up to the 2 s `ShowItems` method timeout) runs on a short-lived thread, as `xdg_open_dir`
+/// already does for its wait (review on #4653): a slowly starting file manager must not stop
+/// the window, and the timeout fallback is skipped there too so no second window opens. The
+/// result therefore means "asked", which is all it can know.
 pub(crate) fn reveal_one(path: &str) -> Result<(), String> {
-    reveal_one_with(path, show_items, xdg_open_dir)
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let _ = reveal_one_with(&path, show_items, xdg_open_dir);
+    });
+    Ok(())
 }
 
 /// Reveal several files: one `ShowItems` call selects them in the same window; without the
 /// service it opens the first file's folder, as a single reveal did before (issue #4652).
+/// Runs on a short-lived thread like `reveal_one`, so the command never waits on D-Bus.
 pub(crate) fn reveal_files(paths: &[String]) -> Result<(), String> {
-    reveal_files_with(paths, show_items, xdg_open_dir)
+    if paths.is_empty() {
+        return Err("no photo selected".into());
+    }
+    let paths = paths.to_owned();
+    std::thread::spawn(move || {
+        let _ = reveal_files_with(&paths, show_items, xdg_open_dir);
+    });
+    Ok(())
 }
 
 /// Open a URL in the default browser.
@@ -217,6 +249,8 @@ mod tests {
     }
 
     /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+    /// An activation timeout (a slowly starting file manager, review on #4653) counts as asked:
+    /// no fallback, so the manager's own window is not doubled by the parent folder.
     #[test]
     fn single_reveal_selects_or_falls_back_to_its_parent() {
         use std::cell::{Cell, RefCell};
@@ -254,5 +288,30 @@ mod tests {
         assert!(ok.is_ok());
         assert_eq!(attempts.get(), 1);
         assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-single/a.jpg")]);
+        // timeout while the manager starts: asked, no second window via the fallback
+        let opened = RefCell::new(Vec::new());
+        let ok = reveal_one_with(
+            "/nowhere-lightcraft-single/a.jpg",
+            |_: &[String]| Err("org.freedesktop.DBus.Error.Timeout: timed out".to_string()),
+            |dir: &str| {
+                opened.borrow_mut().push(dir.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(opened.borrow().is_empty());
+        // batch timeout: likewise asked, the first folder is not opened as well
+        let opened = RefCell::new(Vec::new());
+        let paths = ["/nowhere-lightcraft-batch/a.jpg", "/nowhere-lightcraft-batch/b.jpg"].map(String::from);
+        let ok = reveal_files_with(
+            &paths,
+            |_: &[String]| Err("method call timed out".to_string()),
+            |dir: &str| {
+                opened.borrow_mut().push(dir.to_string());
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(opened.borrow().is_empty());
     }
 }
