@@ -76,6 +76,16 @@ pub struct MergeFinish {
 /// Reads a source photo's bytes (by catalog path).
 pub type ByteReader = Arc<dyn Fn(&str) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
 
+/// The bytes of `path`, through the host's reader when it has one. Either way `path` has to pass
+/// the automation roots first: a reader the host installed knows nothing of them.
+pub(crate) fn read_file(host: Option<&ByteReader>, path: &str) -> std::result::Result<Vec<u8>, String> {
+    crate::file_access::check_read(path)?;
+    match host {
+        Some(r) => r(path),
+        None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
+    }
+}
+
 /// A planned merge, detached from the session.
 #[derive(Clone)]
 pub struct MergeJob {
@@ -85,6 +95,8 @@ pub struct MergeJob {
     /// `Some(edge)`: preview at that frame size; `None`: the full-resolution merge.
     pub preview: Option<usize>,
     pub read: ByteReader,
+    /// The roots in force where the merge was planned: every read runs under them, on whichever thread runs the job.
+    roots: crate::file_access::Handoff,
 }
 
 /// What a merge produced.
@@ -106,12 +118,15 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl MergeJob {
+    /// Read and decode every source, in parallel for a preview, each read under the roots the job was planned with.
     fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32)) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
         let done = std::sync::atomic::AtomicUsize::new(0);
         let n = self.sources.len();
+        // the preview's workers have no roots of their own: they read under the ones the job was planned with
+        let roots = self.roots.clone();
         let one = |(_, path): &(PhotoId, String)| {
-            let bytes = (self.read)(path)?;
+            let bytes = roots.run(|| (self.read)(path))?;
             // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
             let f = lightcraft_merge::load_frame_with(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags)
                 .map_err(|e| format!("{path}: {e}"));
@@ -402,10 +417,15 @@ fn apply_auto(s: &mut DevelopSettings, src: &Rgb32f, info: &SourceInfo) {
     s.color.saturation = a.saturation;
 }
 
+/// The folder a merge is written to: the one `first` is named in, not the one a link there leads to.
+pub(crate) fn output_dir(first: &str) -> &std::path::Path {
+    std::path::Path::new(first).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+}
+
 /// `dir/<stem>-<suffix>.dng`, then `-2`, `-3`… (the candidates for a merge's output).
 fn output_names(first: &str, suffix: &str) -> impl Iterator<Item = std::path::PathBuf> {
     let p = std::path::Path::new(first);
-    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let dir = output_dir(first).to_path_buf();
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Merge".into());
     let suffix = suffix.to_string();
     (1u64..).map(move |k| dir.join(if k == 1 { format!("{stem}-{suffix}.dng") } else { format!("{stem}-{suffix}-{k}.dng") }))
@@ -455,11 +475,13 @@ impl Session {
         if sources.len() < kind.min_photos() {
             return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos())));
         }
-        let read: ByteReader = match &self.media.file_bytes {
-            Some(r) => r.clone(),
-            None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
-        };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read })
+        // the merged file goes next to the first photo: refused before the work, not after it
+        if !preview && let Some((_, first)) = sources.first() {
+            crate::file_access::check_write_container(output_dir(first)).map_err(EngineError::Other)?;
+        }
+        let host = self.media.file_bytes.clone();
+        let read: ByteReader = Arc::new(move |path: &str| read_file(host.as_ref(), path));
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, roots: crate::file_access::handoff() })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
@@ -486,10 +508,8 @@ impl Session {
                 if *deleted {
                     return false;
                 }
-                let bytes = match &self.media.file_bytes {
-                    Some(read) => read(path).ok(),
-                    None => std::fs::read(path).ok(),
-                };
+                // (a host's reader is asked under the roots too, like the disk)
+                let bytes = read_file(self.media.file_bytes.as_ref(), path).ok();
                 bytes.is_some_and(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string() == output_hash)
             })
             .cloned();
@@ -501,6 +521,7 @@ impl Session {
                 "existing merge result {id:?} has a {state} source at {path}; relink or remove it before repeating the merge"
             )));
         } else {
+            crate::file_access::check_write_container(output_dir(first)).map_err(EngineError::Other)?;
             // A new file under a free name (never replacing one), complete and synced before it appears.
             let path = lightcraft_catalog::safe_file::write_new_unique(&mut output_names(first, job.kind.suffix()), &out.dng)
                 .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?

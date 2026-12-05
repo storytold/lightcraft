@@ -96,3 +96,12 @@ display_name = "Pizhy"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.adikshan11]
+real_name = "Adithya Shankaran"
+display_name = "Adithya Shankaran"
+
+[people.ghanashyam03]
+real_name = "Ghanashyam V N"
+display_name = "Ghanashyam V N"
+consent_source = "ghanashyam03 (Ghanashyam V N) asked in a LinkedIn message to Adithya Shankaran to be listed for their commits carried in storytold/lightcraft#3744 (from #2176); a maintainer agreed."

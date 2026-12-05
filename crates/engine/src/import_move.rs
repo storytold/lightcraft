@@ -182,7 +182,8 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
             let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
+            // (a name the roots refuse is kept, for the preflight to refuse, and is not asked about)
+            if !ext.eq_ignore_ascii_case("xmp") || (crate::file_access::may_probe(e.path()) && !e.path().is_file()) {
                 return None;
             }
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
@@ -204,6 +205,15 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
 /// Put `src` into `dir` as `name` (-1, -2… when taken) with its sidecars, leaving the source
 /// untouched. On failure nothing is left at the destination.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
+    crate::file_access::check_read(src)?;
+    crate::file_access::check_write(src)?;
+    crate::file_access::check_write_container(dir)?;
+    // before anything is placed, so a refusal leaves nothing behind
+    // (the place only: a sidecar a sibling's move placed has two names, and is judged with its pair below)
+    for (sc, _) in sidecars_of(src) {
+        crate::file_access::check_place(&sc, crate::file_access::Access::Read)?;
+        crate::file_access::check_place(&sc, crate::file_access::Access::Write)?;
+    }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -227,14 +237,31 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
-        let r = if sc_dst.exists() {
-            match same_bytes(&sc, &sc_dst) {
-                Ok(true) => Ok(false),
-                Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
-                Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
+        // (nothing asks the disk about a name the roots refuse: a link there could lead anywhere)
+        let r = if let Err(e) = crate::file_access::check_place(&sc_dst, crate::file_access::Access::Read)
+            .and_then(|()| crate::file_access::check_place(&sc_dst, crate::file_access::Access::Write))
+        {
+            Err(e)
+        } else if sc_dst.exists() {
+            if lightcraft_catalog::safe_file::same_file_strict(&sc, &sc_dst).unwrap_or(false) {
+                // A sibling's move placed it: two names of one file, which is no third name. Nothing to compare.
+                crate::file_access::check_write_pair(&sc, &sc_dst).map(|()| false)
+            } else {
+                // one already there is compared, so it has to be readable: a link out of the roots isn't
+                match crate::file_access::check_read(&sc)
+                    .and_then(|()| crate::file_access::check_read(&sc_dst))
+                    .and_then(|()| same_bytes(&sc, &sc_dst).map_err(|e| format!("{}: {e} (the original is kept)", sc_dst.display())))
+                {
+                    Ok(true) => Ok(false),
+                    Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
+                    Err(e) => Err(e),
+                }
             }
         } else {
-            link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
+            // a new name for it, so it has to be an ordinary file with one name
+            crate::file_access::check_read(&sc)
+                .and_then(|()| link_or_copy(&sc, &sc_dst).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display())))
+                .map(|()| true)
         };
         match r {
             Ok(created) => placed.sidecars.push(PlacedSidecar { src: sc, dst: sc_dst, created, stem: stem_named }),
@@ -258,6 +285,8 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
 pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<PathBuf, String> {
+    crate::file_access::check_read(src)?;
+    crate::file_access::check_write_container(dir)?;
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -284,8 +313,11 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
+        crate::file_access::check_write_container(dir)?;
         fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
+    // (a name already there may be a link out of the roots: judged before it is compared or written)
+    crate::file_access::check_write(&dst)?;
     // (tests: the backup's copy comes out bad, not the main one)
     #[cfg(test)]
     let corrupt = injected(Fault::CorruptBackup);
@@ -341,6 +373,9 @@ pub(crate) fn rollback(p: &Placed) {
 /// destination is still there with the same bytes. Then its sidecars, unless another photo still
 /// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
+    // The paths first: comparing the bytes opens both files, and either may have become a link out
+    // of the roots since the copy was placed.
+    crate::file_access::check_write_pair(&p.src, &p.dst)?;
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
@@ -356,6 +391,10 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
+        if let Err(e) = crate::file_access::check_write_pair(&sc.src, &sc.dst) {
+            kept.push((path, format!("could not remove the sidecar ({e})")));
+            continue;
+        }
         if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
@@ -375,6 +414,9 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
 
 /// A photo (by extension) still beside a stem-named sidecar, sharing its stem.
 pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
+    // listing a folder says what is in it: not one the roots refuse (its place only: a sidecar being
+    // moved has a second name, its placed copy)
+    crate::file_access::may_probe(sidecar).then_some(())?;
     let dir = sidecar.parent()?;
     let stem = sidecar.file_stem()?.to_string_lossy().to_string();
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find_map(|f| {
