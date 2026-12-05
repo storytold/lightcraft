@@ -27,6 +27,7 @@ struct Review {
     app: LightcraftApp,
     ctx: egui::Context,
     tick: u32,
+    size: egui::Vec2,
     pass_index: usize,
     ids: [PhotoId; 2],
     rects: Vec<(String, Rect)>,
@@ -57,6 +58,7 @@ impl Review {
             app,
             ctx,
             tick: 0,
+            size: egui::vec2(1600.0, 1200.0),
             pass_index: 0,
             ids,
             rects: vec![],
@@ -111,7 +113,7 @@ impl Review {
         self.safety();
         crate::widgets::take_registries(&self.ctx);
         self.tick += 1;
-        let raw = HeadlessView::raw_input(egui::vec2(1600.0, 1200.0), 1.0, f64::from(self.tick) / 60.0, events);
+        let raw = HeadlessView::raw_input(self.size, 1.0, f64::from(self.tick) / 60.0, events);
         let app = &mut self.app;
         let ctx = self.ctx.clone();
         let mut last = None;
@@ -355,5 +357,80 @@ fn rename_actual_native_selection_tag_warning_preview_and_cancel_never_apply_a_r
     let named = r.preview(&r.expected(None), "real-tag-selection-replacement");
     assert!(!r.painted.iter().any(|text| text == warning), "replacing the unknown template removes its real warning");
     r.quiet_reuses(&named);
+    r.cancel();
+}
+
+#[test]
+fn rename_preview_arriving_during_a_template_click_keeps_the_target_under_the_pointer() {
+    let mut r = Review::new();
+    let expected = r.expected(None);
+    let (key, ready) = r.preview(&expected, "fixture-ready");
+    // Use the real planner's rows but hold their visibility until after the press. The old
+    // worker has already finished, so only this test can publish to the replacement cache slot.
+    let rows = ready.lock().unwrap().clone().unwrap();
+    r.click("field:renameStart");
+    assert!(!crate::text_field::has_focus_id(&r.ctx, egui::Id::unique("rename-template")));
+    let held: Rows = Arc::default();
+    r.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rename-preview-rows"), (key, held.clone())));
+    r.settle_target(TEMPLATE);
+    assert!(r.painted.iter().any(|text| text == "Checking names…"));
+    let at = r.visible(TEMPLATE).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    r.frame(vec![Event::PointerMoved(at)]);
+    let pending = r.visible(TEMPLATE);
+    let pending_window = r.rect("dialog:window");
+    r.frame(vec![button(true)]);
+    assert!(r.ctx.input(|i| i.pointer.primary_down()));
+    assert!(r.painted.iter().any(|text| text == "Checking names…"));
+    assert!(held.lock().unwrap().is_none());
+
+    *held.lock().unwrap() = Some(rows);
+    r.settle_target(TEMPLATE);
+    assert!(expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)));
+    let visible = r.visible(TEMPLATE);
+    let ready_window = r.rect("dialog:window");
+    let hit = r.hits.iter().find(|(name, _)| name == TEMPLATE).unwrap().1.interact_rect;
+    r.frame(vec![button(false)]);
+    assert!(
+        pending == visible && pending_window == ready_window && hit.contains(at),
+        "Rename preview moved the click target: fixed={at:?}, template {pending:?} -> {visible:?}, window {pending_window:?} -> {ready_window:?}"
+    );
+    assert!(crate::text_field::has_focus_id(&r.ctx, egui::Id::unique("rename-template")));
+    r.select_all();
+    r.frame(vec![Event::Text("Trip-{seq:3}".into())]);
+    r.draft("Trip-{seq:3}", 5);
+    r.preview(&r.expected(Some(["Trip-005", "Trip-006"])), "typed-after-held-preview");
+    r.cancel();
+}
+
+#[test]
+fn rename_preview_with_long_names_is_reachable_in_a_short_dialog() {
+    let mut r = Review::new();
+    let prefix = "LongFilename".repeat(16);
+    r.replace(TEMPLATE, &format!("{prefix}-{{seq:3}}"));
+    let expected = r.expected(Some([&format!("{prefix}-005"), &format!("{prefix}-006")]));
+    r.preview(&expected, "long-names");
+    r.size = egui::vec2(570.0, 240.0);
+    r.idle();
+    let window = r.rect("dialog:window");
+    assert!(r.ctx.content_rect().contains_rect(window), "the short dialog fits: {window:?}");
+    assert!(expected.iter().any(|row| !r.painted.contains(&row.to)), "at least one preview row starts below the scroll clip");
+    let at = r.visible(TEMPLATE).center();
+    r.frame(vec![Event::PointerMoved(at)]);
+    r.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -500.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..24 {
+        if expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)) {
+            break;
+        }
+        r.frame(vec![]);
+    }
+    assert!(expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)), "scroll to both preview rows");
+    assert!(r.ctx.content_rect().contains_rect(r.rect("dialog:window")));
     r.cancel();
 }
