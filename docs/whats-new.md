@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Pick up sidecars other apps change
+- Settings ▸ Import ▸ XMP sidecars has a new option, *Re-read sidecars changed by other apps*. With it on, an XMP sidecar
+  that another app or a sync tool changes while LightCraft is open is read again once the file is complete, a few
+  seconds later: the thumbnail and the Develop panel follow, as one undo step, and a quiet note says how many photos
+  were updated. The sidecar is not written back. A photo whose own sidecar write is still waiting is skipped.
+- It is off by default. `library.sidecarScan` does one pass on request (issue #3175).
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
