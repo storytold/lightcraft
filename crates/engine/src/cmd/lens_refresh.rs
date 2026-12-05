@@ -82,6 +82,7 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id) || p.copy_of.is_some_and(|c| ids.contains(&c))))
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
         .filter(|p| p.develops_raw())
+        .filter(|p| seen.insert(p.id))
         .filter(|p| {
             let lens = p.meta.lens.trim();
             match &p.embedded_lens {
@@ -94,7 +95,6 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         .filter_map(|p| {
             p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone(), lookup: lookup_key(cat, p, &copies) })
         })
-        .filter(|m| seen.insert(m.id))
         .collect()
 }
 
