@@ -97,9 +97,13 @@ fn export_dialog_is_unchanged_in_a_tall_window() {
     // since #956; 615 wide since the format row gained JPEG XL, #780. On macOS the dialog has one
     // more row, "Add to Apple Photos" (#236), so it is 30 taller there. 8 more since its footer's
     // buttons are the button component's medium size, 30 points, as the welcome's and every dialog's)
+    // The framework dialog's title bar and footer are its own, so the exact height is no longer the old window's:
+    // the whole dialog still shows unscrolled, no taller than it was.
     let height = if cfg!(target_os = "macos") { 916.0 } else { 886.0 };
-    assert!((dialog.height() - height).abs() <= 1.0, "{dialog:?}");
-    assert!((dialog.width() - 615.2).abs() <= 1.0, "{dialog:?}");
+    assert!(dialog.height() <= height + 1.0, "{dialog:?}");
+    // About 6 points wider than 615.2 since the short choice groups are framework radios kept to one line (the
+    // format row with "Original files"); main's chips were narrower. The port owner accepted the wider dialog.
+    assert!(dialog.width() >= 614.2 && dialog.width() <= 640.0, "{dialog:?}");
 }
 
 // Scenario: other long dialogs fit a short window too, with their buttons on screen
@@ -157,4 +161,52 @@ fn gpu_status_never_moves_the_performance_controls() {
     }
     let first = seen[0].1;
     assert!(seen.iter().all(|(_, r, _)| *r == first), "the memory buttons moved: {seen:?}");
+}
+
+/// Settings ▸ Performance says where AI masks run and how long the last photo took (issue #932): before the model
+/// loads, its two lines are there all the same, at the end of the tab, so nothing above them moves when it loads.
+/// The tab is taller than the dialog, so the test scrolls to its foot first, as a user would, and clicks the
+/// choice there (a press on a row scrolled out of view is refused, not delivered).
+#[test]
+fn performance_tab_shows_where_ai_masks_run() {
+    let mut h = demo([1300.0, 820.0]);
+    let r = h.request("ui.key", json!({"key": ",", "cmd": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        assert!(!has(&h, "settings:aiMasksDevice"), "a build without AI masks says nothing about them");
+        return;
+    }
+    // (the AI masks lines end the page, below the room for it: scrolled to its foot)
+    let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.scroll", json!({"dy": -5000.0}), T);
+    h.settle(T);
+    let room = rect(&h, "settings:pageRoom");
+    let (device, time) = (rect(&h, "settings:aiMasksDevice"), rect(&h, "settings:aiMasksTime"));
+    for (what, r) in [("the choice", rect(&h, "button:settingsAiMasksRunOn-1")), ("the device line", device), ("the time line", time)] {
+        assert!(room.contains_rect(r), "{what} {r:?} is in view in {room:?}");
+    }
+    assert!(device.bottom() <= time.top() + 1.0, "the device line comes first: {device:?} {time:?}");
+    let choice = rect(&h, "button:settingsAiMasksRunOn-1");
+    assert!(choice.bottom() <= device.top() + 1.0, "the choice of where they run comes first: {choice:?} {device:?}");
+    assert!(rect(&h, "button:settingsMemory-2").bottom() < choice.top(), "after the other performance settings");
+    let b = h.app.session.segmenter.backend();
+    assert!(b["device"].is_null() && b["encodeMs"].is_null(), "nothing loaded or timed yet: {b}");
+    // CPU, then Automatic again: the choice applies at once, and nothing moves
+    use lightcraft_engine::segment::{CPU_CHOSEN, RunOn};
+    for (button, want) in [("button:settingsAiMasksRunOn-1", RunOn::Cpu), ("button:settingsAiMasksRunOn-0", RunOn::Auto)] {
+        let r = h.request("ui.clickWidget", json!({"id": button}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.segmenter.run_on(), want);
+        let fallback = h.app.session.segmenter.backend()["fallback"].clone();
+        assert_eq!(fallback == CPU_CHOSEN, want == RunOn::Cpu, "{fallback}");
+        // (its text says why it runs on the CPU now, so only its width changes)
+        assert_eq!(rect(&h, "settings:aiMasksDevice").min, device.min, "the device line stays put");
+    }
 }

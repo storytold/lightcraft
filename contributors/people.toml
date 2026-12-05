@@ -87,6 +87,16 @@ sync_github_name = true
 real_name = "Yule Wang"
 display_name = "Brian Wang"
 
+[people.Terra854]
+display_name = "Terra854"
+
+[people.P2Hdontusegithub]
+real_name = "Hoang Pham Huy"
+display_name = "Pizhy"
+
+[people.gmrmad1]
+real_name = "Madhav Agarwal"
+
 [people.adikshan11]
 real_name = "Adithya Shankaran"
 display_name = "Adithya Shankaran"

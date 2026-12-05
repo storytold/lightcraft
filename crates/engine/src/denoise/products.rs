@@ -9,13 +9,21 @@ use super::{
 /// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them.
 const CLIP: f32 = 0.99;
 
-/// The model in use.
+/// An installed model and the shared slot used by jobs for this installation.
+#[derive(Clone)]
 pub(crate) struct Active {
     pub id: String,
     pub manifest: DenoiserManifest,
     pub onnx: PathBuf,
     pub fingerprint: String,
     pub model: ModelSlot,
+    pub(super) file_stamp: Option<(u64, SystemTime)>,
+}
+
+impl Active {
+    pub(super) fn pin(&self) -> super::DenoiseModelPin {
+        super::DenoiseModelPin { id: self.id.clone(), version: self.manifest.version.clone(), sha256: self.manifest.sha256.clone() }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -93,6 +101,7 @@ pub(crate) struct JobSpec {
     pub onnx: PathBuf,
     pub model: ModelSlot,
     pub loader: Loader,
+    pub warm_model: Arc<super::model::WarmModel>,
     /// Tiles run at once.
     pub parallel: usize,
     /// Where the model runs (the setting).
@@ -140,8 +149,15 @@ pub(super) fn loaded(spec: &JobSpec) -> Result<Arc<dyn Model>, MakeError> {
     if let Some(m) = spec.model.lock().unwrap_or_else(PoisonError::into_inner).clone() {
         return Ok(m);
     }
+    if let Some(expected) = &spec.manifest.sha256 {
+        let hash =
+            lightcraft_denoise::hash::sha256_file(&spec.onnx).map_err(|e| MakeError::Failed(format!("could not verify denoise model: {e}")))?;
+        if hash != *expected {
+            return Err(MakeError::Failed("the installed denoise model no longer matches its recorded SHA-256".into()));
+        }
+    }
     let m = (spec.loader)(&spec.onnx, &spec.manifest).map_err(|e| MakeError::Failed(format!("the denoise model could not be loaded: {e}")))?;
-    *spec.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(m.clone());
+    spec.warm_model.keep(&spec.model, m.clone());
     Ok(m)
 }
 

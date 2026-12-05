@@ -336,6 +336,31 @@ fn a_smooth_proxy_keeps_the_scene_closer_than_the_old_quality() {
 
 /// Check that a proxy created by an older encoder version is stale.
 #[test]
+fn a_proxy_from_the_previous_look_version_is_stale() {
+    let dir = temp("look-version");
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let bytes = encode(&img, None).unwrap();
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let path = dir.join("p.lcsp");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(!is_stale(&path), "this build's own proxy is up to date");
+    // Look 27 already recorded the lens identity, but did not align CR3 fits with lens geometry.
+    // Like the earlier proxies, it remains readable offline and is rebuilt from the online original.
+    for version in [13, 14, 27] {
+        let mut older = head.clone();
+        older[LOOK_FIELD] = serde_json::json!(version);
+        let mut old = MAGIC.to_vec();
+        old.extend_from_slice(older.to_string().as_bytes());
+        old.extend_from_slice(&bytes[nl..]);
+        std::fs::write(&path, &old).unwrap();
+        assert!(is_valid(&path), "look {version} remains readable");
+        assert!(is_stale(&path), "look {version} is rebuilt");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_proxy_from_an_older_encode_is_stale() {
     let dir = temp("encode-version");
     let img = lightcraft_scenes::demo_library()[0].render(64, 40);
@@ -347,6 +372,7 @@ fn a_proxy_from_an_older_encode_is_stale() {
     let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
     let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
     assert_eq!(head[ENC_FIELD].as_u64(), Some(ENCODE_VERSION));
+    assert_eq!(head[SOURCE_FIELD].as_u64(), Some(u64::from(SOURCE_VERSION)));
     let mut older = head.as_object().cloned().unwrap_or_default();
     older.remove(ENC_FIELD);
     let mut old = MAGIC.to_vec();
@@ -452,4 +478,176 @@ fn a_library_outside_the_roots_builds_its_smart_previews() {
     assert!(failed.contains("automation"), "{again}");
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn proraw_tone_travels_with_the_proxy() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_pipeline::proraw::{PRORAW_TONE_KNOTS, ProRawTone};
+    use lightcraft_pipeline::tone::CameraTone;
+    use lightcraft_pipeline::{RenderRequest, render};
+
+    let knots = (0..PRORAW_TONE_KNOTS).map(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / (PRORAW_TONE_KNOTS - 1) as f32);
+        [x, (x / (x + 0.1)).min(0.999)]
+    });
+    let tone = ProRawTone::new(knots.collect(), -0.3, Some(-4.0)).unwrap();
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let camera_tone = CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, 0.98 * x.sqrt()]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(camera_tone), proraw: Some(std::sync::Arc::new(tone.clone())), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    let back = decode(&bytes).unwrap().2.expect("the facts are read back");
+    assert_eq!(back.proraw.as_deref(), Some(&tone));
+    let v17 = DevelopSettings { process: Process::V17.version(), ..Default::default() };
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_some());
+
+    // A v3 proxy predates the curve field. V17 keeps the V16 rendering when the field is missing.
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail = head["tail"].as_u64().unwrap() as usize;
+    let t = &bytes[bytes.len() - tail..];
+    let n = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&t[4..4 + n]).unwrap();
+    assert!(facts.as_object_mut().unwrap().remove("proraw").is_some());
+    let rewrite = |head: &serde_json::Value, facts: &serde_json::Value| {
+        let facts = facts.to_string().into_bytes();
+        let mut new_tail = (facts.len() as u32).to_le_bytes().to_vec();
+        new_tail.extend_from_slice(&facts);
+        new_tail.extend_from_slice(&t[4 + n..]);
+        let mut head = head.clone();
+        head["tail"] = serde_json::json!(new_tail.len());
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(head.to_string().as_bytes());
+        out.extend_from_slice(&bytes[nl..bytes.len() - tail]);
+        out.extend_from_slice(&new_tail);
+        out
+    };
+    let mut v3_head = head.clone();
+    v3_head[ENC_FIELD] = serde_json::json!(3);
+    let old = rewrite(&v3_head, &facts);
+    let (pixels, _, back) = decode(&old).unwrap();
+    let back = back.expect("the older facts are still read");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_none());
+    let v16 = DevelopSettings { process: Process::V16.version(), ..v17.clone() };
+    let req = RenderRequest::fit(pixels.width, pixels.height);
+    assert_eq!(render(&pixels, &back, &v17, &req).image.data, render(&pixels, &back, &v16, &req).image.data);
+
+    // An invalid curve field is ignored instead of dropping the rest of the stored facts.
+    facts["proraw"] = serde_json::json!({"knots": [], "baseline_ev": 0.0, "key": null});
+    let damaged = rewrite(&head, &facts);
+    let back = decode(&damaged).unwrap().2.expect("valid facts survive an invalid proraw field");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
+}
+
+/// A lens database changes the geometry used to align the fitted camera look, although the fit
+/// algorithm version stays the same. Keep these checks independent of process-global environment.
+#[test]
+fn lens_database_changes_rebuild_fitted_smart_previews_and_scan_markers() {
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let mut head = serde_json::json!({LOOK_FIELD: fit, ENC_FIELD: ENCODE_VERSION, LENS_FIELD: 123});
+    assert!(!header_is_stale(&head, true, 123));
+    for next_db in [0, 456] {
+        assert!(header_is_stale(&head, true, next_db), "removing or replacing the database rebuilds fitted pixels");
+        assert!(!header_is_stale(&head, false, next_db), "non-fitted photos do not depend on lens alignment");
+        assert!(!marker_is_current(&[fit, ENCODE_VERSION, 123], next_db), "the folder must be scanned again");
+    }
+    assert!(marker_is_current(&[fit, ENCODE_VERSION, 123], 123));
+    head.as_object_mut().unwrap().remove(LENS_FIELD);
+    assert!(header_is_stale(&head, true, 123), "adding a database rebuilds legacy fits");
+    assert!(header_is_stale(&head, true, 0), "a legacy fit may have used a database that is no longer installed");
+    head[LENS_FIELD] = serde_json::json!(0);
+    assert!(!header_is_stale(&head, true, 0), "an explicit no-database identity remains valid");
+    assert!(!marker_is_current(&[fit, ENCODE_VERSION], 123), "old markers require a new scan");
+    for field in [LOOK_FIELD, ENC_FIELD] {
+        let mut newer = head.clone();
+        newer[field] = serde_json::json!(newer[field].as_u64().unwrap() + 1);
+        assert!(!header_is_stale(&newer, true, 123), "a different database does not downgrade newer proxies");
+    }
+    assert!(!marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 123));
+    assert!(marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 456));
+    assert!(!marker_is_current(&[fit, ENCODE_VERSION + 1, 456], 123));
+}
+
+#[test]
+fn smart_preview_from_another_database_stays_decodable_offline() {
+    let image = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let bytes = encode(&image, None).unwrap();
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    head[LENS_FIELD] = serde_json::json!(crate::lens_profiles::cache_key().wrapping_add(1));
+    let mut changed = MAGIC.to_vec();
+    changed.extend_from_slice(head.to_string().as_bytes());
+    changed.extend_from_slice(&bytes[nl..]);
+    let dir = temp("lens-database-offline");
+    let path = dir.join("old.lcsp");
+    std::fs::write(&path, &changed).unwrap();
+    assert!(is_stale_for(&path, true), "the public disk check compares the current lens identity");
+    assert!(!is_stale_for(&path, false), "non-fitted photos do not depend on the lens database");
+    assert!(is_valid(&path), "staleness does not invalidate the offline copy");
+    let decoded = load(&path).unwrap();
+    assert!(decoded.from_proxy);
+    assert_eq!((decoded.image.width, decoded.image.height), (image.width, image.height));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_lens_identity_is_kept_by_encoder_and_scan_marker() {
+    let dir = temp("captured-lens");
+    let image = Rgb32f::new(16, 16);
+    let captured = crate::lens_profiles::cache_key().wrapping_add(1);
+    let bytes = encode_with_lens_key(&image, None, captured).unwrap();
+    let start = MAGIC.len();
+    let end = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[start..end]).unwrap();
+    assert_eq!(head[LENS_FIELD], serde_json::json!(captured), "encoding must not read a later identity");
+    mark_look_checked_with_lens_key(&dir, captured).unwrap();
+    assert!(marker_is_current(&marker(&dir, LOOK_MARKER), captured));
+    assert!(!look_checked(&dir), "a captured older identity does not mark the current database checked");
+
+    let future_fit = u64::from(crate::camera_preview::LOOK_VERSION) + 1;
+    std::fs::write(dir.join(LOOK_MARKER), format!("{future_fit} {ENCODE_VERSION} 42 99\n")).unwrap();
+    mark_look_checked_with_lens_key(&dir, captured).unwrap();
+    assert_eq!(marker(&dir, LOOK_MARKER), [future_fit, ENCODE_VERSION, 42, 99]);
+    assert!(!look_checked(&dir), "a newer version cannot cover the current lens identity");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn folder_marker_replaces_lens_fingerprints_in_either_direction_and_preserves_newer_provenance() {
+    let dir = temp("lens-marker-upgrade");
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let enc = ENCODE_VERSION;
+    for (look, encoding, old_key, expected_key) in [(fit, enc, 2, 5), (fit, enc, 99, 5), (fit, enc + 1, 99, 99)] {
+        std::fs::write(dir.join(LOOK_MARKER), format!("{look} {encoding} {old_key} 71")).unwrap();
+        mark_look_checked_with_lens_key(&dir, 5).unwrap();
+        assert_eq!(marker(&dir, LOOK_MARKER), [look, encoding, expected_key, 71]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
+    let dir = temp("lens-marker-pending");
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let key = crate::lens_profiles::cache_key();
+    let other_key = key.wrapping_add(1);
+    std::fs::write(dir.join(LOOK_MARKER), format!("{} {ENCODE_VERSION} {key} 71", fit + 1)).unwrap();
+    assert!(look_checked(&dir));
+
+    invalidate_look_check_for_write(&dir, other_key).unwrap();
+    mark_look_checked_with_lens_key(&dir, other_key).unwrap();
+    assert_eq!(marker(&dir, LOOK_MARKER), [fit + 1, ENCODE_VERSION, key, 71]);
+    assert!(!look_checked(&dir), "newer provenance for this key cannot cover a later write under a different key");
+
+    mark_look_checked_with_lens_key(&dir, key).unwrap();
+    assert!(look_checked(&dir), "a stable scan with the recorded key clears pending");
+    std::fs::remove_dir_all(dir).unwrap();
 }

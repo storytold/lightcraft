@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name};
+use crate::{Backend, Headless, PROTOCOL_VERSION, Server, call_tool, command_tool_name, tool_definitions};
 
 /// An undated file takes its own date (#1216): give the fixture the date its folder template expects (noon UTC,
 /// the same day in every time zone the tests run in).
@@ -79,6 +79,57 @@ fn tools_list_has_helpers_and_every_command() {
     assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("cmd_")));
 }
 
+/// A backend whose first `engine.commands` call fails, as a `--connect` server does before the app runs.
+struct LateApp {
+    inner: Headless,
+    failed_once: bool,
+}
+
+impl Backend for LateApp {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "engine.commands" && !self.failed_once {
+            self.failed_once = true;
+            return Err("not reachable".into());
+        }
+        self.inner.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+}
+
+/// #5041: a client that listed tools before the app was up is told when the command tools appear.
+#[test]
+fn command_tools_are_announced_once_the_app_is_reachable() {
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    ];
+    let input = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+    let mut out = Vec::new();
+    let mut s = Server::new(Box::new(LateApp { inner: Headless::demo(), failed_once: false }));
+    s.serve(std::io::Cursor::new(input.into_bytes()), &mut out).unwrap();
+    let out: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let at = |pred: &dyn Fn(&Value) -> bool| out.iter().position(pred);
+    let reply = |id: u64| at(&|m| m["id"] == id).unwrap();
+    let changed: Vec<usize> = (0..out.len()).filter(|&i| out[i]["method"] == "notifications/tools/list_changed").collect();
+    let cmd_count =
+        |id: u64| out[reply(id)]["result"]["tools"].as_array().unwrap().iter().filter(|t| t["name"].as_str().unwrap().starts_with("cmd_")).count();
+
+    assert_eq!(out[reply(1)]["result"]["capabilities"]["tools"]["listChanged"], true);
+    assert_eq!(cmd_count(2), 0);
+    assert_eq!(changed.len(), 1);
+    assert!(reply(3) < changed[0] && changed[0] < reply(4));
+    assert!(cmd_count(4) > cmd_count(2));
+    assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -92,11 +143,13 @@ fn import_tool_copies_with_a_folder_template() {
     file_dated_2026_01_14(&src.join("a.png"));
     let mut b = Headless::demo();
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
-    let args =
-        json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}"});
+    let backup = base.join("backup");
+    let args = json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}",
+                      "backup": backup.to_string_lossy()});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
     assert!(dest.join("2026").join("20260114").join("a.png").is_file());
+    assert!(backup.join("2026").join("20260114").join("a.png").is_file(), "the backup mirrors the destination");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -325,6 +378,18 @@ fn command_tools_run_commands() {
     let r = call_tool(&mut b, "cmd_edit_undo", &json!({}));
     assert!(!r.is_error);
     assert_eq!(b.session.catalog.photo(first).unwrap().rating, 0);
+}
+
+#[test]
+fn command_tool_hints_follow_read_only() {
+    let mut b = Headless::demo();
+    let (tools, _) = tool_definitions(&mut b, true);
+    let hints = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing {name}"))["annotations"].clone();
+    let read = hints(&command_tool_name("catalog.query"));
+    assert_eq!((&read["readOnlyHint"], &read["destructiveHint"]), (&json!(true), &json!(false)));
+    // not journaled, but it changes state: still an edit
+    let write = hints(&command_tool_name("print.template.delete"));
+    assert_eq!((&write["readOnlyHint"], &write["destructiveHint"]), (&json!(false), &json!(true)));
 }
 
 #[test]
@@ -601,4 +666,212 @@ fn render_and_screenshot_pngs_go_through_a_private_folder() {
         assert!(!folders.contains(&dir), "{} was used twice", dir.display());
         folders.push(dir);
     }
+}
+
+/// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
+/// (400) for one integer enum, so no helper tool declares one.
+#[test]
+fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
+    fn check(at: &str, v: &Value, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("enum")
+                    && !e.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
+                    bad.push(format!("{at}: {e}"));
+                }
+                for (k, x) in m {
+                    check(&format!("{at}.{k}"), x, bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| check(&format!("{at}[{i}]"), x, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for has_ui in [false, true] {
+        for t in crate::tools::helper_tools(has_ui) {
+            check(t["name"].as_str().unwrap_or("?"), &t["inputSchema"], &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "non-string enums: {bad:?}");
+}
+
+/// A wrong type or a missing required argument is an error naming the argument, not a silent default.
+#[test]
+fn helper_arguments_are_checked_for_type_and_required_keys() {
+    use crate::tools::check_args;
+    let rejected = [
+        ("render_photo", json!({"size": "800"}), "size"),
+        ("set_develop", json!({"values": {"light.exposure": "0.5"}}), "light.exposure"),
+        ("select_photos", json!({"ids": 3}), "ids"),
+        ("select_photos", json!({"ids": ["a"]}), "ids[0]"),
+        ("render_photo", json!({"size": 800.5}), "size"),
+        ("render_photo", json!({"size": 800.0}), "size"),
+        ("import", json!({"paths": "/a.jpg"}), "paths"),
+        ("apply_preset", json!({}), "preset"),
+        ("apply_preset", Value::Null, "preset"),
+        ("crop", json!({"rect": [0, 0, 1]}), "rect"),
+        ("command_batch", json!({"steps": [{"params": {}}]}), "steps[0].id"),
+        ("command_run", json!({"id": null}), "id"),
+    ];
+    for (tool, args, arg) in rejected {
+        let e = check_args(tool, &args).expect_err(&format!("{tool} {args} should be rejected"));
+        assert!(e.contains(arg) && e.contains(tool), "{tool} {args}: {e}");
+    }
+    let accepted = [
+        ("render_photo", json!({"size": 800})),
+        ("set_develop", json!({"values": {"light.exposure": 0.5}})),
+        ("select_photos", json!({"ids": [1, 2]})),
+        ("apply_preset", json!({"preset": "p", "amount": 50})),
+        ("command_list", Value::Null),
+        // handlers read a null optional argument as "not given"
+        ("command_run", json!({"id": "catalog.stats", "params": null})),
+        ("render_preview", json!({"id": null, "max_side": 512})),
+        ("command_batch", json!({"steps": [{"id": "catalog.stats", "params": null}]})),
+        // generated command tools are not checked here
+        ("cmd_photo_rate", json!({"rating": "four"})),
+    ];
+    for (tool, args) in accepted {
+        assert_eq!(check_args(tool, &args), Ok(()), "{tool} {args}");
+    }
+    // a non-object stays an error, and so does a misspelled key
+    assert!(check_args("render_photo", &json!(3)).is_err());
+    assert!(check_args("render_photo", &json!({"sizee": 1})).unwrap_err().contains("sizee"));
+}
+
+/// A schema whose `required` names a key it does not declare could never be satisfied.
+#[test]
+fn every_required_helper_argument_is_declared() {
+    for t in crate::tools::helper_tools(true) {
+        let schema = &t["inputSchema"];
+        for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            assert!(schema["properties"].get(k).is_some(), "{}: required `{k}` is not a property", t["name"]);
+        }
+    }
+}
+
+/// Both templates are listed, and a photo that is not the active one reads by id without the
+/// selection moving; unknown and malformed ids are not found.
+#[test]
+fn resource_templates_read_any_photo_without_changing_the_selection() {
+    let mut hl = Headless::demo();
+    let ids: Vec<u64> = hl.session.visible_cloned().iter().map(|p| p.0).collect();
+    let mut s = Server::new(Box::new(hl));
+    let r = rpc(&mut s, 1, "resources/templates/list", json!({}));
+    let templates = r["result"]["resourceTemplates"].as_array().unwrap();
+    for prefix in ["lightcraft://photo/", "lightcraft://develop/"] {
+        let t = templates.iter().find(|t| t["uriTemplate"].as_str().is_some_and(|u| u.starts_with(prefix) && u.contains("{id}"))).unwrap();
+        for key in ["name", "title", "description"] {
+            assert!(!t[key].as_str().unwrap().is_empty(), "{t}");
+        }
+        assert_eq!(t["mimeType"], "application/json");
+    }
+    let select = rpc(&mut s, 2, "tools/call", json!({"name": "select_photos", "arguments": {"ids": [ids[0]]}}));
+    assert_eq!(select["result"]["isError"], false, "{select}");
+    let before = rpc(&mut s, 3, "resources/read", json!({"uri": "lightcraft://library"}));
+    let other = ids[1];
+    let read = |s: &mut Server, uri: &str| rpc(s, 4, "resources/read", json!({"uri": uri}));
+    let photo_uri = format!("lightcraft://photo/{other}");
+    let r = read(&mut s, &photo_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], photo_uri.as_str(), "{r}");
+    let photo: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(photo["id"], other);
+    assert_ne!(photo["id"], ids[0]);
+    let develop_uri = format!("lightcraft://develop/{other}");
+    let r = read(&mut s, &develop_uri);
+    assert_eq!(r["result"]["contents"][0]["uri"], develop_uri.as_str(), "{r}");
+    let develop: Value = serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(develop.is_object());
+    assert_eq!(before["result"], read(&mut s, "lightcraft://library")["result"], "reading by id leaves the selection alone");
+    // the literal URIs still read the active photo
+    let active: Value = serde_json::from_str(read(&mut s, "lightcraft://photo/active")["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(active["id"], ids[0]);
+    for uri in [
+        "lightcraft://photo/999999999",
+        "lightcraft://develop/999999999",
+        "lightcraft://photo/abc",
+        "lightcraft://photo/",
+        "lightcraft://photo/+1",
+        "lightcraft://photo/1/2",
+        "lightcraft://develop/-1",
+    ] {
+        assert_eq!(read(&mut s, uri)["error"]["code"], -32002, "{uri}");
+    }
+}
+
+/// Every top-level key of `schema.required` is in `value`, and each present key has the declared JSON type.
+fn conforms(schema: &Value, value: &Value) -> Result<(), String> {
+    let obj = value.as_object().ok_or("structuredContent is not an object")?;
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !obj.contains_key(key) {
+            return Err(format!("missing required `{key}`"));
+        }
+    }
+    for (key, prop) in schema["properties"].as_object().into_iter().flatten() {
+        let (Some(v), Some(ty)) = (obj.get(key), prop["type"].as_str()) else { continue };
+        let ok = match ty {
+            "object" => v.is_object(),
+            "array" => v.is_array(),
+            "string" => v.is_string(),
+            "boolean" => v.is_boolean(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "number" => v.is_number(),
+            other => return Err(format!("unchecked type {other}")),
+        };
+        if !ok {
+            return Err(format!("`{key}` is not a {ty}: {v}"));
+        }
+    }
+    Ok(())
+}
+
+/// A tool that declares `outputSchema` returns `structuredContent` that conforms to it.
+#[test]
+fn tools_with_an_output_schema_return_conforming_structured_content() {
+    let base = std::env::temp_dir().join(format!("lc-mcp-output-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[20, 3, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(base.join("a.png"), png).unwrap();
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let mut checked = Vec::new();
+    for t in list["result"]["tools"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let Some(schema) = t.get("outputSchema") else { continue };
+        assert_eq!(schema["type"], "object", "{name}");
+        // (the screenshot tools need the desktop app, so they are not listed here)
+        let args = match name {
+            "render_preview" => json!({"max_side": 64}),
+            "render_photo" => json!({"size": 64}),
+            "set_develop" => json!({"values": {"light.exposure": 0.5}}),
+            "command_batch" => json!({"steps": [{"id": "catalog.stats"}]}),
+            "import" => json!({"paths": [base.join("a.png").to_string_lossy()]}),
+            other => panic!("{other} declares outputSchema: add a sample call"),
+        };
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": name, "arguments": args}));
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        conforms(schema, &r["result"]["structuredContent"]).unwrap_or_else(|e| panic!("{name}: {e}: {r}"));
+        checked.push(name.to_string());
+    }
+    assert!(checked.len() >= 4, "{checked:?}");
+    // a batch with failing steps is an error result that still conforms
+    let schema = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "command_batch").unwrap()["outputSchema"].clone();
+    let r = rpc(&mut s, 3, "tools/call", json!({"name": "command_batch", "arguments": {"steps": [{"id": "no.such"}]}}));
+    assert_eq!(r["result"]["isError"], true);
+    conforms(&schema, &r["result"]["structuredContent"]).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Image tools carry their metadata as `structuredContent` next to the image.
+#[test]
+fn render_preview_returns_structured_size() {
+    let mut s = server();
+    let r = rpc(&mut s, 1, "tools/call", json!({"name": "render_preview", "arguments": {"max_side": 64}}));
+    let sc = &r["result"]["structuredContent"];
+    let (w, h) = (sc["width"].as_u64().unwrap(), sc["height"].as_u64().unwrap());
+    assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
+    assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
