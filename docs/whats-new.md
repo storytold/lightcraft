@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### AI agents in the open window
+- With ArtCraft Launcher › Settings › AI agents on, an AI app's `lightcraft-cli mcp` works in the open LightCraft
+  window by itself: no port, token or flag to configure. When the switch turns off, the window stops taking agents
+  at once. The new Settings ▸ AI Agents page shows the connection and sets the port, the folders the agent is told
+  to use and what happens while LightCraft is closed (issue #5139). `lightcraft-cli mcp --connect` still works for
+  this release and says it is deprecated.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.

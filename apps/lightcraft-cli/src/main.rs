@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--demo] [--library DIR] [--compact] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -47,9 +47,17 @@ USAGE:
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
   lightcraft-cli mcp [OPTIONS] [FILES/FOLDERS…]
-      MCP server (JSON-RPC 2.0 over stdio). Headless by default: an in-process session with the
-      given files imported. Options:
-        --connect [ADDR]  drive a running app instead (`lightcraft --control 7980`; default 127.0.0.1:7980)
+      MCP server (JSON-RPC 2.0 over stdio). While ArtCraft Launcher › Settings › AI agents lets
+      agents use LightCraft, each tool call goes to the open window (found by itself: no port or
+      token to configure); otherwise, and with --headless, FILES, --demo or --library, to an
+      in-process session without a window, with the given files imported. While LightCraft is
+      closed, Settings › AI Agents › When LightCraft is closed decides. Options:
+        --headless        always work without a window
+        --when-closed launch|headless|error
+                          while LightCraft is closed: open it, work without a window, or report an
+                          error (overrides the setting)
+        --connect [ADDR]  deprecated, goes away in the next release: drive an app started with
+                          `lightcraft --control 7980` (default 127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
         --compact         list only the helper tools (every command stays reachable via run_command)
@@ -348,6 +356,8 @@ fn calibrate(args: &[String]) -> Result<(), String> {
 
 fn mcp(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
+    let mut headless = false;
+    let mut when_closed: Option<lightcraft_mcp::live::WhenAppClosed> = None;
     let mut demo = false;
     let mut library: Option<String> = None;
     let mut compact = false;
@@ -370,7 +380,17 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 }
             }
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
-            "--headless" => connect = None,
+            "--headless" => {
+                connect = None;
+                headless = true;
+            }
+            "--when-closed" => {
+                let name = take_value(args, &mut i, "--when-closed")?;
+                when_closed = Some(
+                    lightcraft_mcp::live::WhenAppClosed::parse(name)
+                        .ok_or_else(|| format!("--when-closed takes launch, headless or error, not `{name}`"))?,
+                );
+            }
             "--demo" => demo = true,
             "--compact" => compact = true,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
@@ -379,11 +399,20 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    // A session with files or a library of its own works without a window, as --headless does.
+    let headless = headless || !files.is_empty() || demo || library.is_some();
+    let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
+    if when_closed.is_some() && !live {
+        return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, or no AI-MCP flag)".into());
+    }
     let backend: Box<dyn Backend> = match connect {
         Some(addr) => {
             if !files.is_empty() || demo || library.is_some() {
                 return Err("FILES, --demo and --library apply to headless mode only (import through the `import` tool instead)".into());
             }
+            eprintln!(
+                "lightcraft-cli: `mcp --connect` is deprecated and goes away in the next release: turn on ArtCraft Launcher › Settings › AI agents for LightCraft and run plain `lightcraft-cli mcp`, which finds the open window by itself"
+            );
             match Remote::connect(&addr) {
                 Ok(r) => {
                     eprintln!("lightcraft-cli mcp: connected to LightCraft at {addr}");
@@ -394,6 +423,15 @@ fn mcp(args: &[String]) -> Result<(), String> {
                     Box::new(Remote::lazy(&addr))
                 }
             }
+        }
+        None if live => {
+            use lightcraft_mcp::live;
+            let dir = lightcraft_engine::config::config_dir()
+                .ok_or("can't find LightCraft's settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty); use --headless")?;
+            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            config.when_closed = when_closed;
+            config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
+            Box::new(live::Live::new(config))
         }
         None => {
             let mut h = match &library {

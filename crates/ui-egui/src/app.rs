@@ -83,6 +83,8 @@ impl LightcraftApp {
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,

@@ -6,12 +6,15 @@ stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are
 server lives in `crates/mcp` (`lightcraft-mcp`, layer L5) and is hand-written: no async runtime,
 no C dependencies.
 
-It runs in one of two modes:
+It runs in one of these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Headless** (default) | `lightcraft-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Open window** (with the ArtCraft Launcher) | `lightcraft-cli mcp [--when-closed launch\|headless\|error]` | While ArtCraft Launcher › Settings › AI agents lets agents use LightCraft (suite flag `AI-MCP`), each tool call goes to the open LightCraft window, found by itself: no port, token or flag in the client's configuration. Otherwise, as before, a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
+| **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Without the `AI-MCP` flag plain `mcp` is this mode. |
+| **Connect** (deprecated) | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Prints a deprecation line; it goes away in the next release, use the open-window mode instead. |
+
+The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -37,7 +40,43 @@ as a pre-dispatch refusal (for example, too many control connections); the next 
 
 Logs go to stderr; stdout carries only protocol messages.
 
-## Wiring it into a client
+## Agents in the open window
+
+With the suite's `AI-MCP` flag, the ArtCraft Launcher's switch (Settings › AI agents › *Let AI agents use
+Craft apps*) decides whether agents may use LightCraft. While it names LightCraft, the desktop app:
+
+- serves its control channel for agents on `127.0.0.1` (Settings › AI Agents › Control Port; 0, the default,
+  picks a free port), with a token kept in its settings folder (`agent-control.token`, readable by its owner only);
+- publishes where in `agent-connection.json` beside it, which `lightcraft-cli mcp` reads on every tool call, so
+  the app may start, quit or change port while the MCP client stays connected;
+- stops the server and removes the file as soon as the switch turns off, without a restart. A file a crashed
+  launch left behind is removed at the next start.
+
+The CLI signs in with a challenge handshake: the app first proves it holds the token, and the token itself
+never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
+requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
+replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+
+While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
+(`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
+error that tells the agent to ask you to open it. A session that went headless stays headless, so the library
+doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
+
+`lightcraft --control PORT` keeps its own server for the whole run; Settings › AI Agents then says the launch
+options manage the connection. LightCraft Nightly takes no agents this way, and the web version has no
+connection for them.
+
+Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input
+(an agent's click or typing) is not saved. The folders there are what the `agent_folders` tool tells the
+agent (empty: `Documents/ArtCraft/Agents/LightCraft`). LightCraft doesn't hold an agent to them yet, on any
+path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
+type the path.
+
+**Adding LightCraft to an MCP client is the launcher's job:** with the switch on, it adds one `ArtCraft` entry
+to Claude Desktop, Claude Code, Cursor and LM Studio, which reaches every Craft app. LightCraft writes no client
+configuration itself. The sections below are for setting a client up by hand, without the launcher.
+
+## Wiring it into a client by hand
 
 Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/lightcraft-cli`).
 
@@ -47,8 +86,8 @@ Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/l
 # headless, with a folder of photos imported at start
 claude mcp add lightcraft -- /path/to/lightcraft/target/release/lightcraft-cli mcp ~/Pictures/shoot
 
-# or: drive the running desktop app (start it with `lightcraft --control 7980`)
-claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp --connect 127.0.0.1:7980
+# or: the open desktop app, while ArtCraft Launcher › Settings › AI agents allows it
+claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp
 ```
 
 Or check a project-scoped `.mcp.json` into your repo:
@@ -58,7 +97,7 @@ Or check a project-scoped `.mcp.json` into your repo:
   "mcpServers": {
     "lightcraft": {
       "command": "/path/to/lightcraft/target/release/lightcraft-cli",
-      "args": ["mcp", "--connect", "127.0.0.1:7980"]
+      "args": ["mcp"]
     }
   }
 }
@@ -76,14 +115,13 @@ Register the CLI's stdio server with Codex using its **absolute** installed path
 # Headless: a persistent library whose edits survive MCP restarts.
 codex mcp add lightcraft -- "/absolute/path/lightcraft-cli" mcp --library "/absolute/path/library"
 
-# Live desktop: start the app on the matching loopback port first.
-"/absolute/path/LightCraft.app/Contents/MacOS/LightCraft" --library "/absolute/path/library" --control 7980
-codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
+# Live desktop: the open window, while ArtCraft Launcher › Settings › AI agents allows it.
+codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
 ```
 
 Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and reconnects after the
-app restarts. An external library path keeps the catalog on that drive. Copy/move imports
+the desktop app. The open-window mode edits the window's actual library and finds the app
+again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
 default to the library's `Originals/` folder; add-mode imports keep the originals at their
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
@@ -194,6 +232,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
 | `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -201,7 +240,7 @@ replace the selection with that one photo and make it active. Without `id`,
 `get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
 selected photo, and `export` uses the selection for batch export, as above.
 
-### Connect mode only
+### Open-window and connect modes only
 
 | Tool | Does |
 |---|---|

@@ -231,6 +231,61 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     assert!(b > a + 10.0, "{a} → {b}");
 }
 
+/// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
+/// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
+/// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
+/// only, and `--connect` still works but says it is deprecated.
+#[test]
+fn mcp_window_options() {
+    let config = tmp("mcp-window-config");
+    let _ = std::fs::create_dir_all(&config);
+    let mcp = |args: &[&str], flags: &str| {
+        Command::new(binary())
+            .arg("mcp")
+            .args(args)
+            .env("CRAFT_FLAGS", flags)
+            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let r = mcp(&["--when-closed", "later"], "AI-MCP");
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("launch, headless or error"), "{r:?}");
+    for (args, flags) in [(&["--headless", "--when-closed", "launch"][..], "AI-MCP"), (&["--when-closed", "launch"][..], "-AI-MCP")] {
+        let r = mcp(args, flags);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
+    }
+    let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
+    assert!(String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--when-closed", "error"])
+        .env("CRAFT_FLAGS", "AI-MCP")
+        .env("LIGHTCRAFT_CONFIG_DIR", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
+    let tools = rpc(2, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
+    assert_eq!(r["result"]["structuredContent"]["confined"], json!(false), "{r}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_argument_fails_without_a_panic() {

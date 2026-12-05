@@ -338,6 +338,9 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             ),
         ]);
     }
+    // where the agent opens and saves files (the same tool in every Craft app)
+    #[cfg(not(target_arch = "wasm32"))]
+    v.push(tool(craft_control::agents::FOLDERS_TOOL, "Agent folders", craft_control::agents::FOLDERS_TOOL_DESCRIPTION, json!({}), &[]));
     for t in &mut v {
         if let Some(schema) = t["name"].as_str().and_then(output_schema) {
             t["outputSchema"] = schema;
@@ -794,6 +797,8 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
     }
     match name {
+        #[cfg(not(target_arch = "wasm32"))]
+        craft_control::agents::FOLDERS_TOOL => ToolResult::json(b.agent_folders()),
         "list_commands" | "command_list" => {
             let filter = s("filter").unwrap_or("").to_lowercase();
             let enabled_only = args.get("enabled_only").and_then(Value::as_bool).unwrap_or(false);
