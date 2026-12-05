@@ -969,7 +969,18 @@ type Rank = (bool, String, u64);
 
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
-    (kind != MediaKind::Raw, path.to_lowercase(), id)
+    // folded as the stem key is, so a file ranks the same whichever way its path is spelled
+    (kind != MediaKind::Raw, separators_folded(path).to_lowercase(), id)
+}
+
+/// A file's identity for telling an arriving file from its own record: the path with its separators folded, and in a
+/// Windows path ([`windows_style`]) its drive letter's case too, as `C:` and `c:` are one drive there.
+fn identity_of(path: &str) -> String {
+    let mut id = separators_folded(path).into_owned();
+    if windows_style(&id) {
+        id[..1].make_ascii_lowercase();
+    }
+    id
 }
 
 /// Which photo owns each stem sidecar that several catalogued files map to (see
@@ -1063,10 +1074,10 @@ impl ImportStems {
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         // per stem: the best of the library's files, and the best arriving file with its path
         let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        // (the arriving paths with `/` for every separator: a file's own record may spell them otherwise)
+        // (the arriving paths as [`identity_of`]: a file's own record may spell them otherwise)
         let mut arriving_paths: HashSet<String> = HashSet::new();
         for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(separators_folded(path).into_owned());
+            arriving_paths.insert(identity_of(path));
             let e = best.entry(stem_key(path)).or_default();
             let rank = rank_of(path, kind, arriving as u64);
             if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
@@ -1080,8 +1091,8 @@ impl ImportStems {
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
                 // the arriving file's own record (a trashed photo imported again) is not a rival,
-                // whichever separators the record and the arriving path are spelled with
-                if arriving_paths.contains(separators_folded(path).as_ref()) {
+                // whichever separators and drive-letter case the record and the arriving path are spelled with
+                if arriving_paths.contains(&identity_of(path)) {
                     continue;
                 }
                 let rank = rank_of(path, p.kind, p.id.0);

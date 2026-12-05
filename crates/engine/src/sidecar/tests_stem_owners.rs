@@ -297,3 +297,38 @@ fn a_backslash_in_a_posix_name_is_no_separator() {
     let jpeg = "/photos/a/b.JPG";
     assert!(ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
 }
+
+/// Review of #4467: a file ranks by the same folded path as its stem key, so catalog and import ownership agree on
+/// which of two files sharing a stem comes first, whichever way each path is spelled.
+#[test]
+fn files_rank_the_same_whatever_the_separators() {
+    assert_eq!(rank_of("C:\\photos\\IMG.JPG", MediaKind::Image, 1).1, rank_of("C:/photos/IMG.JPG", MediaKind::Image, 1).1);
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("C:\\photos\\IMG.JPG", MediaKind::Image), ("C:/photos/IMG.PNG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        ids.push(id);
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    // the JPEG (`jpg` before `png`) owns the shared stem in the catalog, and so arriving under the other spelling it still owns it
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Full]);
+    let jpeg = "C:/photos/IMG.JPG";
+    assert!(ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
+}
+
+/// Review of #4467: `C:` and `c:` are one drive, so a file arriving under another drive-letter case and other
+/// separators is still no rival of its own record.
+#[test]
+fn an_arriving_file_is_no_rival_of_its_own_record_spelled_with_another_drive_letter_case() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "C:/photos/IMG.CR3".to_string() }, "P", "X", 6, 4, "2026-01-01");
+    p.kind = MediaKind::Raw;
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    for arriving in ["c:\\photos\\IMG.CR3", "c:/photos/IMG.CR3"] {
+        let stems = ImportStems::for_import(Some(&c), [(arriving, MediaKind::Raw)].into_iter());
+        assert!(stems.owns(arriving), "{arriving:?}");
+    }
+}
