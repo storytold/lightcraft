@@ -48,6 +48,15 @@ pub(super) struct RegionContext<'a> {
     pub movable: bool,
 }
 
+/// A face box being dragged: the photo, the region's index and its box so far (normalized, upright frame). The photo
+/// is kept with it, so a drag left over from another photo never moves a box of this one.
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    photo: u64,
+    index: usize,
+    rect: lightcraft_geom::Rect,
+}
+
 /// Dragging the body of a box moves it. It is laid out before the handles and the × so they win an
 /// overlapping press. The press point and the box at press time are remembered, so the box follows the
 /// pointer from where it was grabbed. The move is reported on release, unless the box ends where it began.
@@ -55,7 +64,7 @@ fn region_body_drag(
     ui: &mut egui::Ui,
     map: &CanvasMap,
     rect: Rect,
-    (index, norm): (usize, lightcraft_geom::Rect),
+    (photo, index, norm): (u64, usize, lightcraft_geom::Rect),
     orient: lightcraft_geom::Orientation,
     drag_key: egui::Id,
 ) -> Option<RegionEdit> {
@@ -77,9 +86,9 @@ fn region_body_drag(
             let (x0, y0) = ((shown.x0 + now.x - start.x).clamp(0.0, (1.0 - w).max(0.0)), (shown.y0 + now.y - start.y).clamp(0.0, (1.0 - h).max(0.0)));
             let moved = lightcraft_geom::Rect { x0, y0, x1: x0 + w, y1: y0 + h };
             if moved == shown {
-                ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+                ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
             } else {
-                ui.data_mut(|d| d.insert_temp(drag_key, (index, orient.inverse().map_norm_rect(moved))));
+                ui.data_mut(|d| d.insert_temp(drag_key, Drag { photo, index, rect: orient.inverse().map_norm_rect(moved) }));
             }
             ui.ctx().request_repaint();
         }
@@ -87,27 +96,35 @@ fn region_body_drag(
     if !body_resp.drag_ended() {
         return None;
     }
-    let edit = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)).map(|(i, new)| RegionEdit::Resize(i, new));
-    ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+    let edit = ui.data(|d| d.get_temp::<Drag>(drag_key)).map(|d| RegionEdit::Resize(d.index, d.rect));
+    ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
     ui.data_mut(|d| d.remove_temp::<(Point, lightcraft_geom::Rect)>(body_key));
     edit
 }
 
-/// Where a box's × goes: in its top-right corner when the box has room for it beside the handles, else just
-/// outside its right edge (its left edge, when the right one is at the edge of the view), so a small box can still be
-/// removed without first making it larger. When neither side has room, it goes inside the box's top-right corner, so
-/// it stays in view.
+/// Where a box's × goes: in its top-right corner, clear of the handles, when the box has room for it there, else
+/// just outside its right edge (its left edge, when the right one is at the edge of the view), so a small box can
+/// still be removed without first making it larger. When neither side has room, it goes inside the box, left of the
+/// right-edge handles. Wherever that is, the × is then moved into view, so a box whose corner is scrolled out of view
+/// can still be removed.
 fn remove_button(rect: Rect, clip: Rect) -> Rect {
     let size = vec2(16.0, 16.0);
-    if rect.width() >= 44.0 && rect.height() >= 44.0 {
-        Rect::from_center_size(pos2(rect.right() - 13.0, rect.top() + 13.0), size)
+    let c = if rect.width() >= 66.0 && rect.height() >= 66.0 {
+        pos2(rect.right() - 17.0, rect.top() + 17.0)
     } else if rect.right() + 24.0 <= clip.right() {
-        Rect::from_center_size(pos2(rect.right() + 16.0, rect.top() + 8.0), size)
+        pos2(rect.right() + 16.0, rect.top() + 8.0)
     } else if rect.left() - 24.0 >= clip.left() {
-        Rect::from_center_size(pos2(rect.left() - 16.0, rect.top() + 8.0), size)
+        pos2(rect.left() - 16.0, rect.top() + 8.0)
     } else {
-        Rect::from_center_size(pos2(rect.right().min(clip.right()) - 13.0, rect.top().max(clip.top()) + 8.0), size)
-    }
+        pos2(rect.right() - 17.0, rect.top() + 8.0)
+    };
+    // (2 px from the view's edge; a view too small for it keeps it at its top left)
+    let inset = size / 2.0 + vec2(2.0, 2.0);
+    let c = pos2(
+        c.x.clamp(clip.left() + inset.x, (clip.right() - inset.x).max(clip.left() + inset.x)),
+        c.y.clamp(clip.top() + inset.y, (clip.bottom() - inset.y).max(clip.top() + inset.y)),
+    );
+    Rect::from_center_size(c, size)
 }
 
 /// Where a box's resize handles are hit.
@@ -177,18 +194,22 @@ struct Label {
     caret: Option<(f32, f32)>,
 }
 
-/// The box whose controls show: the one being dragged, else the one the pointer is on (the smallest, when boxes
-/// overlap). The box whose controls show keeps them while the pointer is on one, even where it is also near another.
+/// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
+/// overlap), else the one it is near. The box whose controls show keeps them while the pointer is on one, even where
+/// it is also near another. A box the pointer is in wins over one it is only near, so a small box beside or inside a
+/// big one doesn't take the big one's controls from a pointer on the big one.
 fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Option<usize>, pointer: Option<Pos2>, clip: Rect) -> Option<usize> {
     let key = egui::Id::unique("region-hot");
     let on_controls = |i: usize, h: Pos2| remove_button(boxes[i].1, clip).expand(2.0).contains(h) || handle_rects(boxes[i].1).any(|r| r.contains(h));
     let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
+    let smallest = |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
     let shown: Option<usize> = ui.data(|d| d.get_temp(key));
     let hot = dragged.or_else(|| {
         let h = pointer?;
         shown
             .filter(|&i| i < boxes.len() && on_controls(i, h))
-            .or_else(|| (0..boxes.len()).filter(|&i| near(i, h)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area())))
+            .or_else(|| smallest(&|i| boxes[i].1.contains(h)))
+            .or_else(|| smallest(&|i| near(i, h)))
     });
     ui.data_mut(|d| match hot {
         Some(i) => {
@@ -207,7 +228,7 @@ fn layout_labels(
     p: &egui::Painter,
     regions: &RegionContext,
     boxes: &[(lightcraft_geom::Rect, Rect)],
-    dragging: bool,
+    (dragging, pointer): (bool, Option<Pos2>),
     clip: Rect,
     (pad, caret): (egui::Vec2, f32),
 ) -> Vec<Option<Label>> {
@@ -228,7 +249,7 @@ fn layout_labels(
             let (text, color, fill_alpha, invitation) = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
                 (Some(n), _) => (n.clone(), Color32::from_gray(225), 235, false),
                 (None, Some((n, _))) if is_face => (format!("{n}?"), Color32::from_gray(185), 200, false),
-                (None, None) if is_face && !dragging => ("Add name".to_string(), Color32::from_gray(150), 190, true),
+                (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), Color32::from_gray(150), 190, true),
                 _ => return None,
             };
             let galley = p.layout_no_wrap(text, t.font(13.0), color);
@@ -242,11 +263,14 @@ fn layout_labels(
             Some(Label { galley, color, fill_alpha, invitation, rect, caret })
         })
         .collect();
-    // (and each clear of the invitations before it, for boxes the pointer is on at once)
+    // An invitation shows only on hover, so a hidden one takes no room: each is clear of the names, and of the
+    // invitations before it of the boxes the pointer is on at once (which show together).
     for (index, label) in labels.iter_mut().enumerate() {
         if let Some(l) = label.as_mut().filter(|l| l.invitation) {
             (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
-            placed.push(l.rect);
+            if pointer.is_some_and(|h| boxes[index].1.expand(3.0).contains(h)) {
+                placed.push(l.rect);
+            }
         }
     }
     labels
@@ -265,11 +289,11 @@ pub(super) fn region_overlay(
     // the box being dragged: (region index, its box so far)
     let drag_key = egui::Id::unique("region-drag");
     let all = &photo.meta.regions;
-    // (a drag left over from another photo, with more boxes, is dropped)
-    let live: Option<(usize, lightcraft_geom::Rect)> = ui.data(|d| d.get_temp(drag_key));
-    let live = live.filter(|(i, _)| *i < all.len());
+    // (a drag left over from another photo is dropped)
+    let live: Option<Drag> = ui.data(|d| d.get_temp(drag_key));
+    let live = live.filter(|d| d.photo == photo.id.0 && d.index < all.len()).map(|d| (d.index, d.rect));
     if live.is_none() {
-        ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+        ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
     }
     // each box as shown (normalized, and on screen)
     let boxes: Vec<(lightcraft_geom::Rect, Rect)> = all
@@ -284,7 +308,7 @@ pub(super) fn region_overlay(
     // label are on top of a box it overlaps
     let hot = hot_box(ui, &boxes, live.map(|(i, _)| i), pointer, clip);
     let (pad, caret) = (vec2(14.0, 7.0), 5.0);
-    let labels = layout_labels(p, regions, &boxes, live.is_some(), clip, (pad, caret));
+    let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
     for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
         let r = &all[index];
@@ -294,7 +318,7 @@ pub(super) fn region_overlay(
         // white with a black keyline just outside it, so the box shows on any background
         p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
-        if movable && let Some(moved) = region_body_drag(ui, map, rect, (index, norm), orient, drag_key) {
+        if movable && let Some(moved) = region_body_drag(ui, map, rect, (photo.id.0, index, norm), orient, drag_key) {
             edit = Some(moved);
         }
         if dragging.is_some() || (live.is_none() && on_top) {
@@ -334,14 +358,14 @@ pub(super) fn region_overlay(
                     };
                     // back to the upright frame the region is stored in
                     let new = orient.inverse().map_norm_rect(shown);
-                    ui.data_mut(|d| d.insert_temp(drag_key, (index, new)));
+                    ui.data_mut(|d| d.insert_temp(drag_key, Drag { photo: photo.id.0, index, rect: new }));
                     ui.ctx().request_repaint();
                 }
                 if resp.drag_ended() {
-                    if let Some((i, new)) = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)) {
-                        edit = Some(RegionEdit::Resize(i, new));
+                    if let Some(d) = ui.data(|d| d.get_temp::<Drag>(drag_key)) {
+                        edit = Some(RegionEdit::Resize(d.index, d.rect));
                     }
-                    ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+                    ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
                 }
             }
         }
@@ -1267,21 +1291,22 @@ mod region_drag_tests {
     /// smaller box.
     #[test]
     fn a_face_box_keeps_its_remove_button_under_a_smaller_box() {
-        // a big box at 80..240 px (its × at about (227, 93)) and a small one over that corner at 208..240 x 80..104
+        // a big box at 80..240 px (its × at about (223, 97)) and a small one over that corner at 208..240 x 80..104
         let big = lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.6, y1: 0.6 };
         let small = lightcraft_geom::Rect { x0: 0.52, y0: 0.2, x1: 0.6, y1: 0.26 };
         let (_, mut frame) = loupe(vec![big, small]);
         frame(&[egui::Event::PointerMoved(pos2(150.0, 180.0))]);
         frame(&[]);
-        frame(&[egui::Event::PointerMoved(pos2(227.0, 93.0))]);
+        frame(&[egui::Event::PointerMoved(pos2(223.0, 97.0))]);
         frame(&[]);
-        let [down, up] = click(pos2(227.0, 93.0));
+        let [down, up] = click(pos2(223.0, 97.0));
         let edits = [frame(&[down]), frame(&[up]), frame(&[])];
         assert!(edits.iter().any(|e| matches!(e, Some(RegionEdit::Remove(0)))), "the big box's × removes it");
     }
 
-    /// A box's × is in view wherever the box is: beside a small box with room on either side, and inside the box when
-    /// there is none.
+    /// A box's × is in view wherever the box is: beside a small box with room on either side, inside the box when
+    /// there is none, and for a large box whose corner is out of view (zoomed in), at the edge of the view. Inside a
+    /// box it is clear of the handles.
     #[test]
     fn a_face_box_remove_button_stays_in_view() {
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
@@ -1289,22 +1314,94 @@ mod region_drag_tests {
             Rect::from_min_max(pos2(100.0, 100.0), pos2(120.0, 120.0)),
             Rect::from_min_max(pos2(370.0, 100.0), pos2(398.0, 120.0)),
             Rect::from_min_max(pos2(0.0, 100.0), pos2(390.0, 120.0)),
+            Rect::from_min_max(pos2(100.0, 100.0), pos2(166.0, 166.0)),
+            Rect::from_min_max(pos2(200.0, -100.0), pos2(700.0, 300.0)),
+            Rect::from_min_max(pos2(-300.0, -300.0), pos2(700.0, 700.0)),
         ] {
-            assert!(clip.contains_rect(remove_button(b, clip)), "{b:?}");
+            let x = remove_button(b, clip);
+            assert!(clip.contains_rect(x), "{b:?}");
+            assert!(!handle_rects(b).any(|h| h.intersects(x)), "{b:?}: the × is clear of the handles");
         }
     }
 
-    /// A drag left over from a photo with more boxes doesn't reach past the boxes of the one shown now.
+    /// The pointer on a big box keeps the big box's controls, even right beside a small box inside it; on the small
+    /// box, the small box has them.
+    #[test]
+    fn a_pointer_on_a_big_face_box_keeps_its_controls_beside_a_small_one() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let boxes =
+            [(norm, Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0))), (norm, Rect::from_min_max(pos2(150.0, 150.0), pos2(166.0, 166.0)))];
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            hot.push(hot_box(ui, &boxes, None, Some(pos2(145.0, 158.0)), clip));
+            hot.push(hot_box(ui, &boxes, None, Some(pos2(158.0, 158.0)), clip));
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// The "Add name" invitation of a nameless face under the pointer sits against it, however many nameless faces
+    /// are beside it.
+    #[test]
+    fn a_hovered_face_invites_a_name_against_it_among_many() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // ten 24 px boxes side by side, 4 px apart: each invitation is wider than a box and its gap
+        let boxes: Vec<(lightcraft_geom::Rect, Rect)> = (0..10u8)
+            .map(|i| {
+                let s = Rect::from_min_size(pos2(20.0 + f32::from(i) * 28.0, 200.0), vec2(24.0, 24.0));
+                let n = |v: f32| f64::from(v) / 400.0;
+                (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, s)
+            })
+            .collect();
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        photo.meta.regions = boxes
+            .iter()
+            .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+            .collect();
+        let mut against = None;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+            let regions = RegionContext {
+                photo: &photo,
+                orient: lightcraft_geom::Orientation::Normal,
+                hints: None,
+                people: &[],
+                setup: crate::panels::faces::Setup::Running,
+                movable: true,
+            };
+            let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, Some(boxes[8].1.center())), canvas, (vec2(14.0, 7.0), 5.0));
+            against = labels[8].as_ref().map(|l| l.invitation && l.caret.is_some());
+        });
+        output.textures_delta.clear();
+        assert_eq!(against, Some(true), "the hovered face's invitation has its caret on the face");
+    }
+
+    /// A drag left over from another photo doesn't move a box of the one shown now, whether or not that photo has a
+    /// box at the drag's index.
     #[test]
     fn a_drag_from_another_photo_is_dropped() {
-        let (ctx, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
-        frame(&[]);
-        // the overlay keeps its drag (region index, box so far) in the context's data
-        let stale = (5usize, lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 });
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("region-drag"), stale));
-        frame(&[egui::Event::PointerMoved(pos2(120.0, 120.0))]);
-        frame(&[]);
-        assert!(ctx.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(egui::Id::unique("region-drag"))).is_none(), "the stale drag is dropped");
+        for index in [0, 5] {
+            let (ctx, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
+            frame(&[]);
+            // the overlay keeps its drag in the context's data; this one is from photo 2, and the loupe shows photo 1
+            let stale = Drag { photo: 2, index, rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 } };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("region-drag"), stale));
+            frame(&[egui::Event::PointerMoved(pos2(120.0, 120.0))]);
+            frame(&[]);
+            assert!(ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique("region-drag"))).is_none(), "the stale drag at {index} is dropped");
+        }
     }
 
     /// Dragging the body of a face box (not a handle) moves the whole box by the drag, keeps its
