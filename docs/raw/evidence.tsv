@@ -578,3 +578,8 @@ Canon	PowerShot G6	verified	corpus: crates/raw/tests/it/corpus.rs (xtask RAW_SAM
 Canon	PowerShot G5	preview	CRW entropy anomaly (craft-libs crates/crw/clean-room/02-crw-format.md section 4); embedded JPEG
 Olympus	OM-D E-M1	preview	compressed ORF support withdrawn pending provenance review; embedded JPEG
 Olympus	OM-D E-M10 Mark III	preview	compressed ORF support withdrawn pending provenance review; embedded JPEG
+GoPro	FUSION	verified	corpus: crates/raw/tests/it/gpr_corpus.rs (pinned sensor hash, green-pair check)
+GoPro	HERO5 Black	verified	corpus: crates/raw/tests/it/gpr_corpus.rs (pinned sensor hash, green-pair check)
+GoPro	HERO6 Black	verified	corpus: crates/raw/tests/it/gpr_corpus.rs (pinned sensor hash, green-pair check)
+GoPro	HERO7 Black	verified	corpus: crates/raw/tests/it/gpr_corpus.rs (pinned sensor hash, green-pair check)
+GoPro	HERO10 Black	verified	corpus: crates/raw/tests/it/gpr_corpus.rs (pinned sensor hash, green-pair check)
