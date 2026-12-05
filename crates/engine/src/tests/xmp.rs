@@ -2562,6 +2562,7 @@ fn gps_clear_then_another_app_writes_a_position_the_read_takes_it() {
 }
 
 /// A save that fails to write leaves the marker set, so the next save still removes the position.
+#[cfg(unix)]
 #[test]
 fn failed_save_keeps_the_gps_clear_marker() {
     use std::os::unix::fs::PermissionsExt;
