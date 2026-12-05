@@ -20,6 +20,12 @@ fn ids_param(p: &Value, c: &str) -> Result<HashSet<String>> {
     Ok(ids)
 }
 
+/// Ids none of which names a preset are refused, the same way by each command acting on many: a
+/// selection or a prompt left over from another library, say. Unknown ids among known ones are ignored.
+fn some_exist(s: &Session, ids: &HashSet<String>, c: &str) -> Result<()> {
+    if s.presets.iter().any(|x| ids.contains(&x.id)) { Ok(()) } else { Err(bad(c, "none of these presets exist")) }
+}
+
 /// The group name in `key`, trimmed.
 fn group_param(p: &Value, key: &str, c: &str) -> Result<String> {
     let name = str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, format!("missing {key}")))?;
@@ -157,7 +163,9 @@ fn expect_holds(s: &Session, name: &str, held: usize, expect: &Value) -> Result<
 }
 
 fn delete_many(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = ids_param(p, "preset.deleteMany")?;
+    const C: &str = "preset.deleteMany";
+    let ids = ids_param(p, C)?;
+    some_exist(s, &ids, C)?;
     let kept_builtin = s.presets.iter().filter(|x| x.builtin && ids.contains(&x.id)).count();
     let before = s.presets.len();
     // mutable access counts as a change, and a change means saving every preset
@@ -172,6 +180,7 @@ fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "preset.moveMany";
     let group = destination_param(s, p, C)?;
     let ids = ids_param(p, C)?;
+    some_exist(s, &ids, C)?;
     let kept_builtin = s.presets.iter().filter(|x| x.builtin && ids.contains(&x.id)).count();
     let moves = |x: &Preset| !x.builtin && ids.contains(&x.id) && x.group != group;
     let moved = s.presets.iter().filter(|x| moves(x)).count();
@@ -189,6 +198,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "preset.copy";
     let group = destination_param(s, p, C)?;
     let ids = ids_param(p, C)?;
+    some_exist(s, &ids, C)?;
     let copies: Vec<Preset> = s
         .presets
         .iter()
@@ -203,9 +213,6 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
             builtin: false,
         })
         .collect();
-    if copies.is_empty() {
-        return Err(bad(C, "none of these presets exist"));
-    }
     let asked = copies.len();
     let added = s.add_presets(copies);
     let skipped = asked.saturating_sub(added.len());
@@ -255,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Presets",
             [],
             None,
-            "{ids: [presetId]} → {deleted, keptBuiltin} — built-in presets stay; unknown ids are ignored",
+            "{ids: [presetId]} → {deleted, keptBuiltin} — built-in presets stay; unknown ids are ignored, and refused when none is known",
             always,
             delete_many
         ),
@@ -264,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Presets to Group",
             [],
             None,
-            "{ids: [presetId], group} → {moved, keptBuiltin} — built-in presets stay where they are (copy them instead); unknown ids are ignored",
+            "{ids: [presetId], group} → {moved, keptBuiltin} — built-in presets stay where they are (copy them instead); unknown ids are ignored, and refused when none is known",
             always,
             move_many
         ),
@@ -273,7 +280,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Presets to Group",
             [],
             None,
-            "{ids: [presetId], group} → {ids: [new presetId], skipped} — user presets with the same settings under a new id, built-in presets included, unstarred; a preset identical to one already in the group is skipped",
+            "{ids: [presetId], group} → {ids: [new presetId], skipped} — user presets with the same settings under a new id, built-in presets included, unstarred; a preset identical to one already in the group is skipped; unknown ids are ignored, and refused when none is known",
             always,
             copy
         ),

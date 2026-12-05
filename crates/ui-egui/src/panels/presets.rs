@@ -258,6 +258,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let thumbs = app.ui.preset_thumbs && active.is_some();
         let row_h = if thumbs { 54.0 } else { 26.0 };
         let groups = grouped(ui.ctx(), &app.session.presets);
+        // (a preset deleted by something other than a command, before the rows read the selection)
+        app.forget_gone_presets();
         let (selected_total, selected_user) = selection_counts(&app.session.presets, &app.ui.preset_selection);
         // the bar goes under the list, in room kept here: above it, its coming and going would move
         // the rows under the pointer, and the next ⌘/Ctrl+click would land on another preset
@@ -527,11 +529,6 @@ fn ids_between<'a>(rows: &'a [String], a: &str, b: &str) -> Option<&'a [String]>
 /// A plain click on a preset also ends the selection. One preset selected has its own menu.
 fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (total, user) = selection_counts(&app.session.presets, &app.ui.preset_selection);
-    // presets gone (a group deleted, an agent): they shouldn't count, nor come back selected if imported again
-    if total < app.ui.preset_selection.len() {
-        let exists: std::collections::HashSet<&str> = app.session.presets.iter().map(|p| p.id.as_str()).collect();
-        app.ui.preset_selection.retain(|id| exists.contains(id.as_str()));
-    }
     if total < MIN_FOR_BAR {
         return;
     }
@@ -599,7 +596,9 @@ fn group_targets(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], c
         }
     }
     if MenuItem::new(crate::i18n::tr("New Group…")).id_salt(("preset-target-new", command)).show(ui).ran {
-        crate::panels::dialogs::prompt(app, new_title, "Group name", "", command, json!({"ids": ids}), "group");
+        // with the library it was asked in, as Rename Group: the ids mean other presets in another one
+        let params = json!({"ids": ids, "library": app.session.library_generation()});
+        crate::panels::dialogs::prompt(app, new_title, "Group name", "", command, params, "group");
     }
 }
 
