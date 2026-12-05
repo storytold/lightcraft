@@ -687,7 +687,7 @@ fn undo_returns_a_lone_photos_stem_sidecar_from_beside_a_raw() {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
     s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
     s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
-    assert_eq!(std::fs::read_to_string(root.join("b.xmp")).unwrap(), "jpeg edits");
+    assert_eq!(std::fs::read_to_string(root.join("b.jpg.xmp")).unwrap(), "jpeg edits");
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert!(root.join("a.jpg").is_file());
     assert_eq!(std::fs::read_to_string(root.join("a.xmp")).unwrap(), "jpeg edits");
@@ -715,7 +715,7 @@ fn a_merged_undo_step_moves_the_stem_sidecar_as_the_first_rename_did() {
     s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "c"})).unwrap();
     s.merge_undo(2, "Rename Photo");
     let after = files_under(&root);
-    assert!(after.contains(&("c.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    assert!(after.contains(&("c.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
     s.execute("edit.redo", &serde_json::json!({})).unwrap();
@@ -749,7 +749,7 @@ fn a_merged_undo_step_takes_each_photos_own_first_decision() {
         s.execute("photo.rename", &serde_json::json!({"ids": [id], "template": template})).unwrap();
     }
     s.merge_undo(4, "Rename Photos");
-    assert!(files_under(&root).contains(&("b.xmp".to_string(), "a edits".to_string())));
+    assert!(files_under(&root).contains(&("b.jpg.xmp".to_string(), "a edits".to_string())));
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(&root).unwrap();
@@ -779,7 +779,7 @@ fn a_twice_merged_undo_step_moves_the_stem_sidecar_as_the_first_rename_did() {
     s.merge_undo(2, "Rename Photo");
     s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "d"})).unwrap();
     s.merge_undo(2, "Rename Photo");
-    assert!(files_under(&root).contains(&("d.xmp".to_string(), "jpeg edits".to_string())));
+    assert!(files_under(&root).contains(&("d.jpg.xmp".to_string(), "jpeg edits".to_string())));
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(&root).unwrap();
