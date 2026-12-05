@@ -89,7 +89,7 @@ pub struct ExportOptions {
     /// Strip GPS / location even when the policy would include it.
     pub remove_location: bool,
     /// Rights metadata written into the exported files in place of the photo's own (issue #5067); the
-    /// catalogue and the sidecar are not changed. `None` = the photo's values.
+    /// catalogue and the sidecar are not changed. The creator also feeds `{creator}` in file names. `None` = the photo's values.
     pub rights: Option<Box<RightsOverride>>,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,

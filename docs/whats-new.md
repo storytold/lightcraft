@@ -13,7 +13,7 @@
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
   library (issue #5067). An Original export leaves the copied file's embedded metadata as it is and writes the
-  override only to its XMP sidecar. The `{creator}` file-name token still reads the library's creator, and a TIFF
+  override only to its XMP sidecar. The creator also feeds the `{creator}` file-name token, and a TIFF
   carries the override in its XMP only, not in the Artist and Copyright tags.
 
 ### Skip the update check at startup

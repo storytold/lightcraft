@@ -663,7 +663,13 @@ impl ExportOptions {
     pub fn file_name_for(&self, p: &lightcraft_catalog::Photo, seq: usize) -> String {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
-        let name = crate::rename::expand_tokens(base, p, n, 3);
+        // a creator override feeds `{creator}` too; blank leaves it empty
+        let overridden = self.rights.as_ref().and_then(|r| r.creator.as_deref()).map(|c| {
+            let mut q = p.clone();
+            q.meta.creator = c.trim().to_string();
+            q
+        });
+        let name = crate::rename::expand_tokens(base, overridden.as_ref().unwrap_or(p), n, 3);
         // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
         let clean = |s: &str| -> String { s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect() };
         let mut name = clean(&name);

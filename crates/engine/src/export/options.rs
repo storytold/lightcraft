@@ -318,7 +318,7 @@ impl HdrCurve {
 
 /// Rights metadata written into an export in place of the photo's catalogue values (issue #5067).
 /// A field left out keeps the catalogue value; a given text replaces it, and an empty (or all-space) text leaves the field out of the file.
-/// The catalogue and the photo's sidecar are not changed.
+/// The catalogue and the photo's sidecar are not changed. The creator also feeds `{creator}` in export file names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RightsOverride {

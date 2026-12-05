@@ -1742,6 +1742,18 @@ fn file_name_fallback_and_extension_are_one_path_component() {
     assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
 }
 
+/// A creator override also feeds the `{creator}` file-name token.
+#[test]
+fn rights_creator_override_feeds_the_creator_file_name_token() {
+    let mut p = named("IMG_1.jpg");
+    p.meta.creator = "Catalogue Person".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() })), ..plain.clone() };
+    let (a, b) = (plain.file_name_for(&p, 1), over.file_name_for(&p, 1));
+    assert!(b.starts_with("Studio X"), "{b}");
+    assert_ne!(a, b);
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
