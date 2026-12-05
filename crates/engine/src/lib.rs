@@ -980,7 +980,9 @@ impl Session {
     /// first of the steps that moved it, and that move takes the decision that first step took
     /// for that photo, read from that step alone (another photo's step can have moved between
     /// the same two paths), except that a packet taken under the file's own name by a later step
-    /// stays a demoted one.
+    /// stays a demoted one, and that a step where the photo stood beside another file's stem
+    /// sidecar (`Sibling`) makes the merged step one that leaves the stem sidecar alone: undoing
+    /// the merged step never takes a stem packet the photo does not own at its current path.
     fn merged_stem_shares(&self, steps: &[UndoEntry]) -> rename::StemShares {
         // per photo: its path before each step that sets it, in order
         let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
@@ -1002,6 +1004,7 @@ impl Session {
             let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
             let mut net: Option<rename::StemShare> = None;
             let mut first: Option<rename::StemShare> = None;
+            let mut sibling = false;
             for ((i, before), after) in befores.iter().zip(afters) {
                 if before == after {
                     continue;
@@ -1012,11 +1015,12 @@ impl Session {
                         net = if net.is_some_and(|n| n != share) { None } else { Some(share) };
                     }
                     other => {
+                        sibling |= other == rename::StemShare::Sibling;
                         first.get_or_insert(other);
                     }
                 }
             }
-            let decided = net.or(first);
+            let decided = net.or(sibling.then_some(rename::StemShare::Sibling)).or(first);
             if let Some(share) = decided {
                 // (the merged step's move is the first rename's: from where the photo started to where it is now)
                 shares.insert((start.clone(), now), share);

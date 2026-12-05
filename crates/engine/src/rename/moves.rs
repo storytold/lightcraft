@@ -117,8 +117,11 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
         .collect();
     // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
     // stay behind unmoved, so refuse before anything moves.
-    let present_naming = |wanted: SidecarNaming| own.iter().any(|sc| sc.1 == wanted && present(sc));
-    if share == StemShare::Demoted && present_naming(SidecarNaming::Stem) && present_naming(SidecarNaming::Full) {
+    // (an extensionless file's two namings are one path: that is one packet, not two)
+    let present_paths =
+        |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
+    let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
+    if share == StemShare::Demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s)) {
         return Err(fail(format!(
             "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
         )));
