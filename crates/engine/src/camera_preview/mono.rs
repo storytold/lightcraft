@@ -6,8 +6,10 @@ use super::pairs::{
     rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
-use super::tone::{HighlightCheck, ToneFit, fit_tone, highlights, highlights_hold};
-use super::{CameraLook, CameraTransform, D50, D65, HsvTable, Mat3, PROPHOTO, REC2020, RawImage, Rgb32f, ToneMap, bradford, luminance_2020};
+use super::tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, highlights, highlights_hold};
+use super::{
+    CameraLook, CameraTone, CameraTransform, D50, D65, HsvTable, Mat3, PROPHOTO, REC2020, RawImage, Rgb32f, ToneMap, bradford, luminance_2020,
+};
 
 /// A camera JPEG pixel's channels may differ by this much (linear) and still count as grey.
 const GREY_SPREAD: f32 = 0.002;
@@ -178,9 +180,26 @@ fn fit_tone_only_pairs(
     let tone = if dark {
         // Split this wider set once. The camera toe's separate colour/extra split belongs to
         // the original colour pairs and would put some of these held-out pixels into training.
-        fit_tone(
+        let raw = fit_tone(
             pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(coloured(*x).map(|v| v.max(0.0))), luma(*y))).collect(),
-        )?
+        )?;
+        let extended = extend_toe(&raw);
+        if extended != raw {
+            let held_error = |curve: &CameraTone| -> f64 {
+                pairs
+                    .iter()
+                    .step_by(3)
+                    .map(|(x, y)| {
+                        let sx = luma(coloured(*x).map(|v| v.max(0.0)));
+                        (f64::from(curve.apply(sx as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).powi(2)
+                    })
+                    .sum()
+            };
+            let after = held_error(&extended);
+            if after.is_finite() && after < held_error(&raw) { extended } else { raw }
+        } else {
+            raw
+        }
     } else {
         fit_tone_with_shadows(ToneFit::Quantile, pairs, sensor, reference, edge_limit, coloured)?
     };

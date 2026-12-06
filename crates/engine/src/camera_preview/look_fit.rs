@@ -1,7 +1,7 @@
 use super::colour::{PROXY, file_local_look};
 use super::mono::{fit_tone_only_with, monochrome};
 use super::pairs::{Attempt, TONE_FITS, fit_attempt, fit_partial, search_ordered};
-use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
+use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees, thinned_knots_for_toe};
 use super::tone::{HighlightCheck, highlights};
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 
@@ -194,34 +194,60 @@ pub(super) fn with_dro_off_tone(look: CameraLook) -> CameraLook {
 pub(super) fn dro_off(own_tone: &CameraTone) -> CameraTone {
     let Some(dro_off) = sony_dro_off_tone() else { return *own_tone };
     let own = own_tone.knots();
-    let mut knots = own.map(|[x, y]| [x, y.min(dro_off.apply(x))]);
-    // Past its last knot a curve goes on as a shoulder whose rate comes from its last two knots
-    // (`CameraTone::apply`): lowering the second-last knot more than the last steepens it, and the
-    // extended highlights would end up above the fitted curve. Raise the second-last knot (never
-    // above the fitted curve) until the rate is at most the fitted curve's. Process V5's shoulder
-    // (`CameraTone::apply_rolloff`) is not part of this bound or of `at_most`: V1 to V4 read the
-    // same curve, and a V5 bound here would change their renders. It stays below the fitted
-    // curve's too when the last segment's slope over the squared gap to white is at most the fitted
-    // curve's; a lowered curve with a nearly flat last segment can end up above it far past the last
-    // knot under V5 (issue #1632).
-    let ([a, b], last) = ([own[30], own[31]], knots[31]);
-    let rate = ((b[1] - a[1]) / (b[0] - a[0])).clamp(0.1, 16.0) / (1.0 - b[1]).max(0.01);
-    let floor = last[1] - rate * (1.0 - last[1]).max(0.01) * (b[0] - a[0]);
-    knots[30][1] = knots[30][1].max(floor).min(last[1]);
-    let Some(tone) = CameraTone::new(knots).and_then(|tone| tone.with_chroma(*own_tone.chroma())) else { return *own_tone };
-    if !at_most(&tone, own_tone) {
-        return *own_tone;
-    }
-    tone
+    let mut clamped = own.map(|[x, y]| [x, y.min(dro_off.apply(x))]);
+    // Past its last knot a curve goes on as a shoulder whose rate comes from its last two knots:
+    // lowering the second-last knot more than the last steepens it, and the extended highlights
+    // would end up above the fitted curve. Raise the second-last knot (never above `last` or the
+    // fitted curve) until both the V1-V4 exponential shoulder (`CameraTone::apply`) and the V5
+    // stop-based shoulder (`CameraTone::apply_rolloff`, issue #1632, which joins with the last
+    // segment's own slope with no 0.1 floor and scales by the squared gap to white) stay at or
+    // below the fitted curve. For any non-flat last segment (slope >= 0.1) the V5 floor is no
+    // higher than the V1-V4 floor; on flat or shallow tails it prevents V5 highlights from
+    // brightening past the fitted curve.
+    let ([a, b], last) = ([own[30], own[31]], clamped[31]);
+    let dx = b[0] - a[0];
+    let slope = (b[1] - a[1]) / dx;
+    let rate = slope.clamp(0.1, 16.0) / (1.0 - b[1]).max(0.01);
+    let v1_floor = last[1] - rate * (1.0 - last[1]).max(0.01) * dx;
+    let v5_ratio = (1.0 - f64::from(last[1])) / (1.0 - f64::from(b[1]));
+    let v5_floor = (f64::from(last[1]) - f64::from(slope.max(0.0)) * v5_ratio * v5_ratio * f64::from(dx)) as f32;
+    clamped[30][1] = clamped[30][1].max(v1_floor.max(v5_floor)).min(last[1]).min(own[30][1]);
+
+    // When `own` begins above Sony's DRO-off toe, a straight chord from `(0, 0)` to `clamped[0]`
+    // stays brighter than Sony's convex DRO-off curve below `own[0][0]`. Prepend any darker
+    // DRO-off toe knots below `own[0][0]`, thinning interior knots of `clamped` only when every
+    // replaced chord stays at or below `own` and within `THIN_TOLERANCE`; knots `30` and `31` stay
+    // pinned so the highlight shoulder guard above is unchanged.
+    let lower: Vec<[f32; 2]> =
+        dro_off.knots().iter().copied().take_while(|[x, _]| *x < own[0][0]).filter(|[x, y]| *y < clamped[0][1] * (*x / own[0][0]) - 1e-5).collect();
+    let pick = |m: usize| -> Vec<[f32; 2]> {
+        let n = lower.len();
+        if m == 1 { vec![lower[0]] } else { (0..m).map(|i| lower[i * (n - 1) / (m - 1)]).collect() }
+    };
+    let knots = if !lower.is_empty()
+        && let Some((prefix, kept)) =
+            (1..=lower.len().min(8)).rev().find_map(|m| thinned_knots_for_toe(&clamped, 32 - m, Some(own)).map(|k| (pick(m), k)))
+    {
+        let mut combined = [[0.0f32; 2]; 32];
+        for (dst, src) in combined.iter_mut().zip(prefix.iter().chain(&kept)) {
+            *dst = *src;
+        }
+        combined
+    } else {
+        clamped
+    };
+    let finish = |k: [[f32; 2]; 32]| CameraTone::new(k).and_then(|tone| tone.with_chroma(*own_tone.chroma())).filter(|tone| at_most(tone, own_tone));
+    finish(knots).or_else(|| finish(clamped)).unwrap_or(*own_tone)
 }
 
 /// Whether curve `a` is nowhere brighter than `b` over the scene luminances the finish stage's tone
-/// table covers ([`ToneMap::camera`]).
+/// table covers ([`ToneMap::camera`]), under both the V1-V4 shoulder (`apply`) and the V5 shoulder
+/// (`apply_rolloff`).
 pub(super) fn at_most(a: &CameraTone, b: &CameraTone) -> bool {
     use lightcraft_pipeline::tone::{GREY, LUT_MAX_EV, LUT_MIN_EV, LUT_N};
     (0..LUT_N).all(|i| {
         let x = GREY * 2f32.powf(LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32);
-        a.apply(x) <= b.apply(x) + 1e-5
+        a.apply(x) <= b.apply(x) + 1e-5 && a.apply_rolloff(x) <= b.apply_rolloff(x) + 1e-5
     })
 }
 
