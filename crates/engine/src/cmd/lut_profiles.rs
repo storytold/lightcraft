@@ -117,6 +117,19 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
+        // the same LUT imported again (name, group and table): keep the one there is. The name already
+        // stands for the title, so a file without a TITLE line, named like it, is the same LUT
+        let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
+            l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
+        };
+        let same = s
+            .lut_profiles
+            .iter()
+            .find(|p| p.name == display && p.group == group && lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l)));
+        if let Some(p) = same {
+            imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
+            continue;
+        }
         let slug = crate::presets::slug(&format!("{group}-{display}"));
         let mut id = format!("lut:{slug}");
         let n = next_suffix.entry(slug.clone()).or_insert(2);
