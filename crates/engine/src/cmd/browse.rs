@@ -214,13 +214,19 @@ impl Session {
 
 impl Session {
     /// Forget the untouched Local records of files a library photo has too
-    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step)
-    /// and those in `besides`. With `dry_run`, only count them. Journaled like [`Session::forget_local`], not an undo
+    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step),
+    /// those with a smart preview, and those in `besides`. With `dry_run`, only count them. Journaled like [`Session::forget_local`], not an undo
     /// step. Returns how many went (or would go): a batch that fails to apply counts none of its records.
     pub fn forget_doubled_local(&mut self, dry_run: bool, besides: &[PhotoId]) -> usize {
         let keep = held(self);
         let besides: std::collections::HashSet<PhotoId> = besides.iter().copied().collect();
-        let ids: Vec<PhotoId> = self.catalog.doubled_local().into_iter().filter(|id| !keep.contains(id) && !besides.contains(id)).collect();
+        // a record whose smart preview is there stays, as with the age rule: the library photo may key its preview
+        // differently (no content hash) and have none of its own while the original is offline
+        let smart = self.media.smart_dir.clone();
+        let previewed =
+            |id: &PhotoId| smart.as_ref().is_some_and(|d| self.catalog.photo(*id).is_some_and(|p| crate::smart::file_path(d, p).exists()));
+        let ids: Vec<PhotoId> =
+            self.catalog.doubled_local().into_iter().filter(|id| !keep.contains(id) && !besides.contains(id) && !previewed(id)).collect();
         if dry_run {
             return ids.len();
         }

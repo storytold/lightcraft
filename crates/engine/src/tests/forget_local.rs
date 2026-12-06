@@ -325,6 +325,7 @@ fn local_records_of_library_photos_files_are_forgotten() {
     let (old, new, lib) = (root.join("old"), root.join("new"), root.join("lib"));
     png(&old.join("a.png"), 1);
     png(&old.join("b.png"), 2);
+    png(&old.join("d.png"), 4);
     let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
     let mut s = open(&lib, &clock);
     s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
@@ -335,6 +336,11 @@ fn local_records_of_library_photos_files_are_forgotten() {
     let rated = s.catalog.photos().find(|p| p.local && p.file_name == "b.png").unwrap().id;
     s.selection = Selection::single(rated);
     s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    // a record holding a smart preview (the library photo may not find it under its own key)
+    let previewed = s.catalog.photos().find(|p| p.local && p.file_name == "d.png").unwrap().clone();
+    let smart = crate::smart::file_path(&s.media.smart_dir.clone().unwrap(), &previewed);
+    std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+    std::fs::write(&smart, b"preview").unwrap();
     // the state the old Find Missing Photos left
     let library: Vec<(lightcraft_catalog::PhotoId, String)> =
         s.catalog.photos().filter(|p| p.in_library()).map(|p| (p.id, p.file_name.clone())).collect();
@@ -352,12 +358,16 @@ fn local_records_of_library_photos_files_are_forgotten() {
     // (the preference is never: doubled records go anyway)
     s.execute("library.preferences", &json!({"forgetLocalDays": 0})).unwrap();
     assert_eq!(s.execute("library.forgetLocal", &json!({"dryRun": true})).unwrap()["doubled"], 1);
-    assert_eq!(local_paths(&s), ["a.png", "b.png", "c.png"], "a dry run changes nothing");
+    assert_eq!(local_paths(&s), ["a.png", "b.png", "c.png", "d.png"], "a dry run changes nothing");
     s.close_library().unwrap();
     drop(s);
     let s = open(&lib, &clock);
-    assert_eq!(local_paths(&s), ["b.png", "c.png"], "the rated record stays, and so does one the library has no file of");
-    assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 2, "the library's photos stay");
+    assert_eq!(
+        local_paths(&s),
+        ["b.png", "c.png", "d.png"],
+        "the rated record stays, so do the one with a smart preview and one the library has no file of"
+    );
+    assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 3, "the library's photos stay");
     assert!(new.join("a.png").exists(), "no file is touched");
     let _ = std::fs::remove_dir_all(&root);
 }
