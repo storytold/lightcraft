@@ -167,7 +167,7 @@ fn auto_tag_from_the_loaded_track_uses_its_active_track_and_offset_in_one_undo_s
     let mut s = Session::with_demo();
     let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
     let set = |s: &mut Session, id: u64, t: &str| {
-        s.commit("t", Op::SetCaptured { id: PhotoId(id), captured: Some(t.into()) }).unwrap();
+        s.commit("t", Op::SetCaptured { id: PhotoId(id), captured: Some(t.into()), manual: false }).unwrap();
         s.execute("photo.removeGps", &json!({"ids": [id]})).unwrap();
     };
     set(&mut s, ids[0], "2026-05-01T12:00:30"); // +02:00 camera: 10:00:30 UTC, the walk

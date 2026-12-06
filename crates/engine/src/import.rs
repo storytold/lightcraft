@@ -61,8 +61,8 @@ pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidat
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
-    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_spelling, scan,
-    scan_report, scan_with,
+    ScanInput, ScanOutput, ScanProgress, browse_files, browse_known_until, browse_order, browse_path, browse_queue, browse_queue_until,
+    browse_spelling, scan, scan_report, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};
