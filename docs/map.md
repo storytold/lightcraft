@@ -55,11 +55,10 @@ As in Lightroom Classic's Map module:
   wrapped into −180…180. Type a position closer to a pole in the Info panel's GPS field.
 - **Sidecars.** Positions are written to XMP sidecars as EXIF GPS (`exif:GPSLatitude`, `exif:GPSLongitude`)
   when sidecars are written (Photo ▸ Save Metadata to File, or at once with automatic XMP writing on).
-  Clearing a position or undoing a Map geotag removes it from the sidecar. The library remembers ownership
-  (`prefs.json` `gpsOwned`), so the removal still happens if you close the library before saving to XMP.
-  A valid sidecar position wins on import or Read Metadata from File. A clear from the Info panel also
-  remembers the removed position and preserves a different position written by another app. See
-  [XMP interoperability](xmp-interop.md) for the save rules.
+  A clear from the Map or Info panel remembers the removed position across library opens. A save removes
+  a matching position and preserves a different position written by another app. Undoing a Map geotag
+  uses the library's saved ownership (`prefs.json` `gpsOwned`). A valid sidecar position wins on import
+  or Read Metadata from File. See [XMP interoperability](xmp-interop.md) for the save rules.
 
 `map.state` reports the view (`lat`, `lon`, `zoom`, `maxZoom`, `source`, `offline`, `attribution`), the map
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,

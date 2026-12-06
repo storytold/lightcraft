@@ -57,8 +57,9 @@ fn gps_targets(s: &mut Session, p: &Value, c: &str) -> Result<Vec<lightcraft_cat
 }
 
 /// Set (`Some`) or clear (`None`) the GPS position of `targets` as one undo step `label`; photos
-/// already so are left alone (no empty undo step). The photos become LightCraft's for their
-/// sidecar GPS ([`Session::gps_edited`]), so clearing (or undoing) removes it from the sidecar.
+/// already so are left alone (no empty undo step). A clear remembers the position it removed,
+/// so a save can remove a matching position and preserve an external edit. Other changes use
+/// LightCraft's sidecar GPS ownership ([`Session::gps_edited`]).
 fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Option<(f64, f64)>, label: &str) -> Result<usize> {
     let ops: Vec<Op> = targets
         .iter()
@@ -66,8 +67,8 @@ fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Opt
         .filter(|ph| ph.meta.gps != gps)
         .map(|ph| {
             let mut meta = ph.meta.clone();
+            meta.gps_removed = if gps.is_none() { meta.gps } else { None };
             meta.gps = gps;
-            meta.gps_removed = None;
             Op::SetMeta { id: ph.id, meta: Box::new(meta) }
         })
         .collect();

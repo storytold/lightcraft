@@ -85,7 +85,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
   sidecar already states that matches the library's (to within about a centimetre) is kept as written there, in its
   own precision. When the library has a position, a save writes it over a different one in the sidecar, including one
   another app wrote after LightCraft last read the file (Read Metadata from File first to take it).
-  A position removed in LightCraft (`photo.setMeta` with `gps: null`) is remembered in the library (not in the file).
+  The library remembers a position removed with `photo.removeGps` or `photo.setMeta` with `gps: null`.
   While the photo has no position, a save removes every `exif:GPS*` tag (altitude, time stamp, direction,
   destination…) and `exifEX:GPSHPositioningError` from a sidecar that states the removed position or no position.
   The match uses a distance of less than 15 m and accepts XMP's hemisphere spellings and plain decimal degrees.
