@@ -974,6 +974,14 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         R::RedEye => return true,
         _ => {}
     }
+    // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
+    // Delete Permanently does in their place (issue #4425)
+    if crate::menubar::selection_deleted(app) {
+        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({})) {
+            app.toast(ctx, e);
+        }
+        return true;
+    }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
     // stay in the library and their folder (issue #1805)
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)

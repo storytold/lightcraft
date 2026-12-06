@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### Delete in Recently Deleted deletes permanently
+- In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.
+  It used to ask to move them to Recently Deleted, where they already were, and then do nothing. The files stay on
+  disk, and Undo brings the photos back (issue #4425).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,

@@ -2846,6 +2846,35 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     assert!(deleted(&h));
 }
 
+/// In Recently Deleted, the Delete key deletes the selected photos permanently, as the menus' Delete
+/// Permanently does there, with "Confirm before moving photos to Recently Deleted" on or off. It used
+/// to ask to move them to Recently Deleted, where they already were, and then do nothing (#4425).
+/// One Undo brings them back.
+#[test]
+fn the_delete_key_in_recently_deleted_deletes_permanently() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let photos: Vec<_> = h.app.session.visible_cloned().into_iter().take(3).collect();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless, i: usize| h.app.session.catalog.photo(photos[i]).is_some_and(|p| p.deleted);
+
+    // (the setting, the photos selected, the one left alone)
+    for (confirm, pair, other) in [(true, [0, 1], 2), (false, [1, 2], 0)] {
+        h.app.ui.settings.confirm_delete = confirm;
+        exec(&mut h, "library.select", json!({"ids": pair.map(|i| ids[i])}));
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
+        assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
+        assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
+        exec(&mut h, "edit.undo", json!({}));
+        assert!(pair.iter().all(|&i| in_trash(&h, i)), "one Undo brings them back to Recently Deleted (confirm {confirm})");
+    }
+}
+
 /// New Album's "Include selected photos" (as in Lightroom): on by default; unticked, the new album
 /// starts empty; with nothing selected the option isn't shown, and a folder never has it.
 #[test]
