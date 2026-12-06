@@ -95,3 +95,4 @@ pair (spectral rows: A and D65).
   ~150 K for the sun).
 - The D60's look is still the per-file JPEG fit and the pooled profile; these matrices give the
   white-balance scale and the fallback colour only.
+
