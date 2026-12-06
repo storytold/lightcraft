@@ -128,6 +128,38 @@ fn v15_library_loads_without_gps_removals_and_is_upgraded() {
 }
 
 #[test]
+fn a_plain_gps_clear_survives_a_delayed_upgrade_from_v15() {
+    for version in [15, 16] {
+        let mut catalog = Catalog::new();
+        let mut add = photo(&mut catalog);
+        let Op::AddPhoto { photo } = &mut add else { unreachable!() };
+        photo.meta.gps = Some((10.5, 20.25));
+        let id = photo.id;
+        catalog.apply(add).unwrap();
+        let files = MemStore::new();
+        files.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":1,\"catalog\":{}}}\n", catalog.to_snapshot()).into_bytes(),
+        );
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        assert_eq!(snapshot_version(&files), version);
+        let mut meta = catalog.photo(id).unwrap().meta.clone();
+        (meta.gps_removed, meta.gps) = (meta.gps, None);
+        journal.append(&[Op::Batch { ops: vec![Op::SetMeta { id, meta: Box::new(meta) }] }]).unwrap();
+        drop(journal);
+
+        let log: serde_json::Value = serde_json::from_slice(&files.get(LOG).unwrap()).unwrap();
+        assert_eq!(serde_json::from_value::<Op>(log["op"].clone()).is_ok(), version >= 16, "plain GPS clear in a v{version} library");
+        let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(report.upgraded_from, Some(version as u32));
+        let meta = &reopened.photo(id).unwrap().meta;
+        assert_eq!((meta.gps, meta.gps_removed), (None, Some((10.5, 20.25))));
+    }
+}
+
+#[test]
 fn an_earlier_sidecar_position_survives_a_delayed_v16_upgrade() {
     let mut catalog = Catalog::new();
     let add = photo(&mut catalog);
