@@ -5193,5 +5193,15 @@
   "The saved method is unavailable. Choose an installed method or reinstall the saved model.": "Išsaugotas metodas nepasiekiamas. Pasirinkite įdiegtą metodą arba iš naujo įdiekite išsaugotą modelį.",
   "Filter preset": "Filtro išankstinė nuostata",
   "Sidebar section": "Šoninės juostos skiltis",
-  "Open in Browser": "Atverti naršyklėje"
+  "Open in Browser": "Atverti naršyklėje",
+  "Latitude": "Platuma",
+  "Longitude": "Ilguma",
+  "Radius (m)": "Spindulys (m)",
+  "LightCraft could not align these photos with the included set, so the panorama leaves them out.": "„LightCraft“ negalėjo sulygiuoti šių nuotraukų su įtrauktomis, todėl panoramoje jos praleidžiamos.",
+  "LightCraft could not align these photos with the included set. Review the preview before merging.": "„LightCraft“ negalėjo sulygiuoti šių nuotraukų su įtrauktomis. Prieš suliedami peržiūrėkite peržiūros rezultatą.",
+  "Merge preview": "Suliejimo peržiūra",
+  "Cell": "Langelis",
+  "Resize Cell": "Keisti langelio dydį",
+  "New Effect Preset": "Nauja efekto išankstinė nuostata",
+  "Each photo moves and zooms slowly while it is up, on a path of its own. Exports show the photos still.": "Kiekviena rodoma nuotrauka pamažu juda ir priartėja pagal savo trajektoriją. Eksportavus nuotraukos lieka nejudančios."
 }
