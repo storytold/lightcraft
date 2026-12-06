@@ -75,7 +75,13 @@ fn library_sidebar_preserves_full_counts_when_selection_moves_and_styles_date_ro
     let (mut h, short, long) = fixture(300.0);
     let a = format!("album:{short}");
     let b = format!("album:{long}");
-    let long_slot = widget(&h, &format!("count:{b}"));
+    // The first album count is computed off-thread. Count the painted slots, not frames.
+    let count_ids = [format!("count:{a}"), format!("count:{b}")];
+    assert!(
+        h.step_until(TIMEOUT, |h| count_ids.iter().all(|id| h.app.widgets.iter().any(|(key, _)| key == id))),
+        "both album count slots must appear after the tally"
+    );
+    let long_slot = widget(&h, &count_ids[1]);
     let header = widget(&h, "sidebarSection:albums");
     let ordinary = widget(&h, &format!("source:{b}"));
     assert_eq!(ordinary.height(), widget(&h, "source:date:2026").height());

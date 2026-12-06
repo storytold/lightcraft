@@ -7,6 +7,7 @@
   "#106): a DNG is checked against the raw data, written to a temp file, synced and read back before it gets its": "#106): một DNG được đối chiếu với dữ liệu raw, ghi vào tệp tạm, đồng bộ và đọc lại trước khi nhận",
   "% of all commits": "% tất cả commit",
   "& Containing": "& Chứa",
+  "Check for updates at start": "Kiểm tra cập nhật khi khởi chạy",
   "Enter Keywords": "Nhập từ khóa",
   "Keywords, separated by commas": "Từ khóa, cách nhau bằng dấu phẩy",
   "Return applies the edit to the selected photos; Esc gives it up. An asterisk marks a keyword only some of them have.": "Nhấn Return để áp dụng thay đổi cho các ảnh đã chọn, Esc để bỏ. Dấu sao đánh dấu từ khóa chỉ một số ảnh có.",

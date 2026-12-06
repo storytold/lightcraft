@@ -294,36 +294,72 @@ pub(crate) fn rgb_words(img: &Rgb32f) -> &[f32] {
 // ---------------------------------------------------------------------------------------------
 // Filters (twins of `lightcraft_raster::blur` / `resample` and `lightcraft_pipeline::local`)
 
-/// Rows each `box_v` thread slides its running sum over (at least; longer for large radii, so the
-/// priming sum stays a small share of the work).
+/// Rows each `box_v` thread slides its running sum over (at least; longer for large radii, up to
+/// the image height, so the priming sum stays a small share of the work).
 const CHUNK: usize = 16;
+
+/// Horizontal radius from which the horizontal passes of [`gaussian`] run as vertical passes on the
+/// transposed image: two transposes, then O(1) work per pixel per pass instead of `box_h`'s 2r + 1
+/// reads per pixel, which at Dehaze's radii runs seconds on an iGPU (long enough for a GPU reset).
+/// From `bench_kernels` on 6000 × 4000: at sigma 8 (radii 7–8) the transposed blur takes half the
+/// time on an Intel iGPU (Raptor Lake, 222 → 108 ms for one channel) and about the same on an
+/// RTX 4060 (one channel 7.9 → 7.1 ms, three 31 → 38 ms); below it `box_h` is as fast.
+const TRANSPOSE_FROM: usize = 8;
 
 /// One box pass of radius `r` (clamped edges) over a `w × h` image of `nc` interleaved channels,
 /// `src → dst`: horizontal or vertical.
 fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize) {
-    let chunk = (2 * r + 1).clamp(CHUNK, 128);
+    // Not capped: priming reads at most one pixel per output row (`box_v` primes over the window
+    // clamped to the image), so the work per pixel stays bounded at any radius.
+    let chunk = (2 * r + 1).max(CHUNK).min(h.max(CHUNK));
     let p = [w as u32, h as u32, nc as u32, r as u32, chunk as u32];
     let (k, groups) = if horizontal { ("box_h", groups2(w, h, [64, 4])) } else { ("box_v", groups2(w, h.div_ceil(chunk), [64, 4])) };
     cx.run(k, &p, &[Some(src), Some(dst)], groups);
 }
 
+/// Transpose of a `w × h` image of `nc` interleaved channels, `src → dst` (an `h × w` image).
+fn transpose(cx: &mut Cx<'_>, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize) {
+    cx.run("transpose", &[w as u32, h as u32, nc as u32], &[Some(src), Some(dst)], groups2(w, h, [16, 16]));
+}
+
+/// A step of [`gaussian`]: a box pass over an image of the given dimensions (horizontal or
+/// vertical), or a transpose of it.
+enum Step {
+    Box { horizontal: bool, r: usize, dims: (usize, usize) },
+    Transpose((usize, usize)),
+}
+
 /// Gaussian blur of a `w × h` image of `nc` interleaved channels: three box passes each way
-/// (`lightcraft_raster::blur::gaussian`).
+/// (`lightcraft_raster::blur::gaussian`). Wide horizontal radii run as vertical passes on the
+/// transposed image (see [`TRANSPOSE_FROM`]).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
     let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
         return cx.copy(src);
     };
-    let passes: Vec<(bool, usize)> = radii.iter().map(|r| (true, *r)).chain(radii.iter().map(|r| (false, *r))).filter(|p| p.1 > 0).collect();
-    if passes.is_empty() {
+    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
+    let mut steps: Vec<Step> = Vec::new();
+    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
+        steps.push(Step::Transpose((w, h)));
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
+        steps.push(Step::Transpose((h, w)));
+    } else {
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
+    }
+    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    if steps.is_empty() {
         return cx.copy(src);
     }
-    // ping-pong between two buffers
+    // ping-pong between two buffers (a transposed image has the same size)
     let mut bufs = [cx.gpu.buffer(w * h * nc), cx.gpu.buffer(w * h * nc)];
-    for (i, (horizontal, r)) in passes.iter().enumerate() {
+    for (i, step) in steps.iter().enumerate() {
         let (out, prev) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
-        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r);
+        let from = if i == 0 { src } else { prev };
+        match *step {
+            Step::Box { horizontal, r, dims } => box_pass(cx, horizontal, from, out, dims, nc, r),
+            Step::Transpose(dims) => transpose(cx, from, out, dims, nc),
+        }
     }
-    let last = (passes.len() - 1) % 2;
+    let last = (steps.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
     if last == 0 { a } else { b }
 }
@@ -1853,7 +1889,8 @@ mod tests {
     }
 
     /// The blur against `lightcraft_raster::blur::gaussian`: widths that do and don't fill the last
-    /// workgroup, windows wider than the image, and 1, 2 (as two planes) and 3 channels.
+    /// workgroup, windows wider than the image, 1, 2 (as two planes) and 3 channels, and the transposed
+    /// path of wide radii (sizes that don't fill the 16×16 transpose tiles, tall and wide).
     #[test]
     fn gaussian_matches_cpu() {
         // (creating the device writes the crash sentinel another test swaps out)
@@ -1862,7 +1899,7 @@ mod tests {
         let Some(gpu) = crate::device() else { return };
         let _scope = crate::ctx::RenderScope::new(gpu);
         let v = |x: usize, y: usize, c: usize| ((x * 7 + y * 13 + c * 5) % 17) as f32 / 16.0 + if x % 61 < 3 { 2.0 } else { 0.0 };
-        for (w, h) in [(1000, 5), (257, 3), (5, 4), (1, 9)] {
+        for (w, h) in [(1000, 5), (257, 3), (5, 4), (1, 9), (300, 70), (70, 300)] {
             for sigma in [0.8f32, 2.0, 4.5, 30.0, 250.0, 1000.0] {
                 let planes: Vec<Plane> = (0..3).map(|c| Plane::from_fn(w, h, |x, y| v(x, y, c))).collect();
                 let want: Vec<Plane> = planes.iter().map(|p| blur::gaussian(p, sigma)).collect();
@@ -1902,20 +1939,36 @@ mod tests {
                 cx.sync();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
-            eprintln!("{name:<40} {best:.1} ms");
+            // a failed render records no more work (and the failure sticks to this thread): a
+            // timing after one would measure nothing
+            match crate::ctx::take_failure() {
+                Some(f) => eprintln!("{name:<40} failed: {}", f.reason),
+                None => eprintln!("{name:<40} {best:.1} ms"),
+            }
         };
         for nc in [1, 2, 3] {
             let out = gpu.buffer(w * h * nc);
             // noise reduction's radii, Texture's and Dehaze's at 6000 px
-            for r in [2, 11, 120] {
+            for r in [2, 8, 16, 32, 64, 120, 500, 2000] {
                 for (k, horizontal) in [("box_h", true), ("box_v", false)] {
+                    // (a wider `box_h` alone runs seconds on an iGPU, long enough for the driver to
+                    // reset the device: what `gaussian`'s transposed passes avoid)
+                    if horizontal && r > 120 {
+                        continue;
+                    }
                     time(&format!("{k} nc={nc} r={r}"), &mut |cx| box_pass(cx, horizontal, &src, &out, (w, h), nc, r));
                 }
             }
+            let t = gpu.buffer(w * h * nc);
+            time(&format!("transpose nc={nc}"), &mut |cx| transpose(cx, &src, &t, (w, h), nc));
         }
-        for nc in [1, 2, 3] {
-            time(&format!("gaussian nc={nc} sigma=2"), &mut |cx| drop(gaussian(cx, &src, w, h, nc, 2.0)));
+        // sigma 120 is Dehaze at 6000 px
+        for nc in [1, 3] {
+            for sigma in [2.0f32, 8.0, 16.0, 32.0, 120.0, 500.0] {
+                time(&format!("gaussian nc={nc} sigma={sigma}"), &mut |cx| drop(gaussian(cx, &src, w, h, nc, sigma)));
+            }
         }
+        time("gaussian nc=2 sigma=2", &mut |cx| drop(gaussian(cx, &src, w, h, 2, 2.0)));
         time("gaussian nc=3 sigma=4.5 (colour NR)", &mut |cx| drop(gaussian(cx, &src, w, h, 3, 4.5)));
         time("map log_lum", &mut |cx| {
             let o = cx.gpu.buffer(w * h);

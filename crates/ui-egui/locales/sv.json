@@ -7,6 +7,7 @@
   "#106): a DNG is checked against the raw data, written to a temp file, synced and read back before it gets its": "#106): en DNG kontrolleras mot rådata, skrivs till en temporär fil, synkas och läses tillbaka innan den får sitt",
   "% of all commits": "% av alla commits",
   "& Containing": "& innehåller",
+  "Check for updates at start": "Sök efter uppdateringar vid start",
   "Enter Keywords": "Ange nyckelord",
   "Keywords, separated by commas": "Nyckelord, åtskilda med kommatecken",
   "Return applies the edit to the selected photos; Esc gives it up. An asterisk marks a keyword only some of them have.": "Retur tillämpar ändringen på de markerade fotona, Esc ångrar den. En asterisk markerar ett nyckelord som bara några av dem har.",
