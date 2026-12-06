@@ -212,7 +212,7 @@ pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         crate::import::tag_help(ui, "renameTemplate", template, template_id);
     }
     crate::import::unknown_tags_warning(ui, template);
-    field(ui, "Presets", |ui| {
+    field(ui, crate::i18n::tr_ctx(crate::i18n::RENAME_DIALOG_CONTEXT, "Presets"), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, (label, tpl)) in
             [("Name", "{name}"), ("Date–Name", "{date}_{name}"), ("Title–Seq", "{title}-{seq:3}"), ("Custom–Seq", "Photo-{seq:3}")].iter().enumerate()
