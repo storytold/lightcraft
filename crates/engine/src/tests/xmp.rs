@@ -1890,6 +1890,25 @@ fn map_clear_preserves_a_new_sidecar_position() {
     std::fs::remove_dir_all(src).unwrap();
 }
 
+#[test]
+fn map_clear_preserves_an_external_position_written_after_a_local_save() {
+    let (src, xmp, mut s, id) = gps_setup("map-clear-after-local-save", 3);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 10.5, "lon": 20.25})).unwrap();
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    assert!(same_position(sidecar_position(&xmp), Some((10.5, 20.25))));
+    assert!(s.gps_edited.contains(&id));
+
+    std::fs::write(&xmp, gps_sidecar("30,30N", "40,15E")).unwrap();
+    let external = sidecar_position(&xmp).unwrap();
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(catalog_position(&s, id), None);
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    assert_eq!(sidecar_position(&xmp), Some(external), "clearing the saved GPS should preserve the external position");
+    std::fs::remove_dir_all(src).unwrap();
+}
+
 /// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
 /// sidecar is rewritten; and photo ids are per library, so a geotag in one library doesn't make
 /// the same id's photo in the next one claim its sidecar's GPS. Ported from PR #810.
