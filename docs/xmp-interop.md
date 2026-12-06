@@ -88,6 +88,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
   The library remembers a position removed with `photo.removeGps` or `photo.setMeta` with `gps: null`.
   If a Map move or Info panel edit was still unsaved, the clear also remembers the earlier position
   found at clear time in a sidecar LightCraft owns for GPS.
+  If another app replaces a saved position before the clear, LightCraft can mistake that replacement for the
+  earlier position and remember it. A save then removes the replacement, even if the other app writes it again
+  after the clear.
   While the photo has no position, a save removes every `exif:GPS*` tag (altitude, time stamp, direction,
   destination…) and `exifEX:GPSHPositioningError` from a sidecar that states a remembered position or no position.
   The match uses a distance of less than 15 m and accepts XMP's hemisphere spellings and plain decimal degrees.
@@ -105,7 +108,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
   position changes nothing (`photo.setMeta` with only `gps` reports `changed: 0`), so a different position written
   by another app stays until a read shows it. Likewise, setting the position the library already has changes nothing, so with
   auto-write on it doesn't rewrite the sidecar over another app's position written since (a manual save does). A
-  position at least 15 m away counts as a different place and stays (minutes to
+  position at least 15 m from every remembered position counts as a different place and stays (minutes to
   2 decimals are at most about 13 m off, whole seconds up to about 22 m). An Original export copies the file's bytes, so a
   camera position embedded in them goes with it. The `exif:GPSLatitude`/`GPSLongitude` fields inside IPTC Extension
   location structs (`Iptc4xmpExt:LocationCreated`, `LocationShown`) aren't touched by a clear. Malformed or rare
