@@ -5116,5 +5116,6 @@
   "There is no home folder to keep the library in. Choose a folder for it.": "Nėra namų aplanko, kuriame būtų galima saugoti biblioteką. Pasirinkite aplanką.",
   "Bursts": "Serijos",
   "Hide All Panels": "Slėpti visus skydelius",
-  "Map": "Žemėlapis"
+   "Map": "Žemėlapis",
+  "Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named.": "Čia rodomi „Lightroom“ ir kitų programų į XMP įrašyti veidų vardai. Taip pat galite suteikti vardus nuotraukose aptiktiems veidams."
 }
