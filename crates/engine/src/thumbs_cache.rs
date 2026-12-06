@@ -266,8 +266,9 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut s = lock(&self.cache_state);
-            if s.job.as_ref().is_some_and(|(what, _)| *what == "clear") {
-                // (the one running goes on to the newer mark: it looks for one, under this lock, before it ends)
+            if s.job.as_ref().is_some_and(|(what, stop)| *what == "clear" && !stop.load(Ordering::Relaxed)) {
+                // (the one running goes on to the newer mark: it looks for one, under this lock, before it ends; one
+                // told to stop does not, and this clear starts its own)
                 return true;
             }
             s.job = Some(("clear", stop.clone()));
@@ -287,26 +288,33 @@ impl Session {
                 // (a clear begun while this deleted has a later mark: this goes on until none is left)
                 while disk.clearing() {
                     let report = |done: usize, of: usize| row.progress(done as u64, of as u64);
-                    match disk.finish_clear(&waiting, &report) {
-                        None => {
-                            log::info!("thumbnail cache: deleting the cleared files stopped; it goes on at a later open");
-                            job_done(&state, &stop);
-                            return;
-                        }
+                    let begun = disk.clears_begun();
+                    let swept = disk.finish_clear(&waiting, &report);
+                    if swept.is_some_and(|s| s.unread == 0 && s.failed == 0) {
+                        continue;
+                    }
+                    // Ending short of done (stopped, the gate closed, or something left): a clear begun meanwhile left its
+                    // files to this job, unless that was told to stop, so it goes on with them. Looked at under the lock
+                    // that clear's caller looks at the job under, as when done.
+                    let mut s = lock(&state);
+                    if disk.clears_begun() != begun && !stop.load(Ordering::Relaxed) && cache.generation() != u64::MAX {
+                        continue;
+                    }
+                    match swept {
+                        None => log::info!("thumbnail cache: deleting the cleared files stopped; it goes on at a later open"),
                         // (a file that can't be removed now, say one another program holds open: tried again at the
                         // next open, and the files still count as gone meanwhile)
-                        Some(s) if s.unread > 0 || s.failed > 0 => {
+                        Some(swept) => {
                             log::warn!(
                                 "thumbnail cache: of the clear, {} folders or files could not be read and {} could not be deleted; tried again at a later open",
-                                s.unread,
-                                s.failed
+                                swept.unread,
+                                swept.failed
                             );
-                            lock(&state).left = Some(("clear", s.unread, s.failed));
-                            job_done(&state, &stop);
-                            return;
+                            s.left = Some(("clear", swept.unread, swept.failed));
                         }
-                        Some(_) => {}
                     }
+                    end_job(&mut s, &stop);
+                    return;
                 }
                 // Done, unless a clear was begun since the last look: its caller found this job running and left its
                 // files to it. Looked at under the lock that caller looks at the job under, so one or the other

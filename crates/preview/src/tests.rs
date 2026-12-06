@@ -1453,6 +1453,45 @@ fn a_read_while_a_clear_finishes_never_gets_the_picture_of_before() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #4689 (review of #4919): a clear makes its mark as a new file, so a file linked under the mark's name (a hard
+/// link to something outside the cache) is left as it was, not emptied.
+#[test]
+fn a_clear_never_writes_through_a_link_under_its_marks_name() {
+    let dir = temp_dir("clear-mark-hard-link");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"one picture"), &gradient(16, 16, 1)));
+    let outside = temp_dir("clear-mark-hard-link-outside").join("somebodys.txt");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, b"not the cache's").unwrap();
+    std::fs::hard_link(&outside, dir.join(".lightcraft-clearing")).unwrap();
+    assert!(d.begin_clear());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not the cache's", "the linked file was written through");
+    assert!(d.clearing());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(outside.parent().unwrap());
+}
+
+/// Issue #4689 (review of #4919): a count that ends after a clear (or a write) doesn't put back the size it listed
+/// before: the clear's size of 0 stands.
+#[test]
+fn a_count_that_ends_after_a_clear_keeps_the_clears_size() {
+    let dir = temp_dir("count-then-clear");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"one picture"), &gradient(64, 64, 1)));
+    assert!(d.known_size().is_some_and(|s| s > 0));
+    *d.hook.lock().unwrap() = Some((
+        "counted",
+        Box::new(|d: &DiskCache| {
+            assert!(d.begin_clear());
+        }),
+    ));
+    let counted = d.count(&|| false).unwrap();
+    assert!(d.hook.lock().unwrap().is_none(), "the clear ran during the count");
+    assert!(counted.bytes > 0, "the count listed the file of before");
+    assert_eq!(d.known_size(), Some(0), "the clear's size stands");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #4689 (review of #4919): removing the pictures of photos that left while a clear's files are being deleted
 /// takes off the size only what is still counted in it: a file the clear left is out of it already.
 #[test]

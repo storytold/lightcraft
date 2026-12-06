@@ -115,7 +115,8 @@ pub struct DiskCache {
     /// time it looks ([`Self::gone_since`]).
     clears: AtomicU64,
     /// Tests: run once, at the point of a read it names: `"open"`, between its open of a file and its look at whether
-    /// the file is gone; `"count"`, between its look at the clear's line and its look at the count of clears.
+    /// the file is gone; `"count"`, between its look at the clear's line and its look at the count of clears;
+    /// `"counted"`, between [`Self::count`]'s listing and its keeping the size.
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<(&'static str, TestHook)>>,
     /// The latest date this cache gave a file itself (a write while a clear's files are deleted, a read that brings
@@ -217,6 +218,12 @@ impl DiskCache {
         // (the count last: a clear begun after the line was looked at has changed it, also when its deleting is over and
         // its line gone by now)
         self.clears.load(Ordering::SeqCst) != before.clears
+    }
+
+    /// How many clears this cache object began (or made at once, [`Self::clear`]): a deleting that ends looks at it,
+    /// to tell whether a clear came since it began.
+    pub fn clears_begun(&self) -> u64 {
+        self.clears.load(Ordering::SeqCst)
     }
 
     /// Whether a clear's files are still being deleted ([`Self::begin_clear`]), in this session or one before.
@@ -446,10 +453,17 @@ impl DiskCache {
     /// This lists the whole folder (a big cache is hundreds of thousands of files, longer on a network drive): it is
     /// for a background thread, never for the interface.
     pub fn count(&self, stop: &dyn Fn() -> bool) -> Option<Counted> {
+        let before = self.known_size();
         let listed = self.scan_until(stop)?;
         let live = listed.iter().filter(|f| !self.gone(Some(f.2)));
         let counted = live.fold(Counted::default(), |c, f| Counted { files: c.files + 1, bytes: c.bytes.saturating_add(f.1) });
-        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted.bytes);
+        self.test_point("counted");
+        // (kept as the size only when nothing changed it while the folder was listed: a clear or a write since then
+        // made it newer than this count)
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        if *total == before {
+            *total = Some(counted.bytes);
+        }
         Some(counted)
     }
 
@@ -470,21 +484,25 @@ impl DiskCache {
         }
         // (under the lock a write is made under: one is all before the mark, or all after it and dated so)
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        let dated_mark = || std::fs::metadata(&mark).and_then(|m| m.modified());
-        let Ok(written) = std::fs::write(&mark, b"").and_then(|()| dated_mark()) else {
-            let _ = std::fs::remove_file(&mark);
-            return false;
-        };
-        // A date this cache gave a file itself (an earlier clear's writes, a read that brought a date forward by this
-        // computer's clock) may be after the mark's: the mark is dated after it, so that file is one of before too.
-        let line = match *self.dated.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(d) if d >= written => {
-                std::fs::File::options().write(true).open(&mark).and_then(|f| f.set_modified(d + AFTER_LINE)).and_then(|()| dated_mark())
+        // A new temp file renamed over the mark: a link planted under either name, a hard link too, is replaced, never
+        // written through (as in `put` and `mark_swept`). A date this cache gave a file itself (an earlier clear's
+        // writes, a read that brought a date forward by this computer's clock) may be after the mark's: the mark is
+        // dated after it, so that file is one of before too.
+        let tmp = self.dir.join(format!("{CLEARING}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        let dated = *self.dated.lock().unwrap_or_else(|e| e.into_inner());
+        let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|f| {
+            let written = f.metadata()?.modified()?;
+            if let Some(d) = dated.filter(|d| *d >= written) {
+                f.set_modified(d + AFTER_LINE)?;
             }
-            _ => Ok(written),
-        };
-        let Ok(line) = line else {
-            let _ = std::fs::remove_file(&mark);
+            drop(f);
+            std::fs::rename(&tmp, &mark)?;
+            // (the date the folder kept, which a coarse file clock may have rounded)
+            std::fs::symlink_metadata(&mark)?.modified()
+        });
+        let Ok(line) = made else {
+            let _ = std::fs::remove_file(&tmp);
             return false;
         };
         {

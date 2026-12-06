@@ -108,6 +108,34 @@ fn a_clear_while_the_one_before_is_deleted_is_deleted_too() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #4689 (review of #4919): a clear begun while the deleting of the one before runs is deleted too, also when
+/// that deleting can't delete everything (another program holds a file open): it goes on to the newer clear's files
+/// before it ends, rather than leave them to the next open.
+#[cfg(windows)]
+#[test]
+fn a_clear_during_a_deleting_that_leaves_a_file_is_deleted_too() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut s, root, ids) = library("clear-left-twice", 2);
+    build(&mut s, &ids[..1]);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let first = pictures(&thumbs);
+    age(&first, Duration::from_secs(60));
+    // (shared with nobody: it can't be deleted while this is open)
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&first[0]).unwrap();
+    // (the first deleting waits, at its first look for the photo on screen, until the second clear has come)
+    let hold = crate::prep::TestHold::new();
+    assert_eq!(s.execute("library.clearPreviews", &json!({})).unwrap()["deleting"], true);
+    build(&mut s, &ids[1..]);
+    assert!(pictures(&thumbs).len() > first.len(), "the second photo's pictures were made");
+    assert_eq!(s.execute("library.clearPreviews", &json!({})).unwrap()["deleting"], true);
+    drop(hold);
+    wait_idle(&s);
+    assert_eq!(pictures(&thumbs), vec![first[0].clone()], "only the file held open is left");
+    drop(held);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Issue #4689 (review of #4919): the sweep when a library opens is the cache's job while it runs, like Remove Unused:
 /// a second removal isn't started over the same folder, and Settings shows the cache busy.
 #[test]
