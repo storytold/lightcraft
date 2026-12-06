@@ -390,6 +390,8 @@ impl RenderJob {
                     None => None,
                 };
                 let src = corrected.as_ref().unwrap_or(src);
+                let full = self.request.quality == Quality::Full;
+                let render_hdr = full && self.hdr_display && self.supports_hdr_display();
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
@@ -435,8 +437,6 @@ impl RenderJob {
                         slide_photo: None,
                     };
                 }
-                let full = self.request.quality == Quality::Full;
-                let render_hdr = full && self.hdr_display;
                 let pixels_needed = self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && full) || render_hdr;
                 let frame = (self.on_screen && !pixels_needed && gpu)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));

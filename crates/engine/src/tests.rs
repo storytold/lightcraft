@@ -2006,6 +2006,12 @@ fn hdr_display_jobs_add_the_hdr_rendition_for_hdr_edits_only() {
     // overlays draw on the 8-bit image: no HDR rendition then; off: unchanged
     let viz = s.loupe_job(id, 160, 160, true).unwrap().with_overlay(lightcraft_pipeline::Overlay::HdrRange).with_hdr_display(true);
     assert!(!viz.hdr_display);
+    let hdr_job = s.loupe_job(id, 160, 160, true).unwrap().with_hdr_display(true);
+    for diagnostic in [hdr_job.clone().with_overlay(lightcraft_pipeline::Overlay::HdrRange), hdr_job.with_proof(Some(Default::default()))] {
+        let r = diagnostic.run().rendered.unwrap();
+        assert!(r.deep.is_none(), "a later overlay or soft proof must stay visible on an HDR display");
+        assert!(!r.image.data.is_empty());
+    }
     let off = s.loupe_job(id, 160, 160, true).unwrap();
     let k = off.key;
     assert_eq!(off.with_hdr_display(false).key, k);

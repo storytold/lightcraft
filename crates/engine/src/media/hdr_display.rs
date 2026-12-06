@@ -16,16 +16,18 @@ impl RenderJob {
     /// overlays, proofs, windows and high-bit-depth requests (those draw the 8-bit image); a
     /// [draft](Self::draft) renders no HDR rendition (a drag shows SDR until it ends).
     pub fn with_hdr_display(mut self, on: bool) -> Self {
-        let wanted = on
-            && view_paints_hdr(&self.settings, self.request.overlay, self.request.proof)
-            && self.request.window.is_none()
-            && self.request.depth == OutputDepth::U8;
-        if wanted && !self.hdr_display {
+        if on && !self.hdr_display && self.supports_hdr_display() {
             self.hdr_display = true;
             self.key ^= 0x5851_f42d_4c95_7f2d;
             self.cache = None;
         }
         self
+    }
+
+    pub(super) fn supports_hdr_display(&self) -> bool {
+        self.request.window.is_none()
+            && self.request.depth == OutputDepth::U8
+            && view_paints_hdr(&self.settings, self.request.overlay, self.request.proof)
     }
 }
 
