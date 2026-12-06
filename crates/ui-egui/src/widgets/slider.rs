@@ -70,6 +70,18 @@ pub fn slider_named(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, 
     summarize(&shown.out.events, value)
 }
 
+/// [`slider_salted`] that paints `short` and is heard by its control's own label: the Channel Mixer draws "Red",
+/// "Green" and "Blue" under each output's sub-title, and a screen reader hears "Blue from Red" (issue #2158).
+pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, short: &str, salt: egui::Id) -> SliderOut {
+    let spoken = crate::i18n::tr(spec.label).to_owned();
+    let row = Row { spec, value, enabled, label: Some(short), salt, record: None };
+    let shown = field_named(ui, &row, Some(&spoken));
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.out.events, value)
+}
+
 /// [`slider`], its state kept apart per `salt` (the photo it edits).
 pub(crate) fn slider_salted(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label: Option<&str>, salt: egui::Id) -> SliderOut {
     slider_row(ui, &Row { spec, value, enabled, label, salt, record: None })
