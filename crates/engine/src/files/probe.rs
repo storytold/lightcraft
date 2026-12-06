@@ -28,6 +28,7 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         extended_description: m.extended_description.clone().unwrap_or_default(),
         gps: m.gps.as_ref().map(|g| (g.latitude, g.longitude)),
         gps_removed: None,
+        gps_removed_sidecar: None,
         title: m.title.clone().unwrap_or_default(),
         caption: m.caption.clone().unwrap_or_default(),
         copyright: m.copyright.clone().unwrap_or_default(),

@@ -55,8 +55,9 @@ As in Lightroom Classic's Map module:
   wrapped into −180…180. Type a position closer to a pole in the Info panel's GPS field.
 - **Sidecars.** Positions are written to XMP sidecars as EXIF GPS (`exif:GPSLatitude`, `exif:GPSLongitude`)
   when sidecars are written (Photo ▸ Save Metadata to File, or at once with automatic XMP writing on).
-  A clear from the Map or Info panel remembers the removed position across library opens. A save removes
-  a matching position and preserves a different position written by another app. Undoing a Map geotag
+  A clear from the Map or Info panel remembers the removed position across library opens. If an unsaved
+  move or edit left an earlier position in a sidecar LightCraft owns for GPS, the clear remembers that position too.
+  A save removes a matching position and preserves a different position written by another app after the clear. Undoing a Map geotag
   uses the library's saved ownership (`prefs.json` `gpsOwned`). A valid sidecar position wins on import
   or Read Metadata from File. See [XMP interoperability](xmp-interop.md) for the save rules.
 

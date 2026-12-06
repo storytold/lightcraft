@@ -343,6 +343,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     if let Some(gps) = sc.gps {
         m.gps = Some(gps);
         m.gps_removed = None;
+        m.gps_removed_sidecar = None;
     }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
@@ -852,15 +853,23 @@ fn distance_m((lat1, lon1): (f64, f64), (lat2, lon2): (f64, f64)) -> f64 {
 
 /// Whether saving photo `p` over the sidecar packet `old` (parsed, when it parses) removes the packet's
 /// GPS ([`GPS_PROPS`]): `p`'s position was removed in LightCraft ([`lightcraft_catalog::Meta::gps_removed`])
-/// and not set again, and `old` states no position at all, or only that one (within [`SAME_PLACE_M`];
-/// every position when its descriptions state several). Different positions and unrecognised spellings
+/// and not set again, and `old` states no position, or only one of the positions remembered by the clear
+/// (within [`SAME_PLACE_M`]; every pair must match the same place). Different positions and unrecognised spellings
 /// stay, along with any other positions in the packet. A save doesn't change the catalog (undo and redo
 /// would disagree with it), so this is decided by comparing with the file each time.
 fn removes_gps(old: Option<&lightcraft_meta::XmpData>, p: &Photo) -> bool {
     let (None, Some(removed), Some(d)) = (p.meta.gps, p.meta.gps_removed, old) else { return false };
+    packet_matches_gps(d, removed) || p.meta.gps_removed_sidecar.is_some_and(|earlier| packet_matches_gps(d, earlier))
+}
+
+fn packet_matches_gps(d: &lightcraft_meta::XmpData, position: (f64, f64)) -> bool {
+    let (lats, lons) = packet_gps_properties(d);
+    lats.len() == lons.len() && lats.iter().zip(lons).all(|(la, lo)| gps_for_clear(la, lo).is_some_and(|g| distance_m(g, position) < SAME_PLACE_M))
+}
+
+fn packet_gps_properties(d: &lightcraft_meta::XmpData) -> (&[String], &[String]) {
     let stated = |k: &str| d.properties.get(k).map_or(&[][..], Vec::as_slice);
-    let (lats, lons) = (stated("exif:GPSLatitude"), stated("exif:GPSLongitude"));
-    lats.len() == lons.len() && lats.iter().zip(lons).all(|(la, lo)| gps_for_clear(la, lo).is_some_and(|g| distance_m(g, removed) < SAME_PLACE_M))
+    (stated("exif:GPSLatitude"), stated("exif:GPSLongitude"))
 }
 
 /// Accept plain decimal degrees for clear matching as well as the standard XMP spellings.
@@ -1299,6 +1308,27 @@ impl Session {
             Some(p) if self.xmp.naming == SidecarNaming::Stem => StemOwners::among(&self.catalog, &[id]).naming(p, self.xmp.naming),
             _ => self.xmp.naming,
         }
+    }
+
+    /// An unsaved GPS edit can leave an earlier position in an owned sidecar. Remember that
+    /// position at clear time so a later save can still distinguish it from a new external edit.
+    pub(crate) fn gps_clear_sidecars(&self, ids: &[PhotoId]) -> HashMap<PhotoId, (f64, f64)> {
+        let owned: Vec<_> = ids.iter().copied().filter(|id| self.gps_edited.contains(id)).collect();
+        owned
+            .iter()
+            .zip(self.sidecar_lookups(&owned))
+            .filter_map(|(&id, lookup)| {
+                let p = self.catalog.photo(id)?;
+                let gps = p.meta.gps?;
+                let orig = file_path(p).filter(|orig| p.copy_of.is_none() && Path::new(orig).is_absolute())?;
+                let path = lookup.find(orig)?;
+                let packet = String::from_utf8(crate::read_file::read_regular(&path, SIDECAR_READ_MAX).ok()?).ok()?;
+                let data = lightcraft_meta::parse_xmp(packet.strip_prefix('\u{feff}').unwrap_or(&packet)).ok()?;
+                let (lats, lons) = packet_gps_properties(&data);
+                let earlier = gps_for_clear(lats.first()?, lons.first()?)?;
+                (distance_m(gps, earlier) >= SAME_PLACE_M && packet_matches_gps(&data, earlier)).then_some((id, earlier))
+            })
+            .collect()
     }
 
     /// Write the photo's XMP sidecar, merged into an existing one (see the module docs).

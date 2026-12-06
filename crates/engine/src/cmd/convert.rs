@@ -255,6 +255,7 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
     }
     if m.gps.is_some() {
         m.gps_removed = None;
+        m.gps_removed_sidecar = None;
     } else if m.gps_removed.is_none() {
         m.gps = src.gps;
     }
@@ -465,10 +466,12 @@ mod tests {
         info.meta.lens = "RF24-105mm".into();
         info.meta.iso = Some(400);
         info.meta.aperture = Some(6.3);
+        info.meta.gps = Some((10.5, 20.25));
         let ops = fill_missing_meta(PhotoId(1), &ph, &info);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!((meta.camera.as_str(), meta.lens.as_str(), meta.aperture), ("Canon EOS R6 Mark III", "RF24-105mm", Some(6.3)));
         assert_eq!((meta.title.as_str(), meta.iso), ("Mine", Some(800)), "set fields are kept");
+        assert_eq!(meta.gps, info.meta.gps, "GPS that was never set fills from the file");
         assert!(matches!(ops.get(1), Some(Op::SetCaptured { captured: Some(_), .. })));
         // nothing missing → nothing to do
         ph.meta = (**meta).clone();

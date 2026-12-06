@@ -857,6 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 // a call that sets only GPS skips photos it leaves unchanged (a second clear is `changed: 0`)
                 let only_gps = gps.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "gps" | "ids" | "id")));
+                let earlier_positions = if gps == Some(None) { s.gps_clear_sidecars(&targets) } else { Default::default() };
                 let mut ops = Vec::new();
                 let mut owned = Vec::new();
                 for id in targets {
@@ -866,6 +867,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         // a clear remembers the position it removes, so a save removes it from the sidecar (a second
                         // clear keeps the first one's); setting a position forgets it
                         m.gps_removed = if g.is_none() { ph.meta.gps.or(ph.meta.gps_removed) } else { None };
+                        if g.is_some() || ph.meta.gps.is_some() {
+                            m.gps_removed_sidecar = earlier_positions.get(&id).copied();
+                        }
                         m.gps = g;
                     }
                     if let Some(st) = status {

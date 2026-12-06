@@ -128,6 +128,34 @@ fn v15_library_loads_without_gps_removals_and_is_upgraded() {
 }
 
 #[test]
+fn an_earlier_sidecar_position_survives_a_delayed_v16_upgrade() {
+    let mut catalog = Catalog::new();
+    let add = photo(&mut catalog);
+    catalog.apply(add).unwrap();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(
+        SNAPSHOT,
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":16,\"seq\":1,\"catalog\":{}}}\n", catalog.to_snapshot()).into_bytes(),
+    );
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    assert_eq!(meta.gps_removed_sidecar, None);
+    meta.gps_removed = Some((50.0, 60.0));
+    meta.gps_removed_sidecar = Some((10.5, 20.25));
+    journal.append(&[Op::Batch { ops: vec![Op::SetMeta { id, meta: Box::new(meta) }] }]).unwrap();
+    drop(journal);
+
+    let log: serde_json::Value = serde_json::from_slice(&files.get(LOG).unwrap()).unwrap();
+    assert!(serde_json::from_value::<Op>(log["op"].clone()).is_err(), "a v16 reader must refuse the new field");
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(reopened.photo(id).unwrap().meta.gps_removed_sidecar, Some((10.5, 20.25)));
+}
+
+#[test]
 fn versionless_log_only_library_is_upgraded() {
     let mut c = Catalog::new();
     let op = photo(&mut c);
@@ -418,8 +446,8 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
         }
     }
-    /// v16: `Meta.gps_removed`.
-    const NEWEST_FIELDS: u32 = 16;
+    /// v17: `Meta.gps_removed_sidecar`.
+    const NEWEST_FIELDS: u32 = 17;
     let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

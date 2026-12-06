@@ -121,6 +121,7 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
             let mut meta = ph.meta.clone();
             meta.gps = Some(pos);
             meta.gps_removed = None;
+            meta.gps_removed_sidecar = None;
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
     }

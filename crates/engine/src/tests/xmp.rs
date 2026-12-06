@@ -2558,10 +2558,12 @@ fn map_move_then_remove_leaves_no_position_in_the_sidecar() {
 #[test]
 fn map_geotag_save_move_remove_leaves_no_position() {
     let src = temp_dir("map-geotag-move-remove");
+    let lib = temp_dir("map-geotag-move-remove-lib");
     let image = src.join("p.png");
     let xmp = src.join("p.xmp");
     write_png(&image, 5);
     let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
     s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
     let id = only(&s);
     s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 12.0, "lon": 34.0})).unwrap();
@@ -2569,10 +2571,23 @@ fn map_geotag_save_move_remove_leaves_no_position() {
     assert!(same_position(sidecar_position(&xmp), Some((12.0, 34.0))));
     s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 56.0, "lon": 78.0})).unwrap();
     s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-    let left = sidecar_position(&xmp);
+    assert_eq!(sidecar_position(&xmp), None, "a save after reopen removes the earlier geotag");
+
+    std::fs::write(&xmp, gps_sidecar("12,0.012N", "34,0E")).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(same_position(sidecar_position(&xmp), Some((12.0002, 34.0))), "a position outside 15 m stays");
+
+    std::fs::write(&xmp, gps_sidecar("12.00009", "34.0")).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("GPSLatitude"), "a position within 15 m is removed");
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
     let _ = std::fs::remove_dir_all(&src);
-    assert_eq!(left, None, "LightCraft's own earlier position survives a remove + save");
 }
 
 /// An Info panel edit followed by removal clears the imported position that is still in the sidecar.
@@ -2590,9 +2605,14 @@ fn info_set_then_clear_leaves_no_position_in_the_sidecar() {
     s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": null})).unwrap();
     assert_eq!(catalog_position(&s, id), None);
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-    let left = sidecar_position(&xmp);
+    assert_eq!(sidecar_position(&xmp), None, "the Info-panel clear removes the original sidecar position");
+
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [30.0, 40.0]})).unwrap();
+    s.execute("photo.reload", &json!({"ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(catalog_position(&s, id), Some((30.0, 40.0)), "reload keeps the replacement position");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(same_position(sidecar_position(&xmp), Some((30.0, 40.0))), "saving writes the replacement position");
     let _ = std::fs::remove_dir_all(&src);
-    assert_eq!(left, None, "the Info-panel clear leaves the original sidecar position");
 }
 
 /// Clearing a position makes saves remove it from the sidecar; the marker is the user's intent, so a save leaves it.

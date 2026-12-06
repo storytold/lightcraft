@@ -61,6 +61,7 @@ fn gps_targets(s: &mut Session, p: &Value, c: &str) -> Result<Vec<lightcraft_cat
 /// so a save can remove a matching position and preserve an external edit. Other changes use
 /// LightCraft's sidecar GPS ownership ([`Session::gps_edited`]).
 fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Option<(f64, f64)>, label: &str) -> Result<usize> {
+    let earlier_positions = if gps.is_none() { s.gps_clear_sidecars(targets) } else { Default::default() };
     let ops: Vec<Op> = targets
         .iter()
         .filter_map(|id| s.catalog.photo(*id))
@@ -68,6 +69,7 @@ fn commit_gps(s: &mut Session, targets: &[lightcraft_catalog::PhotoId], gps: Opt
         .map(|ph| {
             let mut meta = ph.meta.clone();
             meta.gps_removed = if gps.is_none() { meta.gps } else { None };
+            meta.gps_removed_sidecar = earlier_positions.get(&ph.id).copied();
             meta.gps = gps;
             Op::SetMeta { id: ph.id, meta: Box::new(meta) }
         })

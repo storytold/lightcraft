@@ -86,17 +86,20 @@ the only copy of those edits outside that application's catalog. Saving never dr
   own precision. When the library has a position, a save writes it over a different one in the sidecar, including one
   another app wrote after LightCraft last read the file (Read Metadata from File first to take it).
   The library remembers a position removed with `photo.removeGps` or `photo.setMeta` with `gps: null`.
+  If a Map move or Info panel edit was still unsaved, the clear also remembers the earlier position
+  found at clear time in a sidecar LightCraft owns for GPS.
   While the photo has no position, a save removes every `exif:GPS*` tag (altitude, time stamp, direction,
-  destination…) and `exifEX:GPSHPositioningError` from a sidecar that states the removed position or no position.
+  destination…) and `exifEX:GPSHPositioningError` from a sidecar that states a remembered position or no position.
   The match uses a distance of less than 15 m and accepts XMP's hemisphere spellings and plain decimal degrees.
-  If the sidecar states several positions, it loses them only when they all match the removed place. A matching
+  If the sidecar states several positions, it loses them only when they all match the same remembered place. A matching
   position written again after the clear is also removed on the next save.
   Saves preserve a different position or unrecognised GPS spelling, along with any other position in the file.
   Read Metadata from File takes a position the XMP reader recognises, and clearing it then removes it. The removal
   belongs to the photo's metadata, not to a save: undo and redo bring it back with the position, and a failed save
   changes nothing. A photo whose position LightCraft never set keeps the one its sidecar states. Read Metadata from
   File takes the sidecar's position whenever the sidecar states one, and forgets the removal.
-  Catalog format 16 records removals in `Meta.gps_removed`. Older catalogs load without removal records.
+  Catalog format 16 records removals in `Meta.gps_removed`. Format 17 also records the earlier sidecar position
+  when present. Catalogs older than format 16 load without removal records.
   Reload from Disk (`photo.reload`) keeps a recorded removal. A re-import (or another library) reads the file
   afresh and gets the camera's embedded position back. Clearing again while the library already has no
   position changes nothing (`photo.setMeta` with only `gps` reports `changed: 0`), so a different position written
