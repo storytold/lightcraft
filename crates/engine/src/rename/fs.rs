@@ -353,6 +353,180 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Move the folder `a` to `b` (which must not exist) on another volume, where a rename can't: the
+/// folder is built under a hidden name beside `b`, each file copied with
+/// [`MoveFs::copy_no_replace`] and compared with its original byte for byte, and it takes `b`'s
+/// name only once complete. Anything that fails before that removes the partial copy and keeps `a`
+/// as it was. The originals are not removed here: the caller removes them with
+/// [`Copied::remove_originals`] once the move is final (the photos point at `b`), or takes the
+/// copy back with [`Copied::remove_copies`]. A link or other special file inside `a` is refused: a
+/// link's target isn't the folder's to move, and copying it would turn it into a plain file.
+pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path) -> std::io::Result<Copied> {
+    let name = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // a free name: one left by a move the share cut off (it couldn't be removed then) doesn't
+    // block the next
+    let mut partial = None;
+    for k in 0..1000u32 {
+        let candidate = b.with_file_name(format!(".{name}.lc-partial-{}-{k}", std::process::id()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                partial = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let partial = partial.ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", b.display())))?;
+    let mut copied = Copied::default();
+    let placed = copy_tree(&RealFs, a, &partial, &mut copied).and_then(|()| {
+        if b.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
+        }
+        std::fs::rename(&partial, b)
+    });
+    if let Err(e) = placed {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(e);
+    }
+    // the copies were checked under the hidden name, which is `b` now
+    for (_, copy) in copied.files.iter_mut().chain(copied.dirs.iter_mut()) {
+        if let Ok(rel) = copy.path.strip_prefix(&partial) {
+            copy.path = b.join(rel);
+        }
+    }
+    copied.dirs.push((Checked { path: a.to_path_buf(), stamp: None }, Checked { path: b.to_path_buf(), stamp: None }));
+    Ok(copied)
+}
+
+/// What a file was when it was checked, to tell later whether it is still that file with those
+/// contents: its identity where the system has one, its size and its modification time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Stamp {
+    id: Option<(u64, u64)>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn of(p: &Path) -> std::io::Result<Stamp> {
+        let m = std::fs::symlink_metadata(p)?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            Some((m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let id = None;
+        Ok(Stamp { id, len: m.len(), modified: m.modified().ok() })
+    }
+}
+
+/// A path [`copy_tree`] checked; files carry their [`Stamp`] at the check, folders none.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
+/// What [`move_folder_across_volumes`] copied and checked, as (original, copy): the files, and the
+/// folders, each after the folders inside it (the moved folder itself last).
+#[derive(Default, Debug)]
+pub(crate) struct Copied {
+    files: Vec<(Checked, Checked)>,
+    dirs: Vec<(Checked, Checked)>,
+}
+
+impl Copied {
+    /// The move is final: remove the originals, each only while it is still the file that was
+    /// checked (one changed or replaced since stays), then their folders, each only when empty (a
+    /// file that arrived after its folder was copied keeps its folder). The first error, after
+    /// trying everything.
+    pub(crate) fn remove_originals(&self) -> std::io::Result<()> {
+        remove_checked(self.files.iter().map(|(o, _)| o), self.dirs.iter().map(|(o, _)| o))
+    }
+
+    /// The move is taken back while the originals are all still in place: remove the copies the
+    /// same way (one changed since stays, with its folder).
+    pub(crate) fn remove_copies(&self) -> std::io::Result<()> {
+        remove_checked(self.files.iter().map(|(_, c)| c), self.dirs.iter().map(|(_, c)| c))
+    }
+}
+
+/// Copy what the folder `a` holds into the existing, empty folder `b`, each file checked byte for
+/// byte and recorded in `copied`; a link or other special file is refused.
+fn copy_tree(fs: &RealFs, a: &Path, b: &Path, copied: &mut Copied) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(a)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), b.join(entry.file_name()));
+        // the entry itself, not what a link points at
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            std::fs::create_dir(&to)?;
+            copy_tree(fs, &from, &to, copied)?;
+            copied.dirs.push((Checked { path: from, stamp: None }, Checked { path: to, stamp: None }));
+        } else if kind.is_file() {
+            // taken before the copy: a change while it is copied or compared shows as another stamp
+            let original = Stamp::of(&from)?;
+            fs.copy_no_replace(&from, &to)?;
+            if !same_contents(&from, &to)? {
+                return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display())));
+            }
+            let copy = Stamp::of(&to)?;
+            copied.files.push((Checked { path: from, stamp: Some(original) }, Checked { path: to, stamp: Some(copy) }));
+        } else {
+            return Err(std::io::Error::other(format!(
+                "{} is a link or special file, which can't be moved to another drive: move or remove it first",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove `files`, then `dirs` when empty. A file is first moved aside to a hidden name, so no
+/// one can put another file under its name in the meantime, and removed only when it is still the
+/// one checked; otherwise it gets its name back.
+fn remove_checked<'a>(files: impl Iterator<Item = &'a Checked>, dirs: impl Iterator<Item = &'a Checked>) -> std::io::Result<()> {
+    let mut first = Ok(());
+    for f in files {
+        if let Err(e) = remove_if_unchanged(f) {
+            first = first.and(Err(e));
+        }
+    }
+    for d in dirs {
+        if let Err(e) = std::fs::remove_dir(&d.path) {
+            first = first.and(Err(std::io::Error::new(e.kind(), format!("{}: {e}", d.path.display()))));
+        }
+    }
+    first
+}
+
+fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
+    let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let aside = (0..1000u32)
+        .map(|k| f.path.with_file_name(format!(".{name}.lc-remove-{}-{k}", std::process::id())))
+        .find(|p| !RealFs.exists(p))
+        .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", f.path.display())))?;
+    RealFs.rename_no_replace(&f.path, &aside)?;
+    if f.stamp.is_some() && Stamp::of(&aside).ok() == f.stamp {
+        // (a share that drops now leaves the file under the hidden name: it gets its own name back)
+        return std::fs::remove_file(&aside).map_err(|e| match RealFs.rename_no_replace(&aside, &f.path) {
+            Ok(()) => std::io::Error::new(e.kind(), format!("{}: {e}", f.path.display())),
+            Err(e2) => std::io::Error::other(format!(
+                "{}: {e}; it could not be given its name back either ({e2}): it is now {}",
+                f.path.display(),
+                aside.display()
+            )),
+        });
+    }
+    let kept = format!("{} changed after it was copied and checked, so it was kept", f.path.display());
+    Err(match RealFs.rename_no_replace(&aside, &f.path) {
+        Ok(()) => std::io::Error::other(kept),
+        Err(e) => std::io::Error::other(format!("{kept} as {} ({e})", aside.display())),
+    })
+}
+
 /// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
 /// a large raw or video is never read into memory whole.
 pub(super) fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
@@ -415,6 +589,140 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
         Ok(()) => e,
         Err(e2) => std::io::Error::other(format!("{e}; it could not be given its old name back either ({e2}): it is now {}", tmp.display())),
     })
+}
+
+#[cfg(test)]
+mod folder_move_tests {
+    use super::{Copied, RealFs, copy_tree, move_folder_across_volumes};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lightcraft-folder-move-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The names in `dir`, hidden ones too, sorted.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// A hidden partial copy a cut-off move couldn't remove doesn't block moving the folder again.
+    #[test]
+    fn a_leftover_partial_copy_does_not_block_a_retry() {
+        let dir = scratch("leftover");
+        let (a, b) = (dir.join("trip"), dir.join("dest/trip"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        let leftover = b.with_file_name(format!(".trip.lc-partial-{}-0", std::process::id()));
+        std::fs::create_dir(&leftover).unwrap();
+        let r = move_folder_across_volumes(&a, &b).and_then(|c| c.remove_originals());
+        let (arrived, gone) = (std::fs::read(b.join("a.jpg")).ok(), !a.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        r.unwrap();
+        assert_eq!(arrived.as_deref(), Some(&b"A"[..]));
+        assert!(gone);
+    }
+
+    /// The originals stay until the move is final, so a move taken back (the catalog refused it)
+    /// only has to remove the copy: the folder is as it was and nothing is left at `b`.
+    #[test]
+    fn a_move_taken_back_removes_the_copy_and_keeps_every_original() {
+        let dir = scratch("revert");
+        let (a, b) = (dir.join("trip"), dir.join("dest/trip"));
+        std::fs::create_dir_all(a.join("day 2")).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        std::fs::write(a.join("day 2/b.jpg"), b"B").unwrap();
+        let copied = move_folder_across_volumes(&a, &b);
+        let kept_meanwhile = std::fs::read(a.join("day 2/b.jpg")).ok();
+        let back = copied.as_ref().map(Copied::remove_copies);
+        let (a_after, b_gone, dest_left) =
+            ((std::fs::read(a.join("a.jpg")).ok(), std::fs::read(a.join("day 2/b.jpg")).ok()), !b.exists(), names(&dir.join("dest")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(copied.is_ok() && matches!(back, Ok(Ok(()))), "{copied:?} {back:?}");
+        assert_eq!(kept_meanwhile.as_deref(), Some(&b"B"[..]), "the originals stay until the move is final");
+        assert_eq!(a_after, (Some(b"A".to_vec()), Some(b"B".to_vec())));
+        assert!(b_gone && dest_left.is_empty(), "nothing left at the destination: {dest_left:?}");
+    }
+
+    /// A file that arrives in the folder after it was copied was never checked: it stays, with
+    /// its folder, while what was copied is removed.
+    #[test]
+    fn a_file_added_after_the_copy_is_kept() {
+        let dir = scratch("added");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(a.join("day 2")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        std::fs::write(a.join("day 2/b.jpg"), b"B").unwrap();
+        let mut copied = Copied::default();
+        copy_tree(&RealFs, &a, &b, &mut copied).unwrap();
+        std::fs::write(a.join("day 2/new.jpg"), b"new").unwrap();
+        let r = copied.remove_originals();
+        let (new, a_left, b_left) = (std::fs::read(a.join("day 2/new.jpg")).ok(), a.join("a.jpg").exists(), a.join("day 2/b.jpg").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(r.is_err(), "the folder holding the new file is not removed");
+        assert_eq!(new.as_deref(), Some(&b"new"[..]), "the new file is kept");
+        assert!(!a_left && !b_left, "the copied files are removed");
+    }
+
+    /// Copies `a`'s files into a new folder beside it and returns what was checked.
+    fn copied_from(a: &std::path::Path) -> Copied {
+        let b = a.with_file_name("copy");
+        std::fs::create_dir_all(&b).unwrap();
+        let mut copied = Copied::default();
+        copy_tree(&RealFs, a, &b, &mut copied).unwrap();
+        copied
+    }
+
+    /// An original another program edited after it was copied and checked holds what the copy
+    /// doesn't: it is kept under its own name, the unchanged one is removed, and nothing is left
+    /// under a temporary name.
+    #[test]
+    fn an_original_changed_after_the_check_is_kept() {
+        use std::io::Write as _;
+        let dir = scratch("changed");
+        let a = dir.join("trip");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("a.xmp"), b"old").unwrap();
+        std::fs::write(a.join("c.jpg"), b"C").unwrap();
+        let copied = copied_from(&a);
+        std::fs::OpenOptions::new().append(true).open(a.join("a.xmp")).unwrap().write_all(b" + new").unwrap();
+        let r = copied.remove_originals();
+        let (left, xmp) = (names(&a), std::fs::read(a.join("a.xmp")).ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(r.is_err(), "says some of the original was kept");
+        assert_eq!(xmp.as_deref(), Some(&b"old + new"[..]), "the edited original is kept");
+        assert_eq!(left, ["a.xmp"], "the unchanged original is removed, nothing hidden is left");
+    }
+
+    /// An original replaced by another file under the same name (saved to a temporary name and
+    /// renamed over it, as editors save), even one of the same size and time, is not the file that
+    /// was checked: the replacement is kept.
+    #[cfg(unix)]
+    #[test]
+    fn an_original_replaced_after_the_check_is_kept() {
+        let dir = scratch("replaced");
+        let a = dir.join("trip");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("b.xmp"), b"old").unwrap();
+        let copied = copied_from(&a);
+        let modified = std::fs::metadata(a.join("b.xmp")).unwrap().modified().unwrap();
+        std::fs::write(a.join("b.xmp.tmp"), b"new").unwrap();
+        std::fs::File::options().write(true).open(a.join("b.xmp.tmp")).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(a.join("b.xmp.tmp"), a.join("b.xmp")).unwrap();
+        let r = copied.remove_originals();
+        let (left, xmp) = (names(&a), std::fs::read(a.join("b.xmp")).ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(r.is_err(), "says some of the original was kept");
+        assert_eq!(xmp.as_deref(), Some(&b"new"[..]), "the replacement is kept");
+        assert_eq!(left, ["b.xmp"], "nothing hidden is left");
+    }
 }
 
 #[cfg(all(test, unix))]
