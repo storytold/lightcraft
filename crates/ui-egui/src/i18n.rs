@@ -537,7 +537,13 @@ pub fn date_group_label(key: &str, short: bool) -> String {
         return tr(&label).to_string();
     };
     if key.len() == 7 {
-        return if short { tr_format!("{month}", month = month) } else { tr_format!("{month} {year}", month = month, year = year) };
+        if short {
+            let Some(name) = lightcraft_catalog::dates::MONTHS.get(month as usize - 1) else {
+                return tr(&label).to_string();
+            };
+            return tr(*name).to_string();
+        }
+        return tr_format!("{month} {year}", month = month, year = year);
     }
     if key.len() == 10
         && let Some(weekday) = lightcraft_catalog::dates::weekday(key)
