@@ -370,16 +370,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
                 let mut ascending = bool_or(p, "ascending", s.sort.ascending);
-                if key == SortKey::Custom && s.sort.key != SortKey::Custom {
+                // asked for by name, Custom Order needs a regular album shown, whatever the sort was
+                // (a direction change alone keeps a Custom Order left over from an album, as capture date)
+                if key == SortKey::Custom && p.get("key").is_some() {
                     let Some(a) = custom_album(s) else {
                         return Err(bad("library.sort", "Custom Order sorts a regular album: open one first"));
                     };
-                    // no order of its own yet: it starts from what is shown now
-                    if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
-                        let order = shown_order(s, a);
-                        s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                    if s.sort.key != SortKey::Custom {
+                        // no order of its own yet: it starts from what is shown now
+                        if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
+                            let order = shown_order(s, a);
+                            s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                        }
+                        ascending = bool_or(p, "ascending", true);
                     }
-                    ascending = bool_or(p, "ascending", true);
                 }
                 if key == SortKey::Random && s.sort.key != SortKey::Random && !explicit {
                     // switching to Random is a fresh shuffle, not whatever seed was left behind

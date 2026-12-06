@@ -272,7 +272,8 @@ pub(super) fn custom_album(s: &Session) -> Option<AlbumId> {
 }
 
 /// The album's photos in the order the user sees them: its Custom Order, or — while the album is
-/// shown in another sort — the shown photos first, in the grid's order, then the rest.
+/// shown in another sort — the shown photos in the grid's order, with each photo a filter hides kept by
+/// the sort before the shown photo that follows it (so clearing the filter later finds it where it was).
 pub(super) fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
     let saved = s.catalog.album_photo_order(a);
     if custom_album(s) != Some(a) || s.sort.key == lightcraft_catalog::SortKey::Custom {
@@ -280,7 +281,27 @@ pub(super) fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
     }
     let members: std::collections::HashSet<PhotoId> = saved.iter().copied().collect();
     let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<PhotoId> = s.visible().iter().copied().filter(|x| members.contains(x) && seen.insert(*x)).collect();
+    let visible: Vec<PhotoId> = s.visible().iter().copied().filter(|x| members.contains(x) && seen.insert(*x)).collect();
+    // every member in the sort, the filter left out: where the hidden ones go
+    let all = s.catalog.query(&s.view_filter(s.source, &lightcraft_catalog::Filter::default()), &s.sort);
+    let mut hidden_before: std::collections::HashMap<Option<PhotoId>, Vec<PhotoId>> = std::collections::HashMap::new();
+    let mut waiting = Vec::new();
+    for x in all.into_iter().filter(|x| members.contains(x)) {
+        if seen.contains(&x) {
+            hidden_before.entry(Some(x)).or_default().append(&mut waiting);
+        } else {
+            seen.insert(x);
+            waiting.push(x);
+        }
+    }
+    hidden_before.entry(None).or_default().append(&mut waiting);
+    let mut out = Vec::with_capacity(saved.len());
+    for v in visible {
+        out.extend(hidden_before.remove(&Some(v)).unwrap_or_default());
+        out.push(v);
+    }
+    out.extend(hidden_before.remove(&None).unwrap_or_default());
+    // (a member the query left out, whatever the reason, keeps its saved place at the end)
     out.extend(saved.into_iter().filter(|x| seen.insert(*x)));
     out
 }
@@ -332,6 +353,7 @@ pub(super) fn grid_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
 pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before: Option<PhotoId>, label: &str) -> Result<Value> {
     let reversed = custom_album(s) == Some(a) && s.sort.key == lightcraft_catalog::SortKey::Custom && !s.sort.ascending;
     let base = grid_order(s, a);
+    let shown = s.visible_cloned();
     // a stack moves whole: the grid shows it where its first photo in the order is, so moving only the
     // photo on top would leave it where it was
     let unit = |p: PhotoId| s.catalog.stack_of(p).map_or(Unit::Photo(p), |st| Unit::Stack(st.id));
@@ -339,8 +361,15 @@ pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before
     let moving: std::collections::HashSet<PhotoId> = base.iter().copied().filter(|x| moved_units.contains(&unit(*x))).collect();
     // the moved photos keep their order among themselves
     let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
-    // dropping on a stack: before its first photo in the order, where the grid shows it
-    let before = before.and_then(|b| base.iter().copied().find(|x| unit(*x) == unit(b)));
+    // dropping on a stack: before it, where the grid shows it (a collapsed stack is one cell, whichever photo
+    // stands for it); aimed at a photo of an expanded stack other than the first the grid shows (the right
+    // half of one points at the next), after it, as the line drawn there says
+    let inside =
+        before.is_some_and(|b| s.catalog.stack_of(b).is_some_and(|st| !st.collapsed) && shown.iter().find(|x| unit(**x) == unit(b)) != Some(&b));
+    let before = before.and_then(|b| {
+        let first = base.iter().position(|x| unit(*x) == unit(b))?;
+        if inside { base.iter().skip(first).copied().find(|x| unit(*x) != unit(b)) } else { base.get(first).copied() }
+    });
     // dropping before one of the moved photos: before the first photo after it that stays
     let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
     let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();

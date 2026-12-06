@@ -310,3 +310,44 @@ fn a_stack_moves_as_one_place() {
     s.execute("album.moveEarlier", &json!({})).unwrap();
     assert_eq!(shown(&mut s).first(), Some(&o[2]), "past the whole expanded stack in two moves");
 }
+
+#[test]
+fn photos_a_filter_hides_keep_their_place_when_custom_order_starts() {
+    let mut s = Session::with_demo();
+    let (_, ids) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName"})).unwrap();
+    let by_name = shown(&mut s);
+    // the second and fourth by name are hidden while Custom Order is switched on
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 3})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [by_name[1], by_name[3]], "rating": 0})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3})).unwrap();
+    assert_eq!(shown(&mut s), vec![by_name[0], by_name[2], by_name[4]]);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.filter", &json!({"rating": 0})).unwrap();
+    assert_eq!(shown(&mut s), by_name, "the hidden photos are where the sort had them, not at the end");
+}
+
+#[test]
+fn custom_order_by_name_needs_an_album_whatever_the_sort_was() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    assert!(s.execute("library.sort", &json!({"key": "custom"})).is_err(), "refused outside an album, as from another sort");
+    s.execute("library.sort", &json!({"ascending": false})).unwrap();
+}
+
+#[test]
+fn a_drop_inside_an_expanded_stack_lands_after_it() {
+    let mut s = Session::with_demo();
+    let (_, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("stack.group", &json!({"ids": [o[1], o[2], o[3]], "top": o[1], "collapsed": false})).unwrap();
+    assert_eq!(shown(&mut s), o, "expanded, the stack's photos are side by side");
+    // the right half of the stack's middle photo points at its last
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]], "before": o[3]})).unwrap();
+    assert_eq!(shown(&mut s), vec![o[1], o[2], o[3], o[0], o[4]], "after the stack, where the line was drawn");
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]], "before": o[1]})).unwrap();
+    assert_eq!(shown(&mut s), o, "on its first photo, before it");
+}
