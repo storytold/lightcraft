@@ -5272,5 +5272,21 @@
   "Update check is not supported in the web browser.": "Naujinių tikrinimas žiniatinklio naršyklėje nepalaikomas.",
   "Update error": "Naujinimo klaida",
   "Update ready. Close {app} to install it.": "Naujinimas paruoštas. Uždarykite „{app}“, kad jį įdiegtumėte.",
-  "The update is installed. Close {app} to finish; it restarts by itself.": "Naujinimas įdiegtas. Uždarykite „{app}“, kad užbaigtumėte; programa bus paleista iš naujo automatiškai."
+  "The update is installed. Close {app} to finish; it restarts by itself.": "Naujinimas įdiegtas. Uždarykite „{app}“, kad užbaigtumėte; programa bus paleista iš naujo automatiškai.",
+  "v{from} to {to}": "v{from} → v{to}",
+  "Saving your work...": "Išsaugomi jūsų pakeitimai…",
+  "Downloading and installing update…": "Atsisiunčiamas ir diegiamas naujinimas…",
+  "What's new": "Kas naujo",
+  "Dismiss": "Uždaryti",
+  "Later": "Vėliau",
+  "by {developer}": "Kūrėjas: {developer}",
+  "{app} {version} is available with the latest features and bug fixes.": "Išleista nauja „{app}“ versija {version} su naujomis funkcijomis ir klaidų pataisymais.",
+  "Update and Restart": "Atnaujinti ir paleisti iš naujo",
+  "Save and Update": "Išsaugoti ir atnaujinti",
+  "The update could not be installed: {reason}": "Nepavyko įdiegti naujinimo: {reason}",
+  "Installing update…": "Diegiamas naujinimas…",
+  "Could not check for updates.": "Nepavyko patikrinti, ar yra naujinimų.",
+  "All releases are listed at {url}": "Visų versijų sąrašą rasite adresu {url}",
+  "Save or close your open work first; the update restarts the app.": "Pirmiausia išsaugokite arba užverkite atidarytus darbus – atnaujinant programa paleidžiama iš naujo.",
+  "Close {app}": "Uždarykite „{app}“"
 }
