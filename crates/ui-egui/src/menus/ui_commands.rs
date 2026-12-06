@@ -225,6 +225,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("slideshow.previous", "Previous Slide", None, ""),
     ("slideshow.end", "End Slideshow", None, ""),
     ("view.secondWindow", "Second Window", Some("Cmd+F11"), "Window"),
+    // {zoom?: "fit"|"fill"|{percent}, pan?: [x, y], step?: "in"|"out"}: the second window's own
+    // zoom (its zoom bar, wheel, pinch and drag go through this)
+    ("view.secondZoom", "Second Window Zoom", None, ""),
     ("tool.keywordPainter", "Keyword Painter", None, ""),
     ("tool.enablePainting", "Enable Painting", Some("Cmd+Alt+K"), "Photo"),
     ("view.gridInfo", "Grid Info", None, ""),
