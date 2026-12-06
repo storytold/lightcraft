@@ -99,9 +99,11 @@ use tone::{HighlightCheck, ToneFit, extend_toe, fit_tone, fit_tone_conditional, 
 /// 28: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
 /// 29: resolved lens geometry can align CR3 camera-JPEG colour and tone samples against the existing framing fallback.
 /// 30: the bundled NIKON D780, D750 and D90 profiles.
-/// 31: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
+/// 31: the conditional-median tone fallback is refused when its pooling holds more than half a stop of the scene at
+/// one level (`tone::MAX_POOLED_STOPS`).
+/// 32: continue convex shadow toes below `knot[0]` (`extend_toe`), include dark shadow samples in
 /// `assets/camera-tone/sony-dro-off.json`, and prepend lower DRO-off toe knots in `dro_off`.
-pub const LOOK_VERSION: u32 = 31;
+pub const LOOK_VERSION: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

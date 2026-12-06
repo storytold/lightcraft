@@ -347,7 +347,7 @@ lightcraft-cli run --connect 127.0.0.1:7980 library.state photo.inspect develop.
 lightcraft-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta=0.1 photo.inspect
 ```
 
-For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `run_command` reaches the commands above,
+For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reaches the commands above,
 `list_controls` / `set_develop` provide slider helpers, and `resources/read` polls
 `lightcraft://library`, `lightcraft://photo/active`, `lightcraft://develop/active` and
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine

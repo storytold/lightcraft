@@ -46,9 +46,24 @@ fn errors() {
     // Unknown tools and failing commands are tool errors, not protocol errors.
     let r = rpc(&mut s, 3, "tools/call", json!({"name": "nope", "arguments": {}}));
     assert_eq!(r["result"]["isError"], true);
-    let r = rpc(&mut s, 4, "tools/call", json!({"name": "run_command", "arguments": {"command": "no.such"}}));
+    let r = rpc(&mut s, 4, "tools/call", json!({"name": "command_run", "arguments": {"id": "no.such"}}));
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("unknown command"));
+}
+
+/// The older helper names are not listed but still work, with their old argument names.
+#[test]
+fn unlisted_aliases_stay_callable() {
+    let mut s = server();
+    let call = |s: &mut Server, id: u64, name: &str, args: Value| rpc(s, id, "tools/call", json!({"name": name, "arguments": args}));
+    let r = call(&mut s, 1, "run_command", json!({"command": "catalog.stats"}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 2, "list_commands", json!({"enabled_only": true}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 3, "run_command", json!({"command": "catalog.stats", "bogus": 1}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(&mut s, 4, "run_command", json!({"command": "catalog.stats", "id": "catalog.stats"}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
 }
 
 #[test]
@@ -57,8 +72,12 @@ fn tools_list_has_helpers_and_every_command() {
     let r = rpc(&mut s, 1, "tools/list", json!({}));
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for n in ["list_commands", "run_command", "import", "set_develop", "render_photo", "export"] {
+    for n in ["command_list", "command_run", "import", "set_develop", "render_photo", "export"] {
         assert!(names.contains(&n), "{n}");
+    }
+    // The older names stay callable but are not listed.
+    for n in ["list_commands", "run_command", "inspect_ui"] {
+        assert!(!names.contains(&n), "{n}");
     }
     // Headless: no UI tools.
     assert!(!names.contains(&"screenshot"));
@@ -470,9 +489,11 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let mut s = server().with_command_tools(!compact);
         let list = rpc(&mut s, 1, "tools/list", json!({}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "list_commands", "run_command", "render_photo"]
-        {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "render_photo"] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
+        }
+        for name in ["list_commands", "run_command", "inspect_ui"] {
+            assert!(!tools.iter().any(|t| t["name"] == name), "{name} is listed");
         }
         for t in tools {
             assert!(!t["title"].as_str().unwrap().is_empty());
@@ -480,7 +501,7 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
                 assert!(t["annotations"][hint].is_boolean(), "{t}");
             }
         }
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos", "run_command"] {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos"] {
             let r = rpc(&mut s, 2, "tools/call", json!({"name":name,"arguments":{"misspelled":true}}));
             assert_eq!(r["error"]["code"], -32602, "{r}");
             assert!(r["error"]["message"].as_str().unwrap().contains("misspelled"), "{r}");
@@ -550,7 +571,7 @@ fn escaped_tool_panic_is_an_error_and_session_survives() {
         }
     }
     let mut s = Server::new(Box::new(Faulty { inner: Headless::demo(), fail: true }));
-    let params = json!({"name":"run_command","arguments":{"command":"catalog.stats"}});
+    let params = json!({"name":"command_run","arguments":{"id":"catalog.stats"}});
     let r = rpc(&mut s, 1, "tools/call", params.clone());
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(r.to_string().contains("synthetic backend panic"));
