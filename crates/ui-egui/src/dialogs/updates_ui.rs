@@ -95,7 +95,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     {
         if crate::channel::is_nightly() {
             // Also keeps a command-palette or shortcut invocation from asking the stable feed.
-            return Err("LightCraft Nightly is updated by the ArtCraft Launcher".into());
+            return Err(crate::i18n::tr("LightCraft Nightly is updated by the ArtCraft Launcher").into());
         }
         app.updates_rt.check_requested = true;
         if let Some(ctx) = &app.updates_rt.repaint {
@@ -106,7 +106,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
         app.updates_rt.manual_window_open = true;
-        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".into());
+        app.updates_rt.status_message = Some(crate::i18n::tr("Update check is not supported in the web browser.").to_owned());
         Ok(Value::Null)
     }
 }
@@ -244,7 +244,7 @@ fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResu
 fn result_body(ui: &mut egui::Ui, status: &Status) {
     ui.set_width(400.0_f32.min(ui.ctx().content_rect().width() - 64.0).max(160.0));
     Text::new(format!("{} v{}", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
-    Text::new(format!("by {}", crate::UPDATE_APP.developer)).show(ui);
+    Text::new(crate::i18n::tr_format!("by {developer}", developer = crate::UPDATE_APP.developer)).show(ui);
     match status {
         Status::Checking | Status::Installing => {
             ui.horizontal(|ui| {
@@ -268,28 +268,28 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
             // Keep arbitrary service errors scrollable and copyable; a long error cannot push
             // retry or dismissal off screen. SelectableText is the SDK's read-only control.
             egui::ScrollArea::vertical().id_salt("updatesError").max_height(160.0).show(ui, |ui| {
-                craft::ui::text::SelectableText::new("Update error", error).multiline().show(ui);
+                craft::ui::text::SelectableText::new(crate::i18n::tr("Update error"), error).multiline().show(ui);
             });
             if matches!(status, Status::Failed(_)) {
-                Text::new(format!("All releases are listed at {}", crate::UPDATE_APP.releases_url())).show(ui);
+                Text::new(crate::i18n::tr_format!("All releases are listed at {url}", url = crate::UPDATE_APP.releases_url())).show(ui);
             }
         }
         Status::Ready => {
-            Text::new(craft_update::updater::READY_TEXT.replace("{app}", crate::UPDATE_APP.name)).show(ui);
+            Text::new(crate::i18n::tr(craft_update::updater::READY_TEXT).replace("{app}", crate::UPDATE_APP.name)).show(ui);
         }
         Status::Managed => {
-            Text::new(format!(
-                "{} {} follows the version chosen in the launcher, so it does not update itself.",
-                crate::UPDATE_APP.name,
-                env!("CARGO_PKG_VERSION")
+            Text::new(crate::i18n::tr_format!(
+                "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+                app = crate::UPDATE_APP.name,
+                version = env!("CARGO_PKG_VERSION")
             ))
             .show(ui);
         }
         Status::Updated(version) => {
-            Text::new(format!("{} updated to {version}.", crate::UPDATE_APP.name)).show(ui);
+            Text::new(crate::i18n::tr_format!("{app} updated to {version}.", app = crate::UPDATE_APP.name, version = version)).show(ui);
         }
         Status::UpToDate => {
-            Text::new(format!("{} {} is the newest version available.", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
+            Text::new(crate::i18n::tr_format!("{app} {version} is the newest version available.", app = crate::UPDATE_APP.name, version = env!("CARGO_PKG_VERSION"))).show(ui);
         }
         Status::Idle => {}
     }
