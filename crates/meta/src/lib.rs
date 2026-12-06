@@ -322,6 +322,55 @@ pub fn extract(bytes: &[u8]) -> Metadata {
     extract_embedded(e, exif, xmp)
 }
 
+/// [`extract`], also keeping the XMP's regions as they were written ([`RegionsAsDrawn`]), from the same read.
+pub fn extract_with_regions(bytes: &[u8]) -> (Metadata, Option<RegionsAsDrawn>) {
+    let e = embedded(bytes);
+    let exif = e.exif.as_deref().map(read_exif).unwrap_or_default();
+    let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
+    let drawn = xmp.as_ref().and_then(RegionsAsDrawn::of);
+    (extract_embedded(e, exif, xmp), drawn)
+}
+
+/// Regions an XMP packet gives with the size they were drawn on, before [`extract`] turned any by the size the Exif
+/// states: a caller that knows the size the pixels are stored at (from the image header) places them by that instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionsAsDrawn {
+    /// The boxes as written.
+    pub regions: Vec<Region>,
+    /// [`XmpData::regions_drawn_on`].
+    pub drawn_on: (f64, f64),
+    /// [`XmpData::regions_turn`].
+    pub turn: Orientation,
+}
+
+impl RegionsAsDrawn {
+    fn of(xmp: &XmpData) -> Option<Self> {
+        let drawn_on = xmp.regions_drawn_on()?;
+        (!xmp.metadata.regions.is_empty()).then(|| Self { regions: xmp.metadata.regions.clone(), drawn_on, turn: xmp.regions_turn() })
+    }
+
+    /// The regions on pixels stored at `stored` and shown with `orientation`: boxes drawn on the stored frame are turned
+    /// upright ([`upright_regions`]), and with no quarter turn, boxes drawn before the pixels were turned are turned
+    /// onto them ([`regions_onto_turned_pixels`]).
+    pub fn placed(&self, orientation: Orientation, stored: (u32, u32)) -> Vec<Region> {
+        let mut regions = self.regions.clone();
+        if orientation.swaps_axes() {
+            upright_regions(&mut regions, self.drawn_on, orientation, stored);
+        } else if regions_onto_turned_pixels(&mut regions, self.drawn_on, stored, self.turn) {
+            onto_shown(&mut regions, orientation);
+        }
+        regions
+    }
+}
+
+/// Boxes [`regions_onto_turned_pixels`] put on the pixels as stored go where `orientation` (a half turn or a mirror,
+/// which no shape tells) shows them (CodeRabbit on #4378).
+fn onto_shown(regions: &mut [Region], orientation: Orientation) {
+    for r in regions.iter_mut() {
+        r.rect = orientation.map_norm_rect(r.rect);
+    }
+}
+
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
@@ -353,8 +402,19 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
         m.overlay_user_fields(&xmp.metadata);
         m.fill_missing(&xmp.metadata);
         // boxes another app drew on the photo as stored go where the upright photo has them (#2674)
-        if let (Some(drawn_on), Some(orientation), Some(stored)) = (xmp.regions_drawn_on(), exif_orientation, stored) {
-            upright_regions(&mut m.regions, drawn_on, orientation, stored);
+        if let (Some(drawn_on), Some(stored)) = (xmp.regions_drawn_on(), stored) {
+            match exif_orientation {
+                Some(orientation) if orientation.swaps_axes() => {
+                    upright_regions(&mut m.regions, drawn_on, orientation, stored);
+                }
+                // no quarter turn stated, yet the boxes were drawn on a frame of the other shape: the pixels themselves
+                // were turned after the boxes were drawn (an iPhone photo saved upright, its faces left as shot)
+                _ => {
+                    if regions_onto_turned_pixels(&mut m.regions, drawn_on, stored, xmp.regions_turn()) {
+                        onto_shown(&mut m.regions, exif_orientation.unwrap_or_default());
+                    }
+                }
+            }
         }
     }
     m
@@ -374,6 +434,22 @@ pub fn upright_regions(regions: &mut [Region], drawn_on: (f64, f64), orientation
     }
     for r in regions.iter_mut() {
         r.rect = orientation.map_norm_rect(r.rect);
+    }
+    true
+}
+
+/// Turn regions drawn on a photo before its pixels were turned a quarter turn (by an app that saved it upright and
+/// dropped the Exif orientation, keeping the boxes as they were drawn) onto the pixels as they are now. `drawn_on` is
+/// `AppliedToDimensions`, `shown` the size of the pixels, which no orientation turns; when the two have opposite
+/// shapes the boxes are turned by `turn` ([`XmpData::regions_turn`]). Returns whether they were. Square sizes say
+/// nothing, and boxes on a frame of the photo's own shape are left as they are.
+pub fn regions_onto_turned_pixels(regions: &mut [Region], drawn_on: (f64, f64), shown: (u32, u32), turn: Orientation) -> bool {
+    let ((dw, dh), (sw, sh)) = (drawn_on, shown);
+    if regions.is_empty() || !turn.swaps_axes() || sw == sh || dw == dh || (dw > dh) == (sw > sh) {
+        return false;
+    }
+    for r in regions.iter_mut() {
+        r.rect = turn.map_norm_rect(r.rect);
     }
     true
 }
@@ -625,6 +701,26 @@ mod tests {
             let (did, r) = turned(o, drawn_on, stored);
             assert!(!did && near(r, DRAWN), "{o:?} drawn on {drawn_on:?} of {stored:?}: {r:?}");
         }
+    }
+
+    /// Boxes drawn before the pixels were turned, on a photo whose Exif also turns it a half turn: turned onto the
+    /// pixels, then shown with that half turn (CodeRabbit on #4378).
+    #[test]
+    fn boxes_put_on_turned_pixels_follow_a_half_turn_too() {
+        let drawn = RegionsAsDrawn {
+            regions: vec![Region {
+                rect: Rect { x0: DRAWN[0], y0: DRAWN[1], x1: DRAWN[2], y1: DRAWN[3] },
+                kind: RegionKind::Face,
+                name: None,
+                description: None,
+            }],
+            drawn_on: (5712.0, 4284.0),
+            turn: Orientation::Rotate90,
+        };
+        let upright = drawn.placed(Orientation::Normal, (1536, 2048));
+        assert!(near(upright[0].rect, TURNED_6), "{:?}", upright[0].rect);
+        let half = drawn.placed(Orientation::Rotate180, (1536, 2048));
+        assert!(near(half[0].rect, [0.325, 0.7, 0.475, 0.8]), "{:?}", half[0].rect);
     }
 
     /// Issue #2674: an app that doesn't say how the photo was turned (no `mwg-rs:Rotation`) drew the faces of a photo
