@@ -180,7 +180,7 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     assert!(hover(&mut h, empty), "the empty bar moves the window");
     let help = widget(&h, "icon:help").center();
@@ -323,7 +323,7 @@ fn a_dialog_inside_the_bar_keeps_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     let spot = empty_spot(&h);
     assert!(hover(&mut h, spot), "the bar beside the dialog moves the window");
@@ -370,7 +370,7 @@ fn the_search_box_edges_keep_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     // The SDK search editor's hit target includes the painted padding, not just the text.
     let left_edge = egui::pos2(r.left() + 2.0, r.center().y);
