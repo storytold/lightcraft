@@ -5288,5 +5288,8 @@
   "Could not check for updates.": "Nepavyko patikrinti, ar yra naujinimų.",
   "All releases are listed at {url}": "Visų versijų sąrašą rasite adresu {url}",
   "Save or close your open work first; the update restarts the app.": "Pirmiausia išsaugokite arba užverkite atidarytus darbus – atnaujinant programa paleidžiama iš naujo.",
-  "Close {app}": "Uždarykite „{app}“"
+  "Close {app}": "Uždarykite „{app}“",
+  "{app} {version} follows the version chosen in the launcher, so it does not update itself.": "„{app}“ {version} versiją valdo paleidimo programa, todėl ji pati nesinaujina.",
+  "{app} updated to {version}.": "„{app}“ atnaujinta iki versijos {version}.",
+  "{app} {version} is the newest version available.": "Naudojama naujausia „{app}“ versija ({version})."
 }
