@@ -537,7 +537,11 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
 /// against the desktop's folder and written against ours.
 fn check_save_path(b: &mut dyn Backend, args: &Value) -> Result<Option<String>, String> {
     let Some(p) = args.get("path").and_then(Value::as_str) else { return Ok(None) };
-    let abs = std::path::absolute(p).map_err(|e| format!("{p}: {e}"))?.to_string_lossy().into_owned();
+    let abs = std::path::absolute(p)
+        .map_err(|e| format!("{p}: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "cannot save relative to a non-UTF-8 working directory; pass an absolute path".to_string())?;
     exec(b, "export.checkTarget", json!({"path": abs}))?;
     Ok(Some(abs))
 }
