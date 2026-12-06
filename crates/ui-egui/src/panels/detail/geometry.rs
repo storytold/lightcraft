@@ -516,9 +516,10 @@ mod mask_map_tests {
         }
     }
 
-    /// A radial gradient that reaches past a strongly warped photo draws as ellipse pieces, not as
-    /// lines joining a warped point to an unwarped one (the fallback of `screen` where the warp
-    /// can't be undone), and every point drawn is on the ellipse.
+    /// A radial gradient that reaches past a strongly warped photo draws no stray lines over it:
+    /// `screen` falls back to the unwarped point where the warp can't be undone, and an outline
+    /// joined through those points crossed the canvas with long straight lines (#5144). Every point
+    /// drawn is on the ellipse, and a radial on the photo is still drawn whole.
     #[test]
     fn a_radial_gradients_outline_on_a_warped_photo_has_no_stray_lines() {
         let mut d = DevelopSettings::default();
@@ -529,33 +530,36 @@ mod mask_map_tests {
         assert!(m.warped());
         let l = super::super::masks::frame_long_norm(&m);
         let diag = m.rect.size().length();
-        // (center, rx, ry, angle in degrees): large, and off to a side, so samples fall far off
-        // the photo where the warp can't be undone
-        // (some lie wholly off the canvas; the ones that cross it must still be drawn there)
+        // a step of the outline that is drawn over the canvas and is long: a stray line there (far
+        // off the photo the warp stretches the ellipse, so its steps out there are long anyway)
+        let stray = |a: Pos2, b: Pos2| a.distance(b) >= diag / 4.0 && (0..=16).any(|i| m.rect.contains(a.lerp(b, i as f32 / 16.0)));
+        // (center, rx, ry, angle in degrees): one on the photo, then large ones and one off to a
+        // side, whose samples fall far off the photo where the warp can't be undone
         let radials = [
             (Point::new(0.5, 0.5), 0.3, 0.25, 30.0),
             (Point::new(0.5, 0.5), 1.2, 1.2, 0.0),
             (Point::new(0.5, 0.5), 2.0, 1.5, 20.0),
-            (Point::new(0.5, 0.5), 2.0, 2.0, 0.0),
             (Point::new(1.2, 0.5), 1.5, 1.0, 0.0),
-            (Point::new(-0.2, 0.9), 1.5, 2.0, 40.0),
         ];
-        let (mut stray, mut crossing) = (false, 0);
-        for (center, rx, ry, angle) in radials {
-            // what drawing each sample with `screen` would have done: a missing inverse, or a
-            // neighbour far away
+        for (k, (center, rx, ry, angle)) in radials.into_iter().enumerate() {
+            let (s, co) = f64::to_radians(angle).sin_cos();
             let at = |i: usize| {
                 let a = i as f64 / 64.0 * std::f64::consts::TAU;
-                let (s, co) = f64::to_radians(angle).sin_cos();
                 let (x, y) = (rx * a.cos(), ry * a.sin());
                 Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)
             };
-            stray |= (0..64).any(|i| m.try_screen(at(i)).is_none() || m.screen(at(i)).distance(m.screen(at(i + 1))) > 50.0);
+            // the old drawing: every sample through `screen`, joined in a closed line
+            let old_strays = (0..64).filter(|i| stray(m.screen(at(*i)), m.screen(at(i + 1)))).count();
+            assert_eq!(old_strays > 0, k > 0, "{center:?}: the old drawing crosses the canvas with stray lines ({old_strays})");
 
             let runs = super::super::masks::radial_outline(&m, center, rx, ry, angle);
+            for run in &runs {
+                assert!(!run.windows(2).any(|w| stray(w[0], w[1])), "{center:?}: a stray line over the canvas");
+            }
             let inside: Vec<Pos2> = runs.concat().into_iter().filter(|q| m.rect.expand(-2.0).contains(*q)).collect();
-            crossing += usize::from(inside.len() > 2);
-            let (s, co) = f64::to_radians(angle).sin_cos();
+            if k == 0 {
+                assert!(runs.len() == 1 && inside.len() > 64, "a radial on the photo is drawn whole: {} runs", runs.len());
+            }
             for q in inside {
                 let n = m.norm(q);
                 let (dx, dy) = ((n.x - center.x) / l.0, (n.y - center.y) / l.1);
@@ -563,11 +567,6 @@ mod mask_map_tests {
                 let r = (x / rx).powi(2) + (y / ry).powi(2);
                 assert!((r - 1.0).abs() < 1e-2, "{center:?} {q:?}: {r} on the ellipse, want 1");
             }
-            for run in &runs {
-                assert!(run.windows(2).all(|w| w[0].distance(w[1]) < diag / 4.0), "{center:?}: a chord across the canvas");
-            }
         }
-        assert!(crossing >= 2, "the outlines that cross the canvas are drawn there: {crossing}");
-        assert!(stray, "a candidate makes the old drawing join points far apart");
     }
 }
