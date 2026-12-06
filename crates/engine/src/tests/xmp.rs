@@ -2529,6 +2529,72 @@ fn same_position(got: Option<(f64, f64)>, want: Option<(f64, f64)>) -> bool {
     }
 }
 
+/// A Map move followed by removal clears the imported position that is still in the sidecar.
+#[test]
+fn map_move_then_remove_leaves_no_position_in_the_sidecar() {
+    let src = temp_dir("map-move-remove");
+    let image = src.join("p.png");
+    let xmp = src.join("p.xmp");
+    write_png(&image, 4);
+    std::fs::write(&xmp, gps_sidecar("10,30N", "20,15E")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert!(same_position(catalog_position(&s, id), Some((10.5, 20.25))), "import reads the sidecar position");
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 50.0, "lon": 60.0})).unwrap();
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(catalog_position(&s, id), None);
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    let left = sidecar_position(&xmp);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let after_read = catalog_position(&s, id);
+    let _ = std::fs::remove_dir_all(&src);
+    assert_eq!(left, None, "the position the user removed stays in the sidecar after save");
+    assert_eq!(after_read, None, "reading the file brings back a position the user removed");
+}
+
+/// A Map move followed by removal also clears a geotag previously saved by LightCraft.
+#[test]
+fn map_geotag_save_move_remove_leaves_no_position() {
+    let src = temp_dir("map-geotag-move-remove");
+    let image = src.join("p.png");
+    let xmp = src.join("p.xmp");
+    write_png(&image, 5);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 12.0, "lon": 34.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(same_position(sidecar_position(&xmp), Some((12.0, 34.0))));
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 56.0, "lon": 78.0})).unwrap();
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let left = sidecar_position(&xmp);
+    let _ = std::fs::remove_dir_all(&src);
+    assert_eq!(left, None, "LightCraft's own earlier position survives a remove + save");
+}
+
+/// An Info panel edit followed by removal clears the imported position that is still in the sidecar.
+#[test]
+fn info_set_then_clear_leaves_no_position_in_the_sidecar() {
+    let src = temp_dir("info-set-clear");
+    let image = src.join("p.png");
+    let xmp = src.join("p.xmp");
+    write_png(&image, 6);
+    std::fs::write(&xmp, gps_sidecar("10,30N", "20,15E")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [50.0, 60.0]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": null})).unwrap();
+    assert_eq!(catalog_position(&s, id), None);
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let left = sidecar_position(&xmp);
+    let _ = std::fs::remove_dir_all(&src);
+    assert_eq!(left, None, "the Info-panel clear leaves the original sidecar position");
+}
+
 /// Clearing a position makes saves remove it from the sidecar; the marker is the user's intent, so a save leaves it.
 /// Read Metadata from File takes whatever position the sidecar states, with or without a save first.
 /// A position the catalog never set keeps the one its sidecar states; undo restores a cleared position.
