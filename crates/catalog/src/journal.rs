@@ -334,11 +334,12 @@ fn has_denoiser_pin(op: &Op) -> bool {
     }
 }
 
-fn has_gps_sidecar_clear(op: &Op) -> bool {
+fn has_gps_clear_newer_than(op: &Op, version: u32) -> bool {
+    let needs_protection = |meta: &crate::Meta| (version < 16 && meta.gps_removed.is_some()) || (version < 17 && meta.gps_removed_sidecar.is_some());
     match op {
-        Op::AddPhoto { photo } => photo.meta.gps_removed_sidecar.is_some(),
-        Op::SetMeta { meta, .. } => meta.gps_removed_sidecar.is_some(),
-        Op::Batch { ops } => ops.iter().any(has_gps_sidecar_clear),
+        Op::AddPhoto { photo } => needs_protection(&photo.meta),
+        Op::SetMeta { meta, .. } => needs_protection(meta),
+        Op::Batch { ops } => ops.iter().any(|op| has_gps_clear_newer_than(op, version)),
         _ => false,
     }
 }
@@ -923,7 +924,7 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some() && has_gps_sidecar_clear(op) {
+            let line = if self.behind.is_some_and(|version| has_gps_clear_newer_than(op, version)) {
                 record(seq, serde_json::to_string(&ProtectedOp::GpsSidecarClear { change: op }).unwrap_or_default())
             } else if self.behind.is_some() && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
