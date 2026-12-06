@@ -373,13 +373,13 @@ impl Stream {
                         Ok(n) => return Ok(n),
                         // closed without close_notify: an attacker on the path can cut a TLS stream at will, so this is
                         // never a clean end (a body whose length is known is complete before any further read)
-                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(HttpError::Tls(TRUNCATED.into())),
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                         Err(e) => return Err(HttpError::Tls(e.to_string())),
                     }
                     // no plaintext buffered: more TLS records from the socket
                     match conn.read_tls(sock) {
-                        Ok(0) => return Err(HttpError::Tls(TRUNCATED.into())),
+                        Ok(0) => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Ok(_) => {
                             conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
                             while conn.wants_write() {
@@ -559,7 +559,7 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
     let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
     if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
-        return Err(HttpError::BadUrl("a space or control character in the host or path".into()));
+        return Err(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into()));
     }
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LightCraft/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
