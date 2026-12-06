@@ -203,6 +203,13 @@ pub struct Meta {
     pub state: String,
     pub country: String,
     pub gps: Option<(f64, f64)>,
+    /// The position (latitude, longitude) explicitly cleared in the catalog. A save uses it to match
+    /// the sidecar's GPS tags. The clear travels with the metadata through undo, redo and reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_removed: Option<(f64, f64)>,
+    /// The earlier position still in an owned sidecar when an unsaved GPS edit was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_removed_sidecar: Option<(f64, f64)>,
     pub title: String,
     pub caption: String,
     /// Accessibility text and long description.

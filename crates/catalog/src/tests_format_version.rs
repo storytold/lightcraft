@@ -97,6 +97,64 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
+/// A v15 library (before a GPS clear was remembered) opens with no removal on its photos, positions and
+/// all, and is rewritten in the current format, which keeps a removal.
+#[test]
+fn v15_library_loads_without_gps_removals_and_is_upgraded() {
+    let mut c = Catalog::new();
+    let op = photo(&mut c);
+    c.apply(op).unwrap();
+    let id = c.photos().next().unwrap().id;
+    let mut meta = c.photo(id).unwrap().meta.clone();
+    meta.gps = Some((10.5, 20.25));
+    c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let snap = c.to_snapshot();
+    assert!(!snap.contains("gps_removed"), "an unset removal isn't written");
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{snap}}}\n").into_bytes());
+    let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    let p = loaded.photo(id).unwrap();
+    assert_eq!((p.meta.gps, p.meta.gps_removed), (Some((10.5, 20.25)), None));
+    assert_eq!(r.upgraded_from, Some(15));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    // a removal made after the upgrade is kept on reopening
+    let mut meta = p.meta.clone();
+    (meta.gps, meta.gps_removed) = (None, Some((10.5, 20.25)));
+    j.append(&[Op::SetMeta { id, meta: Box::new(meta) }]).unwrap();
+    drop(j);
+    let (_, reopened, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.gps_removed, Some((10.5, 20.25)));
+    assert_eq!(r.upgraded_from, None);
+}
+
+#[test]
+fn an_earlier_sidecar_position_survives_a_delayed_v16_upgrade() {
+    let mut catalog = Catalog::new();
+    let add = photo(&mut catalog);
+    catalog.apply(add).unwrap();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(
+        SNAPSHOT,
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":16,\"seq\":1,\"catalog\":{}}}\n", catalog.to_snapshot()).into_bytes(),
+    );
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    assert_eq!(meta.gps_removed_sidecar, None);
+    meta.gps_removed = Some((50.0, 60.0));
+    meta.gps_removed_sidecar = Some((10.5, 20.25));
+    journal.append(&[Op::Batch { ops: vec![Op::SetMeta { id, meta: Box::new(meta) }] }]).unwrap();
+    drop(journal);
+
+    let log: serde_json::Value = serde_json::from_slice(&files.get(LOG).unwrap()).unwrap();
+    assert!(serde_json::from_value::<Op>(log["op"].clone()).is_err(), "a v16 reader must refuse the new field");
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(reopened.photo(id).unwrap().meta.gps_removed_sidecar, Some((10.5, 20.25)));
+}
+
 #[test]
 fn versionless_log_only_library_is_upgraded() {
     let mut c = Catalog::new();
@@ -388,9 +446,8 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
         }
     }
-    /// v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 15;
+    /// v17: `Meta.gps_removed_sidecar`.
+    const NEWEST_FIELDS: u32 = 17;
     let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

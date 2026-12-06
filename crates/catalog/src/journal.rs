@@ -69,6 +69,8 @@
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
+//! | 16 | a GPS clear is kept through save and read | `Meta.gps_removed` |
+//! | 17 | a GPS clear also remembers a superseded sidecar position | `Meta.gps_removed_sidecar` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -99,8 +101,8 @@
 //!   later snapshot (compaction, or closing), which first keeps the files as they were at open
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
-//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
+//!   Until the new snapshot is written, ops carrying a denoiser pin or an earlier sidecar position
+//!   use a journal tag older builds refuse. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -115,7 +117,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 17;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -312,11 +314,12 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// Log-only tags for edits whose snapshot does not yet protect a new field.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
     PinnedDenoise { change: T },
+    GpsSidecarClear { change: T },
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -327,6 +330,15 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+fn has_gps_sidecar_clear(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.meta.gps_removed_sidecar.is_some(),
+        Op::SetMeta { meta, .. } => meta.gps_removed_sidecar.is_some(),
+        Op::Batch { ops } => ops.iter().any(has_gps_sidecar_clear),
         _ => false,
     }
 }
@@ -362,7 +374,12 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    let op = serde_json::from_str(body).or_else(|_| {
+        serde_json::from_str(body).map(|protected| match protected {
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::GpsSidecarClear { change } => change,
+        })
+    });
+    match op {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -906,7 +923,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+            let line = if self.behind.is_some() && has_gps_sidecar_clear(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::GpsSidecarClear { change: op }).unwrap_or_default())
+            } else if self.behind.is_some() && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)
