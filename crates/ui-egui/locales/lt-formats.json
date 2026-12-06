@@ -175,6 +175,7 @@
   "{year}": "{year}",
   "{{date:…}} directives: {}": "{{date:…}} direktyvos: {}",
   "{} and higher": "{} ir daugiau",
+  "{} only": "Tik {}",
   "{} contributors · {} commits": "Bendradarbių: {} · pakeitimų įrašų: {}",
   "{} failed": "Nepavyko: {}",
   "{} files": "Failų: {}",
