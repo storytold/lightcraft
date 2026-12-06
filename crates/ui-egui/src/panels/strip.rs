@@ -72,7 +72,9 @@ pub(crate) fn show_in_shell(app: &mut LightcraftApp, ui: &mut egui::Ui, rtl: boo
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    egui::Panel::right("tool_strip").exact_size(t.strip_w).resizable(false).frame(panel_frame(&t)).show(ui, |ui| {
+    let panel =
+        if crate::i18n::ui_direction(crate::i18n::language()).is_rtl() { egui::Panel::left("tool_strip") } else { egui::Panel::right("tool_strip") };
+    panel.exact_size(t.strip_w).resizable(false).frame(panel_frame(&t)).show(ui, |ui| {
         crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Tool strip"));
         let has_photo = app.session.active().is_some();
         ui.vertical_centered(|ui| {
