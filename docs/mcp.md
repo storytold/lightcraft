@@ -72,11 +72,9 @@ agent (empty: `Documents/ArtCraft/Agents/LightCraft`). LightCraft doesn't hold a
 path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
 type the path.
 
-**Adding LightCraft to an MCP client is the launcher's job:** with the switch on, it adds one `ArtCraft` entry
-to Claude Desktop, Claude Code, Cursor and LM Studio, which reaches every Craft app. LightCraft writes no client
-configuration itself. The sections below are for setting a client up by hand, without the launcher.
+LightCraft writes no MCP client configuration itself: add `lightcraft-cli mcp` to your client as below.
 
-## Wiring it into a client by hand
+## Wiring it into a client
 
 Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/lightcraft-cli`).
 

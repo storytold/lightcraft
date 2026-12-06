@@ -171,6 +171,23 @@ impl Live {
     pub fn agent_folders(&self) -> Value {
         agent_folders(Some(&self.config_dir), self.default_folder.as_deref())
     }
+
+    /// The command listing from the open window, through the window route's connection when it is
+    /// still that window, else a new one; `None` when no window takes agents or it went away.
+    fn list_from_the_window(&self, params: &Value) -> Option<Value> {
+        if !(self.allowed)() {
+            return None;
+        }
+        let found = agents::find_window(&self.config_dir, APP_NAME).ok().flatten()?;
+        let addr: SocketAddr = found.addr().parse().ok()?;
+        if let Some(Route::Window(window)) = self.shared.current()
+            && window.addr == addr
+            && let Ok(listed) = window.call("engine.commands", params.clone())
+        {
+            return Some(listed);
+        }
+        WindowClient::connect(addr, found.token).ok()?.call("engine.commands", params.clone()).ok()
+    }
 }
 
 impl Backend for Live {
@@ -179,11 +196,13 @@ impl Backend for Live {
         // alone must not start LightCraft (the closed-app choice is for the agent's work). Unless
         // the session already works without a window, the listing comes from the open window if
         // there is one, else from a session without one.
+        // It never goes through the shared lookup, which starts the app when the window closed
+        // after it was found here.
         if method == "engine.commands" && !matches!(self.shared.current(), Some(Route::Headless(_))) {
-            let window = (self.allowed)() && agents::find_window(&self.config_dir, APP_NAME).ok().flatten().is_some();
-            if !window {
-                return self.lister.get_or_insert_with(Headless::default).call(method, params);
+            if let Some(listed) = self.list_from_the_window(&params) {
+                return Ok(listed);
             }
+            return self.lister.get_or_insert_with(Headless::default).call(method, params);
         }
         match self.shared.resolve()? {
             Route::Window(window) => {
@@ -404,6 +423,35 @@ mod tests {
         let mut live = Live::new(cfg);
         assert_eq!(live.call("ui.inspect", json!({})), Ok(json!({"window": true})));
         craft_control::agents::remove_connection(&dir, std::process::id());
+        assert!(matches!(live.call("engine.commands", json!({})), Ok(Value::Array(_))));
+        assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A window that goes away between being found and signing in (here: one that closes every
+    /// connection) gives the listing from a session without one, and doesn't start LightCraft.
+    #[test]
+    fn listing_from_a_window_that_went_away_does_not_start_the_app() {
+        static LAUNCHED: AtomicBool = AtomicBool::new(false);
+        let _serial = crate::serial_sockets_and_children();
+        let dir = temp("listing-race");
+        let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in closing.incoming() {
+                drop(conn);
+            }
+        });
+        publish(&dir, port, TOKEN);
+        let mut cfg = LiveConfig::new(dir.clone(), Box::new(|| Ok(Headless::default())));
+        cfg.allowed = || true;
+        cfg.when_closed = Some(WhenAppClosed::Launch);
+        cfg.launch_timeout = std::time::Duration::ZERO;
+        cfg.launch = Some(Box::new(|| {
+            LAUNCHED.store(true, Ordering::SeqCst);
+            Err("not in a test".into())
+        }));
+        let mut live = Live::new(cfg);
         assert!(matches!(live.call("engine.commands", json!({})), Ok(Value::Array(_))));
         assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
         let _ = std::fs::remove_dir_all(dir);
