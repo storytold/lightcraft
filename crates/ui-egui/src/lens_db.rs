@@ -132,22 +132,31 @@ fn refresh(app: &mut LightcraftApp) {
         app.ui.lens_lookup_ids.extend(asked);
         return;
     }
-    let ids = (app.ui.lens_refreshed == Some(key)).then_some(asked);
-    let again = ids.is_none() && look_up_again(app.ui.lens_refreshed, key);
+    let automatic = app.ui.lens_refreshed != Some(key);
+    let again = automatic && look_up_again(app.ui.lens_refreshed, key);
     app.ui.lens_refreshed = Some(key);
     let Some(probe) = recheck::file_probe(&app.session) else { return };
     let Some(db) = lens_profiles::database() else { return };
-    let listed = lens_refresh::missing(&app.session.catalog, &db, ids.as_deref(), again);
+    let listed = if automatic {
+        // (what was asked for is looked up after it)
+        app.ui.lens_lookup_ids = asked;
+        lens_refresh::automatic(&app.session, &db, again)
+    } else {
+        lens_refresh::missing(&app.session.catalog, &db, Some(&asked), false)
+    };
     if listed.is_empty() {
         return;
     }
     let work = move || lens_refresh::probe(&probe, listed);
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results| {
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results: lens_refresh::Probed| {
         // another library, or a database reloaded while the files were read (the probe may have used either): the
         // next frame looks them up again with the database in use now (asked for here: an idle window draws none)
         if lookup_key(app) != key {
             ctx.request_repaint();
             return;
+        }
+        if let Err(e) = lens_refresh::remember_tried(&mut app.session, &db, &results) {
+            log::warn!("lens profile lookup: {e}");
         }
         match lens_refresh::apply(&mut app.session, results) {
             Ok(found) if found.len() == 1 => app.toast(ctx, crate::i18n::tr("1 photo got its lens profile")),

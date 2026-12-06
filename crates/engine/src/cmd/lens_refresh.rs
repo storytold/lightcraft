@@ -16,19 +16,24 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
-use crate::{Result, Session};
+use crate::{Result, Session, lens_profiles};
 
-/// A photo to probe again, and its file when listed (a result for a photo moved meanwhile is dropped).
+/// What [`probe`] read for each photo.
+pub type Probed = Vec<(Missing, std::result::Result<ProbeInfo, String>)>;
+
+/// A photo to probe again, and its file and content when listed (a result for a photo moved meanwhile is dropped).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
     pub id: PhotoId,
     pub path: String,
+    pub content_hash: Option<String>,
 }
 
-/// Library raws with a file, no lens profile and a lens the database `db` knows by name (`ids`: only these; virtual
-/// copies follow the photo they were copied from). With `again` (the database's files were replaced, or an agent
-/// asked for every photo), also the raws whose profile came from the database (the new data may give another one, or
-/// none) and the raws whose file named no lens when they were imported (a newer LightCraft may read their lens).
+/// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
+/// whose built-in lens it knows (`ids`: only these; virtual copies follow the photo they were copied from). With
+/// `again` (the database's files were replaced, or an agent asked for every photo), also the raws whose profile came
+/// from the database (the new data may give another one, or none) and the other raws whose file named no lens when
+/// they were imported (a newer LightCraft may read their lens).
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
@@ -41,14 +46,48 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         .filter(|p| {
             let lens = p.meta.lens.trim();
             match &p.embedded_lens {
-                None if lens.is_empty() => again,
+                None if lens.is_empty() => again || crate::lens_profiles::has_built_in_lens(db, &p.meta.camera),
                 None => crate::lens_profiles::profile_name(db, &p.meta.camera, lens).is_some(),
                 Some(_) => again && from_database(p),
             }
         })
-        .filter_map(|p| p.library_file().map(|path| Missing { id: p.id, path: path.to_string() }))
+        .filter_map(|p| p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), content_hash: p.content_hash.clone() }))
         .filter(|m| seen.insert(m.id))
         .collect()
+}
+
+/// What the app looks up by itself: [`missing`] in the whole library, without the raws that name no lens and were read in
+/// vain with the current rules and data ([`remember_tried`]), so they are not read at every start.
+pub fn automatic(s: &Session, db: &lightcraft_lensdb::LensDb, again: bool) -> Vec<Missing> {
+    let mut listed = missing(&s.catalog, db, None, again);
+    if !again && s.lens_tried_by == lens_profiles::rules(db) {
+        let names_no_lens = |id| s.catalog.photo(id).is_some_and(|p| p.meta.lens.trim().is_empty());
+        listed.retain(|m| !(names_no_lens(m.id) && s.lens_tried.get(&m.id) == Some(&m.content_hash)));
+    }
+    listed
+}
+
+/// Keep which raws that name no lens [`probe`] read without finding a profile. A file that couldn't be read is not kept,
+/// so it is tried again.
+pub fn remember_tried(s: &mut Session, db: &lightcraft_lensdb::LensDb, results: &Probed) -> Result<()> {
+    let rules = lens_profiles::rules(db);
+    let mut tried = if s.lens_tried_by == rules { s.lens_tried.clone() } else { Default::default() };
+    for (item, info) in results {
+        tried.remove(&item.id);
+        let same_file = s.catalog.photo(item.id).filter(|p| p.library_file() == Some(item.path.as_str()));
+        if same_file.is_some_and(|p| p.meta.lens.trim().is_empty()) && info.as_ref().is_ok_and(|i| i.embedded_lens.is_none()) {
+            tried.insert(item.id, item.content_hash.clone());
+        }
+    }
+    if s.lens_tried_by == rules && s.lens_tried == tried {
+        return Ok(());
+    }
+    let before = (std::mem::replace(&mut s.lens_tried, tried), std::mem::replace(&mut s.lens_tried_by, rules));
+    let saved = s.save_prefs();
+    if saved.is_err() {
+        (s.lens_tried, s.lens_tried_by) = before;
+    }
+    saved
 }
 
 /// Probe each listed photo's file as Reload would. Doesn't touch the session.
