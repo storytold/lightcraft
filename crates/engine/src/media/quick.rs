@@ -89,6 +89,9 @@ impl QuickJob {
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Cached));
             }
         }
+        if let Some(image) = self.small.as_deref().and_then(RenderJob::cached_larger_thumbnail) {
+            return done(rendered(image), Some(QuickSource::Cached));
+        }
         let mut embedded_fallback = None;
         if let Some((path, loader, edge)) = &self.embedded {
             let kept =

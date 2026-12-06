@@ -94,7 +94,7 @@ impl crate::Session {
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43);
-        let cache = thumb_bucket.map(|b| {
+        let thumbnail_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
@@ -113,8 +113,11 @@ impl crate::Session {
             if decoder != 0 {
                 k.str("decoder").u64(decoder);
             }
-            (self.media.rendered.clone(), k.finish())
-        });
+            k.finish()
+        };
+        let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
+        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumbnail_key(b)));
+        let larger_thumbnail = thumb_bucket.filter(|b| *b < largest).map(|_| thumbnail_key(largest));
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
@@ -128,6 +131,7 @@ impl crate::Session {
             request,
             key,
             cache,
+            larger_thumbnail,
             stages: None,
             view_cache: None,
             display: None,
@@ -243,6 +247,7 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
             cache: Some((self.media.rendered.clone(), ck)),
+            larger_thumbnail: None,
             stages: None,
             view_cache: None,
             display: None,
@@ -307,6 +312,7 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
             cache: Some((self.media.rendered.clone(), ck)),
+            larger_thumbnail: None,
             stages: None,
             view_cache: None,
             display: None,

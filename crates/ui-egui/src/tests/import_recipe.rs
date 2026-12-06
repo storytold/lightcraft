@@ -93,6 +93,31 @@ fn finish_import(h: &mut Headless) {
     h.settle(SETTLE);
 }
 
+#[test]
+fn importing_into_the_library_starts_a_thumbnail_build_without_browsing() {
+    let dir = folder("background-thumbnails");
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(dir.join("library"), false).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [800.0, 600.0], 1.0);
+    h.app.ui.view = ViewMode::PhotoGrid;
+    crate::dialogs::import::start_paths(
+        &mut h.app,
+        vec![dir.join("img0.png").to_string_lossy().into_owned(), dir.join("img1.png").to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert!(
+        h.step_until(SETTLE, |h| h.app.session.preview_build.as_ref().is_some_and(|build| !build.running())),
+        "the import starts and finishes a background thumbnail build with no photos opened in the loupe"
+    );
+    let build = h.app.session.preview_build.as_ref().unwrap().json();
+    assert_eq!(build["what"], "thumbnails");
+    assert_eq!(build["done"], 2, "{build}");
+    assert_eq!(build["failed"], 0, "{build}");
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// "Save as Preset" saves nothing without a name or without a recipe, and with both saves exactly
 /// the recipe as a preset, leaving the review's own choices (its preset, the photos) as they were.
 #[test]
