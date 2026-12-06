@@ -398,7 +398,7 @@ impl MediaCache {
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
         let id = &p.develop.profile.id;
-        if !crate::cmd::dcp_profiles::is_dcp_id(id) {
+        if !crate::cmd::dcp_profiles::is_camera_profile_id(id) {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
@@ -407,7 +407,7 @@ impl MediaCache {
     /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
     /// for any other profile and for a camera profile this library no longer has (it renders without it).
     pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
-        if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
+        if !crate::cmd::dcp_profiles::is_camera_profile_id(profile_id) {
             return 0;
         }
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)

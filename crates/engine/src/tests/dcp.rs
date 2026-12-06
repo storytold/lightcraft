@@ -439,7 +439,8 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A file that is neither a `.cube`, a `.dcp` nor a `.zip` is reported as failed instead of being passed over.
+/// A file that is neither a `.cube`, a camera profile (`.dcp`, `.icc`, `.icm`) nor a `.zip` is reported as failed
+/// instead of being passed over.
 #[test]
 fn importing_an_unsupported_profile_file_reports_it() {
     let dir = temp_dir("unsupported");
@@ -448,7 +449,7 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let mut s = Session::new();
     let r = s.execute("profile.import", &json!({"paths": [notes.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
-    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp or .zip file"]]), "{r}");
+    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp, .icc or .zip file"]]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -559,5 +560,73 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     let r = s.execute("profile.import", &json!({"paths": [big.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"], json!([]), "{r}");
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A camera's ICC profile (device class input) written in memory: our own "camera" whose red and blue primaries are
+/// sRGB's swapped, with linear curves, so photos developed with it come out with red and blue exchanged.
+fn swapping_icc() -> Vec<u8> {
+    let srgb = lightcraft_color::SRGB;
+    let swapped = lightcraft_color::RgbSpace { name: "Swap Camera", r: srgb.b, b: srgb.r, ..srgb };
+    let mut bytes = lightcraft_codecs::icc::write_matrix_trc(&swapped, &lightcraft_codecs::Trc::Linear);
+    // (the header's device class: an input profile instead of a display profile)
+    bytes[12..16].copy_from_slice(b"scnr");
+    bytes
+}
+
+/// A camera ICC profile imports as a camera profile (`icc:`), develops a raw with its matrix and comes back when the
+/// library is reopened; a colour-space profile (Adobe RGB) is not a camera profile: passed over in a folder, refused
+/// with the reason when named.
+#[test]
+fn a_camera_icc_profile_imports_develops_and_reopens_and_a_colour_space_profile_is_refused() {
+    let dir = temp_dir("icc");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(files.join("profiles")).unwrap();
+    let raw = files.join("IMG_0004.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(files.join("profiles").join("Swap Camera.icc"), swapping_icc()).unwrap();
+    let adobe = files.join("profiles").join("Adobe RGB compatible.icc");
+    std::fs::write(&adobe, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::AdobeRgb)).unwrap();
+    let id;
+    let icc_id;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        id = PhotoId(r["imported"][0].as_u64().unwrap());
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("profile.import", &json!({"paths": [files.join("profiles").to_string_lossy()]})).unwrap();
+        assert_eq!(r["imported"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["failed"], json!([]), "a colour-space profile found in a folder is passed over: {r}");
+        icc_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+        assert!(icc_id.starts_with(crate::cmd::dcp_profiles::ICC_PREFIX), "{icc_id}");
+        // (`write_matrix_trc` describes a linear profile as "<space> (linear)")
+        assert_eq!(r["imported"][0]["name"], "Swap Camera (linear)", "the profile's description names it");
+        assert_eq!(s.profile_info(&icc_id).map(|(_, g)| g), Some(crate::cmd::dcp_profiles::DCP_GROUP));
+        let named = s.execute("profile.import", &json!({"paths": [adobe.to_string_lossy()]})).unwrap();
+        assert_eq!(named["imported"], json!([]), "{named}");
+        let reason = named["failed"][0][1].as_str().unwrap_or_default();
+        assert!(reason.contains("not a camera profile") && reason.contains("export colour space"), "{reason}");
+        // developed with it: decoded again with the profile, in other colours
+        let before = s.render_job(id, 48, 48, false, true).unwrap().run();
+        s.execute("develop.profile", &json!({"id": icc_id})).unwrap();
+        let job = s.render_job(id, 48, 48, false, true).unwrap();
+        assert!(matches!(&job.source, SourceRef::File { camera_profile: Some(_), .. }), "decoded with the camera profile");
+        let after = job.run();
+        assert!(after.rendered.is_ok());
+        let (a, b) = (mean_rgb(&before.loaded.unwrap().image), mean_rgb(&after.loaded.unwrap().image));
+        assert!((a[0] - b[0]).abs() > 1e-3 || (a[2] - b[2]).abs() > 1e-3, "the profile changes the colour: {a:?} vs {b:?}");
+        s.persist().unwrap();
+        s.close_library().unwrap();
+    }
+    // reopened: the library's copy is read again as an ICC profile, and deleting it works as for a .dcp
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.media.camera_profiles.contains_key(&icc_id));
+    let file = s.dcp_profiles[0].file.clone();
+    assert!(std::path::Path::new(&file).starts_with(&lib) && file.ends_with(".icc"), "{file}");
+    s.execute("profile.deleteImported", &json!({"id": icc_id})).unwrap();
+    assert!(s.dcp_profiles.is_empty() && !std::path::Path::new(&file).exists());
+    assert!(s.execute("develop.profile", &json!({"id": icc_id})).is_err(), "no longer a known profile");
     let _ = std::fs::remove_dir_all(&dir);
 }

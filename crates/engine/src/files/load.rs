@@ -147,8 +147,12 @@ fn load_bytes_now(
         // `Photo::relative_wb` and the quick previews use: a profile's matrices must not turn a relative white balance
         // into Kelvin, which would read existing edits as absolute temperatures)
         let own_scale = dcp.map(|_| WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata));
+        // (a forward-only profile, a camera's ICC profile, keeps the camera's measured matrices for white balance, or
+        // else reads the as-shot white the file's own scale reads, such as its Kelvin presets')
         if let Some(p) = dcp {
-            raw.color = p.applied_to(&raw.color);
+            let meta = &raw.metadata;
+            let own_white = own_scale.as_ref().and_then(|s| s.scale_white);
+            raw.color = p.applied_to_shot(&raw.color, meta.make.as_deref(), meta.model.as_deref(), raw.wb_multipliers, own_white);
         }
         // Which scale white balance is edited on, and the as-shot white on it, from the file's own colour tags or
         // the camera's measured matrices (`Photo::relative_wb` decides the same from the catalog's camera)
@@ -534,6 +538,46 @@ mod wb_scale_tests {
         let kept = with.keeping_classification_of(&own);
         assert!(kept.relative && !kept.legacy_relative && kept.own_matrix, "relative, with the profile's matrices");
         assert_eq!(kept.as_shot(lightcraft_color::Xy { x: 0.3127, y: 0.329 }), (6500.0, 0.0));
+    }
+
+    /// CodeRabbit on #4884: a camera ICC profile (a forward matrix only) on a matrix-less raw of a camera with Kelvin
+    /// presets and no measured matrices anchored the as-shot neutral at D50, so As Shot jumped from the presets'
+    /// reading to about 5000 K and Kelvin edits were measured from another white. Anchored at the presets' as-shot
+    /// white, As Shot reads as it does without the profile.
+    #[test]
+    fn a_camera_icc_profile_keeps_a_preset_cameras_as_shot_reading() {
+        let format = lightcraft_raw::RawFormat::Arw;
+        let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+        let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+        // the body's presets (as in `kelvin_presets`' tests), shot at the 4500 K one
+        let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+            (2500.0, g(1336.0, 3672.0)),
+            (3200.0, g(1720.0, 2620.0)),
+            (4500.0, g(2256.0, 1880.0)),
+            (6000.0, g(2680.0, 1544.0)),
+            (8500.0, g(3136.0, 1300.0)),
+        ]);
+        let file = lightcraft_raw::ColorData { kelvin_presets: presets, ..Default::default() };
+        let shot = Some(g(2256.0, 1880.0));
+        let own = WbScaleOf::new(format, &file, shot, &meta);
+        assert!(!own.relative && own.scale_white.is_some(), "the presets give the scale");
+        let want = own.as_shot(lightcraft_color::D65);
+        assert!((want.0 - 4500.0).abs() <= 1.0 && want.1.abs() <= 1.0, "{want:?}");
+        let fm = lightcraft_color::Mat3([[0.4361, 0.3851, 0.1431], [0.2225, 0.7169, 0.0606], [0.0139, 0.0971, 0.7141]]);
+        let icc = lightcraft_raw::dcp::DcpProfile {
+            name: "Camera".into(),
+            camera_model: String::new(),
+            color: lightcraft_raw::ColorData { forward_matrix: [Some(fm), None], ..Default::default() },
+        };
+        let as_shot_with = |anchor| {
+            let c = icc.applied_to_shot(&file, meta.make.as_deref(), meta.model.as_deref(), shot, anchor);
+            let xy = lightcraft_raw::color::as_shot_white_of(&c, shot);
+            WbScaleOf::new(format, &c, shot, &meta).keeping_classification_of(&own).as_shot(xy)
+        };
+        let kept = as_shot_with(own.scale_white);
+        assert!((kept.0 - want.0).abs() <= 2.0 && (kept.1 - want.1).abs() <= 1.0, "{kept:?} vs {want:?}");
+        let at_d50 = as_shot_with(None);
+        assert!((at_d50.0 - want.0).abs() > 100.0, "anchored at D50 it read another white: {at_d50:?}");
     }
 }
 
