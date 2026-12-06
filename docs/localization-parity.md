@@ -104,7 +104,7 @@ Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-06 | minor | Lithuanian (`lt`): remeasured at 5,101 plain catalog keys + 356 formats; all 413 distinct What's New lines translated; corrected Lithuanian date order and terminology |
+| 2026-12-06 | minor | Lithuanian (`lt`): all 413 distinct What's New lines translated; added 20 previously missing Assisted Culling/Bursts UI messages, polished existing terminology, fixed date fallback and four-digit years; JSON and placeholder checks pass, full CI still awaits approval |
 | 2026-12-04 | major | Lithuanian (`lt`): translated all 413 distinct What's New lines; no untranslated lines remain in `docs/whats-new.md`; structural and placeholder checks still pending |
 |---|---|---|
 | 2026-10-26 | minor | Vietnamese (`vi`): 421 missing plain interface messages translated (2,658 plain + 307 formats = 2,965 messages; 0 missing non-What's New plain or format messages in `translation_gaps_report`) |
