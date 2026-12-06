@@ -1343,12 +1343,15 @@ fn a_quit_prompt_over_settings_blocks_the_outside_click_and_keeps_the_dialog() {
     h.app.ui.settings.close_dialogs_outside = true;
     let confirm_delete = h.app.ui.settings.confirm_delete;
     h.app.quit_prompt = Some(crate::QuitPrompt::Tasks("1 task is still running: Import. Quitting stops it.".into()));
+    let predicted = crate::panels::notices::prompt_layer(&h.app).expect("the prompt owns input before layout");
     h.step();
+    assert_eq!(h.view.ctx.memory(|m| m.top_modal_layer()), Some(predicted), "the anticipated blocker is the first settled modal layer");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "button:quitCancel"), "the prompt is laid out");
     // The prompt's first completed frame is already the real, interactable layer: no sizing pass
     // (which egui makes invisible and non-interactable) may leak a release into Settings below.
     let cancel = h.app.widgets.iter().find(|(id, _)| id == "button:quitCancel").map(|(_, r)| r.center()).expect("the Cancel rect");
-    assert!(h.view.ctx.layer_id_at(cancel) == crate::panels::notices::prompt_layer(&h.app), "the prompt owns its first settled button click");
+    assert_eq!(h.view.ctx.layer_id_at(cancel), Some(predicted), "the anticipated blocker owns its first settled button click");
+    assert_eq!(crate::panels::notices::prompt_layer(&h.app), Some(predicted), "the recorded layer matches the pre-layout fallback");
     // Outside both the prompt and Settings, with the outside-click preference on.
     let at = egui::pos2(10.0, 890.0);
     let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
