@@ -549,7 +549,11 @@ fn denoise_photo_sdk_rendered_and_preview_only_sources_stay_disabled() {
     for index in [3, 4] {
         let mut f = Fixture::normal();
         f.select(&[0, 1, 2, 3, 4], index);
-        assert_eq!(f.app.session.denoise_photo_state(f.photos[index]), lightcraft_engine::denoise::PhotoState::NotApplicable);
+        // a raw shown from its preview cannot be denoised; a finished picture can, but only with a model for finished
+        // pictures, and none is installed here
+        let expected =
+            if index == 3 { lightcraft_engine::denoise::PhotoState::NoModel } else { lightcraft_engine::denoise::PhotoState::NotApplicable };
+        assert_eq!(f.app.session.denoise_photo_state(f.photos[index]), expected);
         let before = f.state();
         f.click(KEY);
         f.key(Key::Space);

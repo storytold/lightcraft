@@ -245,10 +245,15 @@ impl Session {
         if !crate::denoise::eligible(photo) {
             return;
         }
+        // finished pictures take their own default (none while no model for them is chosen); `default` keeps the raw one
+        let pin = if crate::denoise::domain_of(photo) == Some(lightcraft_denoise::manifest::Domain::RgbToRgb) {
+            self.denoise_assignment_pin_for(photo)
+        } else {
+            Some(default.get_or_insert_with(|| self.denoise_assignment_pin()).clone())
+        };
         for settings in photo.settings_holders_mut() {
             if settings.enhance.needs_denoise_model() {
-                let pin = default.get_or_insert_with(|| self.denoise_assignment_pin());
-                std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
+                std::sync::Arc::make_mut(settings).enhance.denoise_model = pin.clone();
             }
         }
     }

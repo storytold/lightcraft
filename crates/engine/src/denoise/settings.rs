@@ -24,8 +24,11 @@ pub(super) const SETTINGS_TTL: Duration = Duration::from_secs(2);
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Settings {
-    /// Default for new assignments. A missing model or no choice uses the built-in denoiser.
+    /// Default model for new denoise edits of raw photos. A missing model or no choice uses the built-in denoiser.
     pub model: Option<String>,
+    /// Default model for new denoise edits of finished pictures (JPEG, PNG, TIFF …); `None`: there is none, and they
+    /// are not denoised unless their edit names a model.
+    pub rgb_model: Option<String>,
     /// The old global choice, preserved for libraries opened after another library changes the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_model: Option<DenoiseModelPin>,
@@ -53,6 +56,26 @@ impl Settings {
             None if self.gpu == Some(false) => RunOn::Cpu,
             None => RunOn::Auto,
         }
+    }
+
+    /// The setting that names the model in use for photos of `domain`.
+    pub fn slot(&self, domain: lightcraft_denoise::manifest::Domain) -> Option<&str> {
+        match domain {
+            lightcraft_denoise::manifest::Domain::BayerToRgb => self.model.as_deref(),
+            lightcraft_denoise::manifest::Domain::RgbToRgb => self.rgb_model.as_deref(),
+        }
+    }
+
+    pub fn slot_mut(&mut self, domain: lightcraft_denoise::manifest::Domain) -> &mut Option<String> {
+        match domain {
+            lightcraft_denoise::manifest::Domain::BayerToRgb => &mut self.model,
+            lightcraft_denoise::manifest::Domain::RgbToRgb => &mut self.rgb_model,
+        }
+    }
+
+    /// Is `id` the model in use for one kind of photo?
+    pub fn chosen(&self, id: &str) -> bool {
+        self.model.as_deref() == Some(id) || self.rgb_model.as_deref() == Some(id)
     }
 
     pub fn cache_bytes(&self) -> u64 {
@@ -94,12 +117,23 @@ pub(super) fn builtin_pin() -> DenoiseModelPin {
 
 pub(super) fn configured_pin(dir: &Path, settings: &Settings) -> Result<DenoiseModelPin, String> {
     if let Some(id) = &settings.model
-        && let Some(model) = installed_models(dir).into_iter().find(|model| model.manifest.id == *id)
+        && let Some(model) = installed_models(dir)
+            .into_iter()
+            .find(|model| model.manifest.id == *id && model.manifest.domain == lightcraft_denoise::manifest::Domain::BayerToRgb)
     {
         return model.pin(None);
     }
     // The pre-pin engine also used its built-in denoiser if the chosen model had gone away.
     Ok(builtin_pin())
+}
+
+/// The default for finished pictures, if one is chosen and installed.
+pub(super) fn configured_rgb_pin(dir: &Path, settings: &Settings) -> Option<DenoiseModelPin> {
+    let id = settings.rgb_model.as_ref()?;
+    let model = installed_models(dir)
+        .into_iter()
+        .find(|model| model.manifest.id == *id && model.manifest.domain == lightcraft_denoise::manifest::Domain::RgbToRgb)?;
+    model.pin(None).ok()
 }
 
 /// Capture the pre-feature model before migrating a library or changing the installed models/default.
@@ -139,6 +173,7 @@ pub(crate) fn write_settings(dir: &Path, st: &Settings) -> Result<(), String> {
 }
 
 /// An installed model folder: `<id>/model.onnx`, `denoise-model.json`, `installed.json`.
+#[derive(Clone)]
 pub(crate) struct Installed {
     pub manifest: DenoiserManifest,
     pub onnx: PathBuf,
