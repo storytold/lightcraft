@@ -560,7 +560,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(C, e))?;
                         let info = s.source_info(id);
-                        let p = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref())
+                        let p = lightcraft_pipeline::lens_blur::subject_photo_point(&src, &d, info.mattes.as_deref())
                             .ok_or_else(|| bad(C, "the photo has no picture to look for a subject in"))?;
                         (p, "photo")
                     }

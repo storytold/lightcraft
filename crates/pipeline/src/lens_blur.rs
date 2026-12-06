@@ -1590,4 +1590,30 @@ mod tests {
         let read = depth_at(&s, subject_photo_point(&src, &s, Some(&mattes)).unwrap()).unwrap() as f32;
         assert!((shown - read).abs() < 0.01, "rendered {shown} vs read {read}");
     }
+
+    /// Under a warp that moves pixels, the subject's point on the photo (where Find Subject's
+    /// Object mask is clicked) is on the person, where the point on the warped image is not.
+    #[test]
+    fn the_subject_photo_point_is_on_the_person_under_a_warp() {
+        use crate::masks::{MatteKind, Mattes};
+        let (w, h) = (300, 200);
+        let mut s = DevelopSettings::default();
+        s.geometry.vertical = 40.0;
+        s.optics.distortion = 60.0;
+        s.geometry.offset_x = 40.0;
+        let src = Rgb32f::filled(w, h, [0.2; 3]);
+        let mut person = lightcraft_raster::Image::<u8>::new(w, h);
+        for y in 20..40 {
+            for x in 230..260 {
+                person.set(x, y, 255);
+            }
+        }
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Person, person);
+        let on_person = |p: Point| (230.0 / 300.0..260.0 / 300.0).contains(&p.x) && (20.0 / 200.0..40.0 / 200.0).contains(&p.y);
+        let warped = subject_point(&src, &s, Some(&mattes)).unwrap();
+        assert!(!on_person(warped), "the warp should move the point: {warped:?}");
+        let p = subject_photo_point(&src, &s, Some(&mattes)).unwrap();
+        assert!(on_person(p), "{p:?}");
+    }
 }
