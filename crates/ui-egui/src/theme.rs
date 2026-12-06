@@ -333,6 +333,18 @@ pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<Font
     let definitions = font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese);
     ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
     ctx.set_fonts(definitions);
+    install_os_font_fallback(ctx);
+}
+
+fn install_os_font_fallback(ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use craft::ui::fonts::{OnDemandFonts, SystemCandidates, han_for_locale};
+        let han = han_for_locale(crate::i18n::language().code(), None);
+        OnDemandFonts::new(Arc::new(SystemCandidates), han).install(ctx);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
 }
 
 fn installed_fonts_id() -> egui::Id {
@@ -1031,5 +1043,38 @@ mod tests {
             assert_eq!(regular.get(1..), strong.get(1..));
             assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len());
         }
+    }
+
+    /// Without `CRAFT_FONTS_DIR`, OS system font fallback loads a Devanagari face on demand so
+    /// Hindi text renders without missing-glyph boxes in every UI font family.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hindi_renders_without_boxes_even_without_craft_fonts() {
+        use craft::ui::fonts::{FontCandidates as _, OnDemandFonts, SystemCandidates};
+        if SystemCandidates.files("Deva", None).is_empty() {
+            lightcraft_testkit::skip!(Fonts, "no Devanagari system font installed on this host");
+            return;
+        }
+        set_language(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions(&[]));
+        OnDemandFonts::new(Arc::new(SystemCandidates), None).install(&ctx);
+        let text = "नमस्ते दुनिया";
+        // Pass 1: skip_pass after install; Pass 2: OnDemandFonts registers the OS Devanagari face;
+        // Pass 3: egui applies the inserted font so glyphs are available.
+        for _ in 0..3 {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+            });
+            frame.textures_delta.clear();
+        }
+        ctx.fonts_mut(|fonts| {
+            for family in [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace] {
+                let id = FontId::new(13.0, family);
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
+                }
+            }
+        });
     }
 }
