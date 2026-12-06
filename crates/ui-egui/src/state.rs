@@ -20,6 +20,17 @@ pub use view::{
     ToolOverlay, ViewMode, Zoom,
 };
 
+/// What a click on an unnamed face can change, as it was before the click: a double click on that face puts it back.
+#[derive(Clone, Debug)]
+pub struct UnnamedBeforeClick {
+    /// The face clicked (photo, region).
+    pub face: (u64, usize),
+    pub selected: std::collections::HashSet<(u64, usize)>,
+    pub anchor: Option<(u64, usize)>,
+    /// The name being typed, which is cleared when the click leaves nothing selected.
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -183,7 +194,7 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
-    /// "More" faces the user hid with ×, for this session: (photo, region index).
+    /// "More" faces the user hid, for this session: (photo, region index).
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
@@ -193,9 +204,26 @@ pub struct UiState {
     #[serde(skip)]
     pub unnamed_name: String,
     #[serde(skip)]
-    pub unnamed_anchor: Option<usize>,
+    pub unnamed_anchor: Option<(u64, usize)>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// The unnamed face last clicked and what that click changed, as `more_before_click`.
+    #[serde(skip)]
+    pub unnamed_before_click: Option<UnnamedBeforeClick>,
+    /// The suggested ("More") faces selected on a person's page, to Confirm or Hide together: whose page, which faces
+    /// (photo, region) and the one last clicked, for Shift-click ranges.
+    #[serde(skip)]
+    pub more_selected: (String, std::collections::HashSet<(u64, usize)>),
+    /// The suggestion a Shift-click range starts from: the face, not its place, which moves as the scan adds suggestions.
+    #[serde(skip)]
+    pub more_anchor: Option<(u64, usize)>,
+    /// The suggestion last clicked and the selection before that click: a double click puts it back, so opening a face
+    /// to look at it doesn't select it.
+    #[serde(skip)]
+    pub more_before_click: Option<((u64, usize), std::collections::HashSet<(u64, usize)>, Option<(u64, usize)>)>,
+    /// The similarity of the suggestion whose ✓✓ is under the pointer or focused (last frame): the faces it covers show it.
+    #[serde(skip)]
+    pub more_above_hover: Option<f32>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -619,6 +647,11 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_before_click: None,
+            more_selected: Default::default(),
+            more_anchor: None,
+            more_before_click: None,
+            more_above_hover: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
