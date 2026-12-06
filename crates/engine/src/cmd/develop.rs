@@ -662,7 +662,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(C, e))?;
                     let info = s.source_info(id);
-                    let at = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref()).unwrap_or(Point::new(0.5, 0.5));
+                    let at = lightcraft_pipeline::lens_blur::subject_photo_point(&src, &d, info.mattes.as_deref()).unwrap_or(Point::new(0.5, 0.5));
                     lightcraft_pipeline::lens_blur::depth_at(&d, at).map_or(50.0, |v| v * 100.0)
                 };
                 edit(s, C, "Lens Blur Focus", |d| {

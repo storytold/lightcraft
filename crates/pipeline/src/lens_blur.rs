@@ -438,6 +438,13 @@ pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>)
     (n.x.is_finite() && n.y.is_finite()).then(|| lightcraft_geom::Point::new(n.x.clamp(0.0, 1.0), n.y.clamp(0.0, 1.0)))
 }
 
+/// [`subject_point`] on the photo before lens corrections and Upright, where the stored depth map
+/// is (see [`depth_at`]).
+pub fn subject_photo_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<Point> {
+    let p = subject_point(src, s, mattes)?;
+    Some(Frame::new(src.width, src.height, s, false).for_mask(true).norm_to_mask(p))
+}
+
 /// Blur what is out of focus in `img` (scene-linear, before exposure, at output resolution;
 /// `frame` and `px_per_long` describe that output), then what each mask with a Lens Blur
 /// adjustment selects (in mask order). Does nothing when no lens blur renders.
@@ -1555,5 +1562,32 @@ mod tests {
             let got = plane.data[y * w + x];
             assert!((got - want).abs() < 1e-3, "({x}, {y}): {got} vs the photo's {want}");
         }
+    }
+
+    /// Focus by Depth's first focal distance is the depth the render shows where the subject is,
+    /// under a warp that moves pixels too.
+    #[test]
+    fn the_subject_depth_is_read_on_the_photo_under_a_warp() {
+        use crate::masks::{MatteKind, Mattes};
+        let (w, h) = (300, 200);
+        let mut s = by_depth_at(0.0, 0.0, ramp_map(w, h));
+        s.geometry.vertical = 40.0;
+        s.optics.distortion = 60.0;
+        s.geometry.offset_x = 40.0;
+        let src = Rgb32f::filled(w, h, [0.2; 3]);
+        let mut person = lightcraft_raster::Image::<u8>::new(w, h);
+        for y in 10..60 {
+            for x in 220..290 {
+                person.set(x, y, 255);
+            }
+        }
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Person, person);
+        let fr = frame(&s, w, h);
+        let plane = DepthGrid::of(&s).unwrap().plane(&fr, w, h, &Plane::new(0, 0));
+        let o = fr.norm_to_out(w, h).apply(subject_point(&src, &s, Some(&mattes)).unwrap());
+        let shown = plane.data[(o.y as usize).min(h - 1) * w + (o.x as usize).min(w - 1)];
+        let read = depth_at(&s, subject_photo_point(&src, &s, Some(&mattes)).unwrap()).unwrap() as f32;
+        assert!((shown - read).abs() < 0.01, "rendered {shown} vs read {read}");
     }
 }
