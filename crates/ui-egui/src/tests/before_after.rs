@@ -154,7 +154,7 @@ fn animation_view(mode: BeforeAfter, zoom: Zoom) -> AnimationView {
     h.app.ui.before_after = BeforeAfter::Off;
     h.app.ui.zoom = zoom;
     h.app.ui.pan = (0.5, 0.5);
-    h.app.ui.click_zoom = 300;
+    h.app.ui.click_zoom = crate::state::ClickZoom::Fixed(300);
     assert!(h.settle(SETTLE), "the single photo's source and Main render settle");
     h.app.ui.before_after = mode;
     assert!(h.settle(SETTLE), "both pane renders settled");

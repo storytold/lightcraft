@@ -855,15 +855,14 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "view.zoom100" => {
-            app.ui.zoom = Zoom::Percent(100.0);
+            app.set_manual_zoom(Zoom::Percent(100.0));
             Ok(Value::Null)
         }
         "view.zoomToggle" => {
             // the same ratio a click on the photo zooms to; zooming in centres on the camera's focus
             // point when the photo has one (View ▸ Loupe Overlay ▸ Zoom to Focus Point)
             let zoom_in = app.ui.zoom == Zoom::Fit;
-            app.ui.zoom = if zoom_in { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
-            app.ui.zoom_anim = true;
+            app.toggle_zoom();
             if zoom_in
                 && app.ui.settings.zoom_to_focus
                 && let Some(pan) = app.session.active().and_then(|id| crate::panels::detail::focus_pan(app, id))
@@ -882,15 +881,20 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "view.clickZoom" => {
-            // {ratio?: 1|2|3|4|8} → {ratio}
-            if let Some(r) = p.get("ratio").and_then(Value::as_f64) {
-                let pct = (r * 100.0).round() as u32;
-                if !crate::state::CLICK_ZOOMS.contains(&pct) {
-                    return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4 or 8)")));
-                }
-                app.ui.click_zoom = pct;
+            use crate::state::ClickZoom;
+            if let Some(ratio) = p.get("ratio") {
+                app.ui.click_zoom = if ratio.as_str() == Some("lastUsed") {
+                    ClickZoom::LastUsed
+                } else if let Some(pct) = ratio.as_f64().map(|r| (r * 100.0).round() as u32).filter(|pct| crate::state::CLICK_ZOOMS.contains(pct)) {
+                    ClickZoom::Fixed(pct)
+                } else {
+                    return Some(Err(format!("view.clickZoom: ratio {ratio} (1, 2, 3, 4, 8 or lastUsed)")));
+                };
             }
-            Ok(json!({"ratio": app.ui.click_zoom / 100}))
+            Ok(match app.ui.click_zoom {
+                ClickZoom::Fixed(pct) => json!({"ratio": pct / 100}),
+                ClickZoom::LastUsed => json!({"ratio": "lastUsed"}),
+            })
         }
         "view.zoomIn" | "view.zoomOut" => {
             let steps = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0];
@@ -903,7 +907,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             } else {
                 steps.iter().rev().find(|s| **s < cur).copied().unwrap_or(0.0)
             };
-            app.ui.zoom = if next == 0.0 { Zoom::Fit } else { Zoom::Percent(next) };
+            app.set_manual_zoom(if next == 0.0 { Zoom::Fit } else { Zoom::Percent(next) });
             Ok(Value::Null)
         }
         "view.thumbSizeUp" | "view.thumbSizeDown" => {
@@ -947,7 +951,9 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 },
                 None => app.ui.pan,
             };
-            app.ui.zoom = zoom;
+            if p.get("zoom").is_some() {
+                app.set_manual_zoom(zoom);
+            }
             app.ui.pan = pan;
             app.ui.zoom_anim = false;
             Ok(json!({"zoom": zoom, "pan": pan}))

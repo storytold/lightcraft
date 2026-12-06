@@ -495,6 +495,42 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
 }
 
 #[test]
+fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
+    use lightcraft_ui_egui::state::Zoom;
+    use serde_json::json;
+
+    let d = dir("click-zoom-reload");
+    let path = d.join("ui.json");
+    // Older versions saved the fixed ratio in percent.
+    std::fs::write(&path, br#"{"view":"detail","clickZoom":300}"#).unwrap();
+    let open = || {
+        let (ui, warning, _) = load_prefs_at(&path, false);
+        assert!(warning.is_none(), "{warning:?}");
+        let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+        app.ui = ui.unwrap();
+        app
+    };
+    let mut app = open();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(300.0));
+    app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    app.run("view.navigate", json!({"zoom": {"percent": 67.375}})).unwrap();
+    app.run("view.zoomFit", json!({})).unwrap();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(67.375));
+    app.run("view.zoomToggle", json!({})).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+    writer.save(&app).unwrap();
+    drop(app);
+
+    let mut reopened = open();
+    assert_eq!(reopened.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
+    reopened.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(reopened.ui.zoom, Zoom::Percent(100.0));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn docking_survives_native_settings_file_reload() {
     use lightcraft_ui_egui::docking::Panel;
     let d = dir("docking-reload");
