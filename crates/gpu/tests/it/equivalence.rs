@@ -1737,3 +1737,40 @@ fn device_histogram_is_exact() {
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
 }
+
+/// Issue #5147: an imported camera profile's curve, per channel in linear ProPhoto
+/// (`SourceInfo::camera_tone_rgb`), renders the same on the GPU as on the CPU.
+#[test]
+fn profile_tone_curve_per_channel() {
+    // an S-shaped curve with a toe, like a camera profile's `ProfileToneCurve`
+    let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, (s(x) / s(1.0)).min(0.9995)]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: true, ..Default::default() };
+    // saturated reds and oranges at several levels, a few greys and blues, some above white
+    let mut src = Rgb32f::filled(64, 64, [0.0; 3]);
+    for (i, p) in src.data.iter_mut().enumerate() {
+        let (x, y) = ((i % 64) as f32 / 63.0, (i / 64) as f32 / 63.0);
+        let level = 0.02 + 1.4 * x;
+        *p = match (y * 4.0) as usize {
+            0 => [level, level * 0.15, level * 0.05],
+            1 => [level, level * 0.45, level * 0.1],
+            2 => [level * 0.2, level * 0.3, level],
+            _ => [level; 3],
+        };
+    }
+    let src = Arc::new(src);
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(64, 64);
+    let cpu = render(&src, &info, &s, &req).image;
+    let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without CPU fallback").image;
+    let (_, max, _) = diff(&cpu, &gpu);
+    assert!(max <= 1, "CPU and GPU differ by {max} levels");
+    // and it is not the luminance tone map
+    let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info }, &s, &req).image;
+    let (_, max, _) = diff(&cpu, &lum);
+    assert!(max > 4, "the per-channel curve renders like the luminance one");
+}

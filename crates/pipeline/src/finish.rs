@@ -262,6 +262,9 @@ pub struct FinishParams {
     /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
     /// CPU and GPU use its tables in place of the normal tone map.
     pub proraw: Option<crate::proraw::ProRawMap>,
+    /// The tone map runs per channel in linear ProPhoto RGB ([`profile_rgb_tone`]): the camera curve
+    /// is an imported profile's ([`SourceInfo::camera_tone_rgb`]) and no ProRAW chain replaces it.
+    pub tone_rgb: bool,
     /// Highlights / Shadows as Lightroom applies them there, after the tone map; the base plane is
     /// then the neighbourhood blur ([`crate::proraw::LR_CONTEXT_SIGMA`]) and `hl` / `sh` are 0.
     pub lr_hs: Option<crate::proraw::LrHs>,
@@ -354,6 +357,8 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        // `base_tone` takes the camera curve exactly when the source is a raw with one
+        let tone_rgb = proraw.is_none() && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         FinishParams {
             peak,
             calib: if calibration { crate::colorops::calibration_matrix(&s.calibration) } else { None },
@@ -372,6 +377,7 @@ impl FinishParams {
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
             proraw,
+            tone_rgb,
             lr_hs,
             clar,
             tex,
@@ -626,6 +632,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
+                None if fp.tone_rgb => profile_rgb_tone(&fp.tone, c, peak),
                 None => luminance_tone(&fp.tone, c, peak),
             };
 
@@ -846,7 +853,31 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
-    let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    let d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    chroma_and_peak(tone, d, o, peak)
+}
+
+/// Linear Rec.2020 ↔ linear ProPhoto RGB, the space Adobe applies a profile's tone curve in.
+static PROPHOTO: std::sync::LazyLock<([[f32; 3]; 3], [[f32; 3]; 3])> = std::sync::LazyLock::new(crate::light_v3::prophoto_matrices);
+
+/// The tone map as Adobe applies a camera profile's `ProfileToneCurve` (DNG SDK `RefBaselineRGBTone`): in
+/// linear ProPhoto RGB the largest and smallest channel go through the curve and the middle one keeps its
+/// relative position between them (hue-preserving, as [`crate::proraw`]'s `tone_rgb`). A contrasty curve
+/// spreads a saturated colour's channels apart, which a luminance curve doesn't: with Adobe's Camera Standard
+/// profiles, flash-lit reds came out about 13 C* duller than Camera Raw's (issue #5147). Then the curve's
+/// chroma scale and the desaturation above `peak`, as [`luminance_tone`].
+fn profile_rgb_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+    let (to, from) = &*PROPHOTO;
+    let p = mul3(to, c);
+    let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+    let (th, tl) = (tone.apply(hi), tone.apply(lo));
+    let q = if hi - lo > 1e-9 { p.map(|v| tl + (th - tl) * (v - lo) / (hi - lo)) } else { [th; 3] };
+    let d = mul3(from, q);
+    chroma_and_peak(tone, d, luminance_2020(d), peak)
+}
+
+/// The curve's chroma scale around display luminance `o`, then desaturation towards `o` above `peak`.
+fn chroma_and_peak(tone: &ToneMap, mut d: [f32; 3], o: f32, peak: f32) -> [f32; 3] {
     let k = tone.chroma_scale(o);
     if k != 1.0 {
         d = d.map(|v| o + (v - o) * k);
@@ -1024,6 +1055,41 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    /// An S-shaped camera curve (scene → display luminance) with a toe, like a camera profile's
+    /// `ProfileToneCurve`: `x^1.6 / (x^1.6 + 0.25^1.6)`, scaled to reach white at 1.
+    fn contrasty_curve() -> crate::tone::CameraTone {
+        let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
+        crate::tone::CameraTone::new(std::array::from_fn(|i| {
+            let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+            [x, (s(x) / s(1.0)).min(0.9995)]
+        }))
+        .unwrap()
+    }
+
+    /// Issue #5147: an imported profile's curve runs per channel in linear ProPhoto as Adobe applies it
+    /// (`RefBaselineRGBTone`). A grey renders as on luminance; a saturated red comes out more saturated, with the
+    /// largest and smallest ProPhoto channels each on the curve.
+    #[test]
+    fn profile_curves_run_per_channel_like_adobe() {
+        let curve = contrasty_curve();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 1.0);
+        let grey = [0.18f32; 3];
+        let (lum, rgb) = (luminance_tone(&tone, grey, 1.0), profile_rgb_tone(&tone, grey, 1.0));
+        assert!(lum.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-4), "grey: {lum:?} vs {rgb:?}");
+        let (to, from) = &*PROPHOTO;
+        let red = mul3(from, [0.30, 0.06, 0.03]);
+        // HSV saturation in ProPhoto: (max − min) / max, whatever the brightness
+        let saturation = |c: [f32; 3]| {
+            let p = mul3(to, c);
+            let max = p[0].max(p[1]).max(p[2]);
+            (max - p[0].min(p[1]).min(p[2])) / max
+        };
+        let (lum, rgb) = (luminance_tone(&tone, red, 1.0), profile_rgb_tone(&tone, red, 1.0));
+        assert!(saturation(rgb) > saturation(lum) + 0.02, "red: per channel {rgb:?}, on luminance {lum:?}");
+        let p = mul3(to, rgb);
+        assert!((p[0] - tone.apply(0.30)).abs() < 1e-4 && (p[2] - tone.apply(0.03)).abs() < 1e-4, "{p:?}");
+    }
 
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
