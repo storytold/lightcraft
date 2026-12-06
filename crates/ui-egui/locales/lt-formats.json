@@ -355,5 +355,11 @@
   "Add “{keyword}” to {n} photo{}": "Pridėti „{keyword}“ prie nuotraukų ({n}{:.0})",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Taisyklė {n} iš {m}: {what}. Perkelkite rodyklių klavišais",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupė {n} iš {m}: atitikimas {mode}, viduje: {count}. Perkelkite rodyklių klavišais",
-  ", rating {} of 5": ", įvertinimas {} iš 5"
+  ", rating {} of 5": ", įvertinimas {} iš 5",
+  "Location {n}": "Vieta {n}",
+  "In private location “{name}”": "Privačioje vietoje „{name}“",
+  "{n} photos without GPS": "Nuotraukų be GPS: {n}",
+  "Group of {n} photos, {selected} selected": "Nuotraukų grupė: {n}; pasirinkta: {selected}",
+  "Set the location of {n} photos": "Nustatyti vietą {n} nuotraukoms",
+  "{size} MB, {n} tiles": "Žemėlapio plytelių: {n} (užima {size} MB)"
 }
