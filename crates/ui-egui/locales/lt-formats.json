@@ -361,5 +361,11 @@
   "{n} photos without GPS": "Nuotraukų be GPS: {n}",
   "Group of {n} photos, {selected} selected": "Nuotraukų grupė: {n}; pasirinkta: {selected}",
   "Set the location of {n} photos": "Nustatyti vietą {n} nuotraukoms",
-  "{size} MB, {n} tiles": "Žemėlapio plytelių: {n} (užima {size} MB)"
+  "{size} MB, {n} tiles": "Žemėlapio plytelių: {n} (užima {size} MB)",
+  "Removing fringes… {pct}%": "Šalinami spalviniai pakraščiai… {pct}%",
+  "AI Defringe failed: {why}": "Nepavyko pašalinti spalvinių pakraščių naudojant DI: {why}",
+  "Licence: {licence}": "Licencija: {licence}",
+  "{name} ({version})": "{name} (versija {version})",
+  "{name} (unavailable)": "{name} (nepasiekiamas)",
+  "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.": "Parodo modelio {} naudojimo sąlygas, tada jį atsisiunčia iš {host}, įdiegia ir nustato kaip numatytąjį. Daugiau nieko nesiunčiama."
 }
