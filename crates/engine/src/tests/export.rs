@@ -1109,10 +1109,10 @@ fn remove_location_refuses_original_image_with_truncated_xmp_inventory() {
     for i in 0..2200 {
         packet.push_str(&format!("<lc:leaf{i} lc:att=\"v\"/>"));
     }
-    packet.push_str("</lc:root>");
     for _ in 0..4 {
         packet.push_str(&format!("</lc:{level}>"));
     }
+    packet.push_str("</lc:root>");
     // Whatever the deep block left unspent is below one leaf key: powers of two drain it without
     // overshooting the budget (a key larger than what remains is skipped, not charged).
     for n in [512usize, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
