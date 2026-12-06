@@ -2071,3 +2071,48 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+/// Lightroom stores `0000-00-00T00:00:00` for an "Unknown Date" photo. Importing it twice used to fail the whole
+/// batch on the second import, when `SetCaptured` refused the value (#5001); now the date is skipped with a warning.
+#[test]
+fn a_zeroed_capture_date_is_skipped_with_a_warning_instead_of_failing_the_import() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    data.photos[1].image.insert("captureTime".into(), json!(ZERO));
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // the second import finds the photos in the library and sets their capture time again
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photos().count() >= 2);
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    for r in [&first, &second] {
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains(ZERO));
+        assert!(warned, "{r}");
+    }
+}
+
+/// A library record that an earlier release stored with the zeroed date (#5001) imports again: the
+/// unreadable date is cleared with a warning instead of `SetCaptured` refusing the whole batch.
+#[test]
+fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // what an earlier release left: the zeroed value stored unchecked on the photo record
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(ZERO.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    for photo in &mut data.photos {
+        photo.image.insert("captureTime".into(), json!(ZERO));
+    }
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photo(id).is_some_and(|p| p.captured.is_none()), "the unreadable date is cleared");
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    let warned = second["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
+    assert!(warned, "{second}");
+}
