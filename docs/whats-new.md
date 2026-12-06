@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### Albums sort by capture date again
+- An album sorted by Capture Date, with no filter on, listed its photos in the order they were added to the album, and
+  descending only reversed that. It now lists them by capture date, as All Photos, folders and smart albums do
+  (issues #4411 and #5143).
+
 ### Local folders forget untouched raws again
 - Raws you only browsed under Local with LightCraft 0.2.0 or older, and never changed, are forgotten again once their
   folder hasn't been browsed for the days set in Settings ▸ Performance ▸ Forget unchanged photos (issue #4255):
