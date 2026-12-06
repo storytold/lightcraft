@@ -1237,7 +1237,15 @@ fn histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize,
     let v: Vec<u32> = cx.read(&bins, 4 * Histogram::BINS + 1);
     let part = |k: usize| v.get(k * Histogram::BINS..(k + 1) * Histogram::BINS).map_or_else(|| vec![0; Histogram::BINS], <[u32]>::to_vec);
     // (SDR bins: an HDR edit's histogram is made after the render, `media::develop`)
-    Histogram { r: part(0), g: part(1), b: part(2), luma: part(3), total: v.get(4 * Histogram::BINS).copied().unwrap_or(0), hdr: None }
+    Histogram {
+        r: part(0),
+        g: part(1),
+        b: part(2),
+        luma: part(3),
+        total: v.get(4 * Histogram::BINS).copied().unwrap_or(0),
+        hdr: None,
+        hdr_union: None,
+    }
 }
 
 /// Noise reduction (`local::denoise`). `colour_noise`: the whole frame's noise model for the joint colour
