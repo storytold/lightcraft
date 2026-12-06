@@ -4625,3 +4625,68 @@ fn dark_tone_fallback_keeps_unextended_fit_when_held_out_shadows_disagree() {
         extended.apply(0.0008)
     );
 }
+
+#[test]
+fn profile_tone_toe_extension_follows_independent_dark_samples() {
+    // 1. Pooled linear dark samples below knot[0] paired with convex midtones: the independent
+    // dark holdout must reject toe extrapolation that darkens shadows away from y = x.
+    let linear_shadow_samples: Vec<([f64; 3], f64)> = (0..9216)
+        .map(|i| {
+            if i < 120 {
+                let x = 0.002 + (i as f64 / 119.0) * 0.012;
+                ([x; 3], x)
+            } else {
+                let t = ((i - 120) * 7919 % 9096) as f64 / 9095.0;
+                let x = 0.015 + t * 0.40;
+                let y = (0.015 * (x / 0.015).powf(1.8)).min(0.84);
+                ([x; 3], y)
+            }
+        })
+        .collect();
+    let kept = fit_profile_tone(&linear_shadow_samples, &Mat3::IDENTITY).expect("pooled curve with linear shadows");
+    let bent = extend_toe(&kept);
+    assert_ne!(bent, kept, "unconstrained extend_toe would bend the pooled curve below knot[0]");
+    assert!(
+        (kept.apply(0.006) - 0.006).abs() < (bent.apply(0.006) - 0.006).abs() * 0.5,
+        "pooled dark holdout must keep the unextended fit at 0.006: kept {} vs bent {}",
+        kept.apply(0.006),
+        bent.apply(0.006)
+    );
+
+    // 2. Pooled convex dark samples below knot[0] agree with midtone convexity: keep the extension.
+    let convex_curve = |x: f64| 0.92 * (x / (x + 0.14)).powf(1.7);
+    let convex_samples: Vec<([f64; 3], f64)> = (0..9216)
+        .map(|i| {
+            let x = if i < 120 {
+                0.008 + (i as f64 / 119.0) * 0.022
+            } else {
+                let t = ((i - 120) * 7919 % 9096) as f64 / 9095.0;
+                0.032 + t * 0.50
+            };
+            ([x; 3], convex_curve(x))
+        })
+        .collect();
+    let extended = fit_profile_tone(&convex_samples, &Mat3::IDENTITY).expect("pooled curve with convex shadows");
+    let raw_chord_at_008 = (convex_curve(0.035) * (0.008 / 0.035)) as f32;
+    let target_008 = convex_curve(0.008) as f32;
+    assert!(
+        (extended.apply(0.008) - target_008).abs() < (raw_chord_at_008 - target_008).abs() * 0.5,
+        "correlated convex dark holdout must keep the extended toe at 0.008: got {} vs target {target_008} (chord {raw_chord_at_008})",
+        extended.apply(0.008)
+    );
+
+    // 3. Too few dark samples to qualify for a holdout: preserve the existing toe-extension fallback.
+    let sparse_bright: Vec<([f64; 3], f64)> = (0..512)
+        .map(|i| {
+            let x = 0.03 + (i as f64 / 511.0) * 0.52;
+            ([x; 3], convex_curve(x))
+        })
+        .collect();
+    let fallback = fit_profile_tone(&sparse_bright, &Mat3::IDENTITY).expect("sparse bright pooled curve");
+    assert!(fallback.knots()[0][0] < 0.02, "fallback must still extend convex toes when too few dark samples qualify: {:?}", fallback.knots()[0]);
+    assert!(
+        (fallback.apply(0.008) - target_008).abs() < (raw_chord_at_008 - target_008).abs() * 0.5,
+        "fallback extension must move closer to the convex toe at 0.008: got {} vs target {target_008}",
+        fallback.apply(0.008)
+    );
+}

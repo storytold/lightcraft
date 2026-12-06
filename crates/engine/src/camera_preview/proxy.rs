@@ -5,7 +5,7 @@ use super::look_fit::{
     vignetting_amount_from_gains, without_clipped,
 };
 use super::mono::monochrome;
-use super::pairs::{collect_pairs, fit_matrix, luma};
+use super::pairs::{PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, fit_matrix, luma, rank_correlation_ties};
 use super::tone::{extend_toe, fit_tone};
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
@@ -715,7 +715,41 @@ fn tone_sample(input: [f32; 3], output: [f32; 3]) -> bool {
 /// Active D-Lighting aside, which it averages). Luminance is taken with negative channels kept, as the render feeds
 /// the curve (raw decoding keeps them, `files::CameraColourModel`).
 pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Option<CameraTone> {
-    fit_tone(samples.iter().map(|(x, y)| (luma(matrix.apply(*x)), *y)).filter(|(x, _)| *x > 0.0).collect()).map(|tone| extend_toe(&tone))
+    let pairs: Vec<(f64, f64)> = samples.iter().map(|(x, y)| (luma(matrix.apply(*x)), *y)).filter(|(x, _)| *x > 0.0).collect();
+    let full = fit_tone(pairs.clone())?;
+    let full_extended = extend_toe(&full);
+    if full_extended == full {
+        return Some(full);
+    }
+    // Validate toe extrapolation on an independent held-out third so pooled dark samples that
+    // disagree with midtone convexity keep the unextended fit; keep the extension fallback when
+    // too few correlated dark samples qualify.
+    let training: Vec<(f64, f64)> = pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, &p)| p).collect();
+    let Some(raw) = fit_tone(training) else {
+        return Some(full_extended);
+    };
+    let extended = extend_toe(&raw);
+    if extended == raw {
+        return Some(raw);
+    }
+    let x0 = f64::from(raw.knots()[0][0]);
+    let below: Pairs = pairs.iter().step_by(3).filter(|&&(x, _)| x < x0).map(|&(x, y)| ([x; 3], [y; 3])).collect();
+    let held = if below.len() >= 16 && rank_correlation_ties(&below) >= PARTIAL_MIN_RANK_CORRELATION {
+        below
+    } else {
+        let dark = pairs.iter().filter(|(_, y)| *y < 0.015).count();
+        let dark_held: Pairs = pairs.iter().step_by(3).filter(|(_, y)| *y < 0.015).map(|&(x, y)| ([x; 3], [y; 3])).collect();
+        if dark >= 96 && dark_held.len() >= 32 && rank_correlation_ties(&dark_held) >= PARTIAL_MIN_RANK_CORRELATION {
+            dark_held
+        } else {
+            return Some(full_extended);
+        }
+    };
+    let error = |tone: &CameraTone| -> f64 {
+        held.iter().map(|(x, y)| (f64::from(tone.apply(x[0] as f32)).max(0.0).powf(1.0 / 2.2) - y[0].max(0.0).powf(1.0 / 2.2)).powi(2)).sum()
+    };
+    let after = error(&extended);
+    Some(if after.is_finite() && after < error(&raw) { extended } else { raw })
 }
 
 /// `photo`'s tone curve where its JPEG taught it, `pooled`'s past that: from the photo's last knot it fades over
