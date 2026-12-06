@@ -87,3 +87,23 @@ fn a_broken_cube_says_why() {
     assert!(t.contains("1 profile") && t.contains("Broken"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// CodeRabbit on #4884: a folder is searched for presets whatever its name ends with, so one called
+/// `Session.icc` is not taken for a camera profile file and its `.xmp` preset still imports.
+#[test]
+fn a_folder_named_like_a_camera_profile_still_gives_its_presets() {
+    let dir = temp_dir("icc-folder");
+    let folder = dir.join("Session.icc");
+    std::fs::create_dir_all(&folder).unwrap();
+    let preset = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+         <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+           crs:PresetType="Normal" crs:Name="Bright" crs:UUID="b1" crs:Exposure2012="+0.50"/>
+        </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(folder.join("Bright.xmp"), preset).unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&folder]);
+    assert_eq!(r["ok"], true, "{r}");
+    let imported = r["result"]["imported"].as_array().map_or(0, Vec::len);
+    assert_eq!(imported, 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
