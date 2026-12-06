@@ -121,6 +121,7 @@ mod rating;
 mod recheck;
 mod reduce_motion;
 mod rename_person;
+mod render_dng;
 mod rules_editor;
 mod rules_reorder;
 mod sam_setup;

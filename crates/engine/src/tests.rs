@@ -58,6 +58,7 @@ mod print;
 mod process;
 mod recheck;
 mod relocate;
+mod render_dng;
 mod saved_locations;
 mod segment;
 mod settings_files;
