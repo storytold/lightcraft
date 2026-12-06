@@ -329,6 +329,8 @@ fn local_records_of_library_photos_files_are_forgotten() {
     let mut s = open(&lib, &clock);
     s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
     std::fs::rename(&old, &new).unwrap();
+    // a file only browsed there, which the library doesn't have: its record is not doubled
+    png(&new.join("c.png"), 3);
     s.execute("library.browse", &json!({"path": new.to_string_lossy()})).unwrap();
     let rated = s.catalog.photos().find(|p| p.local && p.file_name == "b.png").unwrap().id;
     s.selection = Selection::single(rated);
@@ -350,11 +352,11 @@ fn local_records_of_library_photos_files_are_forgotten() {
     // (the preference is never: doubled records go anyway)
     s.execute("library.preferences", &json!({"forgetLocalDays": 0})).unwrap();
     assert_eq!(s.execute("library.forgetLocal", &json!({"dryRun": true})).unwrap()["doubled"], 1);
-    assert_eq!(local_paths(&s), ["a.png", "b.png"], "a dry run changes nothing");
+    assert_eq!(local_paths(&s), ["a.png", "b.png", "c.png"], "a dry run changes nothing");
     s.close_library().unwrap();
     drop(s);
     let s = open(&lib, &clock);
-    assert_eq!(local_paths(&s), ["b.png"], "the rated record stays");
+    assert_eq!(local_paths(&s), ["b.png", "c.png"], "the rated record stays, and so does one the library has no file of");
     assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 2, "the library's photos stay");
     assert!(new.join("a.png").exists(), "no file is touched");
     let _ = std::fs::remove_dir_all(&root);

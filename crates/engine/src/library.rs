@@ -977,7 +977,7 @@ impl Session {
             lock: lock.take(),
         });
         // a file has one record: untouched Local records of library photos' files go (journaled at once)
-        if self.forget_doubled_local(false) > 0 {
+        if self.forget_doubled_local(false, &[]) > 0 {
             self.compact_soon();
         }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
