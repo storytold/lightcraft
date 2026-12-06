@@ -383,5 +383,6 @@
   " · {} without a backup copy": " · be atsarginės kopijos: {}",
   "Keyword slot {n}, empty": "Raktažodžio vieta {n} – tuščia",
   "All {n} selected photos get this time.": "Visoms {n} pasirinktoms nuotraukoms bus nustatytas šis laikas.",
-  "{next} was not imported: {e}": "Nepavyko importuoti „{next}“: {e}"
+  "{next} was not imported: {e}": "Nepavyko importuoti „{next}“: {e}",
+  "within {d} of {lat}, {lon}": "ne toliau kaip per {d} nuo taško {lat}, {lon}"
 }
