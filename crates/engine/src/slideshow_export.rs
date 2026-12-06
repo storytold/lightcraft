@@ -432,6 +432,35 @@ impl Drop for PartFile {
     }
 }
 
+/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process. Two exports
+/// writing one folder at once would take each other's `.part` and `.prev` files (#4676 review),
+/// so the second is refused until the first has named its files or put the folder back.
+static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A folder one export holds ([`claim_folder`]) until it is dropped.
+pub(crate) struct FolderClaim(PathBuf);
+
+/// Holds `folder` (made if it isn't there) for one export, before its first file is staged; another
+/// export in this process holding it refuses this one. Hold the claim until the files have their
+/// names or the export has failed: declared before the staged files, it is dropped after them.
+pub(crate) fn claim_folder(folder: &Path) -> Result<FolderClaim, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    // one folder however it is spelt (`a/./b`, a link to it)
+    let key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.contains(&key) {
+        return Err(format!("{}: another export is writing JPEG files into this folder; try again when it has finished", folder.display()));
+    }
+    held.push(key.clone());
+    Ok(FolderClaim(key))
+}
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| p != &self.0);
+    }
+}
+
 /// `<file>.prev`: where a file that [`commit_all`] replaces waits until every file has its name.
 fn prev_name(target: &Path) -> PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_os_string();
@@ -665,6 +694,8 @@ impl Prepared {
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
         let mut skipped = 0;
+        // the folder is this export's until its files have their names (dropped after `parts`)
+        let _claim = claim_folder(&dir)?;
         let mut parts = Vec::new();
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);

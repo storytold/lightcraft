@@ -11,7 +11,7 @@ use super::{MAX_JOB_PAGES, PageRaster, PrintJob};
 use crate::originals::OriginalGuard;
 use crate::print_color::PrintColorJob;
 use crate::print_pdf::ImageData;
-use crate::slideshow_export::{FileOps, PartFile, commit_all, file_name_prefix};
+use crate::slideshow_export::{FileOps, PartFile, claim_folder, commit_all, file_name_prefix};
 use lightcraft_color::transfer::encode_srgb8;
 use lightcraft_color::{REC2020, SRGB};
 use lightcraft_pipeline::OutputSpace;
@@ -116,7 +116,8 @@ pub struct WrittenJpegs {
 /// waits at `<file>.prev` meanwhile. A failure, or `cancelled`, removes this print's files and
 /// moves each replaced file back. If one of those steps fails as well, the error names the file
 /// of this print that is left and the `.prev` file that holds what it replaced. `guard` keeps an
-/// original from being replaced.
+/// original from being replaced. Another JPEG export writing into `folder` (a slideshow's, or
+/// another print) refuses this one until it has finished ([`claim_folder`]).
 pub fn write_jpegs(
     pages: &[PageRaster],
     job: &PrintJob,
@@ -134,6 +135,8 @@ pub fn write_jpegs(
     let color = PrintColorJob::new(&job.color)?;
     color.jpeg_ready()?;
     let digits = pages.len().to_string().len().max(3);
+    // the folder is this print's until its files have their names (dropped after `parts`)
+    let _claim = claim_folder(folder)?;
     let mut parts = Vec::with_capacity(pages.len());
     let mut bytes = 0usize;
     for (i, page) in pages.iter().enumerate() {
@@ -416,6 +419,30 @@ mod tests {
         };
         assert_eq!(commit_all(staged(), &guard, &FileOps { rename: FileOps::REAL.rename, remove: &remove }).unwrap(), Vec::<String>::new());
         assert_eq!(listing(), names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two JPEG exports never write one folder at once (#4676 review): while one holds it, another
+    /// (print's or a slideshow's) is refused before it stages a file, however the folder is spelt,
+    /// and the folder is free again once the first has finished, failed or been cancelled.
+    #[test]
+    fn a_folder_another_export_is_writing_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pages = [raster(40, 30, [255, 255, 255])];
+        let job = PrintJob::default();
+        let guard = OriginalGuard::default();
+        let held = claim_folder(&dir).unwrap();
+        for spelt in [dir.clone(), dir.join(".")] {
+            let err = write_jpegs(&pages, &job, &spelt, "Proofs", &guard, &|| false).unwrap_err();
+            assert!(err.contains("another export is writing JPEG files"), "{err}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing staged");
+        drop(held);
+        assert_eq!(write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap().files.len(), 1);
+        // a failed or cancelled print lets the folder go too
+        assert!(write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| true).is_err());
+        drop(claim_folder(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
