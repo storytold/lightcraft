@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use lightcraft_develop::{BrushStroke, DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+use lightcraft_develop::{BrushStroke, DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, RedEye, SegMask, Spot, SpotMode};
 use lightcraft_geom::{CropGeometry, Point, Rect};
 use lightcraft_raster::{Rgb32f, Rgba8};
 
@@ -195,6 +195,91 @@ fn an_old_mask_stays_where_it_was_drawn_on_the_corrected_frame() {
 #[test]
 fn an_ai_mask_stays_on_the_content_under_every_geometry_change() {
     check("object", subject());
+}
+
+/// Where the corrected frame of `s` shows the photo's point [`MARK`] (normalized): where a user
+/// puts a spot or a red eye on it.
+fn mark_shown(s: &DevelopSettings) -> Point {
+    let at = mark_at(s);
+    let frame = crate::geometry::Frame::new(W, H, s, true);
+    let (w, h) = frame.fit(W, H);
+    frame.out_to_norm(w, h).apply(Point::new(at.0, at.1))
+}
+
+/// The matte of `s`'s mask 1 on the photo grid ([`crate::photo_mask`]).
+fn photo_matte(src: &Rgb32f, s: &DevelopSettings) -> lightcraft_raster::Plane {
+    crate::photo_mask(src, &SourceInfo::default(), s, &RenderRequest::fit(W, H), 1).expect("a matte")
+}
+
+/// A photo matte's guide is the photo before the flips and the warp, retouched where the render
+/// retouches it: a red eye corrected on the shown photo darkens its pupil on the photo, not where
+/// a flip or a warp shows it (review of #3874).
+#[test]
+fn a_photo_matte_sees_a_red_eye_corrected_where_it_is_on_the_photo() {
+    let (mx, my) = (MARK.0 * W as f64, MARK.1 * H as f64);
+    let src = Rgb32f::from_fn(W, H, |x, y| if (x as f64 + 0.5 - mx).hypot(y as f64 + 0.5 - my) < 4.0 { [0.5, 0.02, 0.02] } else { [0.18; 3] });
+    let l = W.max(H) as f64;
+    let changes: [(&str, fn(&mut DevelopSettings)); 3] = [
+        ("flip", |s| s.crop.flip_h = true),
+        ("flip vertical", |s| s.crop.flip_v = true),
+        // (far enough that the pupil on the photo is outside the ellipse the warp shows)
+        ("offset", |s| s.geometry.offset_x = 40.0),
+    ];
+    for (what, change) in changes {
+        let mut s = DevelopSettings::default();
+        change(&mut s);
+        let at = mark_shown(&s);
+        // darker than the grey and the red pupil alike: only a corrected pupil
+        s.masks = with_mask(MaskShape::LuminanceRange { lo: 0.0, hi: 0.2, lo_feather: 0.0, hi_feather: 0.05 }).masks;
+        s.red_eye.push(RedEye { center: at, rx: 10.0 / l, ry: 10.0 / l, darken: 100.0, ..Default::default() });
+        let m = photo_matte(&src, &s);
+        assert!(m.data.iter().any(|v| *v > 0.5), "{what}: no corrected pupil on the photo");
+        let c = centroid(m.width, m.data.iter().map(|v| f64::from(*v)));
+        assert!((c.0 - mx).hypot(c.1 - my) < 1.5, "{what}: the corrected pupil is at {c:?}, the pupil at {:?}", (mx, my));
+    }
+}
+
+/// A spot that heals a mark on the shown photo heals it in a photo matte's guide too, whose grid
+/// is the photo before the flips and the warp: moved back with the warp, and grown or shrunk as the
+/// warp shrinks or grows the photo there (review of #3874).
+#[test]
+fn a_photo_matte_sees_a_spot_heal_its_mark_under_a_warp() {
+    let src = marked(true);
+    let l = W.max(H) as f64;
+    // (how much the warp shows the photo larger near the mark: the spot's radius on the shown photo)
+    let changes: [(&str, fn(&mut DevelopSettings), f64); 4] = [
+        ("offset", |s| s.geometry.offset_x = 40.0, 1.0),
+        ("scale", |s| s.geometry.scale = 50.0, 0.5),
+        (
+            "perspective",
+            |s| {
+                s.geometry.vertical = 25.0;
+                s.geometry.rotate = 4.0;
+            },
+            1.0,
+        ),
+        ("flip", |s| s.crop.flip_h = true, 1.0),
+    ];
+    for (what, change, shown) in changes {
+        let mut s = DevelopSettings::default();
+        change(&mut s);
+        let at = mark_shown(&s);
+        // brighter than the grey: only the mark
+        s.masks = with_mask(MaskShape::LuminanceRange { lo: 0.7, hi: 1.0, lo_feather: 0.05, hi_feather: 0.0 }).masks;
+        let before: f32 = photo_matte(&src, &s).data.iter().sum();
+        assert!(before > 5.0, "{what}: the matte selects the mark");
+        // a spot 4 px across on the photo (the mark is 2.5), cloning plain grey over it
+        s.spots.push(Spot {
+            mode: SpotMode::Clone,
+            points: vec![at],
+            size: 4.0 * shown / l,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.0, 0.3)),
+        });
+        let after: f32 = photo_matte(&src, &s).data.iter().sum();
+        assert!(after < 0.05 * before, "{what}: the spot heals the mark the matte sees ({before} -> {after})");
+    }
 }
 
 /// A brush point the warp can't place lays no dab, rather than one at its unwarped place, which
