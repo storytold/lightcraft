@@ -81,6 +81,7 @@ pub struct TextField<'a> {
     begin_edit: bool,
     rows: Option<usize>,
     saves: Option<SaveWith<'a>>,
+    password: bool,
 }
 
 type SaveWith<'a> = Box<dyn FnOnce(&str) -> Option<Save> + 'a>;
@@ -291,6 +292,7 @@ impl<'a> TextField<'a> {
             begin_edit: false,
             rows: None,
             saves: None,
+            password: false,
         }
     }
 
@@ -332,6 +334,12 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Show dots instead of the text (a secret): Copy and Cut put nothing on the clipboard.
+    pub fn password(mut self, on: bool) -> Self {
+        self.password = on;
+        self
+    }
+
     /// Select all the text when the field takes focus, so typing replaces it (names, numbers).
     pub fn select_on_focus(mut self, on: bool) -> Self {
         self.select_on_focus = on;
@@ -368,10 +376,17 @@ impl<'a> TextField<'a> {
         let name = self.label.clone().or_else(|| self.hint.clone()).unwrap_or_default();
         let widget = self.widget;
         let multiline = self.multiline;
+        // a password's text before this pass: a Cut in it takes the text away before the clipboard sees it
+        let secret = self.password.then(|| self.text.clone()).filter(|s| !s.is_empty());
+        // clipboard writes queued before the field draws belong to other widgets
+        let queued = ui.ctx().output(|o| o.commands.len());
         let (shown, record) = craft::ui::runtime::inspect::record(ui, id.with("inspect"), |ui| {
             let mut field = craft::ui::text::TextField::new(name, Bind::bound(&mut *self.text)).id(id).limit(None);
             if let Some(hint) = self.hint.clone() {
                 field = field.placeholder(hint);
+            }
+            if self.password {
+                field = field.masked();
             }
             if multiline {
                 field = field.lines(self.rows.unwrap_or(3));
@@ -399,6 +414,27 @@ impl<'a> TextField<'a> {
         });
         register_field(ui, widget, &shown.response, record.as_deref());
         let left_by_tab = real && shown.left_by_tab.is_some();
+        // The framework's masked field still lets its menu's and the keyboard's Copy and Cut put the text on the
+        // clipboard: a password field drops the clipboard writes it made itself (never another widget's). A Cut copies
+        // and then deletes, so with its copy dropped its deletion is undone too: the secret stays as it was.
+        if self.password {
+            let mut dropped: Option<String> = None;
+            ui.ctx().output_mut(|o| {
+                let mine = o.commands.split_off(queued.min(o.commands.len()));
+                for c in mine {
+                    match c {
+                        egui::OutputCommand::CopyText(t) => dropped = Some(t),
+                        c => o.commands.push(c),
+                    }
+                }
+            });
+            if let (Some(piece), Some(before)) = (dropped, &secret)
+                && *self.text != *before
+                && self.text.chars().count() + piece.chars().count() == before.chars().count()
+            {
+                self.text.clone_from(before);
+            }
+        }
         let committed = shown.events.iter().any(|event| matches!(event, craft::behavior::EditEvent::Commit { .. }));
         let ending = if !real {
             None

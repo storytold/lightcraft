@@ -31,6 +31,8 @@ pub(super) mod face_recognize;
 mod face_tiles;
 mod filesystem_history;
 mod film_defects;
+#[cfg(not(target_arch = "wasm32"))]
+mod flickr;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
 #[cfg(all(test, not(target_arch = "wasm32")))]
