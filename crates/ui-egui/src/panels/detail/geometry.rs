@@ -531,14 +531,16 @@ mod mask_map_tests {
         let diag = m.rect.size().length();
         // (center, rx, ry, angle in degrees): large, and off to a side, so samples fall far off
         // the photo where the warp can't be undone
+        // (some lie wholly off the canvas; the ones that cross it must still be drawn there)
         let radials = [
+            (Point::new(0.5, 0.5), 0.3, 0.25, 30.0),
             (Point::new(0.5, 0.5), 1.2, 1.2, 0.0),
             (Point::new(0.5, 0.5), 2.0, 1.5, 20.0),
             (Point::new(0.5, 0.5), 2.0, 2.0, 0.0),
             (Point::new(1.2, 0.5), 1.5, 1.0, 0.0),
             (Point::new(-0.2, 0.9), 1.5, 2.0, 40.0),
         ];
-        let mut stray = false;
+        let (mut stray, mut crossing) = (false, 0);
         for (center, rx, ry, angle) in radials {
             // what drawing each sample with `screen` would have done: a missing inverse, or a
             // neighbour far away
@@ -552,7 +554,7 @@ mod mask_map_tests {
 
             let runs = super::super::masks::radial_outline(&m, center, rx, ry, angle);
             let inside: Vec<Pos2> = runs.concat().into_iter().filter(|q| m.rect.expand(-2.0).contains(*q)).collect();
-            assert!(!runs.is_empty() && inside.len() > 2, "{center:?}: the outline crosses the canvas ({})", inside.len());
+            crossing += usize::from(inside.len() > 2);
             let (s, co) = f64::to_radians(angle).sin_cos();
             for q in inside {
                 let n = m.norm(q);
@@ -565,6 +567,7 @@ mod mask_map_tests {
                 assert!(run.windows(2).all(|w| w[0].distance(w[1]) < diag / 4.0), "{center:?}: a chord across the canvas");
             }
         }
+        assert!(crossing >= 2, "the outlines that cross the canvas are drawn there: {crossing}");
         assert!(stray, "a candidate makes the old drawing join points far apart");
     }
 }
