@@ -106,9 +106,7 @@ the only copy of those edits outside that application's catalog. Saving never dr
   by another app stays until a read shows it. Likewise, setting the position the library already has changes nothing, so with
   auto-write on it doesn't rewrite the sidecar over another app's position written since (a manual save does). A
   position at least 15 m away counts as a different place and stays (minutes to
-  2 decimals are at most about 13 m off, whole seconds up to about 22 m). A
-  position typed in and cleared again before any save is the one remembered: a different position the sidecar still
-  holds from before stays (save in between, or use auto-write). An Original export copies the file's bytes, so a
+  2 decimals are at most about 13 m off, whole seconds up to about 22 m). An Original export copies the file's bytes, so a
   camera position embedded in them goes with it. The `exif:GPSLatitude`/`GPSLongitude` fields inside IPTC Extension
   location structs (`Iptc4xmpExt:LocationCreated`, `LocationShown`) aren't touched by a clear. Malformed or rare
   shapes are read simply: a latitude and a longitude in descriptions that name different RDF subjects (`rdf:about`) are
