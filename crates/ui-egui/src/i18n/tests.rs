@@ -148,6 +148,31 @@ fn catalogs_agree_on_placeholders() {
     }
 }
 
+/// Update dialogs, including their dynamic status lines, must be localized in Lithuanian.
+#[test]
+fn lithuanian_update_dialog_is_translated() {
+    let catalog = Locale::Lt.catalog();
+    let messages = [
+        "LightCraft Nightly is updated by the ArtCraft Launcher",
+        "Update check is not supported in the web browser.",
+        "Update error",
+        "Update ready. Close {app} to install it.",
+        "The update is installed. Close {app} to finish; it restarts by itself.",
+    ];
+    let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
+    assert!(missing.is_empty(), "Lithuanian update-dialog strings missing: {missing:?}");
+    let formats = formats_catalog("lt");
+    let dynamic = [
+        "by {developer}",
+        "All releases are listed at {url}",
+        "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+        "{app} updated to {version}.",
+        "{app} {version} is the newest version available.",
+    ];
+    let missing_formats: Vec<&str> = dynamic.iter().copied().filter(|key| !formats.contains_key(*key)).collect();
+    assert!(missing_formats.is_empty(), "Lithuanian update formats missing: {missing_formats:?}");
+}
+
 /// The assisted-culling dialog and Bursts window must not silently fall back to English in Lithuanian.
 #[test]
 fn lithuanian_assisted_culling_and_bursts_are_translated() {
