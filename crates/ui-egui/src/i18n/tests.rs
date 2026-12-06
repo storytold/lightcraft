@@ -1237,7 +1237,21 @@ fn date_headings_in_every_language() {
     assert_eq!(date_group_label("2026-09-20", false), "Sunday, 20 September 2026");
     assert_eq!(date_group_label("2026-09-20", true), "Sunday, 20");
     assert_eq!(date_group_label("2026-09", true), "September");
-    assert_eq!(display_time("2026-09-20T16:04:05"), lightcraft_catalog::dates::display_time("2026-09-20T16:04:05"));
+    set_language(Locale::Lt);
+    assert_eq!(date_group_label("2026-09-20", false), "Sekmadienis, 2026-09-20");
+    assert_eq!(date_group_label("2026-09-20", true), "Sekmadienis, 20");
+    assert_eq!(date_group_label("2026-09", false), "2026-09");
+    assert_eq!(date_group_label("2026-09", true), "rugsėjis");
+    assert_eq!(display_time("2026-09-20T16:04:05"), "Sekmadienis, 2026-09-20 16:04:05");
+    for (date, expected) in [
+        ("2026-01", "sausis"), ("2026-02", "vasaris"), ("2026-03", "kovas"),
+        ("2026-04", "balandis"), ("2026-05", "gegužė"), ("2026-06", "birželis"),
+        ("2026-07", "liepa"), ("2026-08", "rugpjūtis"), ("2026-09", "rugsėjis"),
+        ("2026-10", "spalis"), ("2026-11", "lapkritis"), ("2026-12", "gruodis"),
+    ] {
+        assert_eq!(date_group_label(date, true), expected, "{date}");
+    }
+    assert_eq!(display_time("2026-09-20T16:04:05"), "Sekmadienis, 2026-09-20 16:04:05");
     for language in Locale::ALL {
         set_language(*language);
         if *language != Locale::En {
