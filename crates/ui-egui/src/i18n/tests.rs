@@ -221,6 +221,12 @@ fn locale_from_tags_takes_the_first_shipped_language() {
     assert_eq!(locale_from_tags(&["xx".into(), "de-DE".into(), "fr".into()]), Some(Locale::De));
     assert_eq!(locale_from_tags(&["zh-TW".into(), "en".into()]), Some(Locale::ZhHant));
     assert_eq!(locale_from_tags(&["ja_JP.UTF-8".into(), "en".into()]), Some(Locale::Ja));
+    // POSIX forms as a Linux environment spells them (sys-locale converts them already; the
+    // tags are matched either way): the encoding and modifier are dropped, `_` reads as `-`.
+    assert_eq!(locale_from_tags(&["de_DE.UTF-8".into()]), Some(Locale::De));
+    assert_eq!(locale_from_tags(&["ru_RU.UTF-8".into(), "en_US.UTF-8".into()]), Some(Locale::Ru));
+    assert_eq!(locale_from_tags(&["zh_TW.UTF-8".into()]), Some(Locale::ZhHant));
+    assert_eq!(locale_from_tags(&["de_DE@euro".into()]), Some(Locale::De));
     assert_eq!(locale_from_tags(&["pt".into(), "pt-BR".into()]), Some(Locale::PtBr));
     // A language set up with a region it has no catalog of its own for (Russian in Slovakia).
     assert_eq!(locale_from_tags(&["ru-SK".into(), "en-SK".into(), "sk-SK".into()]), Some(Locale::Ru));
