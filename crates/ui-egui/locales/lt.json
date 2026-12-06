@@ -5239,5 +5239,7 @@
   "Load Tracklog": "Įkelti GPS maršrutą",
   "Check Again": "Tikrinti dar kartą",
   "Restart to Update": "Paleisti iš naujo ir atnaujinti",
-  "No backup copy": "Nėra atsarginės kopijos"
+  "No backup copy": "Nėra atsarginės kopijos",
+  "No label": "Be žymos",
+  "Move region": "Perkelti sritį"
 }
