@@ -541,7 +541,8 @@ pub fn date_group_label(key: &str, short: bool) -> String {
             let Some(name) = lightcraft_catalog::dates::MONTHS.get(month as usize - 1) else {
                 return tr(&label).to_string();
             };
-            return tr(*name).to_string();
+            let translated = tr(*name);
+            return if translated == *name { tr_format!("{month}", month = month) } else { translated.to_string() };
         }
         return tr_format!("{month} {year}", month = month, year = year);
     }
