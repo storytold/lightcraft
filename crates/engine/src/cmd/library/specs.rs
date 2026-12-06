@@ -857,7 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 // a call that sets only GPS skips photos it leaves unchanged (a second clear is `changed: 0`)
                 let only_gps = gps.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "gps" | "ids" | "id")));
-                let earlier_positions = if gps == Some(None) { s.gps_clear_sidecars(&targets) } else { Default::default() };
+                let earlier_positions = if gps == Some(None) { s.gps_clear_sidecars(&targets)? } else { Default::default() };
                 let mut ops = Vec::new();
                 let mut owned = Vec::new();
                 for id in targets {

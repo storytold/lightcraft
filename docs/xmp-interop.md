@@ -91,8 +91,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   If another app replaces a saved position before the clear, LightCraft can mistake that replacement for the
   earlier position and remember it. A save then removes the replacement, even if the other app writes it again
   after the clear.
-  If the sidecar cannot be read when an unsaved edit is cleared, LightCraft can miss the earlier position.
-  A later save can succeed and leave that position in the sidecar, where a new import can pick it up.
+  If a file read fails for a sidecar LightCraft owns for GPS, the entire clear fails and the catalog stays unchanged.
+  Restore access to the sidecar, then retry the clear before saving.
   While the photo has no position, a save removes every `exif:GPS*` tag (altitude, time stamp, direction,
   destination…) and `exifEX:GPSHPositioningError` from a sidecar that states a remembered position or no position.
   The match uses a distance of less than 15 m and accepts XMP's hemisphere spellings and plain decimal degrees.

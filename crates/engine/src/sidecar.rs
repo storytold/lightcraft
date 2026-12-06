@@ -100,6 +100,27 @@ impl SidecarLookup {
     pub fn find(self, original: &str) -> Option<PathBuf> {
         self.candidates(original).find(|p| p.is_file())
     }
+
+    /// Read the first sidecar, distinguishing a missing file from one we cannot read.
+    fn read_for_gps_clear(self, original: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        for path in self.candidates(original) {
+            let read_error = |e| EngineError::Other(format!("cannot read XMP sidecar {}: {e}", path.display()));
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(e) => return Err(read_error(e)),
+            }
+            match crate::read_file::read_regular(&path, SIDECAR_READ_MAX) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(e) => return Err(read_error(e)),
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Find the sidecar for a file an import is adding, by the ownership [`ImportStems`] worked out
@@ -1312,23 +1333,26 @@ impl Session {
 
     /// An unsaved GPS edit can leave an earlier position in an owned sidecar. Remember that
     /// position at clear time so a later save can still distinguish it from a new external edit.
-    pub(crate) fn gps_clear_sidecars(&self, ids: &[PhotoId]) -> HashMap<PhotoId, (f64, f64)> {
+    pub(crate) fn gps_clear_sidecars(&self, ids: &[PhotoId]) -> Result<HashMap<PhotoId, (f64, f64)>> {
         let owned: Vec<_> = ids.iter().copied().filter(|id| self.gps_edited.contains(id)).collect();
-        owned
-            .iter()
-            .zip(self.sidecar_lookups(&owned))
-            .filter_map(|(&id, lookup)| {
-                let p = self.catalog.photo(id)?;
-                let gps = p.meta.gps?;
-                let orig = file_path(p).filter(|orig| p.copy_of.is_none() && Path::new(orig).is_absolute())?;
-                let path = lookup.find(orig)?;
-                let packet = String::from_utf8(crate::read_file::read_regular(&path, SIDECAR_READ_MAX).ok()?).ok()?;
-                let data = lightcraft_meta::parse_xmp(packet.strip_prefix('\u{feff}').unwrap_or(&packet)).ok()?;
-                let (lats, lons) = packet_gps_properties(&data);
-                let earlier = gps_for_clear(lats.first()?, lons.first()?)?;
-                (distance_m(gps, earlier) >= SAME_PLACE_M && packet_matches_gps(&data, earlier)).then_some((id, earlier))
-            })
-            .collect()
+        let mut positions = HashMap::new();
+        for (&id, lookup) in owned.iter().zip(self.sidecar_lookups(&owned)) {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let Some(gps) = p.meta.gps else { continue };
+            let Some(orig) = file_path(p).filter(|orig| p.copy_of.is_none() && Path::new(orig).is_absolute()) else { continue };
+            let Some(bytes) = lookup.read_for_gps_clear(orig)? else { continue };
+            let Ok(packet) = String::from_utf8(bytes) else { continue };
+            let Ok(data) = lightcraft_meta::parse_xmp(packet.strip_prefix('\u{feff}').unwrap_or(&packet)) else { continue };
+            let (lats, lons) = packet_gps_properties(&data);
+            if let (Some(lat), Some(lon)) = (lats.first(), lons.first())
+                && let Some(earlier) = gps_for_clear(lat, lon)
+                && distance_m(gps, earlier) >= SAME_PLACE_M
+                && packet_matches_gps(&data, earlier)
+            {
+                positions.insert(id, earlier);
+            }
+        }
+        Ok(positions)
     }
 
     /// Write the photo's XMP sidecar, merged into an existing one (see the module docs).
