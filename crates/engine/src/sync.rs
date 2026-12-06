@@ -277,7 +277,11 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         (out, checks)
     } else {
         // (a moved file has its photo's size: only those files can be where a photo went)
+        #[cfg(target_arch = "wasm32")]
         let checks = check_photos(&photos, &labels, listing, progress);
+        // (a check that panicked counts as nothing found here too, as in the full scan)
+        #[cfg(not(target_arch = "wasm32"))]
+        let checks = std::thread::scope(|sc| sc.spawn(|| check_photos(&photos, &labels, listing, progress)).join().unwrap_or_default());
         let files = same_size_as_missing(files, &photos, &checks, &progress.files.cancel);
         (crate::import::scan_files(scan, files, &progress.files), checks)
     };
