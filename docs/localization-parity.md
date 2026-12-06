@@ -1,12 +1,12 @@
 # Localization parity
 
-> **Last reviewed:** 2026-10-13 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6 · **Changes:** [revision history](#revision-history)
+> **Last reviewed:** 2026-12-04 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6 · **Changes:** [revision history](#revision-history)
 
 How far each interface language is from `full`. How to add or maintain a language is in
 [localization.md](localization.md); per-language notes are in `localization-<code>.md`
 ([zh-hans](localization-zh-hans.md), [zh-hant](localization-zh-hant.md), [ja](localization-ja.md),
 [pt-br](localization-pt-br.md), [es](localization-es.md), [de](localization-de.md),
-[ru](localization-ru.md), [fi](localization-fi.md), [ka](localization-ka.md), [id](localization-id.md), [vi](localization-vi.md), [pl](localization-pl.md)).
+[ru](localization-ru.md), [fi](localization-fi.md), [ka](localization-ka.md), [id](localization-id.md), [vi](localization-vi.md), [pl](localization-pl.md), [lt](localization-lt.md)).
 
 ## The target
 
@@ -77,6 +77,7 @@ string follows that.
 | Georgian | `ka` | 2,398 / 2,398 (100%: every plain and formats message any catalog has on 2026-10-12, plus the 27 display labels and 397 What's New lines no other catalog translates) | Geor: no craft-fonts face yet (boxes until one is available) | yes (native speaker) | partial (lower-layer errors English) | 2–4 h (+ a Georgian face) |
 | Finnish | `fi` | 2,610 / 3,308 (79%, measured 2026-10-17: 2,313 plain + 297 formats; the rest is What's New) | Latin (Inter) | yes (written with an agent; native-speaker review by @roopeg) | partial (lower-layer errors English) | 3–5 h |
 | Polish | `pl` | 2,159 messages + 291 formats; every format message translated (2026-10-15) | Latin (Inter) | no (AI-drafted; follow-up by a native speaker) | partial (lower-layer errors English) | 2–4 h (full native review) |
+| Lithuanian | `lt` | 5,293 plain entries + 391 format entries (current catalog totals; source-parity rerun pending); all 413 distinct What's New lines translated | Latin (Inter) | no (AI-assisted; native-speaker review pending) | partial (lower-layer errors English; native review pending) | 2–4 h (native review and lower-layer errors) |
 
 Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
 (Thai needs shaping and line breaking without spaces). Each Latin-script one is ~10–16 h; Thai
@@ -93,6 +94,57 @@ Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
   help; ~4–8 h for a translatable in-app help index).
 - Native-speaker review passes (human; cannot be done by agents).
 
+## 2026-12-06 lower-layer audit (inventory; no code changes yet)
+
+A source review of `crates/catalog`, `crates/engine`, `crates/raw` and
+`crates/codecs` confirms that the remaining English is not simply missing catalog
+entries. Several lower-layer errors are formatted in Rust and then passed to the UI
+as opaque strings. Translating only the catalogs cannot reach these messages.
+
+### Confirmed user-visible paths
+
+- **Image codecs:** `crates/codecs/src/lib.rs` defines English `thiserror` display
+  messages for unknown formats, unsupported decoding, malformed data, oversized
+  images and encode errors. `crates/engine/src/files/probe.rs` forwards
+  `read_header(...).map_err(|e| e.to_string())`; `crates/engine/src/files/load.rs`
+  forwards decode errors the same way. Unsupported-format reasons are also composed
+  directly in `probe_bytes` (for example, HEIF support not included in this build).
+- **RAW decoding:** `crates/raw/src/lib.rs` exposes English reasons such as
+  `bad dimensions`, `2 samples per pixel`, `data length mismatch`,
+  `active area outside image` and CFA-pattern details. The engine's
+  `preview_reason` and RAW load paths pass these reasons through to photo
+  diagnostics or import/render errors.
+- **Catalog and library persistence:** `crates/catalog/src/lib.rs` defines English
+  `CatalogError` display strings (missing photo/album/stack, invalid data,
+  corrupt catalog, storage failure, newer catalog version, partial rollback).
+  `crates/catalog/src/journal.rs` and `crates/engine/src/library.rs` also construct
+  recovery and persistence explanations in English. Some are surfaced in library
+  open/recovery warnings; operating-system error text appended to them is external
+  and cannot be translated reliably by LightCraft.
+- **Folder operations:** `crates/engine/src/cmd/browse.rs` builds English command
+  failures for missing folders, conflicts, failed moves/renames, invalid paths and
+  protected library folders. These reach the command-error UI as message strings.
+- **Already localized boundary:** `crates/ui-egui/src/panels/library_problem.rs`
+  translates the explanatory labels for unavailable/unreadable libraries, but
+  interpolates the underlying OS error. That OS-provided fragment is intentionally
+  not treated as a missing catalog translation.
+
+### Required implementation, in safe order
+
+1. Introduce typed, stable error/message identifiers at the lower-layer boundary;
+   preserve error kinds and structured values (format, dimensions, path, reason).
+2. Translate those identifiers in `ui-egui` at the point where errors are shown,
+   using `tr` / `tr_format!`; do not translate by matching English error text.
+3. Keep raw OS error descriptions as clearly separated diagnostic detail, rather
+   than pretending they are translatable application copy.
+4. Add tests for every user-visible error family and placeholder parity, then run
+   the full relevant Rust tests and a Windows build before marking the language
+   status as full.
+
+This audit is an inventory, not a claim that the lower-layer errors have been fixed.
+The current Lithuanian status therefore remains partial until the typed-message
+routing and native-speaker review are complete.
+
 ## Totals
 
 - Bring the shipped non-English catalogs to `full` (17 on 2026-10-23; the estimate was made for 10): ~55–90 h (incl. the shared work).
@@ -102,6 +154,9 @@ Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
 ## Revision history
 
 | Date | Change | Summary |
+|---|---|---|
+| 2026-12-06 | minor | Lithuanian (`lt`): catalog totals 5,293 plain + 391 format entries; all 413 distinct What's New lines translated; added missing Assisted Culling/Bursts messages, localized startup and manual update dialogs plus performance labels, polished terminology, fixed date fallback and four-digit years; JSON and placeholder checks pass, source-parity CI pending |
+| 2026-12-04 | major | Lithuanian (`lt`): translated all 413 distinct What's New lines; no untranslated lines remain in `docs/whats-new.md`; structural and placeholder checks still pending |
 |---|---|---|
 | 2026-10-26 | minor | Vietnamese (`vi`): 421 missing plain interface messages translated (2,658 plain + 307 formats = 2,965 messages; 0 missing non-What's New plain or format messages in `translation_gaps_report`) |
 | 2026-10-19 | minor | Indonesian interface catalog (`id`): every plain and formats message any catalog has, plus 69 command labels; What's New left in English |
