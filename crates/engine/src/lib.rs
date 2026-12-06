@@ -458,6 +458,10 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// How many times a change that went through the undo history (an edit, an undo or a redo) altered a photo's
+    /// detector-made regions ([`cmd::face_detect::detector_made`]). Background detection is not one of them. A saved
+    /// folder scan ignores detector-made regions only while this stays as it was when the scan began.
+    pub(crate) detector_region_edits: u64,
     /// Background tasks in flight (imports, exports, preview builds…), for the activity stack and
     /// `activity.list` / `activity.cancel`.
     pub activity: activity::Activity,
@@ -625,6 +629,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            detector_region_edits: 0,
             activity: Default::default(),
             preview_build: None,
             prep: Default::default(),
@@ -835,6 +840,8 @@ impl Session {
         let mut denoise_changed = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
+        let mut detector_regions_changed = false;
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
@@ -849,6 +856,13 @@ impl Session {
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
                 Op::AddPhoto { photo } => invalidated.push(photo.id),
+                Op::SetMeta { id, meta } => {
+                    use cmd::face_detect::detector_made;
+                    detector_regions_changed |= self
+                        .catalog
+                        .photo(*id)
+                        .is_some_and(|p| !p.meta.regions.iter().filter(|r| detector_made(r)).eq(meta.regions.iter().filter(|r| detector_made(r))));
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -857,6 +871,9 @@ impl Session {
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
+        }
+        if detector_regions_changed {
+            self.detector_region_edits += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);

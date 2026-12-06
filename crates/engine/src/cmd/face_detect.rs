@@ -236,6 +236,12 @@ pub(crate) fn is_detected(r: &Region) -> bool {
     r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
 }
 
+/// A region the background detector made and nobody has named: what a saved folder scan ignores (see
+/// [`crate::sync::FolderChanges`]) and what [`Session::detector_region_edits`] counts the undo steps of.
+pub(crate) fn detector_made(r: &Region) -> bool {
+    r.name.is_none() && is_detected(r)
+}
+
 /// The photo as the faces see it: upright, uncropped, default settings, as 8-bit RGB with its size, its long edge at
 /// most `edge`.
 pub(crate) fn render_rgb(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: usize) -> std::result::Result<(Vec<u8>, usize, usize), String> {

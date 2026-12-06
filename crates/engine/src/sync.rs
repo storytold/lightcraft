@@ -97,6 +97,8 @@ pub struct SyncInput {
     /// The library as it is now (the one the scan looks files up in): for those photos, their
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
+    /// [`Session::detector_region_edits`] when the scan began.
+    detector_edits: u64,
 }
 
 /// What changed in a folder since it came into the library.
@@ -124,8 +126,15 @@ pub struct FolderChanges {
     probes: HashMap<String, ProbeInfo>,
     /// The folder's photos as the scan saw them: the scan is current while they are the same
     /// records (any change to one replaces it in the catalog).
+    ///
+    /// Detector-made regions are left out of that comparison, so background detection keeps the scan current; but a
+    /// change to them through an undo step (a user's resize or removal, Detect Faces, an undo or a redo) does not:
+    /// `detector_edits` is [`Session::detector_region_edits`] when the scan began, and the scan is current only
+    /// while it is still that.
     #[serde(skip)]
     seen: Vec<Arc<Photo>>,
+    #[serde(skip)]
+    detector_edits: u64,
 }
 
 /// A photo of the folder and its file.
@@ -197,7 +206,7 @@ impl SyncInput {
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
         let labels = scan.library();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels })
+        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels, detector_edits: s.detector_region_edits })
     }
 }
 
@@ -208,11 +217,11 @@ impl SyncInput {
 /// library's photos, which run on several threads too. Stops early when `progress.files.cancel`
 /// is set.
 pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, labels } = input;
+    let SyncInput { folder, scan, ids, naming, labels, detector_edits } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, seen, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, seen, detector_edits, offline: true, ..Default::default() };
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -245,7 +254,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, seen, ..Default::default() };
+        return FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -265,7 +274,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, seen, ..Default::default() };
+    let mut changes = FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
     for ((p, _), check) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -300,15 +309,16 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 }
 
 /// Whether a photo is the same as far as synchronizing goes: its file, its place in the library
-/// and what a sidecar is compared with. Only unnamed regions marked as detector output are
-/// ignored, so background detection does not make a scan stale while user region edits do.
+/// and what a sidecar is compared with. Detector-made regions (unnamed, marked as detector output)
+/// are ignored, so background detection does not make a scan stale. A change to them that went
+/// through the undo history is caught by [`Session::detector_region_edits`] instead, not here.
 fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
     }
     let meta = |p: &Photo| {
         let mut meta = p.meta.clone();
-        meta.regions.retain(|r| r.name.is_some() || !crate::cmd::face_detect::is_detected(r));
+        meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
@@ -582,7 +592,9 @@ fn not_there(path: &str) -> EngineError {
 impl Session {
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
     /// the folder holds the same photos, none of them changed. What the person was shown is what
-    /// gets done. Used once. (Changes elsewhere in the library don't matter.)
+    /// gets done. Used once. (Changes elsewhere in the library don't matter.) Regions the background
+    /// detector made don't count, but any change to them through an undo step (a user's resize or
+    /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
         let c = self.folder_changes.take()?;
         if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path) {
@@ -593,7 +605,9 @@ impl Session {
         let mut then: Vec<PhotoId> = c.seen.iter().map(|p| p.id).collect();
         now.sort();
         then.sort();
-        let unchanged = now == then && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
+        let unchanged = now == then
+            && c.detector_edits == self.detector_region_edits
+            && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
         unchanged.then_some(c)
     }
 }
