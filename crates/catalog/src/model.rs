@@ -228,6 +228,12 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// The drive mode and the photo's frame number within one press of the shutter (read from the file's maker notes at
+    /// import, Reload from Disk or the background read of focus points; Sony bodies). Assisted Culling uses it to tell
+    /// shutter presses apart. Read-only: never written to XMP. Left out of the catalog JSON when unknown, so older
+    /// catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sequence: Option<lightcraft_meta::CaptureSequence>,
 }
 
 impl Meta {

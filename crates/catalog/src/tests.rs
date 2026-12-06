@@ -581,6 +581,21 @@ fn focus_point_is_not_serialized_when_unknown_and_round_trips() {
     assert_eq!(back, with);
 }
 
+/// The frame number within a press of the shutter is optional camera data like the focus point: absent from the catalog
+/// JSON when unknown (an older catalog reads with none and writes the same), kept exactly when known.
+#[test]
+fn capture_sequence_is_not_serialized_when_unknown_and_round_trips() {
+    let m = Meta { camera: "SONY ILCE-7M5".into(), ..Default::default() };
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v.get("capture_sequence").is_none(), "{v}");
+    let mut with = m.clone();
+    with.capture_sequence = Some(lightcraft_meta::CaptureSequence { drive: lightcraft_meta::Drive::Continuous, frame: 3 });
+    let json = serde_json::to_string(&with).unwrap();
+    let back: Meta = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    assert_ne!(back, m);
+}
+
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
 
 fn many(c: &mut Catalog, n: usize) -> Vec<PhotoId> {

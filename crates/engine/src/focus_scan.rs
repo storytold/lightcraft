@@ -19,6 +19,9 @@
 //!   files while they are around.
 //! - **Starts** by itself once per library opening (from `focus.pump`) when photos are left to look at, and on demand
 //!   with `photo.readFocusPoints`.
+//! - **Frame numbers** ride along: the same header holds a Sony body's drive mode and per-press frame number
+//!   ([`lightcraft_meta::sequence`], issue #5050), which Assisted Culling uses to tell shutter presses apart. A photo is
+//!   read when it lacks either (from a body that can have it); each is stored only where the photo has none.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,8 +30,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lightcraft_catalog::{Op, PhotoId, Source};
-use lightcraft_meta::FocusPoint;
 use lightcraft_meta::focus::HeaderRead;
+use lightcraft_meta::{CaptureSequence, FocusPoint};
 use serde_json::{Value, json};
 
 use crate::activity::{Cancel, TaskGuard};
@@ -86,7 +89,7 @@ pub fn read_focus(path: &str) -> std::result::Result<HeaderRead, String> {
 /// What the worker says about one photo.
 enum Outcome {
     /// The header was read: the point it holds, or none.
-    Read { id: PhotoId, focus: Option<FocusPoint>, bytes: u64 },
+    Read { id: PhotoId, focus: Option<FocusPoint>, sequence: Option<CaptureSequence>, bytes: u64 },
     /// The file couldn't be read (offline, gone, changed under the read): tried again another time.
     Unavailable,
 }
@@ -98,6 +101,8 @@ pub(crate) struct Summary {
     pub done: u64,
     pub found: u64,
     pub none: u64,
+    /// Photos whose drive mode and frame number were read.
+    pub sequences: u64,
     pub unavailable: u64,
     pub bytes: u64,
     pub seconds: f64,
@@ -111,6 +116,7 @@ impl Summary {
             "done": self.done,
             "found": self.found,
             "none": self.none,
+            "sequences": self.sequences,
             "unavailable": self.unavailable,
             "bytesRead": self.bytes,
             "seconds": self.seconds,
@@ -128,7 +134,7 @@ struct Job {
     guard: TaskGuard,
     /// The path each photo was read at: a photo moved or relinked since is left for another run.
     paths: HashMap<PhotoId, String>,
-    pending: Vec<(PhotoId, Option<FocusPoint>)>,
+    pending: Vec<(PhotoId, Option<FocusPoint>, Option<CaptureSequence>)>,
     committed_at: Instant,
     started: Instant,
     summary: Summary,
@@ -156,7 +162,7 @@ pub(crate) struct FocusScan {
 impl Default for FocusScan {
     fn default() -> Self {
         FocusScan {
-            record: Scanned::new(RECORD_MAGIC, &lightcraft_meta::focus::decoder_tag()),
+            record: Scanned::new(RECORD_MAGIC, &decoder_tag()),
             library: None,
             auto_checked: false,
             job: None,
@@ -164,6 +170,19 @@ impl Default for FocusScan {
             pace: Pace::Normal,
         }
     }
+}
+
+/// What the record's "looked, found nothing" is made by: the focus decoder and the frame-number decoder (a record made
+/// before frame numbers were read starts afresh, so those photos are read again for them).
+fn decoder_tag() -> String {
+    format!("{};{}", lightcraft_meta::focus::decoder_tag(), lightcraft_meta::sequence::decoder_tag())
+}
+
+/// Whether the photo lacks what the header read could give it: a focus point (from a body whose focus data is decoded)
+/// or a frame number (from a body that writes one).
+fn wants_read(meta: &lightcraft_catalog::Meta) -> bool {
+    (meta.focus.is_none() && lightcraft_meta::focus::camera_supported(&meta.camera))
+        || (meta.capture_sequence.is_none() && lightcraft_meta::sequence::camera_supported(&meta.camera))
 }
 
 /// Follow the session's library: another one (or none) drops a running job (its results belong to the old library and
@@ -179,11 +198,12 @@ fn follow_library(s: &mut Session) {
     s.focus_scan.library = Some(Arc::clone(&s.library_identity));
 }
 
-/// The photos to read: in the library, no focus point yet, from a body whose focus data is decoded, a raw or JPEG file;
+/// The photos to read: in the library, lacking a focus point or a frame number the file could hold ([`wants_read`]), a
+/// raw or JPEG file;
 /// with `ids`, those of them; without, every one not already looked at. In path order (neighbours on disk together).
 fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     let wanted = |ph: &lightcraft_catalog::Photo| -> Option<(PhotoId, String)> {
-        if !ph.in_library() || ph.meta.focus.is_some() || !lightcraft_meta::focus::camera_supported(&ph.meta.camera) {
+        if !ph.in_library() || !wants_read(&ph.meta) {
             return None;
         }
         let Source::File { path } = &ph.source else { return None };
@@ -225,7 +245,7 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::resu
                 }
                 // a decoder bug in one file is that file's problem, not the job's end
                 let outcome = match crate::guard::catch("reading a focus point", || read_focus(&path)) {
-                    Ok(Ok(r)) => Outcome::Read { id, focus: r.focus, bytes: r.bytes_read },
+                    Ok(Ok(r)) => Outcome::Read { id, focus: r.focus, sequence: r.sequence, bytes: r.bytes_read },
                     Ok(Err(e)) => {
                         log::debug!("focus point: {e}");
                         Outcome::Unavailable
@@ -257,8 +277,8 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::resu
     Ok(())
 }
 
-/// Commit what has been read: the points found (one system op, no undo step, no sidecar write) and the photos with none
-/// (to the record).
+/// Commit what has been read: the points and frame numbers found (one system op, no undo step, no sidecar write) and the
+/// photos still lacking one after the read (to the record).
 fn commit(s: &mut Session) {
     let Some(job) = s.focus_scan.job.as_mut() else { return };
     let pending = std::mem::take(&mut job.pending);
@@ -268,20 +288,26 @@ fn commit(s: &mut Session) {
     }
     let mut ops = Vec::new();
     let mut none = Vec::new();
-    for (id, focus) in pending {
+    for (id, focus, sequence) in pending {
         let Some(ph) = s.catalog.photo(id) else { continue };
         let same_file = matches!((&ph.source, job.paths.get(&id)), (Source::File { path }, Some(read)) if path == read);
-        // deleted, moved, relinked or given a point meanwhile: leave it
-        if !same_file || !ph.in_library() || ph.meta.focus.is_some() {
+        // deleted, moved or relinked meanwhile: leave it
+        if !same_file || !ph.in_library() {
             continue;
         }
-        match focus {
-            Some(f) => {
-                let mut meta = ph.meta.clone();
-                meta.focus = Some(f);
-                ops.push(Op::SetMeta { id, meta: Box::new(meta) });
-            }
-            None => none.push(id.0),
+        // each only where the photo has none (given one meanwhile: that one stays)
+        let mut meta = ph.meta.clone();
+        if meta.focus.is_none() {
+            meta.focus = focus;
+        }
+        if meta.capture_sequence.is_none() {
+            meta.capture_sequence = sequence;
+        }
+        if wants_read(&meta) {
+            none.push(id.0);
+        }
+        if meta != ph.meta {
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
     }
     for id in none {
@@ -313,14 +339,17 @@ fn step(s: &mut Session, pace: Pace) -> bool {
                 job.summary.done += 1;
                 last_name = Some(name);
                 match outcome {
-                    Outcome::Read { id, focus, bytes } => {
+                    Outcome::Read { id, focus, sequence, bytes } => {
                         job.summary.bytes = job.summary.bytes.saturating_add(bytes);
                         if focus.is_some() {
                             job.summary.found += 1;
                         } else {
                             job.summary.none += 1;
                         }
-                        job.pending.push((id, focus));
+                        if sequence.is_some() {
+                            job.summary.sequences += 1;
+                        }
+                        job.pending.push((id, focus, sequence));
                     }
                     Outcome::Unavailable => job.summary.unavailable += 1,
                 }
@@ -346,11 +375,12 @@ fn step(s: &mut Session, pace: Pace) -> bool {
         summary.cancelled = job.cancel.load(Ordering::Relaxed) && summary.done < summary.total;
         summary.seconds = job.started.elapsed().as_secs_f64();
         log::info!(
-            "focus points: read {} of {} photos ({} found, {} without, {} unavailable, {} KB) in {:.1} s",
+            "focus points: read {} of {} photos ({} found, {} without, {} frame numbers, {} unavailable, {} KB) in {:.1} s",
             summary.done,
             summary.total,
             summary.found,
             summary.none,
+            summary.sequences,
             summary.unavailable,
             summary.bytes / 1024,
             summary.seconds
