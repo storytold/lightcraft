@@ -2,9 +2,9 @@
 
 Lietuvių kalbą (`lt`, savivardis – **lietuvių**) galima pasirinkti nuėjus į **Nustatymai → Bendrieji → Kalba → Lietuvių**. Pasirinkimas įsigalioja iš karto ir išsaugomas naudotojo nuostatose. Žymos `lt`, `lt-LT`, `lt_LT.UTF-8` ir `lt-Latn-LT` nurodo tą pačią kalbą.
 
-## Terminology
+## Terminija
 
-Use consistent Lithuanian photography and interface terminology across menus, panels, dialogs, tooltips and format messages. The established choices include:
+Meniu, skydeliuose, dialoguose, paaiškinimuose ir dinaminiuose pranešimuose nuosekliai vartokite lietuviškus fotografijos bei sąsajos terminus. Sutarti vertimai:
 
 - Noise Reduction → **Triukšmo slopinimas**
 - Noise Reduction Strength → **Triukšmo slopinimo stiprumas**
@@ -26,16 +26,16 @@ Use consistent Lithuanian photography and interface terminology across menus, pa
 - Focus (assisted culling) → **Fokusavimo įvertis (pagalbinė atranka)**
 - Best of Similar Shots → **Geriausias iš panašių kadrų**
 
-Keep product names, file formats, keyboard shortcuts, identifiers and user-entered values unchanged. Translate visible interface labels and explanatory text, not command IDs or file-format tokens.
+Produktų pavadinimus, failų formatus, sparčiuosius klavišus, identifikatorius ir naudotojo įvestas reikšmes palikite nepakeistus. Verskite matomus sąsajos užrašus ir paaiškinamąjį tekstą, bet ne komandų ID ar failų formatų žymenis.
 
-## Formatting
+## Formatavimas
 
-- Use Lithuanian diacritics: ą, č, ę, ė, į, š, ų, ū, ž and their uppercase forms.
-- Preserve every named and positional format placeholder and its format specifier. When Lithuanian word order differs, use the same Rust format arguments by name or position.
-- Prefer natural Lithuanian word order that remains grammatical for all values; do not assume English singular/plural rules map directly to Lithuanian.
-- Use the UI's established arrow separator **→** for menu paths.
-- Use Lithuanian date order and a 24-hour clock.
+- Vartokite visas lietuviškas raides su diakritiniais ženklais: ą, č, ę, ė, į, š, ų, ū, ž ir jų didžiąsias formas.
+- Išsaugokite visus vardinius ir pozicinius formato kintamuosius bei jų formato specifikacijas. Kai lietuviška žodžių tvarka skiriasi, naudokite tuos pačius Rust formato argumentus pagal vardą arba poziciją.
+- Rinkitės natūralią lietuvišką žodžių tvarką, kuri būtų gramatiškai taisyklinga su visomis reikšmėmis. Nemanykite, kad anglų kalbos vienaskaitos ir daugiskaitos taisyklės tiesiogiai tinka lietuvių kalbai.
+- Meniu keliuose naudokite sąsajoje įprastą rodyklę **→**.
+- Datas pateikite lietuviška tvarka, laiką – 24 valandų formatu.
 
-## Verification
+## Patikra
 
-The locale is registered as `lt` with the Latin script. The language-switch test checks menu selection, persistence, system locale tags and Lithuanian glyphs. Run the catalog, placeholder, translation-gap and font checks described in [localization.md](localization.md). A missing catalog entry falls back to English; the translation-gap report is the source of truth for strings that still need translation.
+Lietuvių kalba registruota kodu `lt` ir naudoja lotynišką raštą. Kalbos perjungimo testas tikrina pasirinkimą meniu, nuostatų išsaugojimą, sistemos lokalės žymas ir lietuviškų raidžių atvaizdavimą. Atlikite katalogų, formato kintamųjų, vertimo spragų ir šriftų patikras, aprašytas faile [localization.md](localization.md). Jei kataloge trūksta vertimo, rodoma anglų kalba, todėl vertimo spragų ataskaita yra pagrindinis šaltinis, pagal kurį nustatoma, ką dar reikia išversti.
