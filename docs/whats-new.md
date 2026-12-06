@@ -9,6 +9,10 @@
 
 ## Unreleased
 
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160).
+
 ### Local folders forget untouched raws again
 - Raws you only browsed under Local with LightCraft 0.2.0 or older, and never changed, are forgotten again once their
   folder hasn't been browsed for the days set in Settings ▸ Performance ▸ Forget unchanged photos (issue #4255):
