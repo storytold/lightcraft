@@ -380,5 +380,6 @@
   "Tagged {n} photos from the tracklog": "Pagal GPS maršrutą vieta priskirta {n} nuotraukoms",
   "Backup: {example}": "Atsarginė kopija: {example}",
   " · {} backed up": " · sukurta atsarginių kopijų: {}",
-  " · {} without a backup copy": " · be atsarginės kopijos: {}"
+  " · {} without a backup copy": " · be atsarginės kopijos: {}",
+  "Keyword slot {n}, empty": "Raktažodžio vieta {n} – tuščia"
 }
