@@ -314,3 +314,50 @@ fn opening_on_missing_photos_checks_no_originals() {
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 0, "opening a full Missing view checked originals");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A file browsed in Local that a library photo was relinked to (Find Missing Photos did this
+/// before the Local record gave way) showed twice: opening the library, or `library.forgetLocal`
+/// whatever its days, forgets the untouched Local record. One rated there stays.
+#[test]
+fn local_records_of_library_photos_files_are_forgotten() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("doubled");
+    let (old, new, lib) = (root.join("old"), root.join("new"), root.join("lib"));
+    png(&old.join("a.png"), 1);
+    png(&old.join("b.png"), 2);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    // a file only browsed there, which the library doesn't have: its record is not doubled
+    png(&new.join("c.png"), 3);
+    s.execute("library.browse", &json!({"path": new.to_string_lossy()})).unwrap();
+    let rated = s.catalog.photos().find(|p| p.local && p.file_name == "b.png").unwrap().id;
+    s.selection = Selection::single(rated);
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    // the state the old Find Missing Photos left
+    let library: Vec<(lightcraft_catalog::PhotoId, String)> =
+        s.catalog.photos().filter(|p| p.in_library()).map(|p| (p.id, p.file_name.clone())).collect();
+    let ops = library
+        .iter()
+        .map(|(id, name)| Op::Relink {
+            id: *id,
+            file_name: name.clone(),
+            source: Source::File { path: new.join(name).to_string_lossy().to_string() },
+            format: None,
+        })
+        .collect();
+    s.commit("setup", Op::Batch { ops }).unwrap();
+    look_elsewhere(&mut s);
+    // (the preference is never: doubled records go anyway)
+    s.execute("library.preferences", &json!({"forgetLocalDays": 0})).unwrap();
+    assert_eq!(s.execute("library.forgetLocal", &json!({"dryRun": true})).unwrap()["doubled"], 1);
+    assert_eq!(local_paths(&s), ["a.png", "b.png", "c.png"], "a dry run changes nothing");
+    s.close_library().unwrap();
+    drop(s);
+    let s = open(&lib, &clock);
+    assert_eq!(local_paths(&s), ["b.png", "c.png"], "the rated record stays, and so does one the library has no file of");
+    assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 2, "the library's photos stay");
+    assert!(new.join("a.png").exists(), "no file is touched");
+    let _ = std::fs::remove_dir_all(&root);
+}

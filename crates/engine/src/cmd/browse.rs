@@ -212,6 +212,35 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Forget the untouched Local records of files a library photo has too
+    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step).
+    /// and those in `besides`. With `dry_run`, only count them. Journaled like [`Session::forget_local`], not an undo
+    /// step. Returns how many went (or would go): a batch that fails to apply counts none of its records.
+    pub fn forget_doubled_local(&mut self, dry_run: bool, besides: &[PhotoId]) -> usize {
+        let keep = held(self);
+        let ids: Vec<PhotoId> = self.catalog.doubled_local().into_iter().filter(|id| !keep.contains(id) && !besides.contains(id)).collect();
+        if dry_run {
+            return ids.len();
+        }
+        let mut forgotten = 0;
+        for chunk in ids.chunks(2000) {
+            let op = Op::Batch { ops: chunk.iter().map(|id| Op::RemovePhoto { id: *id }).collect() };
+            match self.catalog.apply(op.clone()) {
+                Ok(_) => {
+                    self.pending_log.push(op);
+                    forgotten += chunk.len();
+                }
+                Err(e) => log::warn!("forget doubled Local records: {e}"),
+            }
+        }
+        if forgotten > 0 {
+            log::info!("forgot {forgotten} untouched Local record(s) of files the library has too");
+        }
+        forgotten
+    }
+}
+
 fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     let dry_run = bool_or(p, "dryRun", false);
     let days = match p.get("days") {
@@ -222,7 +251,9 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let used = days.unwrap_or(s.forget_local_days);
     let plan = s.forget_local(dry_run, days);
-    if !dry_run && !plan.evict.is_empty() {
+    // (a dry run leaves out what the age rule would forget first, as the real run finds it gone)
+    let doubled = s.forget_doubled_local(dry_run, if dry_run { &plan.evict } else { &[] });
+    if !dry_run && (!plan.evict.is_empty() || doubled > 0) {
         s.compact_soon();
     }
     Ok(json!({
@@ -234,6 +265,7 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
         "keptTouched": plan.kept_touched,
         "keptInUse": plan.kept_in_use,
         "foldersStamped": plan.stamp.len(),
+        "doubled": doubled,
     }))
 }
 
@@ -322,7 +354,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Forget Unchanged Local Photos",
             [],
             None,
-            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
+            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog, and (whatever `days`) those of files a library photo has too; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, doubled, days, dryRun}",
             always,
             forget_local
         ),

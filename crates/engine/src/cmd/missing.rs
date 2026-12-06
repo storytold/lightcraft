@@ -125,9 +125,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "only photos from files can be relinked"));
     }
     let abs = abs.to_string_lossy().to_string();
+    // a file has one record: one only looked at in Local gives way, one that holds something keeps its file
+    let local = s.catalog.local_records_of(&HashSet::from([abs.clone()]));
+    let local: Vec<PhotoId> = if local.kept.iter().any(|(other, _)| *other != id) {
+        return Err(bad(C, format!("{path} was rated, edited or put in an album while browsing it in Local: it can't be this photo's too")));
+    } else {
+        local.untouched.into_iter().filter(|other| *other != id).collect()
+    };
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
+    ops.extend(local.iter().map(|other| Op::RemovePhoto { id: *other }));
     if s.media.file_probe.is_some()
         && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
     {
@@ -440,10 +448,21 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
 /// photo that no longer points at the path it was missing from (relinked, removed) is left
 /// alone, and a file that is now some photo's original — or that the plan names twice — is not
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
-/// among the photos the plan names.
+/// among the photos the plan names. A file with a Local record (seen in a folder view) gives way
+/// as when a folder is located: the record goes in the same step if it is only a record of having
+/// looked; one that holds something of the person's keeps the file, and the photo stays missing.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
-    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    // a file has one record: one a library photo's, or one's in Recently Deleted (restoring it would make two), is taken
+    let mut in_use: HashSet<String> = s
+        .catalog
+        .photos()
+        .filter(|p| !p.local || p.deleted)
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -457,17 +476,35 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         in_use.insert(f.to.clone());
         found.push(f);
     }
+    // a file only looked at in Local (a folder view catalogues what it shows) gives way to the library's photo; one
+    // rated, edited or put in an album there holds something of the person's, and its photo stays missing
+    let places: HashSet<String> = found.iter().map(|f| f.to.clone()).collect();
+    let local = s.catalog.local_records_of(&places);
+    let held: HashSet<&str> = local.kept.iter().map(|(_, path)| path.as_str()).collect();
+    let before = found.len();
+    found.retain(|f| !held.contains(f.to.as_str()));
+    let held_local = before - found.len();
+    missing += held_local;
     let planned = plan.ambiguous.len();
     let ambiguous: Vec<AmbiguousFile> = plan.ambiguous.into_iter().filter(|a| still_at(&s.catalog, a.id, &a.from)).collect();
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
+    let replaced = if found.is_empty() { Vec::new() } else { local.untouched };
     if !found.is_empty() {
-        s.commit("Find Missing Photos", Op::Batch { ops: found.iter().map(|f| relink_op(f.id, &f.to)).collect() })?;
+        let shown = s.visible_cloned();
+        let ops = found.iter().map(|f| relink_op(f.id, &f.to)).chain(replaced.iter().map(|id| Op::RemovePhoto { id: *id })).collect();
+        s.commit("Find Missing Photos", Op::Batch { ops })?;
         for f in &found {
             s.media.forget(f.id);
         }
+        if !replaced.is_empty() {
+            crate::cmd::library::select_after_deletion(s, &shown);
+        }
     }
-    Ok(FindPlan { found, missing, ambiguous }.to_json())
+    let mut out = FindPlan { found, missing, ambiguous }.to_json();
+    out["replacedLocal"] = json!(replaced.len());
+    out["heldLocal"] = json!(held_local);
+    Ok(out)
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -502,7 +539,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped). A file only browsed in Local gives way: its Local record is removed in the same undo step, unless it was rated, edited or put in an album there (then the photo stays missing) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), replacedLocal: Local records removed, heldLocal: photos left missing because their file's Local record holds something}",
             always,
             find_missing
         ),
