@@ -5216,5 +5216,10 @@
   "Info 1": "Informacija 1",
   "Info 2": "Informacija 2",
   "Use different settings for this library": "Naudoti šiai bibliotekai skirtingus nustatymus",
-  "Build previews for every photo in view": "Kurti visų rodinyje esančių nuotraukų peržiūras"
+  "Build previews for every photo in view": "Kurti visų rodinyje esančių nuotraukų peržiūras",
+  "Manual slideshow": "Rankinė skaidrių demonstracija",
+  "Pan and zoom": "Slinkimas ir mastelio keitimas",
+  "Random order": "Atsitiktinė tvarka",
+  "Repeat (off: the slideshow ends after the last photo)": "Kartoti (išjungus demonstracija baigiasi po paskutinės nuotraukos)",
+  "Prepare previews in advance": "Iš anksto paruošti peržiūras"
 }
