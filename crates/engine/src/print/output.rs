@@ -114,8 +114,9 @@ pub struct WrittenJpegs {
 /// Every file is written as `<file>.part` first, and once all are written they take their names
 /// together ([`commit_all`]); `cancelled` is checked until then. A file already at a page's name
 /// waits at `<file>.prev` meanwhile. A failure, or `cancelled`, removes this print's files and
-/// moves each replaced file back. If one of those steps fails as well, the error names the file
-/// of this print that is left and the `.prev` file that holds what it replaced. `guard` keeps an
+/// moves each replaced file back. If one of those steps fails as well, the error names each page's
+/// file name it couldn't put back as it was (it then holds this print's file, or nothing) and the
+/// `.prev` file holding what was there before, if anything was. `guard` keeps an
 /// original from being replaced. Another JPEG export writing into `folder` (a slideshow's, or
 /// another print) refuses this one until it has finished ([`claim_folder`]).
 pub fn write_jpegs(
@@ -337,8 +338,8 @@ mod tests {
             assert!(err.contains("refused") && !err.contains("put back"), "{fails_at}: {err}");
             as_it_was(fails_at);
         }
-        // a name that refuses every rename: the error says which file could not go back, and
-        // what it held waits at its `.prev` name
+        // a name that refuses every rename: the error says which file could not go back, the
+        // name is left empty, and what it held waits at its `.prev` name
         reset();
         let rename = |from: &Path, to: &Path| {
             if to.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
@@ -346,6 +347,7 @@ mod tests {
         let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg could not be put back from") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
+        assert!(!dir.join(&names[1]).exists(), "no file of this print is left at the name");
         assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"old 1");
         // refused before any rename: a folder by a page's name, or something at a `.prev` name
         reset();

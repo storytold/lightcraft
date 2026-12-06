@@ -15,7 +15,8 @@
 //!
 //! [`prepare`] reads the session (cheap: render jobs, no pixels) and [`Prepared::run`] does the
 //! work on any thread, with progress and a cancel flag. Files are written as `<file>.part` and
-//! renamed when everything is written, so a cancelled or failed export leaves nothing behind. A
+//! renamed when everything is written, so a cancelled or failed export leaves nothing behind,
+//! unless putting the folder back fails as well ([`commit_all`] says what the error names then). A
 //! slide whose photo can't be rendered (file gone, unreadable) is skipped with a warning.
 
 use std::io::{BufWriter, Write};
@@ -493,8 +494,10 @@ impl FileOps<'static> {
 /// `<file>.prev` already there (an earlier export that couldn't finish may have left it, whether
 /// or not `<file>` is there) refuses the export with nothing changed. A file already at a target is moved to `<file>.prev`
 /// before its new file takes the name. A rename that fails part way removes the files already
-/// named and moves each replaced file back. If one of those steps fails too, the error says which
-/// file of this export is left and which `.prev` holds what it replaced; nothing else is promised.
+/// named and moves each replaced file back. If one of those steps fails too, the error names each
+/// name it couldn't put back as it was and the `.prev` holding what was there before, if anything
+/// was: the name then holds this export's file (it couldn't be removed) or nothing (the old file
+/// couldn't be moved back). Nothing else is promised.
 /// Once all have their names the `.prev` files are removed; one that can't be is returned as a
 /// warning (the export did finish, and the next one will refuse until it's moved or deleted).
 pub(crate) fn commit_all(parts: Vec<PartFile>, guard: &OriginalGuard, ops: &FileOps) -> Result<Vec<String>, String> {
