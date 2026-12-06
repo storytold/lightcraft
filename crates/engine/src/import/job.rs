@@ -497,13 +497,12 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let raw = info.kind == MediaKind::Raw;
-            let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar(x, target) {
+                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar(x, target) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -511,7 +510,7 @@ impl ImportJob {
                     }
                 })
             };
-            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP) has develop adjustments
+            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP, HEIF, PSD, JPEG XL) has develop adjustments
             // already baked into the pixels; only raws/DNGs keep foreign develop settings from embedded XMP.
             if !raw && let Some(sc) = &mut embedded_sidecar {
                 sc.develop = None;
