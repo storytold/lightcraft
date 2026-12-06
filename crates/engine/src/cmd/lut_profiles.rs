@@ -46,7 +46,7 @@ fn register_profiles(profiles: &[LutProfile], budget: usize) {
     for p in profiles {
         let lut = by_file.entry(p.file.as_str()).or_insert_with(|| {
             if std::fs::metadata(&p.file).ok()?.len() > MAX_CUBE_FILE_BYTES {
-                log::warn!("LUT profile {}: {} is larger than any 256-point table; it is not loaded", p.id, p.file);
+                log::warn!("LUT profile {}: its file is larger than any 256-point table; it is not loaded", p.id);
                 return None;
             }
             let l = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())?;
@@ -232,6 +232,31 @@ mod register_tests {
         let (one, two) = (lightcraft_pipeline::lut::get("lut:share-1").unwrap(), lightcraft_pipeline::lut::get("lut:share-2").unwrap());
         assert!(std::sync::Arc::ptr_eq(&one, &two));
         assert!(lightcraft_pipeline::lut::get("lut:share-3").is_none());
+        for p in &ps {
+            lightcraft_pipeline::lut::unregister(&p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_file_is_skipped_and_a_skipped_profile_drops_its_old_table() {
+        let dir = std::env::temp_dir().join(format!("lc-lut-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let (ok, big) = (dir.join("ok.cube"), dir.join("big.cube"));
+        std::fs::write(&ok, cube).unwrap();
+        // A valid table that a trailing comment pads (sparsely) past the cap: it would parse if read.
+        std::fs::write(&big, format!("{cube}#")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len(MAX_CUBE_FILE_BYTES + 1).unwrap();
+        // An earlier open registered tables under the ids that are now skipped.
+        let stale = || lightcraft_pipeline::lut::Lut3d::parse_cube(cube).unwrap();
+        lightcraft_pipeline::lut::register("lut:skip-big", stale());
+        lightcraft_pipeline::lut::register("lut:skip-gone", stale());
+        let ps = [profile("lut:skip-ok", &ok), profile("lut:skip-big", &big), profile("lut:skip-gone", &dir.join("gone.cube"))];
+        register_profiles(&ps, usize::MAX);
+        assert!(lightcraft_pipeline::lut::get("lut:skip-ok").is_some());
+        assert!(lightcraft_pipeline::lut::get("lut:skip-big").is_none());
+        assert!(lightcraft_pipeline::lut::get("lut:skip-gone").is_none());
         for p in &ps {
             lightcraft_pipeline::lut::unregister(&p.id);
         }
