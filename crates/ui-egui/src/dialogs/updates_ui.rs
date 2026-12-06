@@ -39,11 +39,42 @@ pub(crate) struct Runtime {
     pub(crate) status_message: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn translate_update_text(text: &str, args: &[(&str, &str)]) -> String {
+    // The update library has its own English keys and named placeholders. Resolve them through
+    // LightCraft's active locale, then fill each value once so inserted text is never re-parsed.
+    let translated = if text == "Update" && crate::i18n::language() == crate::i18n::Locale::Lt {
+        "Naujinimas".to_owned()
+    } else {
+        crate::i18n::tr(text).to_owned()
+    };
+    let mut out = String::with_capacity(translated.len());
+    let mut rest = translated.as_str();
+    while let Some((before, after_open)) = rest.split_once('{') {
+        out.push_str(before);
+        let Some((name, after_close)) = after_open.split_once('}') else {
+            out.push('{');
+            rest = after_open;
+            break;
+        };
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = after_close;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate_update_text),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -377,6 +408,22 @@ mod updates_external155_tests;
 mod tests {
     use super::*;
     use lightcraft_engine::Session;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn startup_updater_uses_the_lithuanian_catalog() {
+        crate::i18n::set_language(crate::i18n::Locale::Lt);
+        assert_eq!(translate_update_text("Update", &[]), "Naujinimas");
+        assert_eq!(
+            translate_update_text("v{from} to {to}", &[("from", "1.2.0"), ("to", "1.3.0")]),
+            "v1.2.0 → v1.3.0"
+        );
+        assert_eq!(
+            translate_update_text("{app} updated to {version}.", &[("app", "LightCraft"), ("version", "1.3.0")]),
+            "„LightCraft“ atnaujinta iki versijos 1.3.0."
+        );
+        crate::i18n::set_language(crate::i18n::Locale::En);
+    }
 
     #[test]
     fn default_runtime_is_idle() {
