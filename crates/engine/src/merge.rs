@@ -8,6 +8,7 @@
 //! the auto-crop rectangle when asked. A *preview* run works on ≤ 1024 px frames and returns a
 //! rendered image (with the deghost overlay when asked) instead of a file.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lightcraft_catalog::{PhotoId, Source};
@@ -24,6 +25,14 @@ use crate::{EngineError, Result, Session};
 /// Why `merge.hdrBatch` found nothing to merge.
 pub const NO_BRACKET_SETS: &str =
     "no bracket sets among these photos: select stacks, or photos taken less than a second apart at different exposures";
+
+const HDR_BATCH: &str = "merge.hdrBatch";
+
+/// The photos the batch would merge, and the requested photos outside every set.
+pub struct HdrBatchPlan {
+    pub sets: Vec<Vec<PhotoId>>,
+    pub unmatched: Vec<PhotoId>,
+}
 
 /// Long edge of the frames of a preview merge.
 pub const PREVIEW_EDGE: usize = 1024;
@@ -440,6 +449,35 @@ pub fn parse(id: &str, p: &Value) -> Result<(MergeKind, MergeFinish)> {
 }
 
 impl Session {
+    pub fn hdr_batch_plan(&self, ids: &[PhotoId]) -> HdrBatchPlan {
+        let sets = self.catalog.bracket_sets(ids);
+        let mut seen: HashSet<_> = sets.iter().flatten().copied().collect();
+        let unmatched = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        HdrBatchPlan { sets, unmatched }
+    }
+
+    /// An optional `sets` parameter selects exact sets from a reviewed plan. Refuse the
+    /// whole request if any set has changed, before starting a merge or writing a file.
+    pub fn hdr_batch_sets(&self, params: &Value) -> Result<Vec<Vec<PhotoId>>> {
+        let ids = self.targets(params)?;
+        let detected = self.catalog.bracket_sets(&ids);
+        let bad = |message| crate::cmd::bad(HDR_BATCH, message);
+        let sets = if let Some(value) = params.get("sets") {
+            let requested = Vec::<Vec<PhotoId>>::deserialize(value).map_err(|_| bad("`sets` must be a list of lists of photo IDs"))?;
+            if requested.is_empty() {
+                return Err(bad("Select at least one bracket set to merge."));
+            }
+            let mut detected: HashSet<_> = detected.into_iter().collect();
+            if !requested.iter().all(|set| detected.remove(set)) {
+                return Err(bad("The bracket sets changed or a set was listed twice. Review the sets again."));
+            }
+            requested
+        } else {
+            detected
+        };
+        if sets.is_empty() { Err(bad(NO_BRACKET_SETS)) } else { Ok(sets) }
+    }
+
     /// Plan a merge of `ids` (catalog order of the given ids is kept). A photo named more than once is merged once
     /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory.
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {

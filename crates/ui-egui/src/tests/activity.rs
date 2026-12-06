@@ -609,6 +609,83 @@ fn batch_merge_runs_each_set_in_turn() {
 }
 
 #[test]
+fn hdr_batch_review_merges_only_checked_sets() {
+    let dir = std::env::temp_dir().join(format!("lc-hdr-batch-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<_> = lightcraft_merge::synth::bracket_dngs(240, 160, &[-2.0, 0.0, 2.0, -1.5, 0.5, 2.5])
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            let path = dir.join(format!("{i}.dng"));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let imported = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids = imported["imported"].as_array().unwrap();
+    assert_eq!(ids.len(), 6);
+    for group in ids.chunks(3) {
+        session.execute("stack.group", &json!({"ids": group})).unwrap();
+    }
+    session.execute("library.select", &json!({"ids": [ids[0], ids[3]]})).unwrap();
+    let app = LightcraftApp::new(session, Services::default());
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let opened = h.app.run("dialog.mergeHdrBatch", json!({})).unwrap();
+    assert_eq!(opened["sets"], 2);
+    h.step();
+    assert!(h.app.session.activity.list().is_empty());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6);
+    click(&mut h, "hdr-batch:set:1");
+    click(&mut h, "button:dialogOk");
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none()));
+    assert!(dir.join("3-HDR.dng").is_file());
+    assert!(!dir.join("0-HDR.dng").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 7);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hdr_batch_review_checkbox_can_be_unchecked_by_keyboard() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let ids: Vec<_> = session.catalog.photos().take(2).map(|photo| photo.id).collect();
+    session.execute("stack.group", &json!({"ids": ids})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    h.app.run("dialog.mergeHdrBatch", json!({"ids": ids})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let key = |h: &mut Headless, name: &str| {
+        let r = h.request("ui.key", json!({"key": name}), T);
+        assert_eq!(r["ok"], true, "{name}: {r}");
+        h.step();
+        h.step();
+    };
+    let hit = |h: &Headless, name: &str| h.app.widget_hits.iter().find(|(w, _)| w == name).map(|(_, hit)| hit.id).unwrap();
+    let on_set = |h: &Headless| craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|focus| focus.stop.id == hit(h, "hdr-batch:set:1"));
+    let mut focused = false;
+    for _ in 0..6 {
+        key(&mut h, "Tab");
+        focused = on_set(&h);
+        if focused {
+            break;
+        }
+    }
+    assert!(focused, "Tab reaches the set checkbox");
+    key(&mut h, "Space");
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::MergeHdrBatch { sets, .. }) if !sets[0].included));
+    // with no set checked, Merge does nothing
+    let _ = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+    h.step();
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MergeHdrBatch { .. })), "the review stays open");
+    assert!(h.app.merge.final_task.is_none() && h.app.merge.batch.is_empty(), "nothing is merged");
+}
+
+#[test]
 fn find_missing_shows_an_indeterminate_row() {
     let mut h = demo();
     let dir = std::env::temp_dir().join(format!("lc-activity-findmissing-{}", std::process::id()));

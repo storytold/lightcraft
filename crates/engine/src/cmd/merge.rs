@@ -1,4 +1,5 @@
-//! Photo Merge commands: `merge.hdr`, `merge.panorama`, `merge.hdrPanorama`, `merge.hdrBatch`.
+//! Photo Merge commands: `merge.hdr`, `merge.panorama`, `merge.hdrPanorama`, `merge.hdrBatch`
+//! and `merge.hdrBatchPlan`.
 //!
 //! Run synchronously here (CLI, MCP, control channel); the desktop UI plans the same job with
 //! [`Session::plan_merge`] and runs it on a worker thread. `preview: true` merges ≤ 1024 px frames
@@ -43,13 +44,8 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// `merge.hdrBatch`: an HDR merge of each bracket set among the photos ([`lightcraft_catalog::Catalog::bracket_sets`]),
 /// one after the other. A set that fails is reported and the others still run.
 fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
-    const ID: &str = "merge.hdrBatch";
     let (kind, finish) = crate::merge::parse("merge.hdr", p)?;
-    let ids: Vec<PhotoId> = s.targets(p)?;
-    let sets = s.catalog.bracket_sets(&ids);
-    if sets.is_empty() {
-        return Err(bad(ID, crate::merge::NO_BRACKET_SETS));
-    }
+    let sets = s.hdr_batch_sets(p)?;
     let (mut merged, mut failed) = (Vec::new(), Vec::new());
     for set in sets {
         match s.merge_now(kind.clone(), finish.clone(), &set) {
@@ -58,6 +54,23 @@ fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"merged": merged, "failed": failed}))
+}
+
+fn batch_plan(s: &mut Session, p: &Value) -> Result<Value> {
+    let plan = s.hdr_batch_plan(&s.targets(p)?);
+    let describe = |id: PhotoId| {
+        let photo = s.catalog.photo(id);
+        let name = photo.map(|photo| photo.file_name.as_str());
+        let path = photo.and_then(|photo| match &photo.source {
+            lightcraft_catalog::Source::File { path } => Some(path.as_str()),
+            lightcraft_catalog::Source::Demo { .. } => None,
+        });
+        json!({"id": id, "name": name, "path": path})
+    };
+    Ok(json!({
+        "sets": plan.sets.into_iter().map(|set| set.into_iter().map(describe).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "unmatched": plan.unmatched.into_iter().map(describe).collect::<Vec<_>>(),
+    }))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -92,11 +105,20 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "merge.hdrBatch",
             "HDR for Each Bracket Set",
-            ["Photo", "Photo Merge"],
+            [],
             None,
-            "{ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false}: an HDR merge of each bracket set among the photos (each stack, then photos taken less than a second apart at exposures ≥ ½ EV apart) → {merged: [{id, path, …}], failed: [{photos, error}]}",
+            "{ids?, sets?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false}: merge every detected bracket set or the exact sets (arrays of photo IDs) chosen from merge.hdrBatchPlan → {merged: [{id, path, …}], failed: [{photos, error}]}",
             can_merge,
             run_batch
+        ),
+        cmd!(
+            query "merge.hdrBatchPlan",
+            "List HDR Bracket Sets",
+            [],
+            None,
+            "{ids?}: list detected stacks and exposure brackets without merging → {sets: [[{id, name, path}]], unmatched: [{id, name, path}]}",
+            |_| Ok(()),
+            batch_plan
         ),
     ]
 }

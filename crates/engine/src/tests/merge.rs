@@ -304,11 +304,43 @@ fn hdr_batch_merges_each_stack() {
     let mut s = Session::new().with_fs();
     let ids = import(&mut s, paths);
     assert_eq!(ids.len(), 6);
+    let unmatched = s.execute("merge.hdrBatchPlan", &json!({"ids": [ids[0], ids[0]]})).unwrap();
+    assert_eq!(unmatched["sets"], json!([]));
+    assert_eq!(unmatched["unmatched"].as_array().unwrap().len(), 1);
+    assert_eq!(unmatched["unmatched"][0]["id"], ids[0]);
     let err = s.execute("merge.hdrBatch", &json!({"ids": [ids[0]]})).unwrap_err().to_string();
     assert!(err.contains("no bracket sets"), "{err}");
     s.execute("stack.group", &json!({"ids": ids[..3]})).unwrap();
     s.execute("stack.group", &json!({"ids": ids[3..]})).unwrap();
-    let r = s.execute("merge.hdrBatch", &json!({"ids": [ids[0], ids[3]], "autoSettings": false})).unwrap();
+    let targets = [ids[0], ids[3]];
+    let plan = s.execute("merge.hdrBatchPlan", &json!({"ids": targets})).unwrap();
+    let planned: Vec<Vec<u64>> = plan["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|set| set.as_array().unwrap().iter().map(|photo| photo["id"].as_u64().unwrap()).collect())
+        .collect();
+    assert_eq!(planned, [ids[..3].to_vec(), ids[3..].to_vec()]);
+    assert!(plan["unmatched"].as_array().unwrap().is_empty());
+    assert_eq!(s.catalog.len(), ids.len());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), ids.len());
+
+    // A changed group must be refused before even the first, valid group starts.
+    s.execute("stack.setTop", &json!({"id": ids[4]})).unwrap();
+    let stale = s.execute("merge.hdrBatch", &json!({"ids": targets, "sets": planned})).unwrap_err();
+    assert!(stale.to_string().contains("Review the sets again"), "{stale}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), ids.len());
+    s.execute("stack.setTop", &json!({"id": ids[3]})).unwrap();
+
+    let r = s.execute("merge.hdrBatch", &json!({"ids": targets, "sets": [planned[1]], "autoSettings": false})).unwrap();
+    assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
+    let chosen = r["merged"].as_array().unwrap();
+    assert_eq!(chosen.len(), 1);
+    assert!(chosen[0]["path"].as_str().unwrap().ends_with("B_0-HDR.dng"));
+    assert!(!dir.join("A_0-HDR.dng").exists());
+
+    // With no explicit sets, the original batch operation still processes every set.
+    let r = s.execute("merge.hdrBatch", &json!({"ids": targets, "autoSettings": false})).unwrap();
     let merged = r["merged"].as_array().unwrap();
     assert_eq!(merged.len(), 2, "{r}");
     assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
