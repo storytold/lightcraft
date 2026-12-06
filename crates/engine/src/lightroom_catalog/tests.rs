@@ -10,6 +10,7 @@ fn sample() -> CatalogImport {
         path: "/missing/test.ARW".into(),
         image: row(json!({"id_local":1,"rating":5,"pick":1,"fileFormat":"ARW","fileWidth":20,"fileHeight":10})),
         settings: "s = { Exposure2012 = 1.25, Contrast2012 = 17, CameraProfile = \"Example\" }".into(),
+        untouched: false,
         xmp: String::new(),
         keywords: vec!["Travel|Goa".into()],
         history: vec![row(json!({"text":"s = { Exposure2012 = 0.5 }"}))],
@@ -158,6 +159,142 @@ fn imports_copies_collections_ratings_and_mapped_edits_in_one_undo_step() {
     assert!(s.catalog.is_empty());
     assert!(s.catalog.albums().next().is_none());
     assert!(data.photos[1].settings.contains("CameraProfile")); // unmapped source stays intact
+}
+/// A photo Lightroom marks untouched (`hasDevelopAdjustmentsEx` = -1) keeps the settings a file
+/// import gives it, even when its catalog settings would read as an edit (an older process
+/// version's sliders here); its edited virtual copy still gets its edits.
+#[test]
+fn a_photo_lightroom_marks_untouched_imports_without_its_catalog_settings() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    let master = data.photos.iter_mut().find(|p| p.source_id == 1).unwrap();
+    master.settings = "s = { ProcessVersion = \"5.7\", Contrast = 0, Shadows = 0, Brightness = 0, ToneCurveName = \"Linear\" }".into();
+    master.untouched = true;
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(master.edited.is_none());
+    assert_eq!(master.develop.light, lightcraft_develop::DevelopSettings::default().light);
+    assert!(r["unmapped"].get("1").is_none());
+    let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert!(copy.edited.is_some());
+    assert_ne!(copy.develop.light, master.develop.light);
+}
+/// Lightroom doesn't count a crop as a develop adjustment: a cropped photo it marks untouched
+/// keeps its crop, and only its crop; one with an uncropped frame stays unedited.
+#[test]
+fn a_photo_lightroom_marks_untouched_keeps_its_crop() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let master = data.photos.iter_mut().find(|p| p.source_id == 1).unwrap();
+    master.settings = "s = { ProcessVersion = \"5.7\", Brightness = 0, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.9, CropBottom = 0.8 }".into();
+    let copy = data.photos.iter_mut().find(|p| p.source_id == 2).unwrap();
+    copy.settings =
+        "s = { ProcessVersion = \"5.7\", Brightness = 0, CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 0 }".into();
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    let full = lightcraft_develop::DevelopSettings::default();
+    assert!(master.edited.is_some(), "a crop is an edit");
+    assert_ne!(master.develop.crop, full.crop);
+    assert!(master.develop.crop.geometry.rect.width() < 1.0);
+    assert_eq!(master.develop.light, full.light, "the crop alone, not the older process's sliders");
+    assert!(r["unmapped"].get("1").is_none());
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert!(copy.edited.is_none(), "an uncropped frame is no edit");
+    assert_eq!(copy.develop.crop, full.crop);
+}
+/// An untouched virtual copy of an edited master has the master's import look, not the master's
+/// edits it was cloned from (review of #4729).
+#[test]
+fn an_untouched_virtual_copy_of_an_edited_master_imports_without_the_masters_edits() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().untouched = true;
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert!(master.edited.is_some());
+    assert!(copy.edited.is_none());
+    assert_eq!(copy.develop.light, lightcraft_develop::DevelopSettings::default().light);
+    assert_ne!(copy.develop.light, master.develop.light);
+}
+/// An untouched photo's catalog XMP states Lightroom's defaults as develop settings: they don't
+/// make it edited, while the packet's metadata still applies (review of #4729).
+#[test]
+fn an_untouched_photo_takes_its_catalog_xmp_metadata_but_not_its_develop_settings() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| p.source_id == 1);
+    data.photos[0].untouched = true;
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" crs:Exposure2012="+1.00">
+ <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:title>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        .into();
+    let r = apply(&mut s, data, false).unwrap();
+    let p = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(p.edited.is_none());
+    assert_eq!(p.develop.light, lightcraft_develop::DevelopSettings::default().light);
+    assert_eq!(p.meta.title, "Harbour");
+}
+/// Re-importing with `updateExisting` replaces a photo's settings with the catalog's, and a photo
+/// Lightroom marks untouched has none: it, and its virtual copy, go back to the look a file import
+/// gives them, such as after an earlier import that read its defaults as edits. Without
+/// `updateExisting` the photo keeps the settings it has.
+#[test]
+fn update_existing_gives_an_untouched_photo_and_its_copy_their_file_import_look() {
+    // on disk, so the re-imports find the virtual copy again through the library's Lightroom index
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-untouched-{}", std::process::id()));
+    let mut s = crate::Session::new();
+    s.open_library(&dir, false).unwrap();
+    let first = apply(&mut s, sample(), false).unwrap();
+    let ids = [first["mapping"]["1"].as_u64().unwrap(), first["mapping"]["2"].as_u64().unwrap()].map(PhotoId);
+    let untouched = || {
+        let mut data = sample();
+        data.photos.iter_mut().for_each(|p| p.untouched = true);
+        data
+    };
+    let edited = ids.map(|id| s.catalog.photo(id).unwrap().develop.clone());
+    let kept = apply(&mut s, untouched(), false).unwrap();
+    assert_eq!(kept["mapping"], first["mapping"]);
+    for (id, before) in ids.iter().zip(&edited) {
+        let p = s.catalog.photo(*id).unwrap();
+        assert!(p.edited.is_some(), "without updateExisting photo {} keeps its settings", id.0);
+        assert_eq!(&p.develop, before);
+    }
+    let updated = apply(&mut s, untouched(), true).unwrap();
+    assert_eq!(updated["mapping"], first["mapping"]);
+    assert_eq!(s.catalog.len(), 2);
+    for id in ids {
+        let p = s.catalog.photo(id).unwrap();
+        assert!(p.edited.is_none(), "photo {} is no longer edited", id.0);
+        assert_eq!(p.develop.light, lightcraft_develop::DevelopSettings::default().light);
+    }
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
+/// rendering process, and its new virtual copy takes its master's: going back to a file import's
+/// look is not a move to a newer process (review of #5062).
+#[test]
+fn update_existing_keeps_an_untouched_photos_own_process() {
+    let older = lightcraft_develop::ProcessVersion::V1;
+    assert_ne!(older, lightcraft_develop::ProcessVersion::LATEST);
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.develop = Arc::new(lightcraft_develop::DevelopSettings { process: older, ..(*p.develop).clone() });
+        p.edited = Some("before".into());
+    });
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.untouched = true);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(r["mapping"]["1"], id.0, "the catalog photo is the library's");
+    let master = s.catalog.photo(id).unwrap();
+    assert!(master.edited.is_none());
+    assert_eq!(master.develop.process, older);
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert!(copy.edited.is_none());
+    assert_eq!(copy.develop.process, older);
 }
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {

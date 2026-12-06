@@ -530,12 +530,13 @@ impl Serialize for PhotoRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let p = self.0;
         let skip = (!self.1).then_some("text");
-        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 8)?;
+        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 9)?;
         out.serialize_field("source_id", &p.source_id)?;
         out.serialize_field("uuid", &p.uuid)?;
         out.serialize_field("path", &p.path)?;
         out.serialize_field("image", &RowRef(&p.image, None))?;
         out.serialize_field("settings", &p.settings)?;
+        out.serialize_field("untouched", &p.untouched)?;
         out.serialize_field("xmp", &p.xmp)?;
         out.serialize_field("keywords", &p.keywords)?;
         out.serialize_field("history", &RowSeq(&p.history, skip))?;
@@ -602,6 +603,7 @@ mod tests {
             path: "/photos/one.raw".into(),
             image: BTreeMap::from([("rating".into(), serde_json::json!(5)), ("opaque_blob".into(), serde_json::json!([1, 2, 3, 4]))]),
             settings: "s = { Exposure2012 = 0.75 }".into(),
+            untouched: false,
             xmp: "<xmp>decoded</xmp>".into(),
             keywords: vec!["Trips|Goa".into()],
             history: vec![BTreeMap::from([("text".into(), serde_json::json!("step")), ("curve".into(), serde_json::json!([0, 128, 255]))])],
@@ -690,6 +692,7 @@ mod tests {
                     path: format!("/photos/{index}.raw"),
                     image: BTreeMap::new(),
                     settings: if history { String::new() } else { bulk.clone() },
+                    untouched: false,
                     xmp: String::new(),
                     keywords: Vec::new(),
                     history: vec![BTreeMap::from([
