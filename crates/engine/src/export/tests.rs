@@ -1729,3 +1729,102 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
     assert!(e.contains("too large") || e.contains("10000"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A big batch is prepared a slice at a time: each `advance` that is told to stop does one step, the
+// photos come out in order and as `prepare_batch` makes them, and the first photo that can't be
+// exported is the error
+#[test]
+fn a_batch_is_prepared_a_step_at_a_time() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(5).collect();
+    // viewing an album: its name and the day name the batch's subfolder, as prepare_batch does it
+    let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    s.source = crate::LibrarySource::Album(lightcraft_catalog::AlbumId(album));
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40, "subfolder": "{album}/{date}"}));
+    let item = |i: &PreparedExport| (i.photo, i.file_name.clone(), i.subfolder.clone());
+    let whole: Vec<_> = prepare_batch(&mut s, &ids, &o).unwrap().iter().map(item).collect();
+    assert!(whole.iter().all(|w| w.2.starts_with("Trip/") && w.2.len() > "Trip/".len()), "{whole:?}");
+    let mut prep = BatchPrep::new(&s, ids.clone());
+    assert_eq!((prep.total(), prep.prepared()), (5, 0));
+    let mut calls = 0;
+    loop {
+        let before = prep.prepared();
+        let done = prep.advance(&mut s, &o, &mut || false).unwrap();
+        calls += 1;
+        assert!(prep.prepared() <= before + 1, "call {calls}, told to stop, prepared {} photos", prep.prepared() - before);
+        if done {
+            break;
+        }
+        assert!(calls < 10_000, "the batch gets prepared");
+    }
+    let got: Vec<_> = prep.into_items().iter().map(item).collect();
+    assert_eq!(got, whole);
+    // told to go on, one call does it all
+    let mut prep = BatchPrep::new(&s, ids.clone());
+    assert!(prep.advance(&mut s, &o, &mut || true).unwrap());
+    assert_eq!(prep.prepared(), 5);
+    // a photo that can't be prepared is the error, in its turn
+    let mut bad = ids.clone();
+    bad.insert(2, lightcraft_catalog::PhotoId(u64::MAX));
+    let mut prep = BatchPrep::new(&s, bad);
+    let e = loop {
+        match prep.advance(&mut s, &o, &mut || true) {
+            Ok(false) => continue,
+            Ok(true) => panic!("a photo that is not in the library was prepared"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!((e.as_str(), prep.prepared()), ("no such photo", 2));
+}
+
+// A photo of the batch pointed at another file (Relink) between two slices of preparing: the batch
+// still never writes over the file it points at now, whichever slice the relink falls between (while
+// the originals are indexed, after that photo was indexed, or while the photos are prepared), and the
+// relink doesn't stop the batch
+#[test]
+fn a_photo_relinked_while_its_batch_is_prepared_keeps_its_new_original_protected() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = std::env::temp_dir().join(format!("lc-prep-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = encode_with_metadata(&test_image(), &ExportOptions { format: ExportFormat::Png, ..Default::default() }, None).unwrap();
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    let moved = ids[1];
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
+    let mut steps = 1;
+    let mut prep = BatchPrep::new(&s, ids.clone());
+    while !prep.advance(&mut s, &o, &mut || false).unwrap() {
+        steps += 1;
+        assert!(steps < 10_000, "the batch gets prepared");
+    }
+    // relink after each step but the last one
+    for k in 1..steps {
+        let mut prep = BatchPrep::new(&s, ids.clone());
+        let mut step = 0;
+        let mut relinked = None;
+        while !prep.advance(&mut s, &o, &mut || false).unwrap() {
+            step += 1;
+            if step == k {
+                let name = format!("moved-{k}.png");
+                let path = dir.join(&name);
+                std::fs::write(&path, &png).unwrap();
+                let source = Source::File { path: path.to_string_lossy().to_string() };
+                s.catalog.apply(Op::Relink { id: moved, file_name: name, source, format: None }).unwrap();
+                relinked = Some(path);
+            }
+        }
+        let items = prep.into_items();
+        assert_eq!(items.len(), 3, "a relink doesn't stop the batch");
+        let path = relinked.unwrap();
+        for item in &items {
+            assert!(
+                item.guard.check(&path).is_err(),
+                "relinked after step {k} of {steps}: {} can be written over by the export of {:?}",
+                path.display(),
+                item.photo
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
