@@ -40,7 +40,11 @@ separate zoom tiles use SDR.
 
 ## Display Test
 
-1. Open the same numbered HDR highlight chart on each system. Enable HDR for the photo.
+The test chart contains eight original neutral patches. LightCraft’s encoder wrote the chart
+as 10-bit PQ AVIF with BT.2020 primaries. The input levels are 0.5, 0.75, 1, 1.25, 1.5, 2, 3
+and 4 times reference white, from left to right. Patch 3 is the reference in the file.
+
+1. Open the [numbered highlight chart](images/HDR-Patches.avif) in Develop. Select HDR in the Edit panel.
 2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
