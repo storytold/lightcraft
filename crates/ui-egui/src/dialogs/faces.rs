@@ -267,9 +267,9 @@ fn sentence(s: &str) -> String {
 fn licence_line(m: &Value) -> String {
     let name = m["licence"]["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Unknown licence");
     let terms = match m["licence"]["commercial"].as_str() {
-        Some("yes") => "commercial use allowed",
-        Some("no") => "non-commercial use only",
-        _ => "terms unclear",
+        Some("yes") => crate::i18n::tr("commercial use allowed"),
+        Some("no") => crate::i18n::tr("non-commercial use only"),
+        _ => crate::i18n::tr("terms unclear"),
     };
     format!("{name} · {terms}")
 }
@@ -352,7 +352,8 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
         ui.add_space(4.0);
-        hint(ui, t, &format!("Faces are found by {} ({}, included).", d["name"].as_str().unwrap_or("the detector"), mb(d["sizeBytes"].as_u64())));
+        let model = model_display_name(d, crate::i18n::tr("the detector"));
+        hint(ui, t, &crate::i18n::tr_format!("Faces are found by {model} ({size}, included).", model = model, size = mb(d["sizeBytes"].as_u64())));
     }
 }
 
@@ -360,11 +361,51 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 fn scan_progress(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let (left, peak, faces) = (app.caches.faces_pending, app.caches.faces_peak.max(1), app.caches.faces_indexed);
     if left == 0 {
-        hint(ui, t, &format!("{faces} faces learned."));
+        hint(ui, t, &format!("{faces} {}", crate::i18n::tr("faces learned.")));
         return;
     }
-    let text = format!("Scanning photos for faces: {left} left · {faces} faces so far");
+    let text = crate::i18n::tr_format!("Scanning photos for faces: {left} left · {faces} faces so far", left = left, faces = faces);
     crate::progress::Progress::new(Some(1.0 - left as f32 / peak as f32)).label(text).widget("faces:scanProgress").show(ui);
+}
+
+/// Translate the model's relative speed independently of its self-test status.
+/// The engine supplies the multiplier as text; keep the English value unchanged for other locales.
+fn model_speed_label(source: &str) -> String {
+    let ratio = if let Some(times) = source.strip_suffix("× faster than a ResNet-100 model") {
+        let times = if crate::i18n::language() == crate::i18n::Locale::Et { times.replace('.', ",") } else { times.to_string() };
+        return crate::i18n::tr_format!("{times}× faster than a ResNet-100 model", times = times);
+    } else {
+        source.strip_suffix("× slower than a ResNet-100 model")
+    };
+    if let Some(times) = ratio {
+        let times = if crate::i18n::language() == crate::i18n::Locale::Et { times.replace('.', ",") } else { times.to_string() };
+        return crate::i18n::tr_format!("{times}× slower than a ResNet-100 model", times = times);
+    }
+    crate::i18n::tr(source).to_string()
+}
+
+/// One label for the same model before testing, after success and after failure.
+fn model_speed_and_status(m: &Value) -> (Option<String>, bool) {
+    let speed = m["speedText"].as_str().filter(|s| !s.is_empty()).map(model_speed_label);
+    match m["accepted"]["selfTest"].as_object() {
+        Some(test) if test.get("ok").and_then(Value::as_bool) == Some(true) => {
+            let works = crate::i18n::tr("Works");
+            (Some(speed.map_or_else(|| works.to_string(), |speed| format!("{works} · {speed}"))), true)
+        }
+        Some(_) => (Some(crate::i18n::tr("Failed its last test").to_string()), false),
+        None => (speed, true),
+    }
+}
+
+/// Only built-in model names contain application-owned text; catalog and installed names belong to the user.
+fn model_display_name(m: &Value, fallback: &str) -> String {
+    let name = m["name"].as_str().unwrap_or(fallback);
+    if m["known"] == true && m["fromCatalog"] == false {
+        name.replace("(face detector)", &format!("({})", crate::i18n::tr("face detector")))
+            .replace("(face recogniser)", &format!("({})", crate::i18n::tr("face recogniser")))
+    } else {
+        name.to_string()
+    }
 }
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
@@ -378,7 +419,8 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(m["name"].as_str().unwrap_or("")).color(t.text));
+                    let display_name = model_display_name(m, "");
+                    ui.label(RichText::new(display_name).color(t.text));
                     let size = mb(m["sizeBytes"].as_u64());
                     if !size.is_empty() {
                         ui.label(RichText::new(size).color(t.text_dim));
@@ -396,14 +438,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 }));
                 // how fast it is, as times faster than a ResNet-100 model (milliseconds would depend on the computer),
                 // with whether it passed its test when it has been installed
-                let speed = m["speedText"].as_str().filter(|s| !s.is_empty());
-                let (line, ok) = match m["accepted"]["selfTest"].as_object() {
-                    Some(test) if test.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        (Some(speed.map_or("Works".to_string(), |s| format!("Works · {s}"))), true)
-                    }
-                    Some(_) => (Some("Failed its last test".to_string()), false),
-                    None => (speed.map(str::to_string), true),
-                };
+                let (line, ok) = model_speed_and_status(m);
                 if let Some(line) = line {
                     ui.label(RichText::new(line).font(t.font(11.5)).color(if ok { t.text_dim } else { t.caution }));
                 }
@@ -905,6 +940,45 @@ mod faces_port110_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_names_localize_only_application_owned_text() {
+        let previous = crate::i18n::language();
+        crate::i18n::set_language(crate::i18n::Locale::Et);
+        for name in ["Studio (face detector)", "Studio (face recogniser)"] {
+            let builtin = json!({"name": name, "known": true, "fromCatalog": false});
+            assert_ne!(model_display_name(&builtin, ""), name);
+            for model in [
+                json!({"name": name, "known": true, "fromCatalog": true}),
+                json!({"name": name, "known": false, "fromCatalog": false}),
+                json!({"name": name}),
+            ] {
+                assert_eq!(model_display_name(&model, ""), name);
+            }
+        }
+        assert_eq!(model_display_name(&json!({}), "the detector"), "the detector");
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let builtin = json!({"name": "YuNet (face detector)", "known": true, "fromCatalog": false});
+        assert_eq!(model_display_name(&builtin, ""), "YuNet (face detector)");
+        crate::i18n::set_language(previous);
+    }
+
+    #[test]
+    fn face_model_speed_is_localized_before_and_after_its_self_test() {
+        let previous = crate::i18n::language();
+        crate::i18n::set_language(crate::i18n::Locale::Et);
+        let before = json!({"id": "sface-2021dec", "speedText": "6.9× faster than a ResNet-100 model"});
+        let success = json!({"id": "sface-2021dec", "speedText": "6.9× faster than a ResNet-100 model", "accepted": {"selfTest": {"ok": true}}});
+        let failure = json!({"id": "sface-2021dec", "speedText": "6.9× faster than a ResNet-100 model", "accepted": {"selfTest": {"ok": false}}});
+        assert_eq!(model_speed_and_status(&before), (Some("6,9 korda kiirem kui ResNet-100 mudel".to_string()), true));
+        assert_eq!(model_speed_and_status(&success), (Some("Töötab · 6,9 korda kiirem kui ResNet-100 mudel".to_string()), true));
+        assert_eq!(model_speed_and_status(&failure), (Some("Viimane test ebaõnnestus".to_string()), false));
+        assert_eq!(model_speed_label("2× slower than a ResNet-100 model"), "2 korda aeglasem kui ResNet-100 mudel");
+        assert_eq!(model_speed_label("Same speed as a ResNet-100 model"), "Sama kiire kui ResNet-100 mudel");
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        assert_eq!(model_speed_and_status(&success), (Some("Works · 6.9× faster than a ResNet-100 model".to_string()), true));
+        crate::i18n::set_language(previous);
+    }
 
     #[test]
     fn the_scan_works_hard_only_when_nobody_is_in_the_way() {
