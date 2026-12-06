@@ -285,6 +285,21 @@ fn curve_presets_save_apply_export_import_and_persist() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #2570: a curve-preset file is read under a byte cap (through the opened regular file), so a
+/// huge file, a device or a FIFO named as one fails cleanly instead of being read whole.
+#[test]
+fn curve_import_refuses_a_file_over_its_cap() {
+    let dir = temp_dir("curve-cap");
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(crate::cmd::curves::MAX_PRESET_FILE + 1).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("curve.importPresets", &json!({"path": big.to_string_lossy()})).unwrap();
+    assert_eq!(r["imported"], json!([]));
+    assert!(r["failed"][0][1].as_str().is_some_and(|why| why.contains("allowed")), "refused for its size, not parsed: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn mask_effects_import_apply_save_export_and_persist() {
     let lib = temp_dir("effects");
