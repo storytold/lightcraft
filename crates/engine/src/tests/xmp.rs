@@ -134,7 +134,7 @@ fn auto_write_and_naming_preference() {
     assert!(!src.join("a.xmp").exists(), "auto-write is off by default");
 
     let v = s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
-    assert_eq!(v, json!({"autoWrite": true, "naming": "full"}));
+    assert_eq!((&v["autoWrite"], &v["naming"]), (&json!(true), &json!("full")), "{v}");
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let sidecar = src.join("a.png.xmp");
     assert!(sidecar.is_file());
@@ -580,9 +580,13 @@ const STORED_FRAME_REGIONS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 
 /// A JPEG of 32 × 24 pixels stored sideways (Exif orientation 6, shown 24 × 32), with `packet` embedded when given.
 fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
+    write_oriented_jpeg(path, lightcraft_meta::Orientation::Rotate90, packet);
+}
+
+/// [`write_turned_jpeg`]'s photo turned by Exif orientation `orientation` instead.
+fn write_oriented_jpeg(path: &Path, orientation: lightcraft_meta::Orientation, packet: Option<&str>) {
     let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif =
-        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Rotate90), ..Default::default() });
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(orientation), ..Default::default() });
     let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
     let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -643,6 +647,75 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Issue #4935: a half turn gives no shape to tell the frame of face boxes by, so the library's setting says it. With
+/// "as stored", import puts the box where the upright photo has the face, and reading the file's metadata again keeps
+/// it there (turned once, not again); with detection it is read as written, and the sidecar path follows the setting.
+#[test]
+fn the_region_frame_setting_decides_a_half_turn_on_import_and_reread() {
+    use lightcraft_meta::Orientation;
+    let src = temp_dir("regions-frame-setting");
+    let file = src.join("half.jpg");
+    write_oriented_jpeg(&file, Orientation::Rotate180, Some(STORED_FRAME_REGIONS));
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let rect = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        p.meta.regions[0].rect
+    };
+    let read = |s: &mut Session| {
+        let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{r}");
+        assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "{r}");
+    };
+    // the box as the packet has it, and where the upright photo has the face
+    let written = lightcraft_meta::Rect { x0: 0.2, y0: 0.325, x1: 0.3, y1: 0.475 };
+    let upright = Orientation::Rotate180.map_norm_rect(written);
+    let near =
+        |a: lightcraft_meta::Rect, b: lightcraft_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9);
+    assert!(!near(written, upright));
+    assert!(near(rect(&s), upright), "imported as stored: {:?}", rect(&s));
+    read(&mut s);
+    assert!(near(rect(&s), upright), "read again as stored, turned once: {:?}", rect(&s));
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "detect"})).unwrap();
+    read(&mut s);
+    assert!(near(rect(&s), written), "read again with detection: {:?}", rect(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of the region-frame setting: under "as stored", a half turn only the XMP states (the Exif has none) doesn't
+/// turn boxes, as the photo is shown as stored; at import and when the file's metadata is read again, which agree.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_xmp_states() {
+    let src = temp_dir("regions-frame-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let packet = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3""#);
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { xmp: Some(&packet), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
     let _ = std::fs::remove_dir_all(&src);
 }
 
