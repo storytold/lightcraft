@@ -9,7 +9,7 @@ impl LightcraftApp {
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
         if !self.styled {
-            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
             theme::apply(ctx);
             Self::drop_legacy_panel_state(ctx);
             // File → Add from Device lists cards scanned in the background: show hot-plugs
@@ -24,7 +24,7 @@ impl LightcraftApp {
         } else if self.font_language != self.ui.language {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
-            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
             self.font_language = self.ui.language;
         } else {
             self.fonts_ready = true;
