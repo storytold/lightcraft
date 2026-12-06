@@ -1913,6 +1913,28 @@ fn write_png_at(path: &Path, lat: f64, lon: f64) {
     std::fs::write(path, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &meta).unwrap()).unwrap();
 }
 
+#[test]
+fn reload_keeps_an_explicit_gps_clear_after_saving() {
+    let src = temp_dir("reload-gps-clear");
+    let image = src.join("p.png");
+    write_png_at(&image, 10.5, 20.25);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let removed = catalog_position(&s, id).expect("the file supplies GPS");
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": null})).unwrap();
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["written"].as_array().unwrap().len(), 1, "{saved}");
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    assert_eq!(catalog_position(&s, id), None);
+
+    s.execute("photo.reload", &json!({"ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(catalog_position(&s, id), None, "reload must keep the camera position cleared");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.gps_removed, Some(removed));
+
+    std::fs::remove_dir_all(src).unwrap();
+}
+
 /// A sidecar's GPS wins over the camera's EXIF and embedded XMP on import and on Read Metadata from
 /// File; saving leaves the sidecar's position as it was written, and writes it only when it was
 /// changed here.
