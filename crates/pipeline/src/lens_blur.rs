@@ -76,9 +76,10 @@ const DEPTH_SPREAD: f32 = 0.35;
 const DEPTH_WINDOW: f64 = 1.5;
 const DEPTH_EPS: f32 = 0.01;
 
-/// Whether the lens blur of `s` focuses by depth: switched on, with a stored depth map.
+/// Whether the lens blur of `s` focuses by depth: switched on, with a stored depth map that
+/// decodes (a damaged one focuses as without depth).
 pub fn by_depth(s: &DevelopSettings) -> bool {
-    s.lens_blur.depth && s.lens_blur.depth_map.is_some()
+    DepthGrid::of(s).is_some()
 }
 
 /// A decoded [`lightcraft_develop::DepthMap`]: 0 farthest .. 1 nearest, over mask coordinates.
@@ -92,7 +93,7 @@ impl DepthGrid {
     /// The stored map of `s`, when it focuses by depth; `None` without one, or when it is damaged
     /// (the focus is then as without depth).
     fn of(s: &DevelopSettings) -> Option<DepthGrid> {
-        let m = s.lens_blur.depth_map.as_ref().filter(|_| by_depth(s))?;
+        let m = s.lens_blur.depth_map.as_ref().filter(|_| s.lens_blur.depth)?;
         let d = m.bytes()?.into_iter().map(|v| f32::from(v) / 255.0).collect();
         Some(DepthGrid { d, w: m.width as usize, h: m.height as usize })
     }
@@ -114,7 +115,8 @@ impl DepthGrid {
     /// (`log_l`) where the map is coarser than the output.
     fn plane(&self, frame: &Frame, w: usize, h: usize, log_l: &Plane) -> Plane {
         let mut out = Plane::new(w, h);
-        let m = frame.out_to_mask(w, h);
+        // the map is on the photo before lens corrections and Upright, as an AI mask's `seg` is
+        let m = frame.for_mask(true).out_to_mask(w, h);
         crate::for_rows(&mut out.data, w, |y, row| {
             for (x, v) in row.iter_mut().enumerate() {
                 *v = self.at(m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)));
@@ -1519,6 +1521,39 @@ mod tests {
         for map in [liar, huge] {
             s.lens_blur.depth_map = Some(map);
             assert_eq!(depth_at(&s, Point::new(0.5, 0.5)), None);
+        }
+    }
+
+    /// A damaged map is no depth there either: the whole-photo subject estimate is made as without
+    /// a map, so a zoomed view keeps the focus of the whole render.
+    #[test]
+    fn a_damaged_depth_map_keeps_the_subject_estimate() {
+        let (w, h) = (64, 48);
+        let img = scene(w, h, 50, 10);
+        let mut s = by_depth_at(70.0, 20.0, ramp_map(w, h));
+        s.lens_blur.depth_map.as_mut().unwrap().data = "damaged!".into();
+        assert!(!by_depth(&s));
+        assert!(subject_estimate(&img, &s, None).is_some());
+    }
+
+    /// The map is on the photo before lens corrections and Upright, as `focusAt` reads it: under a
+    /// warp that moves pixels, each output pixel takes the depth of the photo point it shows.
+    #[test]
+    fn the_depth_stays_on_the_photo_under_a_warp() {
+        let (w, h) = (90, 60);
+        let mut s = by_depth_at(50.0, 0.0, ramp_map(w, h));
+        s.geometry.vertical = 40.0;
+        s.optics.distortion = 60.0;
+        let fr = frame(&s, w, h);
+        let on_photo = fr.for_mask(true);
+        assert!(on_photo.mask_warp().is_some(), "the warp moves pixels");
+        // (unguided: a guide of another size)
+        let plane = DepthGrid::of(&s).unwrap().plane(&fr, w, h, &Plane::new(0, 0));
+        let m = on_photo.out_to_mask(w, h);
+        for (x, y) in [(5, 5), (80, 10), (45, 30), (10, 55), (85, 50)] {
+            let want = depth_at(&s, m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5))).unwrap() as f32;
+            let got = plane.data[y * w + x];
+            assert!((got - want).abs() < 1e-3, "({x}, {y}): {got} vs the photo's {want}");
         }
     }
 }
