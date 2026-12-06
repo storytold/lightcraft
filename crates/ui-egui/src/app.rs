@@ -143,6 +143,7 @@ impl LightcraftApp {
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
+            loupe_hdr_drawn: false,
             loupe_timing: Default::default(),
             prep_synced: false,
             look_ahead: Default::default(),

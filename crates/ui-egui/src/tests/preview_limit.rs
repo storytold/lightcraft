@@ -728,9 +728,25 @@ mod in_the_loupe {
         assert!(h.app.region_before_view.is_some(), "the Before alone (8-bit) is a window");
         assert_eq!(h.app.region_view, None);
 
-        h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+        use crate::state::BeforeAfter;
+        for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom, BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
+            h.app.ui.before_after = mode;
+            h.settle(SETTLE);
+            assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "sharp Before in {mode:?}");
+            assert!(h.app.region_view.is_none() && tile(&h, Slot::Region).is_none(), "whole-frame HDR After in {mode:?}");
+        }
+
+        h.app.hdr_presenter = None;
         h.settle(SETTLE);
-        assert_eq!((h.app.region_view, h.app.region_before_view), (None, None), "next to the HDR After, no windows");
+        assert!(tile(&h, Slot::Region).is_some(), "the SDR After has a tile before the gesture");
+        let at = h.app.canvas_rect.unwrap().center();
+        h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+        h.request("ui.zoom", json!({"factor": 1.08}), T);
+        h.app.hdr_presenter = Some(Box::new(Nothing));
+        h.step();
+        assert!(h.app.size_hold.holding(h.view.ctx.input(|i| i.time)), "the SDR plan is still held");
+        assert!(h.app.region_view.is_none() && tile(&h, Slot::Region).is_none(), "the held After tile must not cover HDR");
+        assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "the held Before stays sharp");
     }
 
     // Given a wipe (Split), both sides are windows, drawn over the same rect

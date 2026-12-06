@@ -33,6 +33,8 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     h.step();
     assert!(paints.load(Ordering::SeqCst) > 0, "the window paints the HDR rendition");
     // the HDR rendition the renderer keeps for the presenter counts in its memory figure
+    let loupe_hdr = |h: &Headless| crate::control::inspect(&h.app, &h.view.ctx)["hdrDisplay"]["loupeHdr"] == true;
+    assert!(loupe_hdr(&h));
     let mem = h.app.renderer.memory();
     assert!(mem["textures"]["hdrBytes"].as_u64().is_some_and(|b| b > 0), "{mem}");
     let before = paints.load(Ordering::SeqCst);
@@ -40,6 +42,7 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     let shot = h.app.headless_screenshot(&main, true).unwrap();
     assert_eq!(paints.load(Ordering::SeqCst), before, "the CPU screenshot must not paint through the HDR callback");
     assert!(!h.app.drawing_offscreen);
+    assert!(loupe_hdr(&h), "the screenshot leaves the visible window diagnostic intact");
     // and the photo is in it: the middle of the frame is not one flat surround colour
     let [w, hgt] = shot.size;
     let mut colours = std::collections::HashSet::new();
@@ -49,6 +52,11 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
         }
     }
     assert!(colours.len() > 50, "the photo is missing from the headless screenshot ({} colours)", colours.len());
+    h.app.ui.before_after = crate::state::BeforeAfter::Original;
+    h.step();
+    assert!(!loupe_hdr(&h), "the Original view paints SDR while the HDR edit stays cached");
+    assert_eq!(paints.load(Ordering::SeqCst), before);
+    h.app.ui.before_after = crate::state::BeforeAfter::Off;
     headroom.store(1, Ordering::SeqCst);
     h.step();
     assert_eq!(paints.load(Ordering::SeqCst), before, "moving to SDR immediately stops HDR drawing");

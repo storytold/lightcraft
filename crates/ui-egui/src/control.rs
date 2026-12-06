@@ -131,7 +131,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hdrDisplay": {
             "active": app.hdr_active(),
             "headroom": app.hdr_headroom(),
-            "loupeHdr": app.hdr_active() && app.renderer.textures.get(&crate::render::Slot::Main).is_some_and(|t| t.hdr.is_some()),
+            "loupeHdr": app.loupe_hdr_drawn,
         },
         "imageRect": app.image_rect.map(rect_json),
         "scroll": {"grid": app.grid_scroll, "filmstrip": app.film_scroll},
