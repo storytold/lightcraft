@@ -2,6 +2,19 @@ use super::*;
 
 mod settings_keyboard_contract;
 
+/// #2643: a GPU-resident view is registered with the sampler the renderer chose: nearest
+/// magnification and linear minification for a native-resolution photo past 100 %, linear
+/// otherwise (before, the window used one linear sampler for every view).
+#[test]
+fn gpu_views_use_the_sampler_the_renderer_chose() {
+    let nearest = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+    let s = view_sampler(nearest);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Nearest, eframe::wgpu::FilterMode::Linear));
+    let s = view_sampler(egui::TextureOptions::LINEAR);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Linear, eframe::wgpu::FilterMode::Linear));
+    assert_eq!(s.address_mode_u, eframe::wgpu::AddressMode::ClampToEdge);
+}
+
 #[test]
 fn no_update_check_is_a_single_launch_option() {
     let parse = |args: &[&str]| {
