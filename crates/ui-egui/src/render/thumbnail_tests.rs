@@ -50,7 +50,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     let quick = Slot::ThumbQuick(PhotoId(1));
     let mut j = job(&mut app, 64);
     j.request_id = lightcraft_preview::next_tick();
-    app.renderer.requests.insert(quick, Requested { look: None, id: j.request_id, source: Some(j.origin.clone()) });
+    app.renderer.requests.insert(quick, Requested { look: None, id: j.request_id, source: Some(j.origin.clone()), full_decode: None });
     finish(&mut app, &work, &ctx, quick, j.run());
     // a render still running when everything is forgotten says so once, when it comes back
     let j = job(&mut app, 200);
@@ -139,7 +139,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     assert_eq!(ends(&app.renderer.decisions), ["stand-in requested", "still waiting, moved to priority 11"]);
     named(&app);
     // a view shows whichever photo is open: its file names it
-    let main = Requested { look: None, id: 1, source: Some(Source::File { path: "trip/IMG_1.nef".into() }) };
+    let main = Requested { look: None, id: 1, source: Some(Source::File { path: "trip/IMG_1.nef".into() }), full_decode: None };
     assert_eq!(
         abandoned_line(Slot::Main, Some(&main), "a newer request replaced it"),
         "render Main, file \"trip/IMG_1.nef\": abandoned, a newer request replaced it"

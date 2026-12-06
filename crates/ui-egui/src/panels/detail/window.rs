@@ -85,6 +85,9 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         app.window_refused = Some((c.id, c.look, frame_edge));
         return None;
     };
+    if v.before && app.renderer.main_loads_original_for(&job) {
+        return app.region_before_view.filter(|w| w.photo == c.id);
+    }
     // a drag renders drafts of the window, as it does of the whole frame. The Before tile stays
     // plain; the After tile carries the same mask overlay as the whole-frame render.
     let job = if c.interacting { job.draft() } else { job };

@@ -679,21 +679,22 @@ mod in_the_loupe {
         assert!(tile(&h, Slot::RegionBefore).is_some() && tile(&h, Slot::Region).is_none());
     }
 
+    struct HdrDisplay;
+    impl crate::hdr_view::HdrPresenter for HdrDisplay {
+        fn headroom(&self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
+    }
+
     // Given an HDR edit on an HDR display (LR-VIEW-HDR-DISPLAY, review on #1221) at 1:1: the plain
     // view paints the whole-frame HDR rendition, so it has no 8-bit window over it; but a soft
     // proof, a mask overlay or the Before view alone paint only the 8-bit image, so they keep
     // their sharp window instead of a capped whole-frame texture
     #[test]
     fn an_hdr_edit_on_an_hdr_display_windows_only_its_sdr_views() {
-        struct Nothing;
-        impl crate::hdr_view::HdrPresenter for Nothing {
-            fn headroom(&self) -> Option<f32> {
-                Some(4.0)
-            }
-            fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
-        }
         let (_fx, mut h, _) = detail();
-        h.app.hdr_presenter = Some(Box::new(Nothing));
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
         let r = h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
@@ -742,11 +743,49 @@ mod in_the_loupe {
         let at = h.app.canvas_rect.unwrap().center();
         h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
         h.request("ui.zoom", json!({"factor": 1.08}), T);
-        h.app.hdr_presenter = Some(Box::new(Nothing));
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
         h.step();
         assert!(h.app.size_hold.holding(h.view.ctx.input(|i| i.time)), "the SDR plan is still held");
         assert!(h.app.region_view.is_none() && tile(&h, Slot::Region).is_none(), "the held After tile must not cover HDR");
         assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "the held Before stays sharp");
+    }
+
+    #[test]
+    fn hdr_before_tile_shares_only_a_matching_main_decode() {
+        for different_outliers in [false, true] {
+            let (_fx, mut h, _) = detail();
+            let id = h.app.session.active().unwrap();
+            let mut settings = (*h.app.session.develop_of(id).unwrap()).clone();
+            settings.hdr.enabled = true;
+            settings.detail.nr_outliers = different_outliers;
+            h.app.session.set_develop(id, settings, "HDR comparison").unwrap();
+            h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+            h.app.ui.before_after = crate::state::BeforeAfter::Split;
+            h.app.ui.zoom = crate::state::Zoom::Percent(100.0);
+            let work = Rc::new(RefCell::new(PinchWork::default()));
+            h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
+            h.step();
+            let take = |slot| {
+                let mut w = work.borrow_mut();
+                let pos = w.jobs.iter().position(|(s, _)| *s == slot)?;
+                Some(w.jobs.remove(pos).1)
+            };
+            let main = take(Slot::Main).expect("zoomed HDR Main");
+            assert_eq!(main.level, SourceLevel::Full);
+            assert!(matches!(main.source, SourceRef::File { outliers, .. } if outliers == different_outliers));
+            if different_outliers {
+                let before = take(Slot::RegionBefore).expect("Before starts its different decode immediately");
+                assert!(matches!(before.source, SourceRef::File { outliers: false, .. }));
+            } else {
+                assert!(take(Slot::RegionBefore).is_none(), "Before must not start a second full decode");
+                let result = main.run();
+                assert!(result.loaded.is_some() && result.rendered.is_ok());
+                work.borrow_mut().finished.push((Slot::Main, result, 0.0));
+                h.step();
+                let before = take(Slot::RegionBefore).expect("Before starts when Main returns its source");
+                assert!(matches!(before.source, SourceRef::Loaded(_)));
+            }
+        }
     }
 
     // Given a wipe (Split), both sides are windows, drawn over the same rect
