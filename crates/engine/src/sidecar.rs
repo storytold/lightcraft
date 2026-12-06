@@ -1346,8 +1346,8 @@ impl Session {
             let (lats, lons) = packet_gps_properties(&data);
             if let (Some(lat), Some(lon)) = (lats.first(), lons.first())
                 && let Some(earlier) = gps_for_clear(lat, lon)
-                && distance_m(gps, earlier) >= SAME_PLACE_M
                 && packet_matches_gps(&data, earlier)
+                && !packet_matches_gps(&data, gps)
             {
                 positions.insert(id, earlier);
             }
