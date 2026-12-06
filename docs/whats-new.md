@@ -13,12 +13,12 @@
   stays open. Photo ▸ Show in Folders also opens the folders above the photo's folder, even when you folded one.
 - A folder you folded stays folded when LightCraft starts, or a library opens, on a folder inside it. Choosing
   another folder inside it opens it, as before.
-- Kept with the app's settings, the same for every library: a folder of albums is remembered by its number, so
-  two libraries can share what one of them left. The 2,000 rows changed last are kept. Alt-click
-  keeps the clicked row itself; its instruction to descendants applies only in the running session.
+- Kept with the app's settings. Album folders are remembered separately for each library location, so folding one
+  does not fold an unrelated album in another library. Local still remembers each place and folder by path. The
+  2,000 rows changed last are kept. Alt-click keeps the clicked row itself; its instruction to descendants applies
+  only in the running session.
 - For scripts: `ui.set` takes `sidebarTrees`, the whole list of up to 2,000 rows such as
-  `[["album:12", false], ["date:2026", true]]` (it replaces the rows that were kept), and says what is wrong with
-  anything else.
+  `[["album:disk:/pictures/Library:12", false], ["date:2026", true]]` (it replaces the rows that were kept).
 
 ### Lightroom catalogs with undated photos import again
 - A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole

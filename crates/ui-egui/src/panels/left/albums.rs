@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::rows::{AlbumDrag, MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, side_list, submenu};
 use super::{Album, AlbumId, Align2, LibrarySource, LightcraftApp, Rect, Tokens, json, pos2, register, vec2};
-use crate::tree_state::{Branch, Said};
+use crate::tree_state::{AlbumScope, Branch, Said};
 
 /// How far each level of the albums' tree steps in, for the line that shows where a dragged album
 /// would go.
@@ -21,7 +21,8 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     }
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
+    let scope = AlbumScope::for_session(&app.session);
+    flatten(app, ui, &scope, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
@@ -114,6 +115,7 @@ struct Meta {
 fn flatten(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
+    scope: &AlbumScope,
     all: &AlbumKids,
     parent: Option<AlbumId>,
     depth: usize,
@@ -129,7 +131,7 @@ fn flatten(
     let Some(kids) = all.get(&parent) else { return };
     for a in kids {
         if a.folder {
-            let branch = Branch::album(a.id.0);
+            let branch = scope.branch(a.id.0);
             let mut open = app.ui.sidebar_trees.open(&branch, above);
             // what an Alt-click on the folder's triangle said of the albums inside it
             let inside = app.ui.sidebar_trees.inside(&branch, above);
@@ -146,7 +148,7 @@ fn flatten(
             rows.push(row);
             meta.insert(id, Meta { album: a.clone(), depth, branch: has_children.then_some(branch), open, problems: false });
             if open && has_children {
-                flatten(app, ui, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
+                flatten(app, ui, scope, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
             }
         } else {
             let icon = if a.is_smart() { "sparkles" } else { "bookmark" };

@@ -28,18 +28,46 @@ const TREES: [&str; 5] = ["album:", "date:", "folder:", "keyword:", "local:"];
 /// A row of a tree that can be opened: what it is called in the settings, and how it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
-    /// Its name in the settings: the tree and what the row is of (`album:12`, `date:2026-05`).
+    /// Its name in the settings: the tree and what the row is of (`date:2026-05`).
     pub key: String,
     /// Whether it is open until somebody folds it (or folded until somebody opens it).
     pub starts_open: bool,
+    remember: bool,
+}
+
+/// Album IDs identify rows only within one catalog. Use the same native directory or web
+/// backend/library location the host already uses to reopen that catalog. No catalog field or
+/// extra file is needed. A memory library has no location to remember across sessions.
+pub(crate) struct AlbumScope {
+    location: String,
+    remember: bool,
+}
+
+impl AlbumScope {
+    pub(crate) fn for_session(session: &lightcraft_engine::Session) -> Self {
+        if let Some(library) = &session.library {
+            if library.on_disk {
+                // Absolute native path, not a filesystem canonicalization in the UI. Do not
+                // guess a location for a path we cannot represent in the settings.
+                if let Ok(path) = std::path::absolute(&library.dir) {
+                    let path: std::path::PathBuf = path.components().collect();
+                    if let Some(path) = path.to_str() {
+                        return Self { location: format!("disk:{path}"), remember: true };
+                    }
+                }
+            } else if let Some(location) = library.dir.to_str().filter(|dir| dir.starts_with("browser:opfs/") || dir.starts_with("browser:idb/")) {
+                return Self { location: location.to_string(), remember: true };
+            }
+        }
+        Self { location: format!("session:{}", session.library_generation()), remember: false }
+    }
+
+    pub(crate) fn branch(&self, id: u64) -> Branch {
+        Branch { key: format!("album:{}:{id}", self.location), starts_open: true, remember: self.remember }
+    }
 }
 
 impl Branch {
-    /// A folder of albums: open until it is folded.
-    pub fn album(id: u64) -> Branch {
-        Branch { key: format!("album:{id}"), starts_open: true }
-    }
-
     /// A folder on disk, in the tree that hangs from the Local place `place` (a folder listed in
     /// two places has a row in each, and each opens by itself).
     pub fn local(place: &str, path: &str) -> Branch {
@@ -47,23 +75,23 @@ impl Branch {
         let place = folder_key(place);
         let path = folder_key(path);
         // The place's length separates its key from the path even if either contains separators.
-        Branch { key: format!("local:{}:{place}{path}", place.len()), starts_open: false }
+        Branch { key: format!("local:{}:{place}{path}", place.len()), starts_open: false, remember: true }
     }
 
     /// A year or month of By Date (`2026`, `2026-05`).
     pub fn date(key: &str) -> Branch {
-        Branch { key: format!("date:{key}"), starts_open: false }
+        Branch { key: format!("date:{key}"), starts_open: false, remember: true }
     }
 
     /// A folder of the library (`key`: [`lightcraft_catalog::query::folder_key`]), which starts
     /// as `starts_open` says (a disk, and a folder that only leads to one folder, start open).
     pub fn folder(key: &str, starts_open: bool) -> Branch {
-        Branch { key: format!("folder:{key}"), starts_open }
+        Branch { key: format!("folder:{key}"), starts_open, remember: true }
     }
 
     /// A keyword with keywords inside it, by its path (any case).
     pub fn keyword(path: &str) -> Branch {
-        Branch { key: format!("keyword:{}", path.to_lowercase()), starts_open: false }
+        Branch { key: format!("keyword:{}", path.to_lowercase()), starts_open: false, remember: true }
     }
 
     /// A compact session-only key for inherited Alt-click instructions.
@@ -91,7 +119,7 @@ fn newest(a: Option<Said>, b: Option<Said>) -> Option<Said> {
 pub struct TreeState {
     rows: HashMap<String, (bool, u64)>,
     changes: u64,
-    shown: HashMap<String, u64>,
+    shown: HashMap<String, (bool, u64)>,
     inside: HashMap<egui::Id, (bool, u64)>,
 }
 
@@ -103,7 +131,8 @@ impl TreeState {
     /// The latest instruction for the row itself or inherited from above wins. Looking at
     /// one row never walks its descendants (including filesystem folders not yet loaded).
     pub(crate) fn open(&self, row: &Branch, above: Option<Said>) -> bool {
-        let own = self.rows.get(&row.key).copied().or_else(|| self.shown.get(&row.key).map(|&at| (true, at)));
+        let saved = if row.remember { self.rows.get(&row.key) } else { None };
+        let own = saved.or_else(|| self.shown.get(&row.key)).copied();
         newest(own.map(|(open, at)| Said { open, at }), above).map_or(row.starts_open, |said| said.open)
     }
 
@@ -113,11 +142,17 @@ impl TreeState {
     }
 
     pub fn set(&mut self, row: &Branch, open: bool) {
-        self.shown.remove(&row.key);
-        self.keep(row.key.clone(), open);
+        if row.remember {
+            self.shown.remove(&row.key);
+            self.keep(row.key.clone(), open);
+        } else {
+            self.changes = self.changes.saturating_add(1);
+            self.shown.insert(row.key.clone(), (open, self.changes));
+        }
     }
 
-    /// Remember the manually clicked row, and keep an Alt-click's descendant instruction
+    /// Remember the manually clicked row (for this run only when no library location exists),
+    /// and keep an Alt-click's descendant instruction
     /// for the session, as main does. Do not enumerate, read, or save the descendant rows.
     pub(crate) fn set_with(&mut self, row: &Branch, open: bool, with_inside: bool) {
         self.set(row, open);
@@ -129,17 +164,17 @@ impl TreeState {
     /// Opens a row to reveal the grid or something just made. An explicitly folded row is
     /// remembered as open, as in the original persistence proposal.
     pub fn show(&mut self, row: &Branch) {
-        if self.rows.contains_key(&row.key) {
+        if row.remember && self.rows.contains_key(&row.key) {
             self.keep(row.key.clone(), true);
         } else {
             self.changes = self.changes.saturating_add(1);
-            self.shown.insert(row.key.clone(), self.changes);
+            self.shown.insert(row.key.clone(), (true, self.changes));
         }
     }
 
     /// A restored source is not a new navigation choice; respect a remembered fold above it.
     pub fn show_unless_left(&mut self, row: &Branch) {
-        if !self.rows.contains_key(&row.key) && !self.shown.contains_key(&row.key) {
+        if (!row.remember || !self.rows.contains_key(&row.key)) && !self.shown.contains_key(&row.key) {
             self.show(row);
         }
     }
@@ -147,7 +182,12 @@ impl TreeState {
     /// Keep session-only instructions when a script replaces the saved rows. The incoming
     /// rows are now explicit choices, newer than any prior inherited instruction.
     pub fn carry_shown(&mut self, before: &TreeState) {
-        self.shown = before.shown.iter().filter(|(key, _)| !self.rows.contains_key(*key)).map(|(key, &at)| (key.clone(), at)).collect();
+        self.shown = before
+            .shown
+            .iter()
+            .filter(|(key, _)| key.starts_with("album:session:") || !self.rows.contains_key(*key))
+            .map(|(key, &choice)| (key.clone(), choice))
+            .collect();
         self.inside.clone_from(&before.inside);
         for (_, at) in self.rows.values_mut() {
             *at = at.saturating_add(before.changes);
@@ -181,7 +221,7 @@ impl TreeState {
         rows.into_iter().map(|(key, open, _)| (key, open)).collect()
     }
 
-    /// One entry of the settings' list as a row: `["album:12", false]`.
+    /// One entry of the settings' list as a row: `["album:disk:/test:12", false]`.
     fn row_of(entry: &serde_json::Value) -> Option<(&str, bool)> {
         match entry.as_array().map(Vec::as_slice) {
             Some([key, open]) => key.as_str().filter(|key| !key.is_empty()).zip(open.as_bool()),
@@ -195,7 +235,7 @@ impl TreeState {
     /// version does not have is kept in a settings file (a newer version wrote it, and is not made
     /// to lose it); a script's is refused.
     fn read(value: &serde_json::Value, strict: bool) -> Result<TreeState, String> {
-        let what = "`sidebarTrees` is a list of rows that were opened or folded, the one changed longest ago first: [[\"album:12\", false], [\"date:2026\", true]]";
+        let what = "`sidebarTrees` is a list of rows that were opened or folded, the one changed longest ago first: [[\"album:disk:/test:12\", false], [\"date:2026\", true]]";
         let entries = match value {
             serde_json::Value::Array(entries) => entries.as_slice(),
             _ if strict => return Err(what.to_string()),
@@ -239,7 +279,7 @@ impl PartialEq for TreeState {
 }
 
 impl Serialize for TreeState {
-    /// In the settings: `[["album:12", false], ["date:2026", true]]`, the row changed longest ago
+    /// In the settings: `[["album:disk:/test:12", false], ["date:2026", true]]`, the row changed longest ago
     /// first, so that the order they make room in is kept too, and the file only changes when a
     /// row does.
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -261,6 +301,10 @@ impl<'de> Deserialize<'de> for TreeState {
 mod tests {
     use super::*;
 
+    fn scoped_album(id: u64) -> Branch {
+        AlbumScope { location: "disk:/test".into(), remember: true }.branch(id)
+    }
+
     #[test]
     fn an_alt_instruction_applies_without_saving_every_descendant() {
         let parent = Branch::date("2026");
@@ -274,6 +318,16 @@ mod tests {
         assert!(!reopened.open(&child, reopened.inside(&parent, None)), "the child's own saved choice is intact");
         trees.set(&child, false);
         assert!(!trees.open(&child, trees.inside(&parent, None)), "a later direct click wins again");
+    }
+
+    #[test]
+    fn two_memory_libraries_have_no_persisted_album_location() {
+        let first = AlbumScope::for_session(&lightcraft_engine::Session::new()).branch(1);
+        let second = AlbumScope::for_session(&lightcraft_engine::Session::new()).branch(1);
+        let mut trees = TreeState::default();
+        trees.set(&first, false);
+        assert!(!trees.is_open(&first) && trees.is_open(&second));
+        assert_eq!(serde_json::to_value(&trees).unwrap(), serde_json::json!([]));
     }
 
     #[test]
@@ -293,7 +347,7 @@ mod tests {
     #[test]
     fn a_row_is_as_it_was_left() {
         let mut trees = TreeState::default();
-        let (album, date) = (Branch::album(12), Branch::date("2026-05"));
+        let (album, date) = (scoped_album(12), Branch::date("2026-05"));
         assert!(trees.is_open(&album) && !trees.is_open(&date), "as they start");
         assert!(trees.is_empty());
         trees.set(&album, false);
@@ -301,7 +355,7 @@ mod tests {
         assert!(!trees.is_open(&album) && trees.is_open(&date));
         assert_eq!(trees.len(), 2);
         // other rows of the same trees are as they start
-        assert!(trees.is_open(&Branch::album(13)) && !trees.is_open(&Branch::date("2026-06")));
+        assert!(trees.is_open(&scoped_album(13)) && !trees.is_open(&Branch::date("2026-06")));
         // said again, and put back as they start: the same two rows
         trees.set(&date, true);
         trees.set(&album, true);
@@ -342,9 +396,9 @@ mod tests {
         assert!(!trees.is_open(&folded) && trees.is_open(&open) && trees.is_open(&untouched));
         assert_eq!(serde_json::to_string(&trees).unwrap(), kept);
         // (a folder of albums, which starts open, folded by hand: the same)
-        trees.set(&Branch::album(3), false);
-        trees.show_unless_left(&Branch::album(3));
-        assert!(!trees.is_open(&Branch::album(3)));
+        trees.set(&scoped_album(3), false);
+        trees.show_unless_left(&scoped_album(3));
+        assert!(!trees.is_open(&scoped_album(3)));
     }
 
     /// Given a folder chosen while the app runs, when the rows above it open to show it, then
@@ -390,7 +444,7 @@ mod tests {
     #[test]
     fn rows_are_told_apart() {
         let keys = [
-            Branch::album(2026).key,
+            scoped_album(2026).key,
             Branch::date("2026").key,
             Branch::folder("2026", false).key,
             Branch::keyword("2026").key,
@@ -403,7 +457,7 @@ mod tests {
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");
         assert_eq!(Branch::keyword("Travel|Italy"), Branch::keyword("travel|ITALY"));
         let ids: std::collections::HashSet<egui::Id> =
-            [Branch::album(1), Branch::album(2), Branch::date("1"), Branch::keyword("1"), Branch::folder("1", true)].iter().map(Branch::id).collect();
+            [scoped_album(1), scoped_album(2), Branch::date("1"), Branch::keyword("1"), Branch::folder("1", true)].iter().map(Branch::id).collect();
         assert_eq!(ids.len(), 5, "and each owns a distinct inherited instruction");
     }
 
@@ -414,12 +468,12 @@ mod tests {
     fn the_settings_keep_the_rows() {
         let mut trees = TreeState::default();
         trees.set(&Branch::date("2026"), true);
-        trees.set(&Branch::album(12), false);
+        trees.set(&scoped_album(12), false);
         let written = serde_json::to_string(&trees).unwrap();
-        assert_eq!(written, r#"[["date:2026",true],["album:12",false]]"#);
+        assert_eq!(written, r#"[["date:2026",true],["album:disk:/test:12",false]]"#);
         let read: TreeState = serde_json::from_str(&written).unwrap();
         assert_eq!(read, trees);
-        assert!(!read.is_open(&Branch::album(12)) && read.is_open(&Branch::date("2026")));
+        assert!(!read.is_open(&scoped_album(12)) && read.is_open(&Branch::date("2026")));
         assert_eq!(serde_json::to_string(&read).unwrap(), written, "read and written again: the same file");
         assert_eq!(serde_json::to_string(&TreeState::default()).unwrap(), "[]");
     }
@@ -429,22 +483,22 @@ mod tests {
     /// more rows than are ever kept the ones changed latest are taken.
     #[test]
     fn what_is_no_row_is_passed_over() {
-        for odd in ["null", "5", r#""open""#, "[]", "[true]", "{}", r#"{"album:1":false}"#, "[[]]", r#"[["album:1"]]"#] {
+        for odd in ["null", "5", r#""open""#, "[]", "[true]", "{}", r#"{"album:disk:/test:1":false}"#, "[[]]", r#"[["album:disk:/test:1"]]"#] {
             assert!(serde_json::from_str::<TreeState>(odd).unwrap().is_empty(), "{odd}");
         }
         let mixed: TreeState = serde_json::from_str(
-            r#"[["album:1",false],["album:2","folded"],["album:3",null],[4,true],"album:5",["date:2026",true],["album:6",false,1],["",true]]"#,
+            r#"[["album:disk:/test:1",false],["album:disk:/test:2","folded"],["album:disk:/test:3",null],[4,true],"album:disk:/test:5",["date:2026",true],["album:disk:/test:6",false,1],["",true]]"#,
         )
         .unwrap();
         assert_eq!(mixed.len(), 2);
-        assert!(!mixed.is_open(&Branch::album(1)) && mixed.is_open(&Branch::album(2)) && mixed.is_open(&Branch::date("2026")));
+        assert!(!mixed.is_open(&scoped_album(1)) && mixed.is_open(&scoped_album(2)) && mixed.is_open(&Branch::date("2026")));
         // a row listed twice is as it is listed last
-        let twice: TreeState = serde_json::from_str(r#"[["album:1",false],["album:1",true]]"#).unwrap();
-        assert!(twice.len() == 1 && twice.is_open(&Branch::album(1)));
-        let many = format!("[{}]", (0..MAX_ROWS + 500).map(|i| format!(r#"["album:{i}",false]"#)).collect::<Vec<_>>().join(","));
+        let twice: TreeState = serde_json::from_str(r#"[["album:disk:/test:1",false],["album:disk:/test:1",true]]"#).unwrap();
+        assert!(twice.len() == 1 && twice.is_open(&scoped_album(1)));
+        let many = format!("[{}]", (0..MAX_ROWS + 500).map(|i| format!(r#"["album:disk:/test:{i}",false]"#)).collect::<Vec<_>>().join(","));
         let many: TreeState = serde_json::from_str(&many).unwrap();
         assert_eq!(many.len(), MAX_ROWS);
-        assert!(many.is_open(&Branch::album(499)) && !many.is_open(&Branch::album(500)) && !many.is_open(&Branch::album(MAX_ROWS as u64 + 499)));
+        assert!(many.is_open(&scoped_album(499)) && !many.is_open(&scoped_album(500)) && !many.is_open(&scoped_album(MAX_ROWS as u64 + 499)));
     }
 
     /// What a script sets is checked instead: a list of rows is taken, anything else is refused
@@ -452,25 +506,33 @@ mod tests {
     #[test]
     fn what_a_script_sets_is_checked() {
         let set = |text: &str| TreeState::parse(&serde_json::from_str(text).unwrap());
-        let rows = set(r#"[["album:1",false],["date:2026",true]]"#).unwrap();
-        assert!(rows.len() == 2 && !rows.is_open(&Branch::album(1)));
+        let rows = set(r#"[["album:disk:/test:1",false],["date:2026",true]]"#).unwrap();
+        assert!(rows.len() == 2 && !rows.is_open(&scoped_album(1)));
         assert!(set("[]").unwrap().is_empty());
-        for odd in ["null", "5", r#""open""#, r#"{"album:1":false}"#, "[true]", r#"[["album:1","folded"]]"#, r#"[["album:1",false],["album:2"]]"#] {
+        for odd in [
+            "null",
+            "5",
+            r#""open""#,
+            r#"{"album:disk:/test:1":false}"#,
+            "[true]",
+            r#"[["album:disk:/test:1","folded"]]"#,
+            r#"[["album:disk:/test:1",false],["album:disk:/test:2"]]"#,
+        ] {
             let refused = set(odd).unwrap_err();
             assert!(refused.contains("`sidebarTrees` is a list of rows"), "{odd}: {refused}");
         }
-        assert!(set(r#"[["album:1",false],["album:2"]]"#).unwrap_err().contains("entry 1"));
-        let no_tree = set(r#"[["album:1",false],["albums:2",false]]"#).unwrap_err();
+        assert!(set(r#"[["album:disk:/test:1",false],["album:disk:/test:2"]]"#).unwrap_err().contains("entry 1"));
+        let no_tree = set(r#"[["album:disk:/test:1",false],["albums:2",false]]"#).unwrap_err();
         assert!(no_tree.contains("entry 1 is a row of no tree: album: date: folder: keyword: local:"), "{no_tree}");
         // (every tree's rows are taken)
         for row in
-            [Branch::album(1), Branch::date("2026"), Branch::folder("/pics", true), Branch::keyword("travel"), Branch::local("/home", "/home/a")]
+            [scoped_album(1), Branch::date("2026"), Branch::folder("/pics", true), Branch::keyword("travel"), Branch::local("/home", "/home/a")]
         {
             assert!(TREES.iter().any(|tree| row.key.starts_with(tree)), "{}", row.key);
             assert_eq!(set(&format!(r#"[["{}",true]]"#, row.key)).map(|t| t.len()), Ok(1), "{}", row.key);
         }
         // more rows than are kept: refused, where a settings file's are cut to the last
-        let many = format!("[{}]", (0..=MAX_ROWS).map(|i| format!(r#"["album:{i}",false]"#)).collect::<Vec<_>>().join(","));
+        let many = format!("[{}]", (0..=MAX_ROWS).map(|i| format!(r#"["album:disk:/test:{i}",false]"#)).collect::<Vec<_>>().join(","));
         assert!(set(&many).unwrap_err().contains("no more than 2000 rows"));
         // what the app writes is what it takes
         let mut trees = TreeState::default();
@@ -486,24 +548,24 @@ mod tests {
     fn the_rows_changed_longest_ago_make_room() {
         let mut trees = TreeState::default();
         for i in 0..MAX_ROWS as u64 {
-            trees.set(&Branch::album(i), false);
+            trees.set(&scoped_album(i), false);
         }
         assert_eq!(trees.len(), MAX_ROWS);
         // the first is folded again (it is kept already: that is a change now)
-        trees.set(&Branch::album(0), false);
+        trees.set(&scoped_album(0), false);
         trees.set(&Branch::date("2026"), true);
         assert_eq!(trees.len(), MAX_ROWS);
         assert!(trees.is_open(&Branch::date("2026")), "the new row is kept");
-        assert!(!trees.is_open(&Branch::album(0)), "and the one changed again");
-        assert!(trees.is_open(&Branch::album(1)), "the one changed longest ago is as it starts again");
-        assert!(!trees.is_open(&Branch::album(2)));
+        assert!(!trees.is_open(&scoped_album(0)), "and the one changed again");
+        assert!(trees.is_open(&scoped_album(1)), "the one changed longest ago is as it starts again");
+        assert!(!trees.is_open(&scoped_album(2)));
 
         // after a restart: the next to go is the one changed longest ago, not the first by name
         let mut trees: TreeState = serde_json::from_str(&serde_json::to_string(&trees).unwrap()).unwrap();
         trees.set(&Branch::keyword("travel"), true);
         assert_eq!(trees.len(), MAX_ROWS);
-        assert!(trees.is_open(&Branch::album(2)), "album 2 was changed longest ago");
-        assert!(!trees.is_open(&Branch::album(0)) && !trees.is_open(&Branch::album(3)) && trees.is_open(&Branch::date("2026")));
+        assert!(trees.is_open(&scoped_album(2)), "album 2 was changed longest ago");
+        assert!(!trees.is_open(&scoped_album(0)) && !trees.is_open(&scoped_album(3)) && trees.is_open(&Branch::date("2026")));
         assert!(trees.is_open(&Branch::keyword("travel")));
     }
 }

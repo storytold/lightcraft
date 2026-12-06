@@ -20,7 +20,19 @@ fn app(ui: Option<UiState>) -> Headless {
 /// The same, with `show` run before the first frame: what the library has the grid show as the
 /// app starts.
 fn app_showing(ui: Option<UiState>, show: impl FnOnce(&mut LightcraftApp)) -> Headless {
-    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    demo_at("sidebar-test", ui, show)
+}
+
+/// The same catalog contents and album IDs can be found at independently stored library locations.
+fn demo_at(location: &str, ui: Option<UiState>, show: impl FnOnce(&mut LightcraftApp)) -> Headless {
+    use lightcraft_catalog::store::MemStore;
+    use lightcraft_engine::{Session, library::LibraryStores};
+    let mut session = Session::new();
+    let mem = MemStore::new();
+    let stores =
+        LibraryStores { dir: format!("browser:opfs/{location}").into(), catalog: Box::new(mem.clone()), files: Box::new(mem), on_disk: false };
+    session.open_library_in(stores, true).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     if let Some(ui) = ui {
         app.ui = ui;
     }
@@ -47,6 +59,34 @@ fn settings(h: &Headless) -> UiState {
 /// The app started again with the settings it would have written.
 fn restarted(h: &Headless) -> Headless {
     app(Some(settings(h)))
+}
+
+/// A legacy preview's numeric-only value does not name a library. A real fold in the first
+/// library persists there, but not in an unrelated second library using the same album IDs.
+#[test]
+fn equal_album_ids_in_two_libraries_keep_independent_folds() {
+    let mut a = demo_at("albums/a", None, |_| {});
+    let parent = a.app.session.catalog.albums().find(|row| row.folder).unwrap().id;
+    let child = a.app.session.catalog.albums().find(|row| row.parent == Some(parent)).unwrap().id;
+    let toggle = format!("albumToggle:{}", parent.0);
+    let child_row = format!("source:album:{}", child.0);
+    assert!(shown(&a, &child_row));
+    click(&mut a, &toggle);
+    assert!(!shown(&a, &child_row));
+
+    let mut before_b = written(&a);
+    before_b["sidebarTrees"].as_array_mut().unwrap().push(json!([format!("album:{}", parent.0), false]));
+    let mut b = demo_at("albums/b", Some(serde_json::from_value(before_b).unwrap()), |_| {});
+    assert!(shown(&b, &toggle) && shown(&b, &child_row), "neither A's equal numeric ID nor an unscoped preview row folds B");
+    click(&mut b, &toggle);
+    assert!(!shown(&b, &child_row));
+
+    let mut a = demo_at("albums/a", Some(settings(&b)), |_| {});
+    assert!(shown(&a, &toggle) && !shown(&a, &child_row), "A keeps its own earlier fold");
+    click(&mut a, &toggle);
+    assert!(shown(&a, &child_row));
+    let b = demo_at("albums/b", Some(settings(&a)), |_| {});
+    assert!(shown(&b, &toggle) && !shown(&b, &child_row), "reopening A did not clear B's fold");
 }
 
 /// A library of file-backed photos that exist only in the catalog (`paths`), started with the
@@ -162,7 +202,10 @@ fn the_sidebars_trees_open_as_they_were_left() {
     click(&mut h, year_toggle);
     click(&mut h, keyword_toggle);
     assert!(!shown(&h, &album) && shown(&h, &month) && shown(&h, &keyword));
-    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:{}", folder.0), false], ["date:2026", true], ["keyword:travel", true]]));
+    assert_eq!(
+        written(&h)["sidebarTrees"],
+        json!([[format!("album:browser:opfs/sidebar-test:{}", folder.0), false], ["date:2026", true], ["keyword:travel", true]])
+    );
 
     // started again: as it was left
     let mut h = restarted(&h);
@@ -174,7 +217,10 @@ fn the_sidebars_trees_open_as_they_were_left() {
     click(&mut h, &album_toggle);
     click(&mut h, year_toggle);
     click(&mut h, keyword_toggle);
-    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:{}", folder.0), true], ["date:2026", false], ["keyword:travel", false]]));
+    assert_eq!(
+        written(&h)["sidebarTrees"],
+        json!([[format!("album:browser:opfs/sidebar-test:{}", folder.0), true], ["date:2026", false], ["keyword:travel", false]])
+    );
     let h = restarted(&h);
     assert!(shown(&h, &album) && !shown(&h, &month) && !shown(&h, &keyword));
 }
@@ -574,12 +620,12 @@ fn a_folder_of_albums_opens_for_an_album_made_inside_it() {
     let mut h = app(None);
     let folder = h.app.session.catalog.albums().find(|a| a.folder).map(|a| a.id).expect("the demo has a folder of albums");
     click(&mut h, &format!("albumToggle:{}", folder.0));
-    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:{}", folder.0), false]]));
+    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:browser:opfs/sidebar-test:{}", folder.0), false]]));
     let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Weddings", "parent": folder.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let made = r["result"]["id"].as_u64().expect("the new album's id");
     h.app.ui.reveal_album = Some(made);
     h.settle(SETTLE);
     assert!(shown(&h, &format!("source:album:{made}")), "the new album is on screen");
-    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:{}", folder.0), true]]));
+    assert_eq!(written(&h)["sidebarTrees"], json!([[format!("album:browser:opfs/sidebar-test:{}", folder.0), true]]));
 }
