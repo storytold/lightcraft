@@ -5190,5 +5190,8 @@
   "Starting AI Defringe…": "Paleidžiamas DI spalvinių pakraščių šalinimas…",
   "The denoise model is installed. Choose a method for an individual photo under Detail.": "Triukšmo slopinimo modelis įdiegtas. Atskiros nuotraukos metodą pasirinkite skiltyje „Detalės“.",
   "Denoise Method": "Triukšmo slopinimo metodas",
-  "The saved method is unavailable. Choose an installed method or reinstall the saved model.": "Išsaugotas metodas nepasiekiamas. Pasirinkite įdiegtą metodą arba iš naujo įdiekite išsaugotą modelį."
+  "The saved method is unavailable. Choose an installed method or reinstall the saved model.": "Išsaugotas metodas nepasiekiamas. Pasirinkite įdiegtą metodą arba iš naujo įdiekite išsaugotą modelį.",
+  "Filter preset": "Filtro išankstinė nuostata",
+  "Sidebar section": "Šoninės juostos skiltis",
+  "Open in Browser": "Atverti naršyklėje"
 }
