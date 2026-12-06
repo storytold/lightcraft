@@ -1,4 +1,5 @@
-//! Software updates, background check at startup, and startup prompt modal.
+//! Software updates: the check at startup, craft-update's startup prompt (`UpdatePromptDialog`) and the result
+//! of Help > Check for Updates (`UpdateCheckDialog`), both on a craft-ui `DialogHost` that runs every frame.
 //!
 //! Nightly is updated by the ArtCraft Launcher, never by this app's stable release feed: every entry
 //! point below returns early on [`crate::channel::is_nightly`], so no check runs, no result dialog
@@ -6,35 +7,26 @@
 
 use serde_json::Value;
 
+#[cfg(target_arch = "wasm32")]
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+#[cfg(target_arch = "wasm32")]
 use craft::ui::dialog::Dialog;
-#[cfg(not(target_arch = "wasm32"))]
-use craft::ui::display::Spinner;
+#[cfg(target_arch = "wasm32")]
 use craft::ui::display::Text;
-#[cfg(not(target_arch = "wasm32"))]
-use craft::ui::sections::{DialogRole, FooterButton};
 
 use crate::LightcraftApp;
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::DialogHost;
 #[cfg(not(target_arch = "wasm32"))]
-use craft_update::updater::{Action, Status, Updater};
-
-/// What the result dialog of a requested check answered.
+use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckResultResponse {
-    None,
-    Close,
-    CheckAgain,
-    RestartToUpdate,
-}
+use craft_update::updater::{Action, Status, Updater};
 
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
-    /// Where the updater puts its startup prompt; it runs every frame.
+    /// The update dialogs: the updater's startup prompt and the check's result.
     #[cfg(not(target_arch = "wasm32"))]
     dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
@@ -91,12 +83,11 @@ impl LightcraftApp {
     }
 }
 
-/// Modal update prompts and results own the keyboard; the installed-version notice stays modeless.
+/// The update prompt and a modal result own the keyboard; the installed-version notice stays modeless.
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        !crate::channel::is_nightly()
-            && (app.updates_rt.updater.prompt_open() || !matches!(app.updates_rt.updater.status(), Status::Idle | Status::Updated(_)))
+        !crate::channel::is_nightly() && (app.updates_rt.updater.prompt_open() || app.updates_rt.dialogs.shows_modal())
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -148,172 +139,54 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let _ = (app, ctx);
 }
 
-/// Whether the result dialog shows: for every status but idle (a requested check, and the first
-/// start after an update, which reports that it installed or why it failed), and never over the
-/// startup prompt.
+/// Feeds the check dialog the updater's status, and opens it for every status but idle (a requested check, and the
+/// first start after an update, which reports that it installed or why it failed), never over the startup prompt;
+/// carries out what it answered.
 #[cfg(not(target_arch = "wasm32"))]
-fn result_window_shows(status: &Status, prompt_open: bool) -> bool {
-    !prompt_open && !matches!(status, Status::Idle)
+fn pump(rt: &mut Runtime) {
+    let status = rt.updater.status().clone();
+    if let Some(answer) = rt.dialogs.take::<UpdateCheckDialog>() {
+        match answer.ok() {
+            Some(CheckChoice::CheckAgain | CheckChoice::CheckNow) => {
+                rt.check_requested = true;
+                if let Some(ctx) = &rt.repaint {
+                    ctx.request_repaint();
+                }
+            }
+            // The next `run` asks the window to close once nothing is unsaved.
+            Some(CheckChoice::RestartToUpdate) => rt.updater.restart_to_update(),
+            // Closing the dialog dismisses the outcome it showed.
+            Some(CheckChoice::Close) | None => rt.updater.dismiss_status(),
+            // LightCraft never offers a release in the check dialog, so Update and Download do not arrive.
+            Some(_) => {}
+        }
+    } else if let Some(dialog) = rt.dialogs.get_mut::<UpdateCheckDialog>() {
+        dialog.set_status(status);
+    } else if !rt.updater.prompt_open() && status != Status::Idle {
+        let mut dialog = UpdateCheckDialog::new(env!("CARGO_PKG_VERSION"));
+        dialog.set_status(status);
+        rt.dialogs.open(dialog);
+    }
 }
 
-/// The startup offer stays with craft-update. Only the app's requested-check result is adapted
-/// here: retries queue a check for `tick`, and a restart still follows the updater's unsaved guard.
+/// Runs the update dialogs and registers their buttons for `ui.clickWidget` as `button:updates` and the button's
+/// label without spaces (`button:updatesOK`, `button:updatesCheckAgain`, `button:updatesLater`).
 #[cfg(not(target_arch = "wasm32"))]
-fn show_result(ctx: &egui::Context, status: &Status) -> CheckResultResponse {
-    use craft::ui::contract::overlay::Outside;
-
-    if matches!(status, Status::Idle) || craft::ui::runtime::measure::active(ctx) {
-        return CheckResultResponse::None;
-    }
-    let choices = result_choices(status);
-    let buttons = choices.iter().map(|(label, _, _)| FooterButton::new((*label).to_owned(), DialogRole::Other));
-    let notice = matches!(status, Status::Updated(_));
-    let mut answer = CheckResultResponse::None;
+fn run_dialogs(dialogs: &mut DialogHost, ctx: &egui::Context) {
     crate::dialogs::host_ui(ctx, egui::Id::unique("lightcraft.updates.host"), |ui| {
-        let (output, record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("lightcraft.updates.inspect"), |ui| {
-            let dialog = Dialog::new(crate::i18n::tr("LightCraft Updates").to_owned())
-                .id_salt("lightcraft.updates.result")
-                .opened(Bind::given(true))
-                .buttons(buttons)
-                .overlay(|mut overlay| {
-                    // The old result card dismissed on an outside click, except the modeless
-                    // installed-version notice. No update operation is canceled by dismissing it.
-                    overlay.dismiss = overlay.dismiss.outside(Outside::Keep);
-                    overlay
-                });
-            let dialog = if notice { dialog.modeless() } else { dialog };
-            let shown = dialog.show(ui, |ui, _| result_body(ui, status));
-            if !ui.is_sizing_pass() {
-                if let Some((_, _, choice)) = shown.output.picked.and_then(|at| choices.get(at)) {
-                    answer = *choice;
-                } else if shown.output.closed.is_some() || (!notice && outside_click(ui, &shown.output.response)) {
-                    answer = CheckResultResponse::Close;
-                }
-                crate::widgets::register_response("dialog:updates", shown.output.response.rect, &shown.output.response);
-            }
-            shown.output
-        });
-        // Footer hit areas come from real SDK controls, including their clip and layer. They
-        // are not invisible proxy widgets, and measurement publishes no automation targets.
-        if !ui.is_sizing_pass()
-            && let Some(record) = record
-        {
-            for element in &record.elements {
-                let Some(facts) = &element.facts else {
-                    continue;
-                };
-                if facts.role != "Button" {
-                    continue;
-                }
-                let Some((_, id, _)) = choices.iter().find(|(label, _, _)| facts.name.as_deref() == Some(*label)) else {
-                    continue;
-                };
-                let Some(hit) = record.hits.iter().find(|hit| hit.owner == element.id && hit.part == element.part) else {
-                    continue;
-                };
-                let mut response = output.response.clone();
-                response.id = element.id;
-                response.rect = hit.rect;
-                response.interact_rect = hit.rect;
-                crate::widgets::register_response(*id, hit.rect, &response);
-            }
+        let ((), record) = craft::ui::runtime::inspect::record(ui, egui::Id::unique("lightcraft.updates.inspect"), |ui| dialogs.run(ui));
+        let Some(record) = record else { return };
+        for element in &record.elements {
+            let Some(facts) = &element.facts else { continue };
+            let (true, Some(name)) = (facts.role == "Button", facts.name.as_deref()) else { continue };
+            let Some(hit) = record.hits.iter().find(|hit| hit.owner == element.id && hit.part == element.part) else { continue };
+            let Some(mut response) = ctx.read_response(element.id) else { continue };
+            response.rect = hit.rect;
+            response.interact_rect = hit.rect;
+            let label: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+            crate::widgets::register_response(format!("button:updates{label}"), hit.rect, &response);
         }
     });
-    answer
-}
-
-/// A primary click outside the result dialog: pressed outside it (the framework's modal takes that press from the
-/// window below and reports it to the dialog) and released in a later pass, as the old result card closed.
-#[cfg(not(target_arch = "wasm32"))]
-fn outside_click(ui: &egui::Ui, dialog: &egui::Response) -> bool {
-    let key = egui::Id::unique("lightcraft.updates.outside-press");
-    let rect = dialog.rect;
-    let pressed = craft::ui::runtime::overlay::pressed_outside(ui.ctx(), dialog.id)
-        || ui.input(|input| input.pointer.primary_pressed() && input.pointer.press_origin().is_some_and(|at| !rect.contains(at)));
-    if pressed {
-        ui.data_mut(|d| d.insert_temp(key, true));
-    }
-    let released = ui.input(|input| {
-        input.events.iter().any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } if !rect.contains(*pos)))
-    });
-    released && !pressed && ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResultResponse)> {
-    if matches!(status, Status::Checking | Status::Idle) {
-        return Vec::new();
-    }
-    let mut choices = vec![(crate::i18n::tr("OK"), "button:updatesOk", CheckResultResponse::Close)];
-    match status {
-        Status::Failed(_) | Status::InstallFailed(_) | Status::RateLimited => {
-            choices.push((crate::i18n::tr("Check Again"), "button:updatesCheckAgain", CheckResultResponse::CheckAgain))
-        }
-        Status::Ready => choices.push((crate::i18n::tr("Restart to Update"), "button:updatesRestart", CheckResultResponse::RestartToUpdate)),
-        _ => {}
-    }
-    choices
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn result_body(ui: &mut egui::Ui, status: &Status) {
-    ui.set_width(400.0_f32.min(ui.ctx().content_rect().width() - 64.0).max(160.0));
-    Text::new(format!("{} v{}", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
-    Text::new(format!("by {}", crate::UPDATE_APP.developer)).show(ui);
-    match status {
-        Status::Checking | Status::Installing => {
-            ui.horizontal(|ui| {
-                Spinner::new().show(ui);
-                Text::new(
-                    crate::i18n::tr(if matches!(status, Status::Checking) { "Checking for updates…" } else { "Installing update…" }).to_owned(),
-                )
-                .show(ui);
-            });
-        }
-        Status::Failed(error) | Status::InstallFailed(error) => {
-            Text::new(
-                crate::i18n::tr(if matches!(status, Status::Failed(_)) {
-                    "Could not check for updates."
-                } else {
-                    "The update could not be installed:"
-                })
-                .to_owned(),
-            )
-            .show(ui);
-            // Keep arbitrary service errors scrollable and copyable; a long error cannot push
-            // retry or dismissal off screen. SelectableText is the SDK's read-only control.
-            egui::ScrollArea::vertical().id_salt("updatesError").max_height(160.0).show(ui, |ui| {
-                craft::ui::text::SelectableText::new("Update error", error).multiline().show(ui);
-            });
-            if matches!(status, Status::Failed(_)) {
-                Text::new(format!("All releases are listed at {}", crate::UPDATE_APP.releases_url())).show(ui);
-            }
-        }
-        Status::Ready => {
-            Text::new(craft_update::updater::READY_TEXT.replace("{app}", crate::UPDATE_APP.name)).show(ui);
-        }
-        Status::Managed => {
-            Text::new(format!(
-                "{} {} follows the version chosen in the launcher, so it does not update itself.",
-                crate::UPDATE_APP.name,
-                env!("CARGO_PKG_VERSION")
-            ))
-            .show(ui);
-        }
-        Status::Updated(version) => {
-            Text::new(format!("{} updated to {version}.", crate::UPDATE_APP.name)).show(ui);
-        }
-        Status::UpToDate => {
-            Text::new(format!("{} {} is the newest version available.", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
-        }
-        Status::RateLimited => {
-            Text::new(crate::i18n::tr("Could not check for updates: GitHub's request limit was reached. Try again later.").to_owned()).show(ui);
-        }
-        Status::Off => {
-            Text::new(crate::i18n::tr("Update checks are turned off.").to_owned()).show(ui);
-        }
-        _ => {}
-    }
 }
 
 pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -326,7 +199,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         if crate::channel::is_nightly() {
             return;
         }
-        // The close for a ready update waits until nothing is unsaved.
+        // An installation, and the close for a ready update, wait until nothing is unsaved.
         let clean = app.session.unsaved().is_none();
         let rt = &mut app.updates_rt;
         match rt.updater.run(&mut rt.dialogs, clean) {
@@ -334,18 +207,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
         }
-        crate::dialogs::host_ui(ctx, egui::Id::unique("lightcraft.updates.prompt"), |ui| rt.dialogs.run(ui));
-        // A found update opens the startup prompt and leaves the status idle, which ends the result dialog.
-        if result_window_shows(rt.updater.status(), rt.updater.prompt_open()) {
-            match show_result(ctx, rt.updater.status()) {
-                CheckResultResponse::None => {}
-                // Closing the dialog dismisses the outcome it showed.
-                CheckResultResponse::Close => rt.updater.dismiss_status(),
-                CheckResultResponse::CheckAgain => rt.check_requested = true,
-                // The next `run` asks the window to close once nothing is unsaved.
-                CheckResultResponse::RestartToUpdate => rt.updater.restart_to_update(),
-            }
-        }
+        run_dialogs(&mut rt.dialogs, ctx);
+        pump(rt);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -391,10 +254,6 @@ fn show_web_result(ctx: &egui::Context, message: Option<&str>) -> bool {
     dismissed.get()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "updates_external155_tests.rs"]
-mod updates_external155_tests;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,17 +295,10 @@ mod tests {
     fn startup_prompt_shows_and_closes() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
-        let release = craft_update::Release {
-            tag: "v99.0.0".into(),
-            version: craft_update::parse_version("99.0.0"),
-            name: "LightCraft 99.0.0".into(),
-            html_url: "https://github.com/storytold/lightcraft/releases/tag/v99.0.0".into(),
-            ..Default::default()
-        };
         // A missing pins file means stable releases, whatever the launcher on this machine chose.
         let no_pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
         app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
-        offer_and_wait(&mut app.updates_rt.updater, release);
+        offer_and_wait(&mut app.updates_rt.updater, release_99());
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             show(&mut app, ui.ctx());
@@ -455,23 +307,88 @@ mod tests {
         assert!(app.updates_rt.updater.prompt_open());
     }
 
+    /// A release newer than any LightCraft build.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_99() -> craft_update::Release {
+        craft_update::Release {
+            tag: "v99.0.0".into(),
+            version: craft_update::parse_version("99.0.0"),
+            name: "LightCraft 99.0.0".into(),
+            html_url: "https://github.com/storytold/lightcraft/releases/tag/v99.0.0".into(),
+            ..Default::default()
+        }
+    }
+
+    /// An updater for LightCraft's update app whose checks answer `source`, with its records and the launcher's pins
+    /// (a file that does not exist: stable releases) under a folder of the test's own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn simulated(name: &str, source: craft_update::updater::CheckSource) -> Updater {
+        let root = std::env::temp_dir().join(format!("lc-updates-{name}-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+        Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION"))
+            .with_source(source)
+            .with_paths(craft_update::Paths::under(&root))
+            .with_pins_path(root.join("no-launcher-pins.json"))
+    }
+
+    /// A simulated update: the check at start finds a newer release, and the prompt opens on the app's dialog host with
+    /// LightCraft's name and icon in its head, not the name's initial. In English the framework host carries no icon,
+    /// so the icon is the one `UPDATE_APP` gives the updater.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn result_window_shows_every_status_but_idle() {
-        let shown = [
-            Status::Checking,
-            Status::UpToDate,
-            Status::Failed("no network".into()),
-            Status::Installing,
-            Status::Ready,
-            Status::Managed,
-            Status::Updated("0.2.0".into()),
-            Status::InstallFailed("disk full".into()),
-        ];
-        for status in &shown {
-            assert!(result_window_shows(status, false), "{status:?}");
-            assert!(!result_window_shows(status, true), "{status:?} over the prompt");
-        }
-        assert!(!result_window_shows(&Status::Idle, false));
+    fn a_found_update_opens_the_shared_prompt_with_the_app_icon() {
+        use craft_update::stack_dialogs::UpdatePromptDialog;
+        let mut app = LightcraftApp::new(Session::new(), Default::default());
+        app.updates_rt.updater = simulated("prompt", std::sync::Arc::new(|| Ok(Some(release_99()))));
+        app.set_startup_update_check(true);
+        let mut h = crate::headless::Headless::new(app, [1300.0, 820.0], 1.0);
+        let shown = h.step_until(std::time::Duration::from_secs(10), |h| {
+            h.app.updates_rt.dialogs.is_open::<UpdatePromptDialog>() && h.painted_text().iter().any(|t| t.contains("99.0.0"))
+        });
+        assert!(shown, "the found release opened no prompt: {:?}", h.painted_text());
+        assert!(blocks_input(&h.app), "the prompt owns the keyboard");
+        let text = h.painted_text();
+        assert!(text.iter().any(|t| t == "LightCraft"), "the head names the app: {text:?}");
+        assert!(!text.iter().any(|t| t == "L" || t == "A"), "the icon takes the initial's place: {text:?}");
+        let pictures = h
+            .view
+            .painted_shapes()
+            .iter()
+            .filter(|shape| matches!(shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()))
+            .count();
+        assert!(pictures > 0, "the head paints the icon");
+    }
+
+    /// Help > Check for Updates: a failed check shows the shared result dialog, Check Again runs the regular check
+    /// again, and closing the dialog dismisses the outcome and gives the keyboard back.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_again_from_the_result_dialog_runs_another_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut app = LightcraftApp::new(Session::new(), Default::default());
+        app.updates_rt.updater =
+            simulated("retry", std::sync::Arc::new(move || if count.fetch_add(1, Ordering::SeqCst) == 0 { Err("offline".into()) } else { Ok(None) }));
+        let mut h = crate::headless::Headless::new(app, [1300.0, 820.0], 1.0);
+        let limit = std::time::Duration::from_secs(10);
+        check(&mut h.app).unwrap();
+        let failed = |h: &crate::headless::Headless| {
+            matches!(h.app.updates_rt.updater.status(), Status::Failed(_)) && h.app.updates_rt.dialogs.is_open::<UpdateCheckDialog>()
+        };
+        assert!(h.step_until(limit, failed), "the failed check shows no result");
+        assert!(blocks_input(&h.app));
+        let ctx = h.view.ctx.clone();
+        let dialogs = &mut h.app.updates_rt.dialogs;
+        dialogs.get_mut::<UpdateCheckDialog>().unwrap().set_choice(CheckChoice::CheckAgain);
+        assert!(dialogs.confirm::<UpdateCheckDialog>(&ctx));
+        assert!(h.step_until(limit, |h| matches!(h.app.updates_rt.updater.status(), Status::UpToDate)), "Check Again ran no check");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(h.step_until(limit, |h| h.app.widget_hits.iter().any(|(id, _)| id == "button:updatesOK")), "the result's OK is not registered");
+        let answer = h.request("ui.clickWidget", serde_json::json!({"id": "button:updatesOK"}), limit);
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert!(
+            h.step_until(limit, |h| !blocks_input(&h.app) && h.app.updates_rt.updater.status() == &Status::Idle),
+            "OK did not dismiss the result"
+        );
     }
 }
