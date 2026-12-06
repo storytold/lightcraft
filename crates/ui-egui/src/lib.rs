@@ -54,6 +54,7 @@ pub mod sync;
 pub mod tasks;
 pub mod theme;
 mod thumb;
+mod title_bar;
 pub mod widgets;
 pub mod window_place;
 
@@ -160,7 +161,7 @@ pub struct LightcraftApp {
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,
-    /// The `movable` flag last given to the window (macOS, `craft_window::title_bar::sync_movable`).
+    /// The `movable` flag last given to the window (macOS, `crate::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
