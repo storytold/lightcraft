@@ -4704,7 +4704,7 @@ fn saved_recipe_presets_get_distinct_ids_and_survive_reopening() {
 }
 
 /// Both commands are in the command list with their parameters documented, which is where the
-/// control channel, the CLI and MCP's `list_commands` read them.
+/// control channel, the CLI and MCP's `command_list` read them.
 #[test]
 fn the_recipe_commands_are_listed_with_their_parameters() {
     let s = Session::new();
