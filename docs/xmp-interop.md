@@ -97,8 +97,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   changes nothing. A photo whose position LightCraft never set keeps the one its sidecar states. Read Metadata from
   File takes the sidecar's position whenever the sidecar states one, and forgets the removal.
   Catalog format 16 records removals in `Meta.gps_removed`. Older catalogs load without removal records.
-  Limits: the removal lives only in this library, so a re-import (or another library) reads the file afresh and gets
-  the camera's embedded position back, as does `photo.reload`. Clearing again while the library already has no
+  Reload from Disk (`photo.reload`) keeps a recorded removal. A re-import (or another library) reads the file
+  afresh and gets the camera's embedded position back. Clearing again while the library already has no
   position changes nothing (`photo.setMeta` with only `gps` reports `changed: 0`), so a different position written
   by another app stays until a read shows it. Likewise, setting the position the library already has changes nothing, so with
   auto-write on it doesn't rewrite the sidecar over another app's position written since (a manual save does). A
