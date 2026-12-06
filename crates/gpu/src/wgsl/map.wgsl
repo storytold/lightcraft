@@ -155,7 +155,16 @@ fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
             pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
         );
     }
-    put_rgb(i, max(c * 1.0, vec3<f32>(0.0)));
+    // P[11]: signed samples are kept until after joint colour noise reduction.
+    put_rgb(i, select(max(c, vec3<f32>(0.0)), c, pu(11u) != 0u));
+}
+
+@compute @workgroup_size(256)
+fn clamp_rgb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i < pu(0u)) {
+        put_rgb(i, max(rgb_a(i), vec3<f32>(0.0)));
+    }
 }
 
 // Luminance NR: scale by 2^((f − l)·k) (a: image, b: log luminance l, c: filtered f). P[1] = k.

@@ -913,13 +913,15 @@ mod tests {
         assert!(g > 0.5 && g < 1.0, "{g}");
     }
 
-    /// Only Apple ProRAW raw sources from process V17 take the chain.
+    /// Only Apple ProRAW raw sources from process V17 on take the chain.
     #[test]
     fn only_v17_proraw_takes_the_chain() {
         let tone = std::sync::Arc::new(curve(PRORAW_TONE_KNOTS, |x| x.powf(0.6)));
         let info = SourceInfo { raw: true, proraw: Some(tone), ..Default::default() };
         let mut s = DevelopSettings::default();
-        assert_eq!(s.process.process(), Process::V17);
+        assert_eq!(s.process.process(), Process::LATEST);
+        assert!(active(&s, &info).is_some(), "the latest process activates ProRAW");
+        s.process = Process::V17.version();
         assert!(active(&s, &info).is_some(), "V17 activates ProRAW");
         s.process = Process::V16.version();
         assert!(active(&s, &info).is_none(), "V16 keeps the camera-curve path");
