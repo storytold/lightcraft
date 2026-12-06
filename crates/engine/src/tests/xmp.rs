@@ -2716,32 +2716,46 @@ fn gps_clear_then_another_app_writes_a_position_the_read_takes_it() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "known limit: a GPS clear can miss an earlier position when the sidecar cannot be read"]
 fn gps_clear_can_be_retried_after_an_owned_sidecar_read_fails() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (src, xmp, mut s, id) = gps_setup("gps-clear-read-failure", 6);
-    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.5, 20.25]})).unwrap();
-    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-    assert!(same_position(sidecar_position(&xmp), Some((10.5, 20.25))));
-    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [50.0, 60.0]})).unwrap();
+    for command in ["photo.setMeta", "photo.removeGps"] {
+        let (src, xmp, mut s, id) = gps_setup(command, 6);
+        let other = src.join("other.png");
+        write_png(&other, 7);
+        s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        let other_id = s.catalog.photos().find(|p| p.id != id).unwrap().id;
+        let ids = [other_id.0, id.0];
 
-    let permissions = std::fs::metadata(&xmp).unwrap().permissions();
-    std::fs::set_permissions(&xmp, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let read = std::fs::read(&xmp);
-    let params = json!({"ids": [id.0], "gps": null});
-    let first_clear = s.execute("photo.setMeta", &params);
-    std::fs::set_permissions(&xmp, permissions).unwrap();
-    assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.5, 20.25]})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        assert!(same_position(sidecar_position(&xmp), Some((10.5, 20.25))));
+        s.execute("photo.setMeta", &json!({"ids": ids, "gps": [50.0, 60.0]})).unwrap();
+        let before = ids.map(|raw| s.catalog.photo(PhotoId(raw)).unwrap().meta.clone());
 
-    // If the first clear succeeded, a repeat clear must still allow the earlier GPS to leave.
-    // If it was refused, the repeat clear must be able to record the now-readable position.
-    let retry = s.execute("photo.setMeta", &params).unwrap();
-    assert_eq!(catalog_position(&s, id), None);
-    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-    assert_eq!(saved["failed"], json!([]), "{saved}");
-    assert_eq!(sidecar_position(&xmp), None, "save retained the earlier GPS after clear {first_clear:?} and retry {retry}");
-    std::fs::remove_dir_all(src).unwrap();
+        let permissions = std::fs::metadata(&xmp).unwrap().permissions();
+        std::fs::set_permissions(&xmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = std::fs::read(&xmp);
+        let mut params = json!({"ids": ids});
+        if command == "photo.setMeta" {
+            params["gps"] = json!(null);
+        }
+        let first_clear = s.execute(command, &params);
+        std::fs::set_permissions(&xmp, permissions).unwrap();
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        let err = first_clear.expect_err("the clear succeeded while the sidecar was unreadable");
+        assert!(err.to_string().contains("p.xmp"), "{err}");
+        assert_eq!(ids.map(|raw| s.catalog.photo(PhotoId(raw)).unwrap().meta.clone()), before);
+
+        let retry = s.execute(command, &params).unwrap();
+        assert_eq!(retry["changed"], json!(2), "{retry}");
+        assert_eq!(catalog_position(&s, id), None);
+        assert_eq!(catalog_position(&s, other_id), None);
+        let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(saved["failed"], json!([]), "{saved}");
+        assert_eq!(sidecar_position(&xmp), None);
+        std::fs::remove_dir_all(src).unwrap();
+    }
 }
 
 /// A save that fails to write leaves the marker set, so the next save still removes the position.
