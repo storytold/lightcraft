@@ -381,7 +381,7 @@ impl Preset {
             return current.clone();
         }
         let amount = amount.max(0.0);
-        let Some(masks) = self.settings.get("masks").and_then(Value::as_array).filter(|m| !m.is_empty()) else {
+        let Some(masks) = self.settings.get("masks").and_then(Value::as_array) else {
             return compose_named(current, original, &self.settings, amount);
         };
         let mut rest = self.settings.clone();
@@ -626,6 +626,28 @@ mod tests {
         // the same scale blends
         let out = kelvin.apply_on(&photo, &photo, 0.5);
         assert_eq!((out.wb.scale, out.wb.temp, out.wb.tint), (crate::WbScale::Kelvin, 4600.0, 4.0));
+    }
+
+    #[test]
+    fn empty_masks_group_preserves_target_masks() {
+        let mut source = DevelopSettings::default();
+        source.light.exposure = 1.0;
+        let p = Preset::from_settings("p", "P", "User", &source, &[SettingsGroup::Light, SettingsGroup::Masks]);
+        assert_eq!(p.settings.get("masks"), Some(&json!([])));
+
+        let mut photo = DevelopSettings {
+            masks: vec![
+                crate::Mask { id: 9, name: "Foreground".into(), ..Default::default() },
+                crate::Mask { id: 3, name: "Background".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        photo.masks[0].adjust.exposure = 0.5;
+        photo.masks[1].adjust.exposure = -0.5;
+
+        let out = p.apply(&photo, 1.0);
+        assert_eq!(out.light.exposure, 1.0);
+        assert_eq!(out.masks, photo.masks);
     }
 
     #[test]
