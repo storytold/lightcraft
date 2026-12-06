@@ -46,6 +46,9 @@ pub struct Filter {
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
     pub edited: Option<bool>,
+    /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_copy: Option<bool>,
     pub album: Option<AlbumId>,
     /// Show "Recently Deleted" instead of the library.
     pub deleted: bool,
@@ -352,6 +355,9 @@ impl Filter {
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
         }
+        if let Some(c) = self.virtual_copy {
+            v.push(if c { "virtual copies".into() } else { "originals".into() });
+        }
         for (name, val) in [
             ("keyword", &self.keyword),
             ("person", &self.person),
@@ -469,6 +475,9 @@ impl Filter {
             return false;
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
+            return false;
+        }
+        if self.virtual_copy.is_some_and(|c| c != p.copy_of.is_some()) {
             return false;
         }
         if let Some(rs) = &self.rule_set
