@@ -5,11 +5,10 @@ Enable HDR for the photo, then enable **Show HDR photos in HDR on HDR displays**
 Restart the app after a change to the display setting. The setting defaults to off on Linux because
 native Wayland affects file drag and drop.
 
-## Integration Branches
+## Source Build
 
-For a local build, place the egui checkout beside the LightCraft checkout. Use egui commit
-`19a95f8de1406fe67ab6f1f6781f3f688884143d` from `hdr/lightcraft-037`. From the LightCraft
-checkout, run `cargo build --locked -p lightcraft`.
+Run `cargo build --locked -p lightcraft` in the LightCraft checkout. Cargo fetches the pinned
+egui renderer. Testers who use a prebuilt package only need the package for their operating system.
 
 ## Display Output
 

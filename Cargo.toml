@@ -217,20 +217,20 @@ jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
-# Local integration uses ../egui at 19a95f8de1406fe67ab6f1f6781f3f688884143d.
+# HDR renderer based on the existing Storytold 0.37 pin.
 [patch.crates-io]
-ecolor = { path = "../egui/crates/ecolor" }
-emath = { path = "../egui/crates/emath" }
-epaint = { path = "../egui/crates/epaint" }
-epaint_default_fonts = { path = "../egui/crates/epaint_default_fonts" }
-egui = { path = "../egui/crates/egui" }
-egui-winit = { path = "../egui/crates/egui-winit" }
-egui-wgpu = { path = "../egui/crates/egui-wgpu" }
-egui_glow = { path = "../egui/crates/egui_glow" }
-egui_extras = { path = "../egui/crates/egui_extras" }
-egui_kittest = { path = "../egui/crates/egui_kittest" }
-egui_system_font_provider = { path = "../egui/crates/egui_system_font_provider" }
-eframe = { path = "../egui/crates/eframe" }
-egui_demo_lib = { path = "../egui/crates/egui_demo_lib" }
-egui_inspection = { path = "../egui/crates/egui_inspection" }
+ecolor = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+emath = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+epaint = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+epaint_default_fonts = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui-winit = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui-wgpu = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_glow = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_extras = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_kittest = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_system_font_provider = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+eframe = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_demo_lib = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+egui_inspection = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
