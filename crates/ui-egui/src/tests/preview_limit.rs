@@ -784,6 +784,19 @@ mod in_the_loupe {
                 h.step();
                 let before = take(Slot::RegionBefore).expect("Before starts when Main returns its source");
                 assert!(matches!(before.source, SourceRef::Loaded(_)));
+
+                work.borrow_mut().finished.push((Slot::RegionBefore, before.run(), 0.0));
+                h.step();
+                let old_tile = h.app.region_before_view.expect("Before has a zoom tile");
+                h.app.session.media.forget(id);
+                h.app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+                h.step();
+                assert!(h.app.renderer.is_pending(Slot::Main));
+                assert_eq!(h.app.region_before_view, Some(old_tile), "the unchanged Before stays sharp");
+                h.app.session.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+                h.step();
+                assert!(h.app.region_before_view.is_none() && tile(&h, Slot::RegionBefore).is_none(), "the previous Before edit must not be drawn");
+                assert!(take(Slot::RegionBefore).is_none(), "the new Before still waits for Main's decode");
             }
         }
     }

@@ -85,9 +85,6 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         app.window_refused = Some((c.id, c.look, frame_edge));
         return None;
     };
-    if v.before && app.renderer.main_loads_original_for(&job) {
-        return app.region_before_view.filter(|w| w.photo == c.id);
-    }
     // a drag renders drafts of the window, as it does of the whole frame. The Before tile stays
     // plain; the After tile carries the same mask overlay as the whole-frame render.
     let job = if c.interacting { job.draft() } else { job };
@@ -104,6 +101,10 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
     let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
     let view = crate::region::RegionView { photo: c.id, before: v.before, key: job.key, full: (fw, fh), window: win, settings: look };
+    if v.before && app.renderer.main_loads_original_for(&job) {
+        // Keep the tile during the decode only if its pixels match this Before request.
+        return app.renderer.textures.get(&v.slot).filter(|t| t.photo == c.id && t.key == view.key).map(|_| view);
+    }
     // windows of other photos, looks and zooms of this side can't be drawn any more
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(c.id, (fw, fh), look, c.interacting));
     app.region_tiles.insert((v.before, job.key), view);
