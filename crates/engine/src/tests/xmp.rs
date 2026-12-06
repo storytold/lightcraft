@@ -2713,6 +2713,35 @@ fn gps_clear_then_another_app_writes_a_position_the_read_takes_it() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+#[cfg(unix)]
+#[test]
+fn gps_clear_can_be_retried_after_an_owned_sidecar_read_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (src, xmp, mut s, id) = gps_setup("gps-clear-read-failure", 6);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.5, 20.25]})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(same_position(sidecar_position(&xmp), Some((10.5, 20.25))));
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [50.0, 60.0]})).unwrap();
+
+    let permissions = std::fs::metadata(&xmp).unwrap().permissions();
+    std::fs::set_permissions(&xmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let read = std::fs::read(&xmp);
+    let params = json!({"ids": [id.0], "gps": null});
+    let first_clear = s.execute("photo.setMeta", &params);
+    std::fs::set_permissions(&xmp, permissions).unwrap();
+    assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+    // If the first clear succeeded, a repeat clear must still allow the earlier GPS to leave.
+    // If it was refused, the repeat clear must be able to record the now-readable position.
+    let retry = s.execute("photo.setMeta", &params).unwrap();
+    assert_eq!(catalog_position(&s, id), None);
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    assert_eq!(sidecar_position(&xmp), None, "save retained the earlier GPS after clear {first_clear:?} and retry {retry}");
+    std::fs::remove_dir_all(src).unwrap();
+}
+
 /// A save that fails to write leaves the marker set, so the next save still removes the position.
 #[cfg(unix)]
 #[test]
