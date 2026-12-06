@@ -65,6 +65,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
             drag_auto_scroll(app, ui);
             // where the visible part of the content starts (screen y), for the pinned header
             let view_top = ui.cursor().top() + viewport.min.y;
@@ -129,7 +131,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             // the folder Show in Folders went to: Folders is shown and opened, and so are the
             // folders above it, also when it was already the one shown and one was folded by hand…
-            if let Some(path) = app.ui.reveal_folder.take() {
+            if !rows::measuring(ui)
+                && ui.is_enabled()
+                && let Some(path) = app.ui.reveal_folder.take()
+            {
                 app.ui.sidebar.reveal(SidebarSection::Folders);
                 ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::unique(LIBFOLDER_REVEALED)));
                 // …and the sidebar scrolls to it
