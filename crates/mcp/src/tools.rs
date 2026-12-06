@@ -789,6 +789,19 @@ pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str,
 
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
+    // Never attach details left by a previous tool call to this tool's own validation error.
+    let _ = b.take_error_details();
+    let mut result = call_tool_inner(b, name, args);
+    if result.is_error
+        && let Some(details) = b.take_error_details()
+    {
+        result.structured = Some(json!({"error": result.content.first().and_then(|v| v["text"].as_str()), "errorDetails": details}));
+    }
+    result
+}
+
+/// Dispatch a tool; the outer wrapper attaches the backend's optional error details.
+fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let (name, args) = match resolve_alias(name, args) {
         Ok(r) => r,
         Err(e) => return ToolResult::error(e),
@@ -847,7 +860,11 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     Err(e) => {
                         failed += 1;
-                        results.push(json!({"ok": false, "error": e}));
+                        let mut result = json!({"ok": false, "error": e});
+                        if let Some(details) = b.take_error_details() {
+                            result["errorDetails"] = details;
+                        }
+                        results.push(result);
                         if stop {
                             break;
                         }

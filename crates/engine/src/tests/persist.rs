@@ -487,33 +487,43 @@ fn a_background_upgrade_says_where_what_it_was_is_kept() {
 fn a_batch_that_cannot_be_rolled_back_whole_is_journaled_and_undoable() {
     use lightcraft_catalog::{CatalogError, Op, PhotoId, Stack};
 
-    let store = Flaky::default();
-    let mut s = open(&store, true);
-    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
-    let stack = s.catalog.alloc_stack_id();
-    s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
-    s.persist().unwrap();
-    let before = s.catalog.to_snapshot();
+    for catalog_only in [false, true] {
+        let store = Flaky::default();
+        let mut s = open(&store, true);
+        let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(2).collect();
+        let stack = s.catalog.alloc_stack_id();
+        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+        s.persist().unwrap();
+        let before = s.catalog.to_snapshot();
 
-    // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
-    let batch =
-        Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
-    let undo_steps = s.undo.len();
-    let e = s.execute_fn("test.batch", |s| s.commit("Delete", batch).map(|()| json!({}))).unwrap_err();
-    assert!(matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })), "{e:?}");
-    assert!(e.to_string().contains("partly"), "the error says the change stayed in part: {e}");
-    let torn = s.catalog.to_snapshot();
-    assert_ne!(torn, before, "the rollback went only part of the way");
-    assert!(s.catalog.photo(ids[0]).is_some() && s.catalog.stack(stack).is_none());
+        // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
+        let batch =
+            Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+        let undo_steps = s.undo.len();
+        let e = s
+            .execute_fn("test.batch", |s| {
+                let result = if catalog_only { s.commit_catalog_only("Delete", batch) } else { s.commit("Delete", batch) };
+                result.map(|()| json!({}))
+            })
+            .unwrap_err();
+        assert!(matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })), "{e:?}");
+        assert!(e.to_string().contains("partly"), "the error says the change stayed in part: {e}");
+        let torn = s.catalog.to_snapshot();
+        assert_ne!(torn, before, "the rollback went only part of the way");
+        assert!(s.catalog.photo(ids[0]).is_some() && s.catalog.stack(stack).is_none());
 
-    // a restart in the middle finds what the session had
-    assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), torn, "the journal and the memory agree");
-    assert_eq!(s.undo.len(), undo_steps + 1, "what is left of the batch is one undo step");
+        // a restart in the middle finds what the session had
+        assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), torn, "the journal and the memory agree");
+        assert_eq!(s.undo.len(), undo_steps + 1, "what is left of the batch is one undo step");
+        let policy = catalog_only.then(Vec::new);
+        assert_eq!(s.undo.last().unwrap().sidecar_photos, policy, "a partial commit retains its sidecar policy");
 
-    // undo finishes the rollback, and that too is journaled
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.catalog.to_snapshot(), before);
-    assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), before);
+        // undo finishes the rollback, and that too is journaled
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.to_snapshot(), before);
+        assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), before);
+        assert_eq!(s.redo.last().unwrap().sidecar_photos, policy, "finishing rollback retains the sidecar policy");
+    }
 }
 
 /// An undo whose catalog step fails and cannot be rolled back whole is journaled as well, and what is left of it is a
@@ -531,7 +541,14 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
     let before = s.catalog.to_snapshot();
     let torn =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
-    s.undo.push(crate::UndoEntry { label: "Broken".into(), op: torn, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+    s.undo.push(crate::UndoEntry {
+        label: "Broken".into(),
+        op: torn,
+        sidecar_photos: Some(Vec::new()),
+        folder: None,
+        retry_inverse: Vec::new(),
+        retry_sidecars: Vec::new(),
+    });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
     let e = s.execute("edit.undo", &json!({})).unwrap_err();
@@ -539,9 +556,11 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
     let torn_state = s.catalog.to_snapshot();
     assert_ne!(torn_state, before);
     assert_eq!((s.undo.len(), s.redo.len()), (undo_len - 1, redo_len + 1), "the step is not left to fail again");
+    assert_eq!(s.redo.last().unwrap().sidecar_photos, Some(Vec::new()), "partial history recovery stays catalog-only");
     assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), torn_state, "the journal and the memory agree");
 
     s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.undo.last().unwrap().sidecar_photos, Some(Vec::new()), "redo retains the recovery policy");
     assert_eq!(s.catalog.to_snapshot(), before);
     assert_eq!(open(&store.crash_copy(), true).catalog.to_snapshot(), before);
 }
@@ -590,7 +609,14 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
     s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
     let step =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
-    s.undo.push(crate::UndoEntry { label: "Broken".into(), op: step, folder: None, retry_inverse: vec![fix.clone()], retry_sidecars: Vec::new() });
+    s.undo.push(crate::UndoEntry {
+        label: "Broken".into(),
+        op: step,
+        sidecar_photos: None,
+        folder: None,
+        retry_inverse: vec![fix.clone()],
+        retry_sidecars: Vec::new(),
+    });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
     assert_eq!(ops.last(), Some(&fix));
