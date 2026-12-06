@@ -96,3 +96,8 @@ display_name = "Pizhy"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.SamLovick]
+real_name = "Sam Lovick"
+display_name = "Sam Lovick"
+sync_github_name = false
