@@ -113,7 +113,9 @@ impl Photo {
         }
     }
 
-    /// Every user-editable field is still empty / default (records without a baseline).
+    /// Every user-editable field is still empty / default (records without a baseline). Face regions
+    /// count as edited: naming a face changes them and nothing else, and a file's own regions can't be
+    /// told from that without a baseline.
     fn looks_unedited(&self) -> bool {
         let m = &self.meta;
         self.rating == 0
@@ -139,6 +141,7 @@ impl Photo {
             && m.state.is_empty()
             && m.country.is_empty()
             && m.gps.is_none()
+            && m.regions.is_empty()
     }
 }
 

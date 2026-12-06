@@ -214,11 +214,12 @@ impl Session {
 
 impl Session {
     /// Forget the untouched Local records of files a library photo has too
-    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step).
+    /// ([`lightcraft_catalog::Catalog::doubled_local`]), except those the session holds (selected, in an undo step)
     /// and those in `besides`. With `dry_run`, only count them. Journaled like [`Session::forget_local`], not an undo
     /// step. Returns how many went (or would go): a batch that fails to apply counts none of its records.
     pub fn forget_doubled_local(&mut self, dry_run: bool, besides: &[PhotoId]) -> usize {
         let keep = held(self);
+        let besides: std::collections::HashSet<PhotoId> = besides.iter().copied().collect();
         let ids: Vec<PhotoId> = self.catalog.doubled_local().into_iter().filter(|id| !keep.contains(id) && !besides.contains(id)).collect();
         if dry_run {
             return ids.len();

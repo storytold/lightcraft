@@ -191,6 +191,14 @@ fn upgrade_without_times_forgets_nothing_then_counts_from_then() {
     let clean = legacy(&mut c, 1, |_| {});
     let rated = legacy(&mut c, 2, |p| p.rating = 1);
     let with_creator = legacy(&mut c, 3, |p| p.meta.creator = "maybe the user".into());
+    let with_faces = legacy(&mut c, 4, |p| {
+        p.meta.regions.push(lightcraft_meta::Region {
+            rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: Some("named here".into()),
+            description: None,
+        })
+    });
     let p = run(&mut c, 30);
     assert!(p.evict.is_empty(), "{p:?}");
     assert_eq!(p.stamp, vec!["/pics/a".to_string()]);
@@ -200,7 +208,7 @@ fn upgrade_without_times_forgets_nothing_then_counts_from_then() {
     let mut evict = later.evict.clone();
     evict.sort();
     assert_eq!(evict, vec![a, clean]);
-    assert_eq!(later.kept_touched, 2, "{rated:?} {with_creator:?}");
+    assert_eq!(later.kept_touched, 3, "{rated:?} {with_creator:?} {with_faces:?}");
 }
 
 #[test]
