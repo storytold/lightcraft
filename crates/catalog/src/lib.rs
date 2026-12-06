@@ -89,8 +89,8 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 /// Maximum History entries kept per photo.
 pub const HISTORY_LIMIT: usize = 200;
 
-/// Pre-v10 `SetCaptured` records lacked the `manual` field and were only emitted for manual user edits.
-const fn default_pre_v10_manual() -> bool {
+/// Pre-v16 `SetCaptured` records lacked the `manual` field and were only emitted for manual user edits.
+const fn default_pre_v16_manual() -> bool {
     true
 }
 
@@ -203,7 +203,7 @@ pub enum Op {
     SetCaptured {
         id: PhotoId,
         captured: Option<String>,
-        #[serde(default = "default_pre_v10_manual")]
+        #[serde(default = "default_pre_v16_manual")]
         manual: bool,
     },
     /// Assisted culling scores.
@@ -1400,7 +1400,7 @@ impl Catalog {
         Ok(c)
     }
 
-    /// Catalogs created before format v10 didn't track whether capture times were file-derived
+    /// Catalogs created before format v16 didn't track whether capture times were file-derived
     /// or manual user edits. Mark existing capture times as manual on upgrade so reloads preserve
     /// their stored values. Local browsed photos are not part of the library and keep their
     /// file-derived provenance.

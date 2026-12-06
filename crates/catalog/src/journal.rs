@@ -564,9 +564,9 @@ impl Journal {
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
                 }
-                // Catalogs created before format v10 didn't track whether capture times were file-derived
+                // Catalogs created before format v16 didn't track whether capture times were file-derived
                 // or manual user edits. Mark snapshot capture times as manual so reloads preserve them.
-                if h.version < 10 {
+                if h.version < 16 {
                     catalog.mark_captured_manual_for_upgrade();
                 }
                 (catalog, s.seq, Some(h.version))
