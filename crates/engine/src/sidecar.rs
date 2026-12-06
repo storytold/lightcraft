@@ -891,6 +891,11 @@ fn stem_key(original: &str) -> String {
     sidecar_path(original, SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
+/// Whether files `a` and `b` map to the same stem sidecar.
+pub(crate) fn same_stem(a: &str, b: &str) -> bool {
+    stem_key(a) == stem_key(b)
+}
+
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
 /// what `with_extension` replaces. A plain path is ASCII and ends in its file's name with an
 /// extension, which is what a library's paths are; `None` for any other shape.
@@ -1091,6 +1096,12 @@ impl StemOwners {
         file_path(p).is_none_or(|path| self.0.get(&stem_key(path)).is_none_or(|owner| *owner == p.id))
     }
 
+    /// For photo `p` whose stem another catalogued file shares: whether `p` owns the stem sidecar.
+    /// `None` when no other catalogued file has its stem.
+    pub(crate) fn owns_shared(&self, p: &Photo) -> Option<bool> {
+        file_path(p).and_then(|path| self.0.get(&stem_key(path))).map(|owner| *owner == p.id)
+    }
+
     /// `naming` for photo `p`, except that a stem sidecar another file owns becomes Full.
     fn naming(&self, p: &Photo, naming: SidecarNaming) -> SidecarNaming {
         match (naming, file_path(p)) {
@@ -1119,6 +1130,16 @@ impl ImportStems {
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        ImportStems::for_moves(cat, incoming, &HashSet::new())
+    }
+
+    /// [`ImportStems::for_import`] for files that move: the library's files at the paths in `leaving`
+    /// (they move away in the same batch) are no rivals at the stems the files `incoming` arrive at.
+    pub(crate) fn for_moves<'a>(
+        cat: Option<&lightcraft_catalog::Catalog>,
+        incoming: impl Iterator<Item = (&'a str, MediaKind)>,
+        leaving: &HashSet<&str>,
+    ) -> ImportStems {
         // per stem: the best of the library's files, and the best arriving file with its path
         let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
         let mut arriving_paths = HashSet::new();
@@ -1134,7 +1155,8 @@ impl ImportStems {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
                 // the arriving file's own record (a trashed photo imported again) is not a rival
-                let Some(path) = file_path(p).filter(|path| !arriving_paths.contains(*path)) else { continue };
+                // (nor is a file that leaves the stem in the same batch)
+                let Some(path) = file_path(p).filter(|path| !arriving_paths.contains(*path) && !leaving.contains(*path)) else { continue };
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
                 let rank = rank_of(path, p.kind, p.id.0);

@@ -9,6 +9,15 @@
 
 ## Unreleased
 
+### Renaming one photo of a pair no longer gives it the other's metadata
+- When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
+  `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
+  to. A photo whose same-named sibling is not in the library still copies the shared sidecar, leaving the sibling's. Renaming or
+  moving the other photo used to put a copy of that sidecar under its new name, and renaming the owner left a copy
+  behind; either way one photo later read the other's rating, metadata and edits. Undo and redo do the same
+  (issue #4713). Renaming the owner to a name a raw in the library already has keeps its edits under its own
+  `<file>.xmp` name rather than in the raw's sidecar.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.

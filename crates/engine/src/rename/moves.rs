@@ -19,6 +19,78 @@ impl std::fmt::Display for MoveError {
     }
 }
 
+/// How a moving file stands to the stem-named sidecar (`IMG_1.xmp`) of its stem, as the library
+/// decides it ([`crate::sidecar::StemOwners`]: a raw first, then the file name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StemShare {
+    /// No other catalogued file has this stem: a stem sidecar that another file on disk still
+    /// shares is copied, not taken away (issue #92).
+    #[default]
+    Alone,
+    /// Another catalogued file has this stem, and this file owns the stem sidecar: it moves with
+    /// this file, so the file left behind doesn't read a copy of it (issue #4713).
+    Owner,
+    /// Another catalogued file has this stem and owns the stem sidecar (or, at the new name, another
+    /// catalogued file will own it and there is no packet to demote): it stays, and no copy of it goes
+    /// along under the new name (issue #4713).
+    Sibling,
+    /// This file owns the stem sidecar of its stem, and at the new name another catalogued file (a raw
+    /// of that name) will own the stem sidecar there: the packet goes along under this file's own
+    /// `<file>.xmp` name, so it neither lands in that file's sidecar nor loses its file the next time
+    /// this one moves (issue #4713).
+    Demoted,
+    /// [`StemShare::Alone`] at the old name and [`StemShare::Demoted`] at the new one: no other
+    /// catalogued file has this file's stem, and at the new name a raw will own the stem sidecar. The
+    /// packet goes along under this file's own `<file>.xmp` name, but it is not this file's alone: a
+    /// stem sidecar that another file on disk still shares is copied, not taken away (issue #92).
+    DemotedAlone,
+    /// The move back of a [`StemShare::Demoted`] or [`StemShare::DemotedAlone`] one: the stem sidecar
+    /// at the old name is another file's and stays, and the file's own `<file>.xmp` becomes the stem
+    /// sidecar again.
+    Promoted,
+}
+
+impl StemShare {
+    /// The share of the move from `b` to `a`, given the share of the move from `a` to `b`.
+    pub(crate) fn reversed(self) -> StemShare {
+        match self {
+            StemShare::Demoted | StemShare::DemotedAlone => StemShare::Promoted,
+            StemShare::Promoted => StemShare::Demoted,
+            other => other,
+        }
+    }
+}
+
+/// [`StemShare`] of each move, by its paths in the direction it was decided ([`share_key`]); the
+/// move back after a failure, and the undo or redo of the move, treat the stem sidecar as the
+/// move did ([`share_of`]). Keyed by both paths, so a move whose destination is another move's
+/// source keeps its own share. A move that isn't listed is [`StemShare::Alone`].
+pub(crate) type StemShares = HashMap<(String, String), StemShare>;
+
+/// The key of the move from `a` to `b` in [`StemShares`].
+pub(crate) fn share_key(a: &str, b: &str) -> (String, String) {
+    (a.to_string(), b.to_string())
+}
+
+/// The share of the move from `a` to `b`: the one decided for it, else the reverse of the one
+/// decided for the move from `b` to `a`.
+pub(crate) fn share_of(shares: &StemShares, a: &str, b: &str) -> Option<StemShare> {
+    shares.get(&share_key(a, b)).copied().or_else(|| shares.get(&share_key(b, a)).map(|s| s.reversed()))
+}
+
+/// Put the decisions `decided` into `shares`, replacing what `shares` has for those moves in either direction.
+pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
+    for (key, share) in decided {
+        shares.remove(&(key.1.clone(), key.0.clone()));
+        shares.insert(key.clone(), *share);
+    }
+}
+
+/// Whether `from` has a stem-named sidecar on `fs`.
+pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
+    sidecars(from).iter().any(|(sc, naming, upper)| *naming == SidecarNaming::Stem && fs.is_file(sc) && (!*upper || fs.listed(sc)))
+}
+
 /// Move `from` to `to` (never over an existing file) together with its sidecars. On error the
 /// moves are undone; whatever can't be undone is named in the error (see [`MoveError`]).
 pub fn move_file(from: &str, to: &str) -> std::result::Result<(), MoveError> {
@@ -27,6 +99,11 @@ pub fn move_file(from: &str, to: &str) -> std::result::Result<(), MoveError> {
 
 /// [`move_file`] on the file system `fs`.
 pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::result::Result<(), MoveError> {
+    move_file_shared(fs, from, to, StemShare::Alone)
+}
+
+/// [`move_file_with`] for a file that stands to the sidecar of its stem as `share` says.
+pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare) -> std::result::Result<(), MoveError> {
     if Path::new(from) == Path::new(to) {
         return Ok(());
     }
@@ -40,18 +117,54 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     // An upper-case `.XMP` spelling that only answers through a case-insensitive volume is the
     // lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
     let present = |(sc, _, upper): &(PathBuf, SidecarNaming, bool)| fs.is_file(sc) && (!*upper || fs.listed(sc));
-    let mut packets: Vec<RetainedPacket> =
-        sidecars(from).into_iter().filter(present).map(|(path, _, _)| RetainedPacket { version: fs.packet_version(&path).ok(), path }).collect();
+    // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
+    let own: Vec<(PathBuf, SidecarNaming, bool)> = sidecars(from)
+        .into_iter()
+        .filter(|(_, naming, _)| !matches!(share, StemShare::Sibling | StemShare::Promoted) || *naming != SidecarNaming::Stem)
+        .collect();
+    // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
+    // stay behind unmoved, so refuse before anything moves.
+    // (an extensionless file's two namings are one path: that is one packet, not two)
+    let present_paths =
+        |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
+    let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
+    // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
+    let demoted = matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
+    if demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
+        return Err(fail(format!(
+            "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
+        )));
+    }
+    // An extensionless destination's own sidecar name is its stem sidecar name, which the file owning that stem reads.
+    if demoted
+        && !stem_packets.is_empty()
+        && crate::sidecar::sidecar_path(to, SidecarNaming::Full) == crate::sidecar::sidecar_path(to, SidecarNaming::Stem)
+    {
+        return Err(fail(format!("rename {from}: its sidecar would become the stem sidecar of another file at {to}; move it aside first")));
+    }
+    let mut packets: Vec<RetainedPacket> = own
+        .iter()
+        .filter(|sc| present(sc))
+        .map(|(path, _, _)| RetainedPacket { version: fs.packet_version(path).ok(), path: path.clone() })
+        .collect();
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     let mut done: Vec<SidecarMove> = Vec::new();
-    let mut remaining = sidecars(from).into_iter().filter(present).map(|(sc, naming, upper)| {
-        let mut dst = crate::sidecar::sidecar_path(to, naming);
+    let mut remaining = own.into_iter().filter(present).map(|(sc, naming, upper)| {
+        // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
+        let dst_naming = match (share, naming) {
+            (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
+            (StemShare::Promoted, SidecarNaming::Full) => SidecarNaming::Stem,
+            _ => naming,
+        };
+        let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
         if upper {
             dst = dst.with_extension("XMP");
         }
-        // A stem sidecar another photo still uses is copied, not taken away (issue #92).
-        let copied = naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some();
-        SidecarMove { from: sc, to: dst, copied, companions: Vec::new() }
+        // A stem sidecar another photo still uses is copied, not taken away (issue #92), unless
+        // the library says it is this file's (issue #4713).
+        let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
+        let copied = naming == SidecarNaming::Stem && !owned_stem && fs.stem_sibling(&sc).is_some();
+        SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new() }
     });
     while let Some(m) = remaining.next() {
         if !m.needed(fs) {
@@ -94,7 +207,13 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
                     let aliases = packet_aliases(&packets, fs, &m.to);
                     if let Err(e) = move_one(fs, &m.to, &m.from) {
                         message.push_str(&format!("; sidecar {} could not be moved back ({e}): it is now {}", m.from.display(), m.to.display()));
-                        pending_sidecars.push(SidecarMove { from: m.to.clone(), to: m.from.clone(), copied: false, companions: Vec::new() });
+                        pending_sidecars.push(SidecarMove {
+                            from: m.to.clone(),
+                            to: m.from.clone(),
+                            copied: false,
+                            owned_stem: m.owned_stem,
+                            companions: Vec::new(),
+                        });
                     } else {
                         advance_packets(&mut packets, &aliases, &m.from, false, fs);
                     }
@@ -109,7 +228,7 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     Ok(())
 }
 
-/// What a failed batch of moves ([`move_all`]) left behind.
+/// What a failed batch of moves ([`move_all_shared`]) left behind.
 #[derive(Debug)]
 pub(crate) struct BatchMoveError {
     /// The first failure and every move that could not be undone.
@@ -120,14 +239,22 @@ pub(crate) struct BatchMoveError {
     pub pending_sidecars: Vec<SidecarMove>,
 }
 
-/// Move the files `moves` names, all or nothing: after a failure the earlier moves are undone.
-/// Moves that can't be undone (e.g. the network share went away) are reported, not ignored.
+/// [`move_all_shared`] with every file [`StemShare::Alone`].
+#[cfg(test)]
 pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::result::Result<(), BatchMoveError> {
+    move_all_shared(fs, moves, &StemShares::new())
+}
+
+/// Move the files `moves` names, all or nothing: after a failure the earlier moves are undone.
+/// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
+/// file stands to the sidecar of its stem as `shares` says.
+pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
     let listed = ListedSources::new(fs, moves);
     let fs: &dyn MoveFs = &listed;
+    let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
-        let Err(e) = move_file_with(fs, &m.0, &m.1) else {
+        let Err(e) = move_file_shared(fs, &m.0, &m.1, share(&m.0, &m.1)) else {
             done.push(m);
             continue;
         };
@@ -138,7 +265,7 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
             stuck.push(m.clone());
         }
         for d in done.iter().rev() {
-            if let Err(mut e) = move_file_with(fs, &d.1, &d.0) {
+            if let Err(mut e) = move_file_shared(fs, &d.1, &d.0, share(&d.1, &d.0)) {
                 message.push_str(&format!("; {} could not be moved back to {}: {}", d.1, d.0, e.message));
                 if !e.moved {
                     stuck.push((*d).clone());
