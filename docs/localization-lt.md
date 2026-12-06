@@ -1,6 +1,6 @@
 # Lietuvių
 
-Lietuvių kalba (`lt`, endonym **Lietuvių**) is selected in **Settings → General → Language → Lietuvių**. The choice applies immediately and is saved with the user's preferences. The locale tags `lt`, `lt-LT`, `lt_LT.UTF-8` and `lt-Latn-LT` resolve to the same language.
+Lietuvių kalbą (`lt`, savivardis – **lietuvių**) galima pasirinkti nuėjus į **Nustatymai → Bendrieji → Kalba → Lietuvių**. Pasirinkimas įsigalioja iš karto ir išsaugomas naudotojo nuostatose. Žymos `lt`, `lt-LT`, `lt_LT.UTF-8` ir `lt-Latn-LT` nurodo tą pačią kalbą.
 
 ## Terminology
 
@@ -16,6 +16,15 @@ Use consistent Lithuanian photography and interface terminology across menus, pa
 - Basic → **Pagrindinis**
 - Red Eye Removal → **Raudonų akių koregavimas**
 - Print Size → **Spaudinio mastelis**
+- Display Profile → **Ekrano profilis**
+- Light (editing panel) → **Šviesa**
+- Perceptual (rendering intent) → **Percepcinis**
+- Reset all edits → **Atkurti pradinę būseną**
+- Redo → **Pakartoti**
+- Assisted Culling → **Pagalbinė nuotraukų atranka**
+- Burst → **Serija**; burst pick → **Pagrindinis serijos kadras**
+- Focus (assisted culling) → **Fokusavimo įvertis (pagalbinė atranka)**
+- Best of Similar Shots → **Geriausias iš panašių kadrų**
 
 Keep product names, file formats, keyboard shortcuts, identifiers and user-entered values unchanged. Translate visible interface labels and explanatory text, not command IDs or file-format tokens.
 
