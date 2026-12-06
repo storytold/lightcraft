@@ -5212,5 +5212,9 @@
   "SDR Rendition": "SDR atvaizdavimas",
   "Hex": "Šešioliktainis kodas",
   "Slideshow template": "Skaidrių demonstravimo šablonas",
-  "{title} · {exposure}": "{title} · {exposure}"
+  "{title} · {exposure}": "{title} · {exposure}",
+  "Info 1": "Informacija 1",
+  "Info 2": "Informacija 2",
+  "Use different settings for this library": "Naudoti šiai bibliotekai skirtingus nustatymus",
+  "Build previews for every photo in view": "Kurti visų rodinyje esančių nuotraukų peržiūras"
 }
