@@ -55,8 +55,8 @@ mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
 
 ## Agents in the open window
 
-Besides `--control`, the app serves the same methods to AI agents while the ArtCraft Launcher's switch
-(Settings › AI agents) names LightCraft. That server is the framework's (`craft_automation::server`, run by
+Besides `--control`, the app serves the same methods to AI agents while it accepts agents in its window
+(Settings › AI Agents shows whether it does). That server is the framework's (`craft_automation::server`, run by
 `craft_automation::agents::AgentLink`; LightCraft's side is `crates/ui-egui/src/agents.rs`), not this one:
 
 - it listens on `127.0.0.1` on Settings › AI Agents › Control Port (0: any free port) and publishes the port, its
@@ -65,11 +65,11 @@ Besides `--control`, the app serves the same methods to AI agents while the ArtC
   does, with the challenge handshake (`auth.challenge`, then `auth {proof}`), in which the token never crosses
   the wire; a connection that doesn't sign in gets nothing run;
 - request lines are capped at 1 MiB and reply lines at 8 MiB;
-- it stops, and the file goes, when the switch turns off.
+- it stops, and the file goes, when the app stops accepting agents.
 
 Requests then run through the methods below, the same as on `--control`. With `--control` the app runs no
-agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags`, `error`, `mcpFlag` (the
-suite's `AI-MCP` flag) and `allowed` (the launcher's switch names LightCraft). See [mcp.md](mcp.md#agents-in-the-open-window).
+agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags`, `error`, `mcpFlag` and
+`allowed` (the window accepts agents now). See [mcp.md](mcp.md#agents-in-the-open-window).
 
 ## Isolated automation profiles
 

@@ -47,17 +47,17 @@ USAGE:
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
   lightcraft-cli mcp [OPTIONS] [FILES/FOLDERS…]
-      MCP server (JSON-RPC 2.0 over stdio). While ArtCraft Launcher › Settings › AI agents lets
-      agents use LightCraft, each tool call goes to the open window (found by itself: no port or
-      token to configure); otherwise, and with --headless, FILES, --demo or --library, to an
+      MCP server (JSON-RPC 2.0 over stdio). While the open LightCraft window accepts agents
+      (Settings › AI Agents), each tool call goes to it (found by itself: no port or token to
+      configure); otherwise, and with --headless, FILES, --demo or --library, to an
       in-process session without a window, with the given files imported. While LightCraft is
       closed, Settings › AI Agents › When LightCraft is closed decides. Options:
         --headless        always work without a window
         --when-closed launch|headless|error
                           while LightCraft is closed: open it, work without a window, or report an
                           error (overrides the setting)
-        --connect [ADDR]  deprecated, goes away in the next release: drive an app started with
-                          `lightcraft --control 7980` (default 127.0.0.1:7980)
+        --connect [ADDR]  drive an app started with `lightcraft --control 7980` (default
+                          127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
         --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
         --compact         list only the helper tools (every command stays reachable via command_run)
@@ -416,9 +416,6 @@ fn mcp(args: &[String]) -> Result<(), String> {
             if !files.is_empty() || demo || library.is_some() {
                 return Err("FILES, --demo and --library apply to headless mode only (import through the `import` tool instead)".into());
             }
-            eprintln!(
-                "lightcraft-cli: `mcp --connect` is deprecated and goes away in the next release: turn on ArtCraft Launcher › Settings › AI agents for LightCraft and run plain `lightcraft-cli mcp`, which finds the open window by itself"
-            );
             match Remote::connect(&addr) {
                 Ok(r) => {
                     eprintln!("lightcraft-cli mcp: connected to LightCraft at {addr}");

@@ -228,7 +228,7 @@ impl Backend for Live {
     }
 
     fn describe(&self) -> String {
-        "the open LightCraft window while ArtCraft Launcher › Settings › AI agents allows it, otherwise headless".into()
+        "the open LightCraft window while it accepts agents, otherwise headless".into()
     }
 
     fn set_progress(&mut self, hook: Option<ProgressHook>) {

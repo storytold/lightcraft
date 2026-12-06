@@ -234,7 +234,7 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
 /// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
 /// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
 /// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
-/// only, and `--connect` still works but says it is deprecated.
+/// only, and `--connect` works without a deprecation notice.
 #[test]
 fn mcp_window_options() {
     let config = tmp("mcp-window-config");
@@ -256,7 +256,7 @@ fn mcp_window_options() {
         assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
     }
     let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
-    assert!(String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
     // no settings folder: no window to look for, so it works without one, as before
     let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
     assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");

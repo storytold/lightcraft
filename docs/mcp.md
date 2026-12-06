@@ -10,9 +10,9 @@ It runs in one of these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Open window** (with the ArtCraft Launcher) | `lightcraft-cli mcp [--when-closed launch\|headless\|error]` | While ArtCraft Launcher › Settings › AI agents lets agents use LightCraft (suite flag `AI-MCP`), each tool call goes to the open LightCraft window, found by itself: no port, token or flag in the client's configuration. Otherwise, as before, a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
-| **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Without the `AI-MCP` flag plain `mcp` is this mode. |
-| **Connect** (deprecated) | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Prints a deprecation line; it goes away in the next release, use the open-window mode instead. |
+| **Open window** | `lightcraft-cli mcp [--when-closed launch\|headless\|error]` | While the open LightCraft window accepts agents (Settings › AI Agents shows whether it does), each tool call goes to it, found by itself: no port, token or flag in the client's configuration. Otherwise a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
+| **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
+| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
 
 The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
 
@@ -42,14 +42,14 @@ Logs go to stderr; stdout carries only protocol messages.
 
 ## Agents in the open window
 
-With the suite's `AI-MCP` flag, the ArtCraft Launcher's switch (Settings › AI agents › *Let AI agents use
-Craft apps*) decides whether agents may use LightCraft. While it names LightCraft, the desktop app:
+While the desktop app accepts agents in its window (Settings › AI Agents shows whether it does and on which
+port), it:
 
 - serves its control channel for agents on `127.0.0.1` (Settings › AI Agents › Control Port; 0, the default,
   picks a free port), with a token kept in its settings folder (`agent-control.token`, readable by its owner only);
 - publishes where in `agent-connection.json` beside it, which `lightcraft-cli mcp` reads on every tool call, so
   the app may start, quit or change port while the MCP client stays connected;
-- stops the server and removes the file as soon as the switch turns off, without a restart. A file a crashed
+- stops the server and removes the file as soon as it stops accepting agents, without a restart. A file a crashed
   launch left behind is removed at the next start.
 
 The CLI signs in with a challenge handshake: the app first proves it holds the token, and the token itself
@@ -62,8 +62,8 @@ While agents may use LightCraft but it is closed, Settings › AI Agents › *Wh
 error that tells the agent to ask you to open it. A session that went headless stays headless, so the library
 doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
 
-`lightcraft --control PORT` keeps its own server for the whole run; Settings › AI Agents then says the launch
-options manage the connection. LightCraft Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
+`lightcraft --control PORT` keeps its own server for the whole run, which connect mode reaches; Settings › AI
+Agents then says the launch options manage the connection. LightCraft Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
 connection for them.
 
 Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input
@@ -72,7 +72,8 @@ agent (empty: `Documents/ArtCraft/Agents/LightCraft`). LightCraft doesn't hold a
 path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
 type the path.
 
-LightCraft writes no MCP client configuration itself: add `lightcraft-cli mcp` to your client as below.
+LightCraft writes no MCP client configuration itself: add `lightcraft-cli mcp` to your client as below. To drive
+a window that doesn't accept agents, start it with `lightcraft --control 7980` and use connect mode.
 
 ## Wiring it into a client
 
@@ -84,8 +85,11 @@ Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/l
 # headless, with a folder of photos imported at start
 claude mcp add lightcraft -- /path/to/lightcraft/target/release/lightcraft-cli mcp ~/Pictures/shoot
 
-# or: the open desktop app, while ArtCraft Launcher › Settings › AI agents allows it
+# or: the open desktop app, while it accepts agents
 claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp
+
+# or: a desktop app started with `lightcraft --control 7980`
+claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp --connect 127.0.0.1:7980
 ```
 
 Or check a project-scoped `.mcp.json` into your repo:
@@ -113,13 +117,17 @@ Register the CLI's stdio server with Codex using its **absolute** installed path
 # Headless: a persistent library whose edits survive MCP restarts.
 codex mcp add lightcraft -- "/absolute/path/lightcraft-cli" mcp --library "/absolute/path/library"
 
-# Live desktop: the open window, while ArtCraft Launcher › Settings › AI agents allows it.
+# Live desktop: the open window, while it accepts agents.
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
+
+# Live desktop on a loopback port: start the app first, on the matching port.
+"/absolute/path/LightCraft.app/Contents/MacOS/LightCraft" --library "/absolute/path/library" --control 7980
+codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
 Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. The open-window mode edits the window's actual library and finds the app
-again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
+the desktop app. The open-window and connect modes edit the window's actual library and find
+the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
 default to the library's `Originals/` folder; add-mode imports keep the originals at their
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
@@ -138,7 +146,7 @@ The release packages ship `lightcraft-cli` alongside the desktop app, so no buil
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightCraft\lightcraft-cli.exe` by default (`C:\Program Files\ArtCraft\LightCraft\lightcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightcraft-cli` |
-| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app, so ArtCraft Launcher finds it), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
+| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
