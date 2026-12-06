@@ -94,6 +94,57 @@ Target languages LightCraft lacks: Korean, Dutch, Norwegian Bokmål, Thai
   help; ~4–8 h for a translatable in-app help index).
 - Native-speaker review passes (human; cannot be done by agents).
 
+## 2026-12-06 lower-layer audit (inventory; no code changes yet)
+
+A source review of `crates/catalog`, `crates/engine`, `crates/raw` and
+`crates/codecs` confirms that the remaining English is not simply missing catalog
+entries. Several lower-layer errors are formatted in Rust and then passed to the UI
+as opaque strings. Translating only the catalogs cannot reach these messages.
+
+### Confirmed user-visible paths
+
+- **Image codecs:** `crates/codecs/src/lib.rs` defines English `thiserror` display
+  messages for unknown formats, unsupported decoding, malformed data, oversized
+  images and encode errors. `crates/engine/src/files/probe.rs` forwards
+  `read_header(...).map_err(|e| e.to_string())`; `crates/engine/src/files/load.rs`
+  forwards decode errors the same way. Unsupported-format reasons are also composed
+  directly in `probe_bytes` (for example, HEIF support not included in this build).
+- **RAW decoding:** `crates/raw/src/lib.rs` exposes English reasons such as
+  `bad dimensions`, `2 samples per pixel`, `data length mismatch`,
+  `active area outside image` and CFA-pattern details. The engine's
+  `preview_reason` and RAW load paths pass these reasons through to photo
+  diagnostics or import/render errors.
+- **Catalog and library persistence:** `crates/catalog/src/lib.rs` defines English
+  `CatalogError` display strings (missing photo/album/stack, invalid data,
+  corrupt catalog, storage failure, newer catalog version, partial rollback).
+  `crates/catalog/src/journal.rs` and `crates/engine/src/library.rs` also construct
+  recovery and persistence explanations in English. Some are surfaced in library
+  open/recovery warnings; operating-system error text appended to them is external
+  and cannot be translated reliably by LightCraft.
+- **Folder operations:** `crates/engine/src/cmd/browse.rs` builds English command
+  failures for missing folders, conflicts, failed moves/renames, invalid paths and
+  protected library folders. These reach the command-error UI as message strings.
+- **Already localized boundary:** `crates/ui-egui/src/panels/library_problem.rs`
+  translates the explanatory labels for unavailable/unreadable libraries, but
+  interpolates the underlying OS error. That OS-provided fragment is intentionally
+  not treated as a missing catalog translation.
+
+### Required implementation, in safe order
+
+1. Introduce typed, stable error/message identifiers at the lower-layer boundary;
+   preserve error kinds and structured values (format, dimensions, path, reason).
+2. Translate those identifiers in `ui-egui` at the point where errors are shown,
+   using `tr` / `tr_format!`; do not translate by matching English error text.
+3. Keep raw OS error descriptions as clearly separated diagnostic detail, rather
+   than pretending they are translatable application copy.
+4. Add tests for every user-visible error family and placeholder parity, then run
+   the full relevant Rust tests and a Windows build before marking the language
+   status as full.
+
+This audit is an inventory, not a claim that the lower-layer errors have been fixed.
+The current Lithuanian status therefore remains partial until the typed-message
+routing and native-speaker review are complete.
+
 ## Totals
 
 - Bring the shipped non-English catalogs to `full` (17 on 2026-10-23; the estimate was made for 10): ~55–90 h (incl. the shared work).
