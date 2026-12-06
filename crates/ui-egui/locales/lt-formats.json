@@ -368,5 +368,14 @@
   "{name} ({version})": "{name} (versija {version})",
   "{name} (unavailable)": "{name} (nepasiekiamas)",
   "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.": "Parodo modelio {} naudojimo sąlygas, tada jį atsisiunčia iš {host}, įdiegia ir nustato kaip numatytąjį. Daugiau nieko nesiunčiama.",
-  "{used} of {total} photos included": "Įtraukta {used} iš {total} nuotraukų"
+  "{used} of {total} photos included": "Įtraukta {used} iš {total} nuotraukų",
+  "Loading tracklog {name}": "Įkeliamas GPS maršrutas {name}",
+  "All Tracks ({n})": "Visi maršrutai ({n})",
+  "Track {n}": "Maršrutas {n}",
+  "{n} more tracks": "Dar maršrutų: {n}",
+  "camera time, UTC{o}": "Fotoaparato laikas, UTC{o}",
+  "Set Time Zone Offset… (UTC{o})": "Nustatyti laiko juostos poslinkį… (UTC{o})",
+  "Auto-Tag {n} Selected Photos": "Automatiškai priskirti vietą {n} pasirinktoms nuotraukoms",
+  "{m} of them fall within the track's time range": "{m} iš jų patenka į maršruto laiko intervalą",
+  "Tagged {n} photos from the tracklog": "Pagal GPS maršrutą vieta priskirta {n} nuotraukoms"
 }
