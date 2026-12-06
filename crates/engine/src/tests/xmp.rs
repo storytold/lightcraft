@@ -1848,6 +1848,7 @@ fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     assert!(s.gps_edited.contains(&id), "kept with the library");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.gps_removed, Some((45.0, 6.0)), "the clear remembers its position after reopen");
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     assert!(gps_in(&sidecar).is_none(), "the cleared position leaves the sidecar");
     drop(s);
@@ -1863,6 +1864,30 @@ fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn map_clear_preserves_a_new_sidecar_position() {
+    let src = temp_dir("map-clear-new-sidecar-position");
+    let image = src.join("p.png");
+    let xmp = src.join("p.xmp");
+    write_png(&image, 3);
+    std::fs::write(&xmp, gps_sidecar("10,30N", "20,15E")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let clear = s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(clear["changed"], 1);
+    assert_eq!(catalog_position(&s, id), None);
+
+    std::fs::write(&xmp, gps_sidecar("30,30N", "40,15E")).unwrap();
+    let external = sidecar_position(&xmp).expect("the other app wrote GPS");
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["written"].as_array().unwrap().len(), 1, "{saved}");
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    assert_eq!(sidecar_position(&xmp), Some(external), "a save keeps the other app's different position");
+
+    std::fs::remove_dir_all(src).unwrap();
 }
 
 /// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
