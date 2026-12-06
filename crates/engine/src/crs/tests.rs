@@ -366,6 +366,13 @@ fn the_older_process_defaults_are_no_edit() {
     assert_eq!(sharpening(older, &raw, Target::RawAbsolute), raw.detail.sharpen_amount, "and so does an older one");
     let rendered = DevelopSettings::default();
     assert_eq!(sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered), 25.0, "a rendered file's old default was 0");
+    // a rendered file's old default curve was Linear, and a preset sets what it names
+    for target in [Target::Rendered, Target::Any] {
+        assert!(
+            !read(&rendered, old_process_packet("Medium Contrast", "25", ""), target).curve.master.is_empty(),
+            "{target:?}: the curve is a choice"
+        );
+    }
 }
 
 /// A packet with both Light slider sets, as newer Lightroom versions store them on every photo.

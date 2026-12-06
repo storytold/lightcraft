@@ -336,11 +336,13 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ParametricMidtoneSplit", "curve.split_mid");
     n(o, "ParametricHighlightSplit", "curve.split_highlights");
     n(o, "CurveRefineSaturation", "curve.refine_saturation");
-    // Under the older process versions an untouched photo's curve is the one named "Medium
+    // Under the older process versions an untouched raw's curve is the one named "Medium
     // Contrast", as Contrast 25, Blacks 5 and Brightness 50 are its sliders' defaults (read
     // relative to them above): it is no edit, and our rendering has its own base contrast, so it
-    // is not applied. A changed curve is named otherwise ("Custom", "Strong Contrast").
-    let old_default_curve = first(props, "crs:ToneCurveName").is_some_and(|n| n.eq_ignore_ascii_case("Medium Contrast"));
+    // is not applied. A changed curve is named otherwise ("Custom", "Strong Contrast"). A rendered
+    // file's default was "Linear", so there, as in a preset, "Medium Contrast" is a choice.
+    let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
+    let old_default_curve = raw && first(props, "crs:ToneCurveName").is_some_and(|n| n.eq_ignore_ascii_case("Medium Contrast"));
     if let Some(c) = curve(props, "crs:ToneCurve").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
         // the older single curve, used when no 2012 curve is present
         if !props.contains_key("crs:ToneCurvePV2012") && !old_default_curve {
@@ -385,7 +387,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
     // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
     // The process version decides as for the Light sliders above.
-    let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
     if !(raw && older && num(props, "crs:Sharpness") == Some(25.0)) {
         n(o, "Sharpness", "detail.sharpen_amount");
     }
