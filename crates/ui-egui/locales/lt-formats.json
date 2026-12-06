@@ -377,5 +377,6 @@
   "Set Time Zone Offset… (UTC{o})": "Nustatyti laiko juostos poslinkį… (UTC{o})",
   "Auto-Tag {n} Selected Photos": "Automatiškai priskirti vietą {n} pasirinktoms nuotraukoms",
   "{m} of them fall within the track's time range": "{m} iš jų patenka į maršruto laiko intervalą",
-  "Tagged {n} photos from the tracklog": "Pagal GPS maršrutą vieta priskirta {n} nuotraukoms"
+  "Tagged {n} photos from the tracklog": "Pagal GPS maršrutą vieta priskirta {n} nuotraukoms",
+  "Backup: {example}": "Atsarginė kopija: {example}"
 }
