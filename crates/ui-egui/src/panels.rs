@@ -12,6 +12,7 @@ pub mod detail;
 pub mod edit;
 pub mod empty_library;
 pub mod filterbar;
+pub mod flickr;
 pub mod grid;
 pub mod histogram;
 pub mod keyword_list;

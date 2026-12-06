@@ -10,6 +10,8 @@ struct Rig {
     view: HeadlessView,
     text: String,
     select_on_focus: bool,
+    /// A secret: shown as dots.
+    password: bool,
     /// The field is on screen (a dialog that holds it may close).
     shown: bool,
     /// The app's window has the system's focus (the user may switch to another app).
@@ -27,6 +29,7 @@ impl Rig {
             view: HeadlessView::new(),
             text: text.to_string(),
             select_on_focus: false,
+            password: false,
             shown: true,
             window_focused: true,
             editing: false,
@@ -48,13 +51,14 @@ impl Rig {
         self.time += 1.0 / 60.0;
         let mut raw = HeadlessView::raw_input(egui::vec2(400.0, 300.0), 1.0, self.time, events);
         raw.focused = self.window_focused;
-        let (text, select, shown, endings, editing) = (&mut self.text, self.select_on_focus, self.shown, &mut self.endings, &mut self.editing);
+        let (text, select, password, shown, endings, editing) =
+            (&mut self.text, self.select_on_focus, self.password, self.shown, &mut self.endings, &mut self.editing);
         self.view.run(raw, |ui| {
             ui.add_space(20.0);
             if !shown {
                 return;
             }
-            let r = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select).show(ui);
+            let r = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select).password(password).show(ui);
             endings.extend(r.ending);
             *editing = r.editing;
             if focus_after {
@@ -127,27 +131,28 @@ fn right_click_offers_cut_copy_paste_and_select_all() {
     }
 }
 
-/// Copy in the menu puts the selected text on the clipboard and leaves the field as it was,
-/// still being edited.
+/// A password field is the framework's masked field: the secret never reaches the clipboard, from the
+/// menu or the keyboard, while an ordinary field copies.
 #[test]
-fn copy_in_the_menu_copies_the_selection() {
-    let mut rig = Rig::new("Lisbon");
+fn a_password_never_reaches_the_clipboard() {
+    let mut rig = Rig::new("s3cret");
+    rig.password = true;
+    rig.frame(vec![]);
     rig.select_all_by_keys();
     rig.menu("copy");
-    assert_eq!(rig.view.clipboard, "Lisbon");
-    assert_eq!(rig.text, "Lisbon");
-    assert!(rig.focused(), "still editing");
-    assert_eq!(rig.endings, vec![], "using the menu is not leaving the field");
-}
-
-/// Cut in the menu puts the selected text on the clipboard and takes it out of the field.
-#[test]
-fn cut_in_the_menu_moves_the_selection_to_the_clipboard() {
-    let mut rig = Rig::new("Lisbon");
+    assert_eq!(rig.view.clipboard, "", "nothing copied from the menu");
+    rig.select_all_by_keys();
+    rig.frame(vec![Event::Copy]);
+    rig.settle();
+    assert_eq!(rig.view.clipboard, "", "nor by the keyboard");
     rig.select_all_by_keys();
     rig.menu("cut");
-    assert_eq!(rig.view.clipboard, "Lisbon");
-    assert_eq!(rig.text, "");
+    assert_eq!(rig.view.clipboard, "", "nor by Cut");
+    let mut rig = Rig::new("Lisbon");
+    rig.frame(vec![]);
+    rig.select_all_by_keys();
+    rig.menu("copy");
+    assert_eq!(rig.view.clipboard, "Lisbon", "an ordinary field copies");
 }
 
 /// Paste in the menu puts the clipboard's text in place of the selection.

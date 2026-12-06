@@ -226,7 +226,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         ("discord", Icon::Chat, "Join the ArtCraft community on Discord", "app.discord"),
         ("cloud", Icon::Cloud, cloud_tip, ""),
         ("help", Icon::Help, "Keyboard shortcuts", "app.shortcuts"),
-        ("share", Icon::Share, "Export", "dialog.export"),
+        ("share", Icon::Share, "Export and share", ""),
         ("import", Icon::Plus, import_tip.as_str(), "file.addPhotos"),
         ("bell", Icon::Bell, "Activity", "panel.activity"),
     ] {
@@ -243,12 +243,18 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
         }
+        let clicked = resp.as_ref().is_some_and(craft::ui::contract::clicked);
         // a refusal says why (Import while a Lightroom catalog is coming in)
-        if resp.is_some_and(|resp| craft::ui::contract::clicked(&resp))
+        if clicked
             && !cmd.is_empty()
             && let Err(e) = app.run(cmd, json!({}))
         {
             app.toast_error(ui.ctx(), e);
+        }
+        if id == "share"
+            && let Some(resp) = &resp
+        {
+            share_menu(app, ui, resp, clicked);
         }
         x -= 40.0;
     }
@@ -267,6 +273,49 @@ impl craft::ui::primitives::Glyph for BarGlyph {
     fn paint(&self, painter: &egui::Painter, _: &craft::ui::style::UiTokens, rect: Rect, _: egui::Color32, _: bool) {
         paint(painter, Rect::from_center_size(rect.center(), vec2(f32::from(self.side), f32::from(self.side))), self.icon, self.ink);
     }
+}
+
+/// The share icon's menu: Export…, then each place photos can be shared to. A click on the icon opens and closes it.
+fn share_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, anchor: &egui::Response, clicked: bool) {
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+
+    let key = anchor.id.with("share-menu-open");
+    let mut open = ui.ctx().data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
+    if clicked {
+        open = !open;
+    }
+    let can = app.session.active().is_some();
+    let shown =
+        Menu::context(crate::i18n::tr("Export and share").to_owned(), anchor).id_salt("share-menu").open(Bind::bound(&mut open)).show(ui, |ui, _| {
+            let live = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+            let mut run = None;
+            for (id, label, cmd) in [("shareExport", "Export…", "dialog.export"), ("shareFlickr", "Share to Flickr…", "dialog.flickrUpload")] {
+                if id == "shareFlickr" {
+                    craft::ui::display::Divider::horizontal().show(ui);
+                }
+                let enabled = can && crate::menus::ui_enabled(app, cmd);
+                let row = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(enabled).show(ui);
+                if live {
+                    crate::widgets::register_response(format!("menu:{id}"), row.response.rect, &row.response);
+                    if row.ran {
+                        run = Some(cmd);
+                    }
+                }
+            }
+            if let Some(cmd) = run
+                && let Err(e) = app.run(cmd, json!({}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+        });
+    ui.ctx().data_mut(|data| {
+        if open && shown.output.closed.is_none() {
+            data.insert_temp(key, true);
+        } else {
+            data.remove::<bool>(key);
+        }
+    });
 }
 
 /// The appearance icon at `x`, with its theme-favourites menu.
