@@ -381,5 +381,6 @@
   "Backup: {example}": "Atsarginė kopija: {example}",
   " · {} backed up": " · sukurta atsarginių kopijų: {}",
   " · {} without a backup copy": " · be atsarginės kopijos: {}",
-  "Keyword slot {n}, empty": "Raktažodžio vieta {n} – tuščia"
+  "Keyword slot {n}, empty": "Raktažodžio vieta {n} – tuščia",
+  "All {n} selected photos get this time.": "Visoms {n} pasirinktoms nuotraukoms bus nustatytas šis laikas."
 }
