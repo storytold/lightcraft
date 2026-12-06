@@ -106,6 +106,44 @@ fn written(h: &Headless) -> Value {
     serde_json::to_value(&h.app.ui).unwrap()
 }
 
+/// The Linux release repro: nested passthrough rows default open even on All Photos. Each
+/// manual fold must survive settings serialization, not only hiding under its folded parent.
+#[test]
+fn nested_folders_stay_folded_on_all_photos_after_restart() {
+    let paths = ["/first/trip/raw/day/x.jpg"];
+    let mut first = folders_app(&paths, None, None);
+    let parent = "libraryFolderToggle:/first/trip";
+    let nested = "libraryFolderToggle:/first/trip/raw";
+    let leaf = folder_row("/first/trip/raw/day");
+    assert!(shown(&first, &leaf));
+    click(&mut first, nested);
+    assert!(!shown(&first, &leaf));
+    click(&mut first, parent);
+    assert!(!shown(&first, &folder_row("/first/trip/raw")));
+
+    let mut reopened = folders_app(&paths, Some(settings(&first)), None);
+    assert!(matches!(reopened.app.session.source, lightcraft_engine::LibrarySource::All));
+    assert!(shown(&reopened, parent) && !shown(&reopened, nested));
+    click(&mut reopened, parent);
+    assert!(shown(&reopened, nested) && !shown(&reopened, &leaf), "the nested fold also survived");
+}
+
+/// A second catalog with a different Folders path may start with its own restored descendant.
+/// Its automatic reveal must not undo the fold in the first catalog's shared settings file.
+#[test]
+fn another_library_can_open_its_own_folders_without_unfolding_the_first() {
+    let first_paths = ["/first/trip/raw/x.jpg"];
+    let second_paths = ["/second/trip/raw/y.jpg", "/second/home/z.jpg"];
+    let mut first = folders_app(&first_paths, None, None);
+    click(&mut first, "libraryFolderToggle:/first/trip");
+    assert!(!shown(&first, &folder_row("/first/trip/raw")));
+    let second = folders_app(&second_paths, Some(settings(&first)), Some("/second/trip/raw"));
+    assert!(shown(&second, &folder_row("/second/trip/raw")), "the second catalog reveals its own selected path");
+    let first_again = folders_app(&first_paths, Some(settings(&second)), Some("/first/trip/raw"));
+    assert!(shown(&first_again, "libraryFolderToggle:/first/trip"));
+    assert!(!shown(&first_again, &folder_row("/first/trip/raw")), "the first catalog still respects the fold above its restored source");
+}
+
 /// Given the sidebar as it starts (Albums' folders open, the dates and keywords folded), when a
 /// folder of albums is folded and a year and a keyword are opened, and the app is started again
 /// with its settings, then each is as it was left; the settings hold those three rows, in the
@@ -418,6 +456,51 @@ fn a_folder_folded_above_the_shown_one_is_still_folded_when_its_library_is_opene
     h.settle(SETTLE);
     assert!(shown(&h, &folder_row("/pics/trip")) && !shown(&h, &folder_row("/pics/trip/raw/x")), "still folded");
     assert_eq!(written(&h)["sidebarTrees"], json!([["folder:/pics/trip", false]]));
+}
+
+/// Opening a library restores its saved source; a different source requested in the same
+/// control frame is still a new choice and must reveal the ancestor the user left folded.
+#[test]
+fn a_folder_chosen_in_the_same_control_frame_as_open_library_is_revealed() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_engine::Session;
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("lc-ui-tree-open-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = Cleanup(dir.clone());
+    let library = dir.join("Target Library");
+    {
+        let mut session = Session::new().with_fs();
+        session.open_library(&library, false).unwrap();
+        for path in ["/pics/trip/raw/one.jpg", "/pics/home/two.jpg"] {
+            let id = session.catalog.alloc_photo_id();
+            let photo = Photo::new(id, Source::File { path: path.into() }, "fixture.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+            session.commit("Fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        show_folder(&mut session, "/pics/home");
+        session.close_library().unwrap();
+    }
+    let mut app = LightcraftApp::new(Session::new().with_fs(), Services { png: None, ..Default::default() });
+    app.ui.sidebar_trees.set(&crate::tree_state::Branch::folder("/pics/trip", true), false);
+    let mut h = Headless::new(app, [1400.0, 1600.0], 1.0);
+    let prefs = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
+    assert_eq!(prefs["ok"], true, "{prefs}");
+    let opened = h.send("engine.execute", json!({"command":"app.openLibrary", "params":{"path":library.to_string_lossy()}})).unwrap();
+    let chose = h.send("engine.execute", json!({"command":"library.source", "params":{"kind":"libraryFolder", "path":"/pics/trip/raw"}})).unwrap();
+    h.step();
+    for reply in [opened, chose] {
+        let r = reply.try_recv().expect("both control requests complete in the same step");
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/trip/raw"));
+    h.settle(SETTLE);
+    assert!(shown(&h, &folder_row("/pics/trip/raw")), "explicit navigation reveals the path even after opening a catalog in that frame");
 }
 
 /// Given a folder folded by hand and the sidebar hidden as the app starts, when a folder inside

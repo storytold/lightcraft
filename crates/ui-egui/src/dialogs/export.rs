@@ -1,5 +1,28 @@
-use super::frame::{field, num};
+use self::core::{check, choice_combo, num};
 use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
+
+mod core;
+
+/// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
+pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
+    // The host already supplies the SDK theme mode in app::shell::prepare. This legacy
+    // dialog owns its egui labelled rows; wrapping them in an SDK Stack supplies an
+    // inherited `offered` width to each native child Ui and counts LABEL_W twice
+    // (`layout::open_room` restores the parent's offered width). Keep one layout owner.
+    // The controls themselves remain real SDK components, mounted in those row rects.
+    let popup = craft::ui::runtime::overlay::top(ui.ctx())
+        .and_then(|id| craft::ui::runtime::overlay::entry(ui.ctx(), id))
+        .is_some_and(|entry| entry.rank == craft::ui::runtime::overlay::Rank::Popup);
+    if popup && ui.is_enabled() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        crate::widgets::take_escape(ui.ctx());
+    }
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let mut draft = dialog.clone();
+    core::body(app, ui, tokens, &mut draft);
+    if !measuring {
+        *dialog = draft;
+    }
+}
 
 /// The Export dialog's watermark preview: the first exported photo, as wide as the dialog whatever
 /// its shape, with the watermark drawn on it as the file will have it at size `resize` (`None` =
@@ -119,6 +142,29 @@ pub(super) fn watermark_preview(
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
 }
 
+/// The 16-bit note: LZW's byte dictionary does worse on 16-bit samples than storing them, so
+/// 16-bit LZW TIFFs came out 10-33 % larger than uncompressed ones (issue #2882).
+pub(crate) const TIFF_LZW_NOTE_16: &str =
+    "At 16 bit, LZW is often larger than no compression, and larger and slower than ZIP. Use it only if other software needs LZW.";
+/// The note at 8 bit and 32-bit float: one 8-bit file in #2882 was larger with LZW too.
+pub(crate) const TIFF_LZW_NOTE: &str =
+    "LZW is usually larger and slower than ZIP, and can be larger than no compression. Use it only if other software needs LZW.";
+
+/// The note shown under Compression when a TIFF export uses LZW (none otherwise). The export
+/// keeps LZW: some software reads only LZW TIFFs.
+pub(crate) fn tiff_lzw_note(o: &lightcraft_engine::export::ExportOptions) -> Option<&'static str> {
+    use lightcraft_engine::export::{ExportFormat, OutputDepth, TiffCompression};
+    if o.format != ExportFormat::Tiff || o.tiff_compression != TiffCompression::Lzw {
+        return None;
+    }
+    Some(if o.effective_depth() == OutputDepth::U16 { TIFF_LZW_NOTE_16 } else { TIFF_LZW_NOTE })
+}
+
+/// [`tiff_lzw_note`] for an export preset's params: the hint on presets that write LZW TIFFs.
+pub(crate) fn preset_lzw_note(params: &serde_json::Value) -> Option<&'static str> {
+    tiff_lzw_note(&lightcraft_engine::export::ExportOptions::from_json(params))
+}
+
 /// The Export dialog's choices as `app.export` params (without the folder).
 pub(super) fn export_dialog_params(
     opts: &lightcraft_engine::export::ExportOptions,
@@ -138,14 +184,41 @@ pub(super) fn export_dialog_params(
 
 /// Two columns of settings-group checkboxes (Copy Settings, Create Preset) plus All / None.
 pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<String>) {
+    use craft::behavior::Proposal;
+    use craft::ui::buttons::Button;
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
+    use craft::ui::layout_components::Row;
+
+    let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let enabled = ui.is_enabled();
     let key_of = |g: &SettingsGroup| serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     ui.columns(2, |cols| {
         for (i, g) in SettingsGroup::ALL.iter().enumerate() {
             let key = key_of(g);
-            let mut on = groups.contains(&key);
-            let r = cols[i % 2].checkbox(&mut on, crate::i18n::tr(g.label()));
-            crate::widgets::register_response(format!("{tag}:{key}"), r.rect, &r);
-            if r.changed() {
+            let current = groups.contains(&key);
+            let item = || {
+                Checkbox::new(Bind::given(current))
+                    .id_salt(("settings-group-checklist", tag, *g))
+                    .label(crate::i18n::tr(g.label()).to_owned())
+                    .sizing(Sizing::FillWidth)
+            };
+            let column = &mut cols[i % 2];
+            if measuring {
+                // Measure the labelled flow, not just the Checkbox's indicator. This is an ordinary invisible
+                // public sizing run: no live target, draft edit or deferred gesture is published here.
+                let child = column.new_child(egui::UiBuilder::new().max_rect(column.available_rect_before_wrap()).sizing_pass().invisible());
+                let size = Row::new().measure_in(&child, Proposal::Ideal, |ui, _| item().show(ui));
+                column.allocate_exact_size(size, egui::Sense::hover());
+                continue;
+            }
+            let out = item().show(column);
+            // The whole labelled row is the checkbox's hit (box and label): register that, not the box alone.
+            crate::widgets::register_response(format!("{tag}:{key}"), out.response.interact_rect, &out.response);
+            if let Some(&on) = out.events.committed()
+                && enabled
+                && on != current
+            {
                 if on {
                     groups.push(key);
                 } else {
@@ -155,14 +228,18 @@ pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<Str
         }
     });
     ui.horizontal(|ui| {
-        let all = ui.small_button(crate::i18n::tr("All"));
-        crate::widgets::register(ui, format!("{tag}:all"), all.rect);
-        if all.clicked() {
+        let all = Button::new(crate::i18n::tr("All").to_owned()).id_salt(("settings-group-checklist-action", tag, "all")).show(ui);
+        if !measuring {
+            crate::widgets::register_response(format!("{tag}:all"), all.response.rect, &all.response);
+        }
+        if !measuring && enabled && all.clicked() {
             *groups = SettingsGroup::ALL.iter().map(key_of).collect();
         }
-        let none = ui.small_button(crate::i18n::tr("None"));
-        crate::widgets::register(ui, format!("{tag}:none"), none.rect);
-        if none.clicked() {
+        let none = Button::new(crate::i18n::tr("None").to_owned()).id_salt(("settings-group-checklist-action", tag, "none")).show(ui);
+        if !measuring {
+            crate::widgets::register_response(format!("{tag}:none"), none.response.rect, &none.response);
+        }
+        if !measuring && enabled && none.clicked() {
             groups.clear();
         }
     });
@@ -179,11 +256,12 @@ pub(super) const QUALITY: ControlSpec = spec("export.quality", "Quality", 1.0, 1
 
 pub(super) const LIMIT_KB: ControlSpec = spec("export.limitKb", "Limit file size (KB, 0 = off)", 0.0, 20_000.0, 0.0, 10.0);
 
-const SIZE_PX: ControlSpec = spec("export.sizePx", "Pixels", 16.0, 20_000.0, 2048.0, 16.0);
+// whole pixels: a typed size is snapped to the step, and 1080 or 1350 must stay what was typed
+const SIZE_PX: ControlSpec = spec("export.sizePx", "Pixels", 16.0, 20_000.0, 2048.0, 1.0);
 
-const SIZE_W: ControlSpec = spec("export.sizeW", "Width (px)", 16.0, 20_000.0, 2048.0, 16.0);
+const SIZE_W: ControlSpec = spec("export.sizeW", "Width (px)", 16.0, 20_000.0, 2048.0, 1.0);
 
-const SIZE_H: ControlSpec = spec("export.sizeH", "Height (px)", 16.0, 20_000.0, 2048.0, 16.0);
+const SIZE_H: ControlSpec = spec("export.sizeH", "Height (px)", 16.0, 20_000.0, 2048.0, 1.0);
 
 const SIZE_MP: ControlSpec = ControlSpec { decimals: 1, ..spec("export.sizeMp", "Megapixels", 0.1, 100.0, 12.0, 0.1) };
 
@@ -196,42 +274,32 @@ const PPI: ControlSpec = spec("export.ppi", "Resolution (ppi)", 1.0, 1200.0, 240
 /// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
 pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft_engine::export::Resize, ppi: &mut u16) {
     use lightcraft_engine::export::ResizeMode as R;
-    const MODES: [(R, &str); 8] = [
-        (R::LongEdge, "Long Edge"),
-        (R::ShortEdge, "Short Edge"),
-        (R::Width, "Width"),
-        (R::Height, "Height"),
-        (R::WidthHeight, "Width & Height"),
-        (R::Dimensions, "Dimensions"),
-        (R::Megapixels, "Megapixels"),
-        (R::Percent, "Percentage"),
+    const MODES: [(R, &str, &str); 8] = [
+        (R::LongEdge, "Long Edge", "longEdge"),
+        (R::ShortEdge, "Short Edge", "shortEdge"),
+        (R::Width, "Width", "width"),
+        (R::Height, "Height", "height"),
+        (R::WidthHeight, "Width & Height", "widthHeight"),
+        (R::Dimensions, "Dimensions", "dimensions"),
+        (R::Megapixels, "Megapixels", "megapixels"),
+        (R::Percent, "Percentage", "percent"),
     ];
-    let r_full = ui.checkbox(full, crate::i18n::tr("Full size"));
-    crate::widgets::register(ui, "check:exportFullSize", r_full.rect);
+    check(ui, "check:exportFullSize", "Full size", full);
     if !*full {
-        field(ui, "Resize to", |ui| {
-            let cur = MODES.iter().find(|m| m.0 == r.mode).map_or("Long Edge", |m| m.1);
-            let before = r.mode;
-            let c = crate::widgets::combo_box("exportResizeMode").width(150.0).selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
-                for (m, l) in MODES {
-                    ui.selectable_value(&mut r.mode, m, crate::i18n::tr(l));
-                }
-            });
-            crate::widgets::name_combo(&c.response, crate::i18n::tr("Resize"));
-            crate::widgets::register(ui, "combo:exportResizeMode", c.response.rect);
-            if r.mode != before {
-                // a sensible value for the new unit
-                r.value = match r.mode {
-                    R::Megapixels => 12.0,
-                    R::Percent => 50.0,
-                    _ if matches!(before, R::Megapixels | R::Percent) => 2048.0,
-                    _ => r.value,
-                };
-                if matches!(r.mode, R::Dimensions | R::WidthHeight) && r.height == 0 {
-                    r.height = r.value as u32;
-                }
+        let before = r.mode;
+        choice_combo(ui, "Resize to", "exportResizeMode", &MODES, &mut r.mode);
+        if r.mode != before {
+            // A sensible value for the new unit.
+            r.value = match r.mode {
+                R::Megapixels => 12.0,
+                R::Percent => 50.0,
+                _ if matches!(before, R::Megapixels | R::Percent) => 2048.0,
+                _ => r.value,
+            };
+            if matches!(r.mode, R::Dimensions | R::WidthHeight) && r.height == 0 {
+                r.height = r.value as u32;
             }
-        });
+        }
         let mut v = r.value as f64;
         let spec = match r.mode {
             R::Megapixels => &SIZE_MP,
@@ -248,8 +316,7 @@ pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft
                 r.height = h as u32;
             }
         }
-        let c = ui.checkbox(&mut r.dont_enlarge, crate::i18n::tr("Don't enlarge"));
-        crate::widgets::register(ui, "check:exportDontEnlarge", c.rect);
+        check(ui, "check:exportDontEnlarge", "Don't enlarge", &mut r.dont_enlarge);
     }
     let mut p = *ppi as f64;
     if num(ui, &PPI, &mut p) {
@@ -300,3 +367,117 @@ mod watermark_position_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tiff_lzw_note_tests {
+    use std::time::Duration;
+
+    use lightcraft_engine::export::{ExportFormat, ExportOptions, TiffCompression};
+    use serde_json::json;
+
+    use super::{TIFF_LZW_NOTE, TIFF_LZW_NOTE_16, export_dialog_params, preset_lzw_note, tiff_lzw_note};
+    use crate::headless::Headless;
+    use crate::state::Dialog;
+    use crate::{LightcraftApp, Services};
+
+    const T: Duration = Duration::from_secs(20);
+
+    fn tiff(compression: TiffCompression, bit_depth: Option<u8>) -> ExportOptions {
+        ExportOptions { format: ExportFormat::Tiff, tiff_compression: compression, bit_depth, ..Default::default() }
+    }
+
+    // Issue #2882: the note shows for LZW only, worded more strongly at 16 bit (TIFF's default depth)
+    #[test]
+    fn lzw_gets_a_note_stronger_at_16_bit() {
+        assert_eq!(tiff_lzw_note(&tiff(TiffCompression::Lzw, None)), Some(TIFF_LZW_NOTE_16), "TIFF defaults to 16-bit");
+        assert_eq!(tiff_lzw_note(&tiff(TiffCompression::Lzw, Some(16))), Some(TIFF_LZW_NOTE_16));
+        assert_eq!(tiff_lzw_note(&tiff(TiffCompression::Lzw, Some(8))), Some(TIFF_LZW_NOTE));
+        assert_eq!(tiff_lzw_note(&tiff(TiffCompression::Lzw, Some(32))), Some(TIFF_LZW_NOTE));
+        for compression in [TiffCompression::None, TiffCompression::Deflate, TiffCompression::PackBits] {
+            for depth in [None, Some(8), Some(16), Some(32)] {
+                assert_eq!(tiff_lzw_note(&tiff(compression, depth)), None, "{compression:?} {depth:?}");
+            }
+        }
+        // the setting only matters for TIFF: a JPEG preset that carries it gets no note
+        let jpeg = ExportOptions { format: ExportFormat::Jpeg, tiff_compression: TiffCompression::Lzw, ..Default::default() };
+        assert_eq!(tiff_lzw_note(&jpeg), None);
+        assert!(TIFF_LZW_NOTE_16.contains("16 bit") && TIFF_LZW_NOTE.contains("other software needs LZW"));
+    }
+
+    // Presets that write LZW TIFFs carry the same hint; the built-in ones don't write LZW
+    #[test]
+    fn presets_with_lzw_get_the_same_hint() {
+        assert_eq!(preset_lzw_note(&json!({"format": "tiff", "tiffCompression": "lzw"})), Some(TIFF_LZW_NOTE_16));
+        assert_eq!(preset_lzw_note(&json!({"format": "tiff", "tiffCompression": "LZW", "bitDepth": 8})), Some(TIFF_LZW_NOTE));
+        assert_eq!(preset_lzw_note(&json!({"format": "tiff", "tiffCompression": "zip"})), None);
+        assert_eq!(preset_lzw_note(&json!({"format": "tiff"})), None, "ZIP is the default");
+        for p in lightcraft_engine::export::builtin_presets() {
+            assert_eq!(preset_lzw_note(&p.params), None, "{}", p.name);
+        }
+    }
+
+    // The note never changes the choice: the dialog exports exactly the compression picked
+    #[test]
+    fn the_dialog_keeps_lzw_as_picked() {
+        for depth in [None, Some(8), Some(16), Some(32)] {
+            let o = tiff(TiffCompression::Lzw, depth);
+            let params = export_dialog_params(&o, true, &Default::default(), 0);
+            assert_eq!(ExportOptions::from_json(&params).tiff_compression, TiffCompression::Lzw, "{depth:?}: {params}");
+        }
+    }
+
+    fn set(h: &mut Headless, compression: TiffCompression, bit_depth: Option<u8>) {
+        if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+            opts.format = ExportFormat::Tiff;
+            opts.tiff_compression = compression;
+            opts.bit_depth = bit_depth;
+        } else {
+            panic!("no Export dialog");
+        }
+        h.settle(T);
+    }
+
+    fn note_rect(h: &Headless) -> Option<egui::Rect> {
+        h.app.widgets.iter().find(|(w, _)| w == "note:exportTiffLzw").map(|(_, r)| *r)
+    }
+
+    fn widget(h: &Headless, id: &str) -> egui::Rect {
+        h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
+    }
+
+    // Scenario: in the Export dialog, picking LZW for a TIFF shows the note under Compression; ZIP
+    // and None show none, and the choice stays LZW
+    #[test]
+    fn export_dialog_shows_the_lzw_note_under_compression() {
+        let services = Services { png: None, write_shared: Some(std::sync::Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+        h.settle(T);
+        let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        for compression in [TiffCompression::Deflate, TiffCompression::None] {
+            set(&mut h, compression, None);
+            assert!(note_rect(&h).is_none(), "{compression:?} has no note");
+        }
+        for depth in [None, Some(8), Some(32)] {
+            set(&mut h, TiffCompression::Lzw, depth);
+            let note = note_rect(&h).unwrap_or_else(|| panic!("LZW at {depth:?} shows the note"));
+            // under the Compression choice, inside the dialog
+            assert!(note.top() >= widget(&h, "button:exportTiffCompression-1").bottom() - 1.0, "{note:?}");
+            assert!(widget(&h, "dialog:window").contains_rect(note), "{note:?}");
+            let Some(Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("dialog closed") };
+            assert_eq!(opts.tiff_compression, TiffCompression::Lzw, "the note leaves the choice alone");
+        }
+        set(&mut h, TiffCompression::Deflate, None);
+        assert!(note_rect(&h).is_none(), "back to ZIP: the note goes");
+    }
+}
+
+#[cfg(test)]
+#[path = "export/size_controls_flow_tests.rs"]
+mod size_controls_flow_tests;
+
+#[cfg(test)]
+#[path = "settings_group_checklist_flow_tests.rs"]
+mod settings_group_checklist_flow_tests;

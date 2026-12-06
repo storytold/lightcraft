@@ -126,6 +126,21 @@ impl LightcraftApp {
     /// keeps that batch in flight until a completed UI pass consumed it. It never injects while
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.prepare_raw_input(ctx, raw);
+        // The framework routes Escape to its captured press or focused control and removes it
+        // from egui input. The app's drop targets must see that cancellation too, before a
+        // primary release in the same pass can commit a drop. Keep the key for the framework.
+        self.drop_cancel_requested |= self.ui.drag_active()
+            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
+        // retain clipboard events on the actual input egui gets for the shortcut pass.
+        crate::shortcuts::reserve_panel_tab(ctx, raw);
+        crate::shortcuts::note_clipboard(ctx, raw);
+    }
+
+    /// [`Self::raw_input_hook`] up to the clipboard events the shortcuts keep.
+    fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        super::shell::prepare(self, ctx);
         let file = |p: &String| (!p.is_empty()).then(|| std::path::PathBuf::from(p));
         if !self.drop_pending.is_empty() {
             raw.dropped_files = std::mem::take(&mut self.drop_pending)
@@ -184,11 +199,23 @@ impl LightcraftApp {
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
         if self.synthetic.is_empty() {
+            crate::panels::edit::prepare_light_keys(self, ctx, raw);
+            crate::panels::edit::prepare_color_keys(self, ctx, raw);
             return;
         }
-        let n = match self.synthetic[0] {
-            egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } => 1,
-            _ => self.synthetic.iter().position(|e| matches!(e, egui::Event::Key { pressed: false, .. })).map_or(self.synthetic.len(), |i| i + 1),
+        let pointer =
+            |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. });
+        let n = if pointer(&self.synthetic[0]) {
+            1
+        } else {
+            // a key sequence up to its release; a key held down (no release yet) stops before the
+            // pointer events that follow, which then still come one per frame
+            let release = self.synthetic.iter().position(|e| matches!(e, egui::Event::Key { pressed: false, .. })).map(|i| i + 1);
+            let next_pointer = self.synthetic.iter().position(pointer);
+            match (release, next_pointer) {
+                (Some(r), Some(q)) => r.min(q),
+                (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
+            }
         };
         // A press needs the pointer at its position before the button event; the move that is
         // itself the first event is delivered by the drain below, so it must not be sent twice.
@@ -253,6 +280,8 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
+        crate::panels::edit::prepare_light_keys(self, ctx, raw);
+        crate::panels::edit::prepare_color_keys(self, ctx, raw);
     }
 }
 

@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
+use crate::panels::left::{INDENT_STEP, MIN_INDENT_STEP, indent_step};
 use crate::state::{LEFT_WIDTH, MIN_PHOTO_WIDTH, RIGHT_WIDTH};
 use crate::{LightcraftApp, Services};
 
@@ -291,18 +292,18 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// The View ▸ Sidebar Sections items: (section id or command, checked).
+/// The Window ▸ Sidebar Sections items: (section id or command, checked).
 fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(&h.app);
-    let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
-    let children = view
+    let window = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;
+    let children = window
         .iter()
         .find_map(|n| match n {
             MenuNode::Submenu { label, children } if label == "Sidebar Sections" => Some(children.clone()),
             _ => None,
         })
-        .expect("View ▸ Sidebar Sections");
+        .expect("Window ▸ Sidebar Sections");
     children
         .iter()
         .filter_map(|n| match n {
@@ -312,11 +313,11 @@ fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
         .collect()
 }
 
-/// Given the sidebar, when a section is unchecked in View ▸ Sidebar Sections, then it leaves the
+/// Given the sidebar, when a section is unchecked in Window ▸ Sidebar Sections, then it leaves the
 /// sidebar (header and rows) and the menu shows it unchecked; checking it again brings it back
 /// as it was. The choice is part of the saved UI state.
 #[test]
-fn a_section_is_hidden_and_shown_from_the_view_menu() {
+fn a_section_is_hidden_and_shown_from_the_window_menu() {
     let mut h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
     let checked = |h: &Headless, id: &str| sidebar_menu_items(h).into_iter().find(|(s, _)| s == id).unwrap_or_else(|| panic!("no {id} item")).1;
     assert_eq!(checked(&h, "byDate"), Some(true));
@@ -1126,7 +1127,7 @@ fn album_dialogs_without_a_parent_still_deserialize() {
     assert!(matches!(d, Dialog::NewAlbum { parent: None, .. }));
     let d: Dialog = serde_json::from_value(json!({"kind": "newSmartAlbum", "name": "x"})).unwrap();
     assert!(matches!(d, Dialog::NewSmartAlbum { parent: None, .. }));
-    let mut v = serde_json::to_value(Dialog::SmartRules { id: None, name: "x".into(), rules: Default::default(), parent: Some(3) }).unwrap();
+    let mut v = serde_json::to_value(Dialog::smart_rules(None, "x".into(), Default::default(), Some(3))).unwrap();
     assert_eq!(v["parent"], 3);
     v.as_object_mut().unwrap().remove("parent");
     let d: Dialog = serde_json::from_value(v).unwrap();
@@ -1495,6 +1496,11 @@ fn folders_app_sized(paths: &[&str], size: [f32; 2]) -> Headless {
 }
 
 fn folders_app_with_services(paths: &[&str], size: [f32; 2], services: Services) -> Headless {
+    folders_app_prepared(paths, size, services, |_| {})
+}
+
+/// [`folders_app_with_services`], with `prepare` run on the app before its first frame.
+fn folders_app_prepared(paths: &[&str], size: [f32; 2], services: Services, prepare: impl FnOnce(&mut LightcraftApp)) -> Headless {
     use lightcraft_catalog::{Op, Photo, Source};
     let mut session = lightcraft_engine::Session::new();
     for path in paths {
@@ -1502,7 +1508,8 @@ fn folders_app_with_services(paths: &[&str], size: [f32; 2], services: Services)
         let p = Photo::new(id, Source::File { path: (*path).into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
         session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
-    let app = LightcraftApp::new(session, services);
+    let mut app = LightcraftApp::new(session, services);
+    prepare(&mut app);
     let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -1600,6 +1607,201 @@ fn a_chain_of_single_folders_starts_open() {
     assert!(!has(&h, "source:libfolder:/Users/me/Pictures/2024"), "the branching folder waits to be opened");
 }
 
+/// The sidebar at its narrowest, with fourteen folders open one inside the other, names wider than
+/// the room a row keeps for its name, counts five digits wide all the way up, and a color label on
+/// the deepest folder (a dot just before its count). Returns the deepest folder's path. (The chain
+/// is opened in the widest panel, where every triangle can be reached; the panel is narrowed after.)
+fn folders_app_with_deep_labeled_chain() -> (Headless, String) {
+    let names: Vec<String> = (1..=14).map(|i| format!("level-{i:02}")).collect();
+    let mut paths = Vec::new();
+    let mut dir = String::new();
+    for name in &names {
+        dir.push('/');
+        dir.push_str(name);
+        paths.push(format!("{dir}/1.jpg"));
+    }
+    // (enough photos at the bottom for counts five digits wide all the way up)
+    paths.extend((0..12_000).map(|i| format!("{dir}/more-{i}.jpg")));
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    // (tall enough for every row of the chain to be drawn: rows below the fold are not)
+    let mut h = folders_app_sized(&refs, [1400.0, 1500.0]);
+    let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let mut path = String::new();
+    for name in &names[..names.len() - 1] {
+        path.push('/');
+        path.push_str(name);
+        let toggle = format!("libraryFolderToggle:{path}");
+        assert!(h.step_until(T, |h| has(h, &toggle)), "{toggle} is drawn");
+        let r = h.request("ui.clickWidget", json!({"id": toggle}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+    }
+    h.app.run("folder.label", json!({"path": dir, "label": "red"})).unwrap();
+    let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.min}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.left_width, crate::state::LEFT_WIDTH.min, "the panel at its narrowest");
+    (h, dir)
+}
+
+/// Where the sidebar's visible part ends: the edge its counts are pinned to while the content
+/// scrolls sideways under them.
+fn sidebar_edge(h: &Headless) -> f32 {
+    crate::panels::left::sidebar_visible_right(&h.view.ctx)
+}
+
+/// Whether `r` is whole at the edge `edge`: inside it, or wholly past it, never cut in two by it.
+fn whole_at_edge(r: egui::Rect, edge: f32) -> bool {
+    r.right() <= edge || r.left() >= edge
+}
+
+/// Every count and colour label's dot the Folders list drew, by widget name.
+fn folder_counts(h: &Headless) -> Vec<(String, egui::Rect)> {
+    h.app
+        .widgets
+        .iter()
+        .filter(|(w, _)| w.starts_with("count:libfolder:") || w.starts_with("labelMark:libfolder:"))
+        .map(|(w, r)| (w.clone(), *r))
+        .collect()
+}
+
+/// Every count and dot of the Folders list is whole at the sidebar's visible edge; `when` says
+/// which frame this is.
+fn assert_counts_whole(h: &Headless, when: &str) {
+    let edge = sidebar_edge(h);
+    for (id, rect) in folder_counts(h) {
+        assert!(whole_at_edge(rect, edge), "{when}: {id} straddles the edge: {rect:?} / {edge}");
+    }
+}
+
+/// A row with room for both keeps its count at the sidebar's visible edge, where it stays while
+/// the content scrolls sideways under it. In a panel too narrow for a deep row the count gives
+/// way: it is drawn after the name, never over it or over the folder's icon, and wholly past the
+/// edge rather than cut in two by it.
+#[test]
+fn a_count_never_covers_the_name_of_a_deep_row() {
+    let (mut h, deep) = folders_app_with_deep_labeled_chain();
+    let deep = deep.as_str();
+    let (label, count) = (widget(&h, &format!("label:libfolder:{deep}")), widget(&h, &format!("count:libfolder:{deep}")));
+    let mark = widget(&h, &format!("labelMark:libfolder:{deep}"));
+    assert!(label.width() > 0.0, "the name is shown: {label:?}");
+    assert!(count.left() >= label.right(), "the count comes after the name: {label:?} {count:?}");
+    assert!(
+        mark.left() >= label.right() && mark.right() <= count.left(),
+        "the color dot sits between the name and the count: {label:?} {mark:?} {count:?}"
+    );
+    // a shallow row keeps its count at the visible edge, a count's width short of it
+    let edge = sidebar_edge(&h);
+    let all = widget(&h, "count:all");
+    assert!(all.right() <= edge && all.right() > edge - 40.0, "the count of All Photos is pinned at the edge: {all:?} / {edge}");
+    // and no count is cut in two by that edge (five digits wide here): it is whole, inside or past it
+    let mut past = 0;
+    for (id, rect) in folder_counts(&h) {
+        assert!(whole_at_edge(rect, edge), "{id} straddles the edge: {rect:?} / {edge}");
+        past += usize::from(rect.left() >= edge);
+    }
+    assert!(past > 0, "the deepest rows' counts are past the edge");
+    // at every width
+    for width in (200..=330).step_by(2) {
+        let r = h.request("ui.set", json!({"leftWidth": width}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        // and the deepest row's color dot and count still come after its name
+        let (label, count) = (widget(&h, &format!("label:libfolder:{deep}")), widget(&h, &format!("count:libfolder:{deep}")));
+        let mark = widget(&h, &format!("labelMark:libfolder:{deep}"));
+        assert!(
+            mark.left() >= label.right() && mark.right() <= count.left(),
+            "at {width} pt the dot and count come after the name: {label:?} {mark:?} {count:?}"
+        );
+        assert_counts_whole(&h, &format!("at {width} pt"));
+    }
+}
+
+/// A count or dot that gives way is whole at the sidebar's visible edge in every frame, also the
+/// one right after the panel's width changes, before the content has grown to the room the row
+/// asked for; the counts move with the edge in that same frame rather than a frame later.
+#[test]
+fn a_count_that_gives_way_is_whole_in_the_frame_the_panel_changes() {
+    let (mut h, _) = folders_app_with_deep_labeled_chain();
+    let up: Vec<i32> = (200..=330).step_by(6).collect();
+    // (the visible edge and the right edge of the count of All Photos, as the frame before saw them)
+    let mut was: Option<(f32, f32)> = None;
+    for width in up.iter().chain(up.iter().rev()) {
+        let r = h.request("ui.set", json!({"leftWidth": width}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        // (one frame, not settled)
+        h.step();
+        assert_counts_whole(&h, &format!("one frame after {width} pt"));
+        let (edge, all) = (sidebar_edge(&h), widget(&h, "count:all").right());
+        if let Some((was_edge, was_all)) = was {
+            assert!(
+                (all - was_all - (edge - was_edge)).abs() < 1.5,
+                "one frame after {width} pt the count is where the edge was before: {was_all} -> {all} for {was_edge} -> {edge}"
+            );
+        }
+        was = Some((edge, all));
+    }
+}
+
+/// A sideways scroll of many points in one frame (a flick) does not leave a count or dot cut in
+/// two by the sidebar's visible edge in the frame it lands.
+#[test]
+fn a_count_that_gives_way_is_whole_after_a_sideways_flick() {
+    let (mut h, _) = folders_app_with_deep_labeled_chain();
+    h.request("ui.move", json!({"x": 120.0, "y": 400.0}), T);
+    for dx in [-10.0, -20.0, -30.0, -40.0, -60.0, -90.0, 20.0, 40.0, 90.0] {
+        for width in [210, 230, 250, 290] {
+            h.request("ui.set", json!({"leftWidth": width}), T);
+            h.settle(SETTLE);
+            h.request("ui.scroll", json!({"dx": dx}), T);
+            h.step();
+            assert_counts_whole(&h, &format!("a flick of {dx} at {width} pt"));
+        }
+    }
+}
+
+/// The same when the panel grows by more than a few points in one frame (a window resize, or a
+/// drag that was held up): the content is still as wide as the last frame asked for.
+#[test]
+fn a_count_that_gives_way_is_whole_when_the_panel_grows_in_one_frame() {
+    let (mut h, _) = folders_app_with_deep_labeled_chain();
+    for from in (200..=260).step_by(10) {
+        for by in [8, 16, 24, 32, 48, 64] {
+            for width in [from, from + by] {
+                let r = h.request("ui.set", json!({"leftWidth": width}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                if width == from {
+                    h.settle(SETTLE);
+                } else {
+                    h.step();
+                }
+            }
+            let panel = widget(&h, "panel:left_panel");
+            assert!(panel.width() + 1.0 >= (from + by) as f32, "the panel is already {} pt wide in that frame: {panel:?}", from + by);
+            assert_counts_whole(&h, &format!("one frame after {from} -> {} pt", from + by));
+        }
+    }
+}
+
+/// Scrolling the sidebar sideways, a frame at a time, never leaves a count or dot cut in two by
+/// its visible edge, also where the scroll reaches the end of the content.
+#[test]
+fn a_count_that_gives_way_is_whole_while_the_sidebar_scrolls_sideways() {
+    let (mut h, _) = folders_app_with_deep_labeled_chain();
+    h.request("ui.move", json!({"x": 120.0, "y": 400.0}), T);
+    for (dx, frames) in [(-6.0, 60), (6.0, 60)] {
+        for frame in 0..frames {
+            let r = h.request("ui.scroll", json!({"dx": dx}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.step();
+            assert_counts_whole(&h, &format!("frame {frame} of {dx}"));
+        }
+    }
+}
+
 /// Removing a folder from the library asks first, then moves its photos to Recently Deleted.
 #[test]
 fn removing_a_folder_from_the_library_asks_first() {
@@ -1614,8 +1816,44 @@ fn removing_a_folder_from_the_library_asks_first() {
     assert_eq!(h.app.ui.dialog, None);
 }
 
+/// Every egui "Double use of widget ID" warning painted this frame, with where it sits.
+fn id_clash_warnings(h: &Headless) -> Vec<(String, egui::Pos2)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Text(t) => {
+                let text = t.galley.text();
+                if text.contains("use of widget ID") {
+                    out.push((text.to_string(), t.pos));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &h.view.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// The masking panel, with a mask selected and its Effect section open, paints no egui warning
+/// about two widgets sharing an id (the warnings paint over the panel).
+#[test]
+fn the_masking_panel_has_no_widget_id_clashes() {
+    let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "masking"}));
+    let r = h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "linear"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let clashes = id_clash_warnings(&h);
+    let near = |p: egui::Pos2| h.app.widgets.iter().filter(|(_, r)| r.expand(6.0).contains(p)).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let said: Vec<_> = clashes.iter().map(|(t, p)| format!("{t} at {p:?} near {:?}", near(*p))).collect();
+    assert!(clashes.is_empty(), "{said:#?}");
+}
+
 fn popup_open(h: &Headless) -> bool {
-    egui::Popup::is_any_open(&h.view.ctx)
+    egui::Popup::is_any_open(&h.view.ctx) || craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Any)
 }
 
 fn right_click(h: &mut Headless, id: &str) {
@@ -1857,6 +2095,55 @@ fn a_folder_menu_locates_its_missing_tree_only() {
     assert!(sources.contains(&format!("{old}/other/c.jpg")), "another missing folder stays untouched: {sources:?}");
 }
 
+/// The Missing Photos row appears when the background count of missing files lands, and moves
+/// every row below it down. Settling waits for that count, so a click aimed at a folder row from
+/// the settled layout doesn't land on the row above it (on a busy machine, Locate Missing Files…
+/// above ran for `other` instead of `trip`).
+#[test]
+fn settling_waits_for_the_missing_photos_count() {
+    // longer than settling takes without the count (a few hundred ms here)
+    let delay = Duration::from_secs(1);
+    let paths = ["/lc-missing-count/other/a.jpg", "/lc-missing-count/trip/b.jpg"];
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&paths, [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(has(&h, "source:missing"), "the Missing Photos row is on screen once the sidebar settled");
+    click(&mut h, "libraryFolderToggle:/lc-missing-count");
+    let settled = widget(&h, "source:libfolder:/lc-missing-count/trip");
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < delay / 4 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(widget(&h, "source:libfolder:/lc-missing-count/trip"), settled, "nothing moves the folder rows after settling");
+    // the timed refresh of a slow count is not waited for: the fast simulated clock would start
+    // the next one before the last finished, and settling would never end
+    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles while a slow count refreshes");
+}
+
+/// A catalog change while a slow timed refresh of the count runs: its recount starts only when
+/// the refresh ends, but settling waits for it from the frame the change is seen, so the Missing
+/// Photos row it adds is on screen once the sidebar settled.
+#[test]
+fn settling_waits_for_a_recount_owed_during_a_timed_refresh() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-owed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let here = dir.join("a.jpg");
+    std::fs::write(&here, b"photo").unwrap();
+    // settling takes the first count (2 s), in which the simulated clock passes the 5 s refresh
+    // interval: a timed refresh is running when it returns
+    let delay = Duration::from_secs(2);
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&[&here.to_string_lossy()], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(!has(&h, "source:missing"), "no photo is missing yet");
+    let id = h.app.session.catalog.alloc_photo_id();
+    let gone = Photo::new(id, Source::File { path: "/lc-missing-owed/gone.jpg".into() }, "gone.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles");
+    assert!(has(&h, "source:missing"), "the Missing Photos row is on screen once the sidebar settled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Right-click a folder ▸ Set Color Label ▸ a colour: the folder's row shows the label's dot (a
 /// row without a label shows none), and None takes it off again.
 #[test]
@@ -1895,7 +2182,7 @@ fn removing_a_disk_from_the_library_asks_first() {
 /// A library with a photo in every folder down `deep` and two folders below it, in a window
 /// `size` big, with every level but the last opened. (Every level holds a photo, so it has a row
 /// of its own and starts closed, whether or not the sidebar passes over folders that only lead on.)
-fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
+fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     let mut paths = vec![format!("{deep}/x/1.jpg"), format!("{deep}/y/2.jpg")];
     let mut levels = Vec::new();
     let mut level = String::new();
@@ -1907,7 +2194,11 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut h = folders_app_sized(&paths, size);
-    // each level is opened once its row is drawn (a slow machine may need more than a frame)
+    // each level is opened once its row is drawn (a slow machine may need more than a frame), in the
+    // widest panel, where every triangle can be reached; the panel goes back to its usual width after
+    let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.max}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     for level in &levels[..levels.len() - 1] {
         let toggle = format!("libraryFolderToggle:{level}");
         assert!(h.step_until(T, |h| has(h, &toggle)), "{toggle} is drawn");
@@ -1915,6 +2206,8 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let last = format!("libraryFolderToggle:{}", levels[levels.len() - 1]);
     assert!(h.step_until(T, |h| has(h, &last)), "{last} is drawn");
+    let r = h.request("ui.set", json!({"leftWidth": crate::state::LEFT_WIDTH.default}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     h
 }
@@ -1938,18 +2231,17 @@ fn chevron_xs(h: &Headless, path: &str) -> Vec<f32> {
 fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z";
     // (tall enough for the whole chain: Recently Deleted is above it now)
-    let mut h = deep_folders_app(deep, [1400.0, 1700.0]);
+    let mut h = narrow_chain_of_folders_app(deep, [1400.0, 1700.0]);
     let xs = chevron_xs(&h, deep);
-    let step = crate::panels::left::MIN_INDENT_STEP;
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit the default panel even at the narrowest step");
-    assert!(xs.len() == 26 && xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by one indent: {xs:?}");
+    let step = xs[1] - xs[0];
+    assert!(xs.len() == 26 && step > 0.0 && xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by one indent: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
-    assert!(crate::panels::left::content_width(&h.view.ctx) > panel.width(), "the content is wider than the panel: the bar appears");
-    assert!(widget(&h, "source:all").width() > panel.width(), "the rows are as wide as the widest one, so there is something to scroll to");
-    // counts stay where you can read them, at the visible edge, however wide the rows are
-    for id in ["count:all", "count:picks", "count:recentlyDeleted", "count:libfolder:/a"] {
-        assert!(widget(&h, id).right() <= panel.right(), "{id} stays inside the panel");
-    }
+    // (the rows are as wide as the widest one, so there is something to scroll to: the deepest
+    // chevron lies past the panel) while every count stays at the visible edge, whole
+    assert!(xs.last().is_some_and(|x| *x > panel.right()), "the rows reach past the panel: the deepest chevron is {xs:?}");
+    let edge = sidebar_edge(&h);
+    let all = widget(&h, "count:all");
+    assert!(all.right() <= edge && all.right() > edge - 40.0, "the count of All Photos stays at the visible edge: {all:?} / {edge}");
     // what a row needs is known before it is drawn off screen, so the plus stays reachable
     assert!(widget(&h, "icon:albumNew").right() <= panel.right(), "Create Album stays inside the visible panel");
     // a click in the middle of a deep row chooses it; only the little chevron folds it
@@ -1958,20 +2250,18 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "the row's middle is the row, not its chevron");
 }
 
-/// A library below a deep path (issue #2298): in the default panel the levels step right by
-/// less than a full step, so the deepest folder's name has room and nothing scrolls sideways;
-/// a wide panel goes back to full steps, and a shallow tree never narrows.
+/// A library below a deep path (issue #2298): in the default panel the levels step in by less than
+/// a full step, so the deepest folder's name keeps its room; a wide panel steps in by the full step
+/// again, and a shallow tree never narrows.
 #[test]
 fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     let deep = "/Users/someone/Library/CloudStorage/Nextcloud-cloud.example.com/RAW/Club/2026-09-24 Team/RAW";
-    let mut h = deep_folders_app(deep, [1400.0, 1200.0]);
-    let full = crate::panels::left::INDENT_STEP;
-    let narrow = crate::panels::left::indent_step(&h.view.ctx);
-    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in the default panel: {narrow}");
+    let mut h = narrow_chain_of_folders_app(deep, [1400.0, 1200.0]);
+    assert_eq!(indent_step(&h.view.ctx), MIN_INDENT_STEP, "a deep path in the default panel steps in by the floor");
     let xs = chevron_xs(&h, deep);
-    assert!(xs.windows(2).all(|w| (w[1] - w[0] - narrow).abs() < 0.5), "every level still steps right by the same amount: {xs:?}");
-    let panel = widget(&h, "panel:left_panel");
-    assert!(crate::panels::left::content_width(&h.view.ctx) <= panel.width(), "nothing scrolls sideways");
+    let step = xs[1] - xs[0];
+    assert!(step > 0.0 && (step - MIN_INDENT_STEP).abs() < 0.5, "a level steps in by the narrow step: {step} in {xs:?}");
+    assert!(xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by the same amount: {xs:?}");
     let id = format!("libfolder:{deep}");
     let (label, count) = (widget(&h, &format!("label:{id}")), widget(&h, &format!("count:{id}")));
     assert!(label.width() > 20.0 && label.right() + 4.0 <= count.left(), "the deepest name shows, left of its count: {label:?} {count:?}");
@@ -1979,25 +2269,30 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     let r = h.request("ui.set", json!({"leftWidth": 480.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a wide panel indents by the full step");
+    assert_eq!(indent_step(&h.view.ctx), INDENT_STEP, "a wide panel indents by the full step");
     let xs = chevron_xs(&h, deep);
-    assert!(xs.windows(2).all(|w| (w[1] - w[0] - full).abs() < 0.5), "{xs:?}");
+    assert!(xs.windows(2).all(|w| (w[1] - w[0] - INDENT_STEP).abs() < 0.5), "a wide panel's levels step by the full step: {xs:?}");
     // a shallow tree keeps the full step in the default panel
     let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a shallow tree is drawn as before");
+    assert_eq!(indent_step(&h.view.ctx), INDENT_STEP, "a shallow tree is drawn as before");
 }
 
-/// The step is chosen in whole bands from the panel's width and the deepest row.
+/// The step is chosen in whole bands from the panel's width and the deepest row: the widest rung of
+/// the old ladder (16, 14, 12, 10) at which the deepest row keeps a name's room and its count, never
+/// below the 12 pt floor (the sidebar scrolls sideways instead).
 #[test]
 fn the_indent_step_narrows_in_bands() {
     use crate::panels::left::step_for;
-    // (room for the steps: the panel less the row's margins, a name's 80 pt and a count's 40)
-    assert_eq!(step_for(268.0, 0.0), 16.0, "top-level rows only");
-    assert_eq!(step_for(268.0, 5.0 * 16.0), 16.0, "five levels fit at full steps");
-    assert_eq!(step_for(268.0, 7.0 * 16.0), 12.0, "seven levels at 12 pt");
-    assert_eq!(step_for(268.0, 9.0 * 16.0), 8.0, "nine levels at 8 pt");
-    assert_eq!(step_for(268.0, 30.0 * 16.0), 8.0, "never below 8 pt: the sidebar scrolls instead");
-    assert_eq!(step_for(480.0, 9.0 * 16.0), 16.0, "a wide panel keeps full steps");
+    // Give the same room to the indent ladder under the wider Library style.
+    let step = |width, depth| step_for(width, depth, 50.0, 44.0);
+    assert_eq!(step(276.0, 0), INDENT_STEP, "top-level rows only");
+    assert_eq!(step(276.0, 5), INDENT_STEP, "five levels fit at full steps");
+    assert_eq!(step(276.0, 7), 14.0, "seven levels step in by 14 pt");
+    assert_eq!(step(276.0, 8), MIN_INDENT_STEP, "eight levels step in by the floor, 12 pt");
+    assert_eq!(step(276.0, 9), MIN_INDENT_STEP, "the 10 pt rung is below the floor, so the floor is drawn");
+    assert_eq!(step(276.0, 40), MIN_INDENT_STEP, "never below the floor: the sidebar scrolls instead");
+    assert_eq!(step(480.0, 9), INDENT_STEP, "a wide panel keeps full steps");
+    assert!(step_for(276.0, 7, 50.0, 55.0) < step(276.0, 7), "a wider count claims space from the indent");
 }
 
 /// A sidebar that fits needs no sideways scrolling.
@@ -2005,9 +2300,9 @@ fn the_indent_step_narrows_in_bands() {
 fn a_sidebar_that_fits_does_not_scroll_sideways() {
     let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
     let panel = widget(&h, "panel:left_panel");
-    let w = crate::panels::left::content_width(&h.view.ctx);
-    assert!(w > 0.0 && w <= panel.width(), "rows were measured and fit: no horizontal bar ({w} vs {})", panel.width());
-    assert!((widget(&h, "source:all").width() - (panel.width() - 0.0)).abs() < 24.0, "rows are as wide as the panel");
+    let w = widget(&h, "source:all").width();
+    assert!(w > 0.0 && w <= panel.width() + 0.5, "rows fit: no horizontal bar ({w} vs {})", panel.width());
+    assert!((w - panel.width()).abs() < 24.0, "rows are as wide as the panel");
 }
 
 /// A long folder name is trimmed before it can run under the photo count.
@@ -2065,19 +2360,28 @@ fn widening_the_sidebar_shows_more_of_a_long_name() {
 fn a_long_name_alone_does_not_make_the_sidebar_scroll() {
     let h = folders_app(&[&format!("/{LONG_NAME}/a.jpg")]);
     let panel = widget(&h, "panel:left_panel");
-    assert!(crate::panels::left::content_width(&h.view.ctx) <= panel.width(), "a name takes at most what a row can show");
+    assert!(widget(&h, "source:all").width() <= panel.width() + 0.5, "a name takes at most what a row can show");
 }
 
-/// The selection bar ends at the panel's edge, not past it, when the content is wider.
+/// The selection bar spans its whole row, as wide as the other rows, when the content is wider than
+/// the panel (the sidebar scrolls sideways; the bar starts at the panel's left edge).
 #[test]
-fn the_selection_bar_stays_inside_the_panel() {
+fn the_selection_bar_spans_the_row() {
     let deep = "/a/b/c/d/e/f/g/h/i/j/k/l/m";
-    // (tall enough for the whole chain: Recently Deleted is above it now)
-    let mut h = folders_app_sized(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0]);
-    click(&mut h, "source:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
+    // Keep host-discovered Local places from changing how much of the deep row is on screen.
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = folders_app_with_services(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0], services);
+    let chosen = "/a/b/c/d/e/f/g/h/i/j/k/l";
     let panel = widget(&h, "panel:left_panel");
-    let bar = widget(&h, "highlight:libfolder:/a/b/c/d/e/f/g/h/i/j/k/l");
-    assert!(bar.right() <= panel.right(), "the bar {bar:?} ends inside the panel {panel:?}");
+    let row = widget(&h, &format!("source:libfolder:{chosen}"));
+    let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
+    assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
+    click(&mut h, &format!("source:libfolder:{chosen}"));
+    assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
+    let bar = widget(&h, &format!("highlight:libfolder:{chosen}"));
+    let all = widget(&h, "source:all");
+    assert!(bar.left() >= panel.left() - 0.5, "the bar {bar:?} starts at the panel {panel:?}");
+    assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
 }
 
 /// Select All in the loupe: every filmstrip cell of a selected photo is drawn selected, not just
@@ -2288,7 +2592,8 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
 
-    // Photo ▸ Add to Album: the hint item first (off), the album and New Album… off
+    // Photo ▸ Add to Album: the album and New Album… off, and Add to My Photos is not repeated in it: the Photo
+    // menu's own item, right below the submenu, is the one row for that command (on for a Local photo)
     let add_to_album = |app: &LightcraftApp| -> Vec<crate::menubar::MenuNode> {
         let bar = crate::menubar::menu_bar(app);
         let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
@@ -2307,7 +2612,12 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
         })
     };
     let nodes = add_to_album(&h.app);
-    assert!(matches!(nodes.first(), Some(crate::menubar::MenuNode::Item { id, enabled: false, .. }) if id == "photo.addToLibrary"), "{nodes:?}");
+    assert_eq!(enabled_of(&nodes, "photo.addToLibrary"), None, "{nodes:?}");
+    let bar = crate::menubar::menu_bar(&h.app);
+    let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
+    let rows = photo.iter().filter(|n| matches!(n, crate::menubar::MenuNode::Item { id, .. } if id == "photo.addToLibrary")).count();
+    assert_eq!(rows, 1, "one Add to My Photos row in the Photo menu: {photo:?}");
+    assert_eq!(enabled_of(photo, "photo.addToLibrary"), Some(true), "{photo:?}");
     assert_eq!(enabled_of(&nodes, "album.addPhotos"), Some(false), "{nodes:?}");
     assert_eq!(enabled_of(&nodes, "dialog.newAlbum"), Some(false), "{nodes:?}");
 
@@ -2383,6 +2693,43 @@ fn right_click_add_to_album_offers_a_new_album_when_there_is_none() {
     let trip = h.app.session.catalog.albums().find(|a| a.name == "Trip").expect("the album was created");
     assert!(trip.photos.contains(&photo), "the right-clicked photo is in it: {:?}", trip.photos);
     assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+}
+
+#[test]
+fn alt_while_dragging_an_edit_slider_shows_its_preview() {
+    use crate::state::RightPanel;
+    use lightcraft_pipeline::Overlay;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit"}));
+    let id = h.app.session.active().expect("active photo");
+    let d = (*h.app.session.develop_of(id).unwrap_or_default()).clone();
+    let view = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &d);
+    assert_eq!(h.app.ui.right, RightPanel::Edit);
+    h.app.ui.dragging_control = Some("light.blacks".into());
+    assert_eq!(view(&h), Overlay::None, "dragging without Alt shows the photo");
+    h.app.ui.alt_held = true;
+    assert_eq!(view(&h), Overlay::ClipShadows);
+    for (c, o) in [
+        ("light.whites", Overlay::ClipHighlights),
+        ("light.exposure", Overlay::ClipHighlights),
+        ("detail.sharpenAmount", Overlay::Grayscale),
+        ("detail.sharpenRadius", Overlay::SharpenDetail),
+        ("detail.sharpenMasking", Overlay::SharpenMask),
+        ("light.contrast", Overlay::None),
+    ] {
+        h.app.ui.dragging_control = Some(c.into());
+        assert_eq!(view(&h), o, "{c}");
+    }
+    // Alt alone (no drag) or released mid-drag: back to the photo
+    h.app.ui.dragging_control = None;
+    assert_eq!(view(&h), Overlay::None);
+    h.app.ui.dragging_control = Some("light.whites".into());
+    h.app.ui.alt_held = false;
+    assert_eq!(view(&h), Overlay::None);
+    // the Masking panel's local Blacks slider is not a global clipping preview
+    h.app.ui.alt_held = true;
+    h.app.ui.right = RightPanel::Masking;
+    h.app.ui.dragging_control = Some("light.blacks".into());
+    assert_eq!(view(&h), Overlay::None);
 }
 
 /// An album's context menu ▸ Import ▸ Import from Folder… (and Import Photos…, Import from Device)
@@ -2573,6 +2920,30 @@ fn histogram_corners_toggle_clipping_warnings() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(!h.app.ui.show_clipping);
+}
+
+/// Issue #2679: the histogram stays at the top of the Edit panel while its sliders scroll under it.
+#[test]
+fn the_histogram_stays_in_view_while_the_sliders_scroll() {
+    let mut h = demo(
+        [1400.0, 700.0],
+        json!({"view": "detail", "right": "edit", "histogram": true, "openSections": ["light", "color", "effects", "detail", "optics"]}),
+    );
+    let (hist, exposure) = (widget(&h, "histogram"), widget(&h, "slider:light.exposure"));
+    let panel = widget(&h, "panel:right_panel");
+    let r = h.request("ui.move", json!({"x": panel.center().x, "y": panel.bottom() - 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        let r = h.request("ui.scroll", json!({"dy": -300.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.step();
+    let moved = h.app.widgets.iter().find(|(w, _)| w == "slider:light.exposure").map(|(_, r)| *r);
+    assert!(moved.is_none_or(|r| r.top() < exposure.top() - 100.0), "the sliders scrolled: {exposure:?} → {moved:?}");
+    assert_eq!(widget(&h, "histogram"), hist, "the histogram stayed where it was");
+    for id in ["histogram:shadows", "histogram:highlights"] {
+        assert!(hist.contains_rect(widget(&h, id)), "{id} is still on the histogram");
+    }
 }
 
 #[test]

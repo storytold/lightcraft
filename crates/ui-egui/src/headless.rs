@@ -88,7 +88,10 @@ pub struct HeadlessView {
     /// The pretend host's clipboard: what the UI last copied, and what a paste request pastes.
     pub clipboard: String,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
-    owed: Vec<egui::Event>,
+    pub(crate) owed: Vec<egui::Event>,
+    /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
+    #[cfg(test)]
+    pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
 }
 
 impl Default for HeadlessView {
@@ -102,6 +105,10 @@ impl HeadlessView {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
+        // Every control is a framework component: a view without the runtime would not sense or route input.
+        // Installing it only registers on a fresh context, which cannot fail; a view without it is not a view.
+        #[allow(clippy::expect_used)]
+        crate::app::install_runtime(&ctx).expect("the UI runtime installs on a fresh context");
         HeadlessView {
             ctx,
             textures: TextureStore::default(),
@@ -111,6 +118,8 @@ impl HeadlessView {
             frames: 0,
             clipboard: String::new(),
             owed: vec![],
+            #[cfg(test)]
+            accesskit: None,
         }
     }
 
@@ -157,6 +166,10 @@ impl HeadlessView {
         self.textures.apply(std::mem::take(&mut out.textures_delta));
         self.shapes = std::mem::take(&mut out.shapes);
         self.pixels_per_point = out.pixels_per_point;
+        #[cfg(test)]
+        {
+            self.accesskit = out.platform_output.accesskit_update.take();
+        }
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = c {
                 self.clipboard.clone_from(text);
@@ -294,9 +307,11 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        let view = HeadlessView::new();
+        app.install_framework(&view.ctx);
         Headless {
             app,
-            view: HeadlessView::new(),
+            view,
             max_texture_side: 16384,
             reported_texture_side: None,
             size,
@@ -350,6 +365,7 @@ impl Headless {
         self.reported_texture_side = Some(self.max_texture_side);
         // A headless run's timers follow its simulated clock, not the host's wall clock.
         self.app.set_simulated_clock(Some(self.time));
+        self.app.install_framework(&self.view.ctx);
         self.app.raw_input_hook(&self.view.ctx, &mut raw);
         #[cfg(test)]
         if let Some(mut hook) = self.after_raw_input_hook.take() {
@@ -362,6 +378,7 @@ impl Headless {
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
         });
+        self.app.drain_ui_completions(&self.view.ctx);
         self.last_cursor = cursor;
         self.time += FRAME_DT;
         self.frames += 1;
@@ -388,11 +405,12 @@ impl Headless {
         }
     }
 
-    /// Is anything still in progress (renders, file-system checks the sidebar waits for, queued
-    /// input)?
+    /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
+    /// queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()
             || self.app.sync.is_some()
@@ -400,6 +418,7 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.app.pending_gestures.is_empty()
@@ -466,13 +485,21 @@ impl Headless {
         }
     }
 
+    /// Queue a control-protocol request without running a frame: the answer comes on the returned
+    /// channel once a frame ([`Self::step`]) has taken the request up, and the work it starts is done.
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> Result<std::sync::mpsc::Receiver<Value>, Value> {
+        let (req, rx) = ControlRequest::new(method, params);
+        self.control.send(req).map_err(|_| json!({"ok": false, "error": "control channel closed"}))?;
+        Ok(rx)
+    }
+
     /// Send a control-protocol request (see [`crate::control`]) and run frames until it is
     /// answered, then until its input has been consumed. Returns `{"ok": …, "result"|"error": …}`.
     pub fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Value {
-        let (req, rx) = ControlRequest::new(method, params);
-        if self.control.send(req).is_err() {
-            return json!({"ok": false, "error": "control channel closed"});
-        }
+        let rx = match self.send(method, params) {
+            Ok(rx) => rx,
+            Err(e) => return e,
+        };
         let t0 = Instant::now();
         let reply = loop {
             self.step();
@@ -542,3 +569,19 @@ impl crate::render::RenderOffload for RenderGate {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn final_headless_output_is_drained_before_the_driver_advances() {
+    let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let mut host = Headless::new(app, [800.0, 600.0], 1.0);
+    host.step();
+    host.step();
+    let before = host.app.ui_passes;
+    host.step();
+    assert!(host.app.ui_passes > before, "final completion did not depend on another body");
+    assert!(!host.app.widgets.is_empty());
+    let completed = host.app.ui_passes;
+    host.app.drain_ui_completions(&host.view.ctx);
+    assert_eq!(host.app.ui_passes, completed, "driver already took the final completion");
+}

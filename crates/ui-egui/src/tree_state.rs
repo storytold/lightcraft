@@ -14,7 +14,7 @@
 //! gone (an album deleted, a folder renamed) is never asked about again; so that such rows don't
 //! pile up for ever, the rows changed longest ago go when there are more than [`MAX_ROWS`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,10 @@ impl Branch {
     /// A folder on disk, in the tree that hangs from the Local place `place` (a folder listed in
     /// two places has a row in each, and each opens by itself).
     pub fn local(place: &str, path: &str) -> Branch {
-        // (the place's length tells where it ends, whatever characters the two paths hold)
+        use lightcraft_catalog::query::folder_key;
+        let place = folder_key(place);
+        let path = folder_key(path);
+        // The place's length separates its key from the path even if either contains separators.
         Branch { key: format!("local:{}:{place}{path}", place.len()), starts_open: false }
     }
 
@@ -63,64 +66,93 @@ impl Branch {
         Branch { key: format!("keyword:{}", path.to_lowercase()), starts_open: false }
     }
 
-    /// The row's id for egui (its triangle is a widget of its own).
-    pub fn id(&self) -> egui::Id {
+    /// A compact session-only key for inherited Alt-click instructions.
+    fn id(&self) -> egui::Id {
         egui::Id::unique(("tree-row", &self.key))
     }
 }
 
-/// The rows that were opened or folded by hand (row → open), and those open for this session.
+/// The latest instruction applying to a row or all descendants of one of its ancestors.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Said {
+    open: bool,
+    at: u64,
+}
+
+fn newest(a: Option<Said>, b: Option<Said>) -> Option<Said> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.at > a.at { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Manual rows are saved; reveal and inherited Alt-click state have only session lifetime.
 #[derive(Clone, Debug, Default)]
 pub struct TreeState {
-    /// (open, when it was changed: a count, larger is later)
     rows: HashMap<String, (bool, u64)>,
     changes: u64,
-    /// Rows opened to show where the grid is, for this session (never one of `rows`).
-    shown: HashSet<String>,
+    shown: HashMap<String, u64>,
+    inside: HashMap<egui::Id, (bool, u64)>,
 }
 
 impl TreeState {
-    /// Whether `row` is open: as it was left, else opened to show where the grid is, else as it
-    /// starts.
     pub fn is_open(&self, row: &Branch) -> bool {
-        match self.rows.get(&row.key) {
-            Some((open, _)) => *open,
-            None => self.shown.contains(&row.key) || row.starts_open,
-        }
+        self.open(row, None)
     }
 
-    /// `row` is open (or folded) from now on: somebody opened or folded it.
+    /// The latest instruction for the row itself or inherited from above wins. Looking at
+    /// one row never walks its descendants (including filesystem folders not yet loaded).
+    pub(crate) fn open(&self, row: &Branch, above: Option<Said>) -> bool {
+        let own = self.rows.get(&row.key).copied().or_else(|| self.shown.get(&row.key).map(|&at| (true, at)));
+        newest(own.map(|(open, at)| Said { open, at }), above).map_or(row.starts_open, |said| said.open)
+    }
+
+    pub(crate) fn inside(&self, row: &Branch, above: Option<Said>) -> Option<Said> {
+        let own = self.inside.get(&row.id()).map(|&(open, at)| Said { open, at });
+        newest(own, above)
+    }
+
     pub fn set(&mut self, row: &Branch, open: bool) {
         self.shown.remove(&row.key);
         self.keep(row.key.clone(), open);
     }
 
-    /// Opens `row` to show where the grid is, or something just made: for this session. A row
-    /// that was left folded is opened for good (it is open now, and can be folded again).
+    /// Remember the manually clicked row, and keep an Alt-click's descendant instruction
+    /// for the session, as main does. Do not enumerate, read, or save the descendant rows.
+    pub(crate) fn set_with(&mut self, row: &Branch, open: bool, with_inside: bool) {
+        self.set(row, open);
+        if with_inside {
+            self.inside.insert(row.id(), (open, self.changes));
+        }
+    }
+
+    /// Opens a row to reveal the grid or something just made. An explicitly folded row is
+    /// remembered as open, as in the original persistence proposal.
     pub fn show(&mut self, row: &Branch) {
-        match self.rows.get(&row.key) {
-            Some((true, _)) => {}
-            Some((false, _)) => self.keep(row.key.clone(), true),
-            None => {
-                self.shown.insert(row.key.clone());
-            }
+        if self.rows.contains_key(&row.key) {
+            self.keep(row.key.clone(), true);
+        } else {
+            self.changes = self.changes.saturating_add(1);
+            self.shown.insert(row.key.clone(), self.changes);
         }
     }
 
-    /// Opens `row` for this session unless it was left some way already. For showing where the
-    /// grid is when that is no choice of now but what the library opened with (as the app
-    /// starts, or by Open Library): the trees are then as they were left, and a row that was
-    /// folded stays folded.
+    /// A restored source is not a new navigation choice; respect a remembered fold above it.
     pub fn show_unless_left(&mut self, row: &Branch) {
-        if !self.rows.contains_key(&row.key) && !self.shown.contains(&row.key) {
-            self.shown.insert(row.key.clone());
+        if !self.rows.contains_key(&row.key) && !self.shown.contains_key(&row.key) {
+            self.show(row);
         }
     }
 
-    /// Keeps the rows that `before` had open for the session: for settings that were written
-    /// and read again while the app runs (`ui.set`), which hold only what is kept.
+    /// Keep session-only instructions when a script replaces the saved rows. The incoming
+    /// rows are now explicit choices, newer than any prior inherited instruction.
     pub fn carry_shown(&mut self, before: &TreeState) {
-        self.shown = before.shown.iter().filter(|key| !self.rows.contains_key(*key)).cloned().collect();
+        self.shown = before.shown.iter().filter(|(key, _)| !self.rows.contains_key(*key)).map(|(key, &at)| (key.clone(), at)).collect();
+        self.inside.clone_from(&before.inside);
+        for (_, at) in self.rows.values_mut() {
+            *at = at.saturating_add(before.changes);
+        }
+        self.changes = self.changes.saturating_add(before.changes);
     }
 
     fn keep(&mut self, key: String, open: bool) {
@@ -228,6 +260,32 @@ impl<'de> Deserialize<'de> for TreeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alt_instruction_applies_without_saving_every_descendant() {
+        let parent = Branch::date("2026");
+        let child = Branch::date("2026-05");
+        let mut trees = TreeState::default();
+        trees.set(&child, false);
+        trees.set_with(&parent, true, true);
+        assert!(trees.open(&child, trees.inside(&parent, None)), "later Alt-click still wins in this session");
+        let reopened: TreeState = serde_json::from_slice(&serde_json::to_vec(&trees).unwrap()).unwrap();
+        assert!(reopened.is_open(&parent));
+        assert!(!reopened.open(&child, reopened.inside(&parent, None)), "the child's own saved choice is intact");
+        trees.set(&child, false);
+        assert!(!trees.open(&child, trees.inside(&parent, None)), "a later direct click wins again");
+    }
+
+    #[test]
+    fn equivalent_local_spellings_keep_one_choice_in_the_same_place() {
+        let spelled = Branch::local("/home/side/../photos", "/home/photos/trip/./raw");
+        let plain = Branch::local("/home/photos", "/home/photos/trip/raw");
+        let other_place = Branch::local("/home", "/home/photos/trip/raw");
+        let mut trees = TreeState::default();
+        trees.set(&spelled, true);
+        assert!(trees.is_open(&plain));
+        assert!(!trees.is_open(&other_place));
+    }
 
     /// Given trees whose rows start open (Albums' folders) or folded (the others), when a row is
     /// folded or opened, then it is as it was left, and the other rows are as they start. Put
@@ -346,7 +404,7 @@ mod tests {
         assert_eq!(Branch::keyword("Travel|Italy"), Branch::keyword("travel|ITALY"));
         let ids: std::collections::HashSet<egui::Id> =
             [Branch::album(1), Branch::album(2), Branch::date("1"), Branch::keyword("1"), Branch::folder("1", true)].iter().map(Branch::id).collect();
-        assert_eq!(ids.len(), 5, "and each has a triangle of its own");
+        assert_eq!(ids.len(), 5, "and each owns a distinct inherited instruction");
     }
 
     /// Given rows that were changed, when the settings are written and read again, then the rows
