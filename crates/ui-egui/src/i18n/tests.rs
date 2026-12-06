@@ -192,6 +192,12 @@ fn lithuanian_assisted_culling_and_bursts_are_translated() {
     ];
     let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
     assert!(missing.is_empty(), "Lithuanian assisted-culling/burst strings missing: {missing:?}");
+    let untranslated: Vec<&str> = messages
+        .iter()
+        .copied()
+        .filter(|key| catalog.get(*key).is_some_and(|value| value == *key))
+        .collect();
+    assert!(untranslated.is_empty(), "Lithuanian assisted-culling/burst strings still in English: {untranslated:?}");
     assert_eq!(catalog.get("Assisted Culling…").map(String::as_str), Some("Pagalbinė nuotraukų atranka…"));
     assert_eq!(catalog.get("Burst").map(String::as_str), Some("Serija"));
 }
