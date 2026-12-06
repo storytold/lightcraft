@@ -33,6 +33,10 @@ pub fn register_all(s: &Session) {
 /// Most bytes of table data held for one library's profiles (about ten 256-point tables).
 const MAX_REGISTERED_LUT_BYTES: usize = 2 << 30;
 
+/// Largest profile file read: a 256-point table (the most `parse_cube` accepts) at 64 bytes a line,
+/// so a file changed after import cannot be read whole and parsed before the budget refuses it.
+const MAX_CUBE_FILE_BYTES: u64 = 256 * 256 * 256 * 64;
+
 /// Register `profiles`: profiles naming one file share one parsed table, and tables are registered
 /// while their distinct data fits `budget` bytes (a profile past it is skipped and logged).
 fn register_profiles(profiles: &[LutProfile], budget: usize) {
@@ -41,6 +45,10 @@ fn register_profiles(profiles: &[LutProfile], budget: usize) {
     let mut held = 0usize;
     for p in profiles {
         let lut = by_file.entry(p.file.as_str()).or_insert_with(|| {
+            if std::fs::metadata(&p.file).ok()?.len() > MAX_CUBE_FILE_BYTES {
+                log::warn!("LUT profile {}: {} is larger than any 256-point table; it is not loaded", p.id, p.file);
+                return None;
+            }
             let l = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())?;
             let bytes = l.data.len().saturating_mul(12);
             if held.saturating_add(bytes) > budget {
@@ -52,6 +60,9 @@ fn register_profiles(profiles: &[LutProfile], budget: usize) {
         });
         if let Some(l) = lut {
             lightcraft_pipeline::lut::register_shared(&p.id, l.clone());
+        } else {
+            // Don't keep serving a table an earlier open registered under this id.
+            lightcraft_pipeline::lut::unregister(&p.id);
         }
     }
 }
