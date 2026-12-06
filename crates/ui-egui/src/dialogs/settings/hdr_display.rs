@@ -7,9 +7,10 @@ use super::{LightcraftApp, RichText, Tokens};
 /// Performance ▸ Rendering: "Show HDR photos in HDR on HDR displays" and what it does now.
 pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "Show HDR photos in HDR on HDR displays");
-    let hdr_status = match (app.hdr_presenter.is_some(), app.ui.settings.hdr_display) {
+    let hdr_status = match (app.hdr_active(), app.ui.settings.hdr_display) {
         (true, true) => "HDR display active: HDR edits show their highlights brighter than SDR white.",
         (true, false) => "Turns off after a restart.",
+        (false, true) if app.hdr_presenter.is_some() => "The current display has no available HDR headroom. The preview shows the SDR rendition.",
         (false, true) => "This window isn't HDR (no HDR display or system support, or turned on since the start: restart).",
         (false, false) => "Applies after a restart.",
     };

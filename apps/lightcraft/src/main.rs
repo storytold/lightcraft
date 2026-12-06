@@ -646,7 +646,10 @@ fn main() -> eframe::Result {
                 // all allow HDR
                 let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(cc.wgpu_render_state.as_ref()) } else { None };
                 if hdr_presenter.is_some() {
-                    log::info!("HDR display: on (scRGB window)");
+                    log::info!(
+                        "HDR window: {:?}; display headroom determines the rendition",
+                        cc.wgpu_render_state.as_ref().and_then(|rs| rs.hdr_color_space)
+                    );
                 } else {
                     if hdr_display {
                         log::info!("HDR display: not offered by this window");

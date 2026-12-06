@@ -217,7 +217,7 @@ jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
-# The adjacent egui checkout carries Storytold PR #12 on the LightCraft framework revision.
+# Local integration uses ../egui at 19a95f8de1406fe67ab6f1f6781f3f688884143d.
 [patch.crates-io]
 ecolor = { path = "../egui/crates/ecolor" }
 emath = { path = "../egui/crates/emath" }

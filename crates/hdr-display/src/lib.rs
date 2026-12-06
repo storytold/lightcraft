@@ -7,7 +7,7 @@
 //! platform code and no `unsafe`. [`HdrDisplay`] implements ui-egui's
 //! [`HdrPresenter`]: it uploads the render's HDR values as a half-float texture (only when the
 //! render changes) and draws them with an egui-wgpu paint callback over the image's rectangle,
-//! easing highlights above the display's [headroom](HdrDisplay::set_headroom) in instead of
+//! easing highlights above the display's headroom in instead of
 //! letting the panel clip them. The UI around it stays at SDR white.
 //!
 //! See `docs/hdr-display.md`.
@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 use lightcraft_ui_egui::hdr_view::{HdrPixels, HdrPresenter};
@@ -53,7 +53,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = max(textureSample(tex, samp, uv).rgb, vec3<f32>(0.0));
     let h = params.headroom.x;
     let m = max(c.r, max(c.g, c.b));
-    let knee = 0.8 * h;
+    let knee = max(1.0, 0.8 * h);
     if (h > 1.0 && m > knee) {
         let room = h - knee;
         let mapped = knee + room * (1.0 - exp(-(m - knee) / room));
@@ -68,7 +68,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 pub fn roll_off(c: [f32; 3], headroom: f32) -> [f32; 3] {
     let c = c.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
     let m = c[0].max(c[1]).max(c[2]);
-    let knee = 0.8 * headroom;
+    let knee = (0.8 * headroom).max(1.0);
     if !(headroom.is_finite() && headroom > 1.0 && m > knee) {
         return c;
     }
@@ -284,7 +284,7 @@ impl CallbackTrait for Callback {
 /// The window's HDR presenter (an [`HdrPresenter`] for ui-egui).
 pub struct HdrDisplay {
     /// The display's headroom (highest value it can show, SDR white = 1), when known.
-    headroom: Mutex<Option<f32>>,
+    headroom: Arc<egui::mutex::RwLock<Option<f32>>>,
 }
 
 impl HdrDisplay {
@@ -292,30 +292,19 @@ impl HdrDisplay {
     /// pipeline in egui-wgpu's callback resources. `None` for SDR windows (and without wgpu).
     pub fn new(render_state: Option<&RenderState>) -> Option<HdrDisplay> {
         let rs = render_state?;
-        if rs.target_format != wgpu::TextureFormat::Rgba16Float {
+        if rs.hdr_color_space.is_none() || rs.target_format != wgpu::TextureFormat::Rgba16Float {
             return None;
         }
         rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, rs.target_format));
-        Some(HdrDisplay { headroom: Mutex::new(None) })
-    }
-
-    /// The display's headroom as last set (`None`: unknown, values are drawn as they are and the
-    /// compositor or panel decides what happens above it).
-    pub fn headroom(&self) -> Option<f32> {
-        *self.headroom.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Set the display's headroom (highest value it can show, SDR white = 1; `None` = unknown).
-    /// Where the platform reports it (macOS EDR, Windows) the host feeds wgpu's
-    /// `DisplayHdrInfo::tone_map_headroom` here, re-queried when the display, the window's
-    /// screen or the brightness changes; Linux reports nothing.
-    pub fn set_headroom(&self, headroom: Option<f32>) {
-        let h = headroom.filter(|h| h.is_finite() && *h >= 1.0);
-        *self.headroom.lock().unwrap_or_else(PoisonError::into_inner) = h;
+        Some(HdrDisplay { headroom: rs.display_headroom.clone() })
     }
 }
 
 impl HdrPresenter for HdrDisplay {
+    fn headroom(&self) -> Option<f32> {
+        (*self.headroom.read()).filter(|h| h.is_finite() && *h >= 1.0)
+    }
+
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) {
         let headroom = self.headroom().unwrap_or(0.0);
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pixels: pixels.clone(), headroom, rect }));
@@ -370,6 +359,10 @@ mod tests {
     fn roll_off_eases_highlights_into_the_headroom_and_keeps_hue() {
         // unknown headroom: as they are
         assert_eq!(roll_off([3.0, 1.5, 0.5], 0.0), [3.0, 1.5, 0.5]);
+        // A display just above SDR white must leave reference white intact.
+        assert_eq!(roll_off([1.0; 3], 1.1), [1.0; 3]);
+        let [highlight, ..] = roll_off([2.0; 3], 1.1);
+        assert!(highlight > 1.0 && highlight <= 1.1);
         // below the knee (80 % of the headroom): untouched
         assert_eq!(roll_off([1.5, 1.0, 0.2], 2.0), [1.5, 1.0, 0.2]);
         // above: never past the headroom, monotone, hue kept
@@ -417,12 +410,12 @@ mod tests {
 
     #[test]
     fn headroom_ignores_values_below_sdr_white_and_damaged_ones() {
-        let d = HdrDisplay { headroom: Mutex::new(None) };
+        let d = HdrDisplay { headroom: Default::default() };
         assert_eq!(d.headroom(), None);
-        d.set_headroom(Some(3.5));
+        *d.headroom.write() = Some(3.5);
         assert_eq!(d.headroom(), Some(3.5));
         for bad in [Some(0.5), Some(f32::NAN), Some(f32::INFINITY), None] {
-            d.set_headroom(bad);
+            *d.headroom.write() = bad;
             assert_eq!(d.headroom(), None, "{bad:?}");
         }
     }

@@ -687,6 +687,9 @@ mod in_the_loupe {
     fn an_hdr_edit_on_an_hdr_display_windows_only_its_sdr_views() {
         struct Nothing;
         impl crate::hdr_view::HdrPresenter for Nothing {
+            fn headroom(&self) -> Option<f32> {
+                Some(4.0)
+            }
             fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
         }
         let (_fx, mut h, _) = detail();
@@ -715,7 +718,10 @@ mod in_the_loupe {
         let d = h.app.session.develop_of(id).expect("settings");
         assert!(matches!(crate::panels::detail::view_overlay(&h.app, &d), lightcraft_pipeline::Overlay::Mask { .. }), "the mask overlay is shown");
         assert!(h.app.region_view.is_some(), "a mask overlay on an HDR edit is a window");
+        // A new mask with no adjustments still has an automatic overlay in the Masking panel.
+        h.request("engine.execute", json!({"command": "panel.edit"}), T);
         h.app.ui.mask_overlay = false;
+        assert_eq!(crate::panels::detail::view_overlay(&h.app, &d), lightcraft_pipeline::Overlay::None);
 
         h.app.ui.before_after = crate::state::BeforeAfter::Original;
         h.settle(SETTLE);

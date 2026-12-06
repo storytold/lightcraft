@@ -355,7 +355,7 @@ LightCraft is young and moving fast: **alpha**. **Where we honestly stand** (det
     optional SAM 3 model. AI Denoise supports Bayer RAW with separately installed weights, while X-Trans and
     linear-RGB denoise and Super Resolution remain missing; see [AI masks](docs/ai-masks.md) and [AI Denoise](docs/denoise.md);
   - **network libraries:** a preview reads the raw's header — or, for a CR3 or a TIFF raw whose preview tag sits past it, exactly the ranges the sparse planner names — and its embedded JPEG only (56.5 MB → 5.9 MB, 10 s → 1 s on the test share), but the *developed* picture still needs the sensor data over the wire; see [docs/raw-preview-reads.md](docs/raw-preview-reads.md);
-  - **on-screen HDR display, video import/editing, and the Book / Map module views.** Print layouts and
+  - **HDR in Compare and the secondary window, video import/editing, and the Book / Map module views.** Print layouts and
     colour-managed PDF output work; direct printer output and page overlays remain missing. Slideshow playback
     and export work, with a dedicated module editor and music still missing.
 - **What's next:** see [the ranked gaps](docs/gaps.md) and [the roadmap](docs/roadmap.md).

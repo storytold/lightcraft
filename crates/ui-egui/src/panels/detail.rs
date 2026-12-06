@@ -967,7 +967,7 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = if interacting { job } else { job.with_display_fit(fit_px[0], fit_px[1]) };
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
-        let job = job.with_hdr_display(app.hdr_presenter.is_some());
+        let job = job.with_hdr_display(app.hdr_active());
         app.renderer.request(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
@@ -1040,7 +1040,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot
     match (&app.hdr_presenter, &tex.hdr) {
         // HDR display: an HDR edit's HDR rendition (a headless screenshot draws on the CPU,
         // which has no HDR callbacks: the SDR rendition)
-        (Some(hp), Some(px)) if !app.drawing_offscreen => hp.paint(&p.with_clip_rect(clip), image_rect, px),
+        (Some(hp), Some(px)) if !app.drawing_offscreen && app.hdr_active() => hp.paint(&p.with_clip_rect(clip), image_rect, px),
         _ => {
             p.with_clip_rect(clip).image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }

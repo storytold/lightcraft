@@ -10,16 +10,23 @@ use super::*;
 fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Counting(Arc<AtomicUsize>);
+    struct Counting {
+        paints: Arc<AtomicUsize>,
+        headroom: Arc<AtomicUsize>,
+    }
     impl crate::hdr_view::HdrPresenter for Counting {
+        fn headroom(&self) -> Option<f32> {
+            Some(self.headroom.load(Ordering::SeqCst) as f32)
+        }
         fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &Arc<crate::hdr_view::HdrPixels>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.paints.fetch_add(1, Ordering::SeqCst);
         }
     }
     let mut h = demo([1000.0, 700.0]);
     let t = Duration::from_secs(10);
     let paints = Arc::new(AtomicUsize::new(0));
-    h.app.hdr_presenter = Some(Box::new(Counting(paints.clone())));
+    let headroom = Arc::new(AtomicUsize::new(4));
+    h.app.hdr_presenter = Some(Box::new(Counting { paints: paints.clone(), headroom: headroom.clone() }));
     h.request("ui.set", json!({"view": "detail"}), t);
     h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true, "maxEv": 3}}), t);
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.values().any(|x| x.hdr.is_some())), "no HDR rendition arrived");
@@ -42,6 +49,11 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
         }
     }
     assert!(colours.len() > 50, "the photo is missing from the headless screenshot ({} colours)", colours.len());
+    headroom.store(1, Ordering::SeqCst);
+    h.step();
+    assert_eq!(paints.load(Ordering::SeqCst), before, "moving to SDR immediately stops HDR drawing");
+    headroom.store(2, Ordering::SeqCst);
+    assert!(h.step_until(SETTLE, |_| paints.load(Ordering::SeqCst) > before), "returning to HDR restores the same edit");
 }
 
 /// HDR display is off until turned on on Linux and the BSDs (it means native Wayland, without
@@ -66,6 +78,9 @@ fn hdr_display_is_opt_in_on_linux() {
 fn an_hdr_window_sets_the_monitor_profile_aside() {
     struct Nothing;
     impl crate::hdr_view::HdrPresenter for Nothing {
+        fn headroom(&self) -> Option<f32> {
+            Some(4.0)
+        }
         fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
     }
     let dir = std::env::temp_dir().join(format!("lc-ui-hdr-profile-{}", std::process::id()));

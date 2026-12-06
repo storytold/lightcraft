@@ -1,97 +1,52 @@
-# HDR display
+# HDR Develop Preview
 
-How LightCraft shows an HDR edit in HDR on an HDR monitor (tracker row LR-VIEW-HDR-DISPLAY).
+The Develop preview shows highlights above SDR white when the window and its display support HDR.
+Enable HDR for the photo, then enable **Show HDR photos in HDR on HDR displays** in Settings.
+Restart the app after a change to the display setting. The setting defaults to off on Linux because
+native Wayland affects file drag and drop.
 
-## The window
+## Integration Branches
 
-The window asks egui-wgpu for an HDR surface (`WgpuConfiguration::prefer_hdr`). When the surface
-offers `Rgba16Float` in the extended linear sRGB color space, that becomes the target format.
-That color space is scRGB: `1.0` is SDR white, and larger values are brighter.
+For a local build, place the egui checkout beside the LightCraft checkout. Use egui commit
+`19a95f8de1406fe67ab6f1f6781f3f688884143d` from `hdr/lightcraft-037`. From the LightCraft
+checkout, run `cargo build --locked -p lightcraft`.
 
-wgpu 30 does the per-platform setup, so LightCraft has no platform code and no `unsafe` for this:
+## Display Output
 
-| Platform | What wgpu does |
-|---|---|
-| Linux / Vulkan | `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT` |
-| macOS / Metal | extended linear sRGB or Display P3, and the EDR layer setup |
-| Windows / DX12 | `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` through `SetColorSpace1` |
+LightCraft requests a floating-point window from egui. The renderer draws the photo and the controls
+in linear sRGB. White in the controls stays at the display’s SDR reference level.
+The renderer checks the output that contains the window about once a second while the window draws.
+When the current headroom reaches 1× or becomes unknown, LightCraft shows the photo’s SDR rendition.
 
-egui draws its UI at SDR white on that surface, so the UI looks the same as on an 8-bit window.
+| Desktop | Output | Display data |
+|---|---|---|
+| macOS | Metal EDR, extended linear sRGB | Current screen headroom from wgpu |
+| Windows | Floating-point scRGB | Current display headroom and SDR white level from DXGI |
+| Linux Wayland | Extended linear sRGB or BT.2100 PQ | Reference and peak luminance from the compositor |
+| Linux X11 and XWayland | SDR | HDR output unavailable |
 
-An scRGB surface has defined primaries (sRGB), and the system converts it for the panel. So while
-the window is HDR, previews and thumbnails are made in sRGB and the monitor profile (Settings ▸
-Display, or the screen's own profile) is set aside: applying it as well would convert twice, and
-SDR photos would no longer match their HDR rendition. The setting is kept and applies again on an
-SDR window; Settings ▸ Display says so.
+Windows selects a floating-point window only when HDR is available at startup. Restart LightCraft
+if you enable system HDR after an SDR startup. Linux needs a compositor that reports output
+luminance. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
+new swapchain. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
+luminance with ST 2084.
 
-`prefer_hdr` is emilk/egui#8703. The reviewed storytold/egui fork commit the workspace pins
-(`6d518fc`, egui 0.37) does not have it, so the root `Cargo.toml` takes every egui crate from
-JordyUSA/egui `99f9729` (branch `egui-wgpu-hdr-surface-037`, storytold/egui#12): that reviewed
-commit plus the `prefer_hdr` commits, which touch only `egui-wgpu`. Whether to keep that pin, land the commit on
-storytold/egui and pin back to it, or wait for an egui release is a maintainer decision.
+## Photo Rendition
 
-On Linux only native Wayland windows get an HDR surface (X11 windows, XWayland included, don't). So
-while HDR display is on, LightCraft keeps native Wayland, and file drag-and-drop from the file
-manager isn't available (winit has none on Wayland). With HDR display off it runs through XWayland
-for drag-and-drop. `LIGHTCRAFT_WAYLAND=1` / `0` forces one or the other.
+The engine renders the HDR photo as floating-point RGB. The presenter uploads it to a half-float
+texture and compresses highlights near the display’s peak. It keeps the SDR rendition for soft
+proofs, diagnostic overlays, and CPU screenshots. The system manages the color profile of an HDR
+window. The HDR preview covers the whole-frame Develop photo. Compare, the secondary window, and
+separate zoom tiles use SDR.
 
-On KDE Plasma (Wayland), the surface is offered even with the system's HDR mode off: values above
-`1.0` are then clipped to SDR white. Switching the system's HDR mode while LightCraft runs takes
-effect live, with nothing to recreate.
+## Display Test
 
-## The loupe
+1. Open the same numbered HDR highlight chart on each system. Enable HDR for the photo.
+2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
+3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
+4. Return to the HDR display. Check that the bright patches return without another edit.
 
-`RenderJob::with_hdr_display(true)` is set by the loupe when the window is HDR. For an HDR edit
-(not for overlays, soft proofs, windowed renders or high-bit-depth requests), the job renders its
-HDR rendition as well:
-
-- the extra render is `OutputDepth::F32Hdr` in sRGB primaries: display-linear, `1.0` = SDR white;
-- it goes into `Rendered::deep`;
-- the usual 8-bit SDR rendition stays the image that overlays, previews, thumbnails and the
-  histogram use.
-
-ui-egui keeps the HDR values on the loupe texture (`hdr_view::HdrPixels`) and paints them through
-the host's `hdr_view::HdrPresenter`. ui-egui stays renderer-agnostic, since the web build uses glow.
-
-The desktop app's presenter is `lightcraft-hdr-display::HdrDisplay`:
-
-- it uploads the values as an `Rgba16Float` texture, only when the render's key changes;
-- it draws them with an egui-wgpu paint callback over the image's rectangle. egui-wgpu clamps the
-  callback's viewport to the window, so the shader takes texture coordinates from each fragment's
-  position in the image's whole rectangle: a zoomed photo that reaches past the window keeps its
-  pan;
-- when a display headroom is set (`HdrDisplay::set_headroom`, the highest value the display shows),
-  it eases highlights above 80 % of it in towards it, keeping hue, instead of letting the panel clip.
-
-HDR edits on an HDR window render the whole frame (no zoomed 8-bit windows). Views of them that
-paint only the 8-bit image (a mask or another window-safe overlay, a soft proof, the Before alone) keep their
-zoomed windows (`view_paints_hdr`, `loupe_paints_hdr`). The HDR render runs
-on the CPU, so a drag's drafts skip it: while a slider moves, the photo shows its SDR rendition
-(the highlights at SDR white), and the full render at the end brings the HDR rendition back. On
-the CPU it would make each draft 3–5× slower than the GPU's SDR draft (measured 30 → 104 ms at
-667×1000, 49 → 264 ms at 1600×2400).
-
-## Settings and checks
-
-- **Settings ▸ Performance ▸ Show HDR photos in HDR on HDR displays** (applies after a restart,
-  since the surface is chosen when the window is created). Off by default on Linux and the BSDs,
-  where it means native Wayland (no file drag-and-drop) and the window can't tell beforehand
-  whether the monitor is HDR: KDE offers the surface with the system's HDR mode off too, and the
-  monitor profile would then be set aside for nothing. On by default on macOS and Windows.
-- **`LIGHTCRAFT_HDR_DISPLAY=0` / `1`** overrides the setting.
-- **`ui.inspect` → `hdrDisplay`:** `active` (the window is HDR) and `loupeHdr` (the loupe paints an
-  HDR rendition).
-- Screenshots of an HDR window work: egui-wgpu reads the frame back as sRGB, with HDR clipped.
-  Headless screenshots (`ui.screenshot {"headless": true}`, and the fallback when no frame comes)
-  rasterize on the CPU, which has no paint callbacks, so they draw the loupe's SDR rendition.
-
-## Status
-
-- **Linux:** confirmed on an HDR monitor (KDE Plasma 6.6 Wayland, Intel Xe, Mesa 26).
-- **macOS:** planned on top of this. Choose extended linear sRGB or Display P3, check that the
-  swapchain gets EDR, and feed wgpu's `DisplayHdrInfo::tone_map_headroom` to
-  `HdrDisplay::set_headroom`, re-queried when the display, the window's screen or the brightness
-  changes. The surface isn't reachable through eframe today, so this needs a way to query it.
-- **Windows:** untested.
-- **Not yet:** zoomed windows, compare, the second window, a GPU HDR render, and a "Preview for SDR
-  display" toggle.
+The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headroom`, and
+`hdrDisplay.loupeHdr`. These fields identify the rendition that the app selects.
+A screenshot clips highlights to SDR white. Check above-white output on the physical display.
+`LIGHTCRAFT_HDR_DISPLAY=1` or `0` overrides the startup setting.

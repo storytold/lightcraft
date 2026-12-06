@@ -36,8 +36,21 @@ impl HdrPixels {
 
 /// Paints HDR pixels into an HDR window (implemented by the host's renderer).
 pub trait HdrPresenter {
+    /// Current peak relative to SDR white on the screen showing the preview.
+    fn headroom(&self) -> Option<f32>;
+
     /// Draw `pixels` stretched over `rect` (points), clipped to the painter's clip rectangle.
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>);
+}
+
+impl crate::LightcraftApp {
+    pub(crate) fn hdr_headroom(&self) -> Option<f32> {
+        self.hdr_presenter.as_ref()?.headroom()
+    }
+
+    pub(crate) fn hdr_active(&self) -> bool {
+        self.hdr_headroom().is_some_and(|h| h > 1.0)
+    }
 }
 
 /// Whether the loupe paints an HDR rendition, so it draws no 8-bit window renders over it: an HDR
@@ -49,7 +62,7 @@ pub(crate) fn loupe_paints_hdr(
     overlay: lightcraft_pipeline::Overlay,
     before_only: bool,
 ) -> bool {
-    app.hdr_presenter.is_some() && !before_only && lightcraft_engine::media::view_paints_hdr(d, overlay, app.ui.soft_proof.then_some(app.ui.proof))
+    app.hdr_active() && !before_only && lightcraft_engine::media::view_paints_hdr(d, overlay, app.ui.soft_proof.then_some(app.ui.proof))
 }
 
 #[cfg(test)]
