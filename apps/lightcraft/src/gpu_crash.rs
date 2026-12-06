@@ -72,8 +72,10 @@ pub(crate) fn gpu_lost_reason() -> Option<String> {
 /// Record that LightCraft stopped after the GPU was lost, for the next launch.
 pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
     let Some(m) = marker else { return };
-    if let Some(d) = m.parent() {
-        let _ = std::fs::create_dir_all(d);
+    if let Some(d) = m.parent()
+        && let Err(e) = std::fs::create_dir_all(d)
+    {
+        log::warn!("could not create {}: {e}", d.display());
     }
     if let Err(e) = std::fs::write(m, format!("{reason}\n")) {
         log::warn!("could not write {}: {e}", m.display());
@@ -84,9 +86,17 @@ pub(crate) fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
 /// `--memory` session, which leaves the disk as it found it).
 pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: bool) -> Option<String> {
     let m = marker?;
-    let reason = std::fs::read_to_string(m).ok()?;
-    if !in_memory {
-        let _ = std::fs::remove_file(m);
+    let reason = match std::fs::read_to_string(m) {
+        Ok(reason) => reason,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("could not read {}: {e}", m.display());
+            }
+            return None;
+        }
+    };
+    if !in_memory && let Err(e) = std::fs::remove_file(m) {
+        log::warn!("could not remove {}: {e}", m.display());
     }
     Some(format!(
         "LightCraft stopped last time after the graphics driver reset the GPU ({}) while photos rendered on it, so GPU rendering \
