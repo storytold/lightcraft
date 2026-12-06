@@ -6,13 +6,27 @@ time starts at 100; turning it off keeps the Amount. It acts on the requesting p
 and is undoable. Resetting Optics clears the switch. The manual Defringe sliders below it (Purple and Green Amount and their hue ranges) still work, on
 their own or together with it.
 
-AI Defringe needs a model, and **LightCraft ships none**. Settings ▸ AI Defringe ▸ **Install from file…** takes any ONNX
-file that has the defringe shape (see [The model contract](#the-model-contract)). A `defringe-model.json` beside it gives
-its name, version and licence. Without one, LightCraft names the model after its file, gives the licence as "Not
-stated" with a notice saying it doesn't know who made it, and installs it only if it runs as a defringe model. Before anything is
-installed, Settings shows the model's name, licence and notice, and the user accepts them. Without a model the section
-says where to install one; a photo still switched on (its model since removed) keeps the switch, so it can be switched
-off. Builds without the model runtime (the web build, or a native build without the `denoise` feature) say so.
+## Installing your own model
+
+AI Defringe needs a model, and **LightCraft ships none**. The ONNX must meet
+[the defringe model contract](#the-model-contract).
+
+1. Use the compatible ONNX on its own, or put the model author's `defringe-model.json` beside it.
+   To supply that metadata yourself, use the example in Settings ▸ AI Defringe ▸ **Model manifest help**
+   or the template below. Without JSON, LightCraft derives the name from the file and shows the
+   licence as "Not stated".
+2. In Settings ▸ AI Defringe, choose **Install from file…** and select the **ONNX file**.
+3. Review the name, licence and notice shown in Settings and choose **Accept and Install**.
+
+The manifest records the licence published by the model's author. If the licence
+is missing or unclear, check with the author before using the model commercially.
+
+If LightCraft reports a malformed `defringe-model.json`, correct it or move it out of the ONNX
+folder before retrying with the ONNX alone.
+
+Without a model, the section says where to install one. If you remove an installed model,
+you can still switch AI Defringe off on photos that used it. Builds without the model runtime
+(the web build, or a native build without the `denoise` feature) say so.
 
 ## How it works
 
@@ -61,21 +75,36 @@ The network only proposes a change; the host decides how much of it to keep. The
 
 ## The model contract
 
-`defringe-model.json` (optional; checked, unknown fields refused):
+`defringe-model.json` is optional. If you supply one, replace `file` with the exact ONNX
+filename (no path), the example `sha256` with the actual hash of that file, and `licence`
+with the licence stated by the author. `notice` and `url` are optional. All other fields
+below are required, and unknown fields are refused. The JSON is limited to 64 KiB.
+AI Denoise uses a [different, required manifest](denoise.md#denoise-manifest-example).
 
 ```json
 {
   "id": "my-defringe",
   "name": "My defringe model",
   "version": "1",
-  "licence": "the licence the weights are under",
+  "licence": "Replace with the model's licence",
   "file": "my-defringe.onnx",
-  "sha256": "64 hexadecimal digits of the ONNX file",
-  "contract": "lightcraftDefringe1",
-  "notice": "optional: anything the user should know (training data, terms)",
-  "url": "optional"
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "contract": "lightcraftDefringe1"
 }
 ```
+
+Use a short identifier of up to 64 ASCII letters, digits, dots, underscores or hyphens for `id`.
+`name` and `version` are the model's display name and version string.
+Keep `contract` set to `lightcraftDefringe1`.
+
+To compute the SHA-256 of your ONNX, replace the example path with the path to
+your model file. Keep the path in quotes if it contains spaces.
+
+- PowerShell: `Get-FileHash -Algorithm SHA256 -LiteralPath "./my defringe.onnx"`
+- macOS: `shasum -a 256 "./my defringe.onnx"`
+- Linux: `sha256sum "./my defringe.onnx"`
+
+Copy only the 64 hexadecimal digits into `sha256`.
 
 The ONNX file is read by LightCraft's own bounded reader: operators Conv, LeakyRelu, MaxPool (2 × 2), ConvTranspose
 (2 × 2, stride 2), Concat and DepthToSpace (CRD), as for AI Denoise.
