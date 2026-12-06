@@ -2764,6 +2764,12 @@ fn gps_clear_can_be_retried_after_an_owned_sidecar_read_fails() {
         let permissions = std::fs::metadata(&xmp).unwrap().permissions();
         std::fs::set_permissions(&xmp, std::fs::Permissions::from_mode(0o000)).unwrap();
         let read = std::fs::read(&xmp);
+        if read.is_ok() {
+            std::fs::set_permissions(&xmp, permissions).unwrap();
+            std::fs::remove_dir_all(src).unwrap();
+            lightcraft_testkit::skip!(System, "the sidecar is readable with mode 0o000");
+            continue;
+        }
         let mut params = json!({"ids": ids});
         if command == "photo.setMeta" {
             params["gps"] = json!(null);
