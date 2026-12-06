@@ -62,6 +62,7 @@ mod saved_locations;
 mod segment;
 mod settings_files;
 mod shelved_folder;
+mod sidecar_watch;
 mod slide;
 mod slideshow_export;
 #[cfg(not(target_arch = "wasm32"))]
