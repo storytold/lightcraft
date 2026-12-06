@@ -1254,6 +1254,10 @@ fn date_headings_in_every_language() {
     assert_eq!(date_group_label("2026-09-20", true), "Sekmadienis, 20");
     assert_eq!(date_group_label("2026-09", false), "2026-09");
     assert_eq!(date_group_label("2026-09", true), "rugsėjis");
+    // Lithuanian date formats always keep a four-digit year, including early dates.
+    assert_eq!(date_group_label("0007", false), "0007");
+    assert_eq!(date_group_label("0007-02", false), "0007-02");
+    assert!(date_group_label("0007-02-03", false).ends_with("0007-02-03"));
     assert_eq!(display_time("2026-09-20T16:04:05"), "Sekmadienis, 2026-09-20 16:04:05");
     for (date, expected) in [
         ("2026-01", "sausis"), ("2026-02", "vasaris"), ("2026-03", "kovas"),
