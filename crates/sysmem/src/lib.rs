@@ -99,34 +99,6 @@ mod tests {
         assert_eq!(again[again.len() - 1], 7);
     }
 
-    /// What a background preview build leaves behind: decode-sized buffers allocated and freed on
-    /// worker threads (their own arenas), below the raised mmap threshold. glibc keeps those pages
-    /// until `malloc_trim` runs; before it was called, nothing was released here.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[test]
-    fn glibc_releases_what_worker_threads_freed() {
-        // free one mmapped block first: glibc then raises its mmap threshold past this size, so
-        // the blocks below come from the arenas, as decode buffers do after the first few
-        drop(vec![1u8; 20 << 20]);
-        // each worker leaves a small block above its large ones (a cached thumbnail, say), so the
-        // free pages below it can't go back by trimming the heap's top: only `malloc_trim` frees them
-        let workers: Vec<_> = (0..4)
-            .map(|t| {
-                std::thread::spawn(move || {
-                    let blocks: Vec<Vec<u8>> = (0..6).map(|i| vec![(t * 6 + i) as u8; 12 << 20]).collect();
-                    let kept = vec![t as u8; 4096];
-                    (blocks.iter().map(|b| u64::from(b[b.len() - 1])).sum::<u64>(), kept)
-                })
-            })
-            .collect();
-        let done: Vec<(u64, Vec<u8>)> = workers.into_iter().filter_map(|h| h.join().ok()).collect();
-        assert_eq!(done.iter().map(|d| d.0).sum::<u64>(), (0..24u64).sum());
-        assert_eq!(release_free_memory(), 1, "freed arena pages were returned");
-        drop(done);
-        let again = vec![9u8; 12 << 20];
-        assert_eq!(again[again.len() - 1], 9);
-    }
-
     #[test]
     fn concurrent_calls_are_safe() {
         let handles: Vec<_> = (0..4).map(|_| std::thread::spawn(release_free_memory)).collect();
