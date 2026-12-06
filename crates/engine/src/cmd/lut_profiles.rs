@@ -218,10 +218,36 @@ mod register_tests {
         LutProfile { id: id.into(), name: id.into(), group: String::new(), file: file.to_string_lossy().into_owned() }
     }
 
+    /// A new owner-only folder, removed on drop; creating it fails rather than reuse one that exists.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!("lc-lut-{tag}-{}-{stamp}", std::process::id()));
+            #[cfg(unix)]
+            let builder = {
+                let mut builder = std::fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            builder.create(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn profiles_naming_one_file_share_a_table_and_the_total_is_bounded() {
-        let dir = std::env::temp_dir().join(format!("lc-lut-share-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("share");
+        let dir = &scratch.0;
         let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
         let (a, b) = (dir.join("a.cube"), dir.join("b.cube"));
         std::fs::write(&a, cube).unwrap();
@@ -235,13 +261,12 @@ mod register_tests {
         for p in &ps {
             lightcraft_pipeline::lut::unregister(&p.id);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_oversized_file_is_skipped_and_a_skipped_profile_drops_its_old_table() {
-        let dir = std::env::temp_dir().join(format!("lc-lut-skip-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::new("skip");
+        let dir = &scratch.0;
         let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
         let (ok, big) = (dir.join("ok.cube"), dir.join("big.cube"));
         std::fs::write(&ok, cube).unwrap();
@@ -260,6 +285,5 @@ mod register_tests {
         for p in &ps {
             lightcraft_pipeline::lut::unregister(&p.id);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
