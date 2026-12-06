@@ -633,6 +633,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
+        cmd!(
+            "lensBlur.bokeh",
+            "Lens Blur Bokeh",
+            [],
+            None,
+            "{bokeh: \"circle\"|\"bubble\"|\"blades5\"|\"ring\"|\"catEye\"} — the shape out-of-focus highlights take",
+            has_active,
+            |s, p| {
+                const C: &str = "lensBlur.bokeh";
+                let name = str_param(p, "bokeh").ok_or_else(|| bad(C, "missing bokeh"))?;
+                let bokeh = lightcraft_develop::Bokeh::ALL
+                    .into_iter()
+                    .find(|b| serde_json::to_value(b).is_ok_and(|v| v == name))
+                    .ok_or_else(|| bad(C, "`bokeh` must be \"circle\", \"bubble\", \"blades5\", \"ring\" or \"catEye\""))?;
+                edit(s, C, "Lens Blur Bokeh", |d| {
+                    d.lens_blur.bokeh = bokeh;
+                    Ok(())
+                })
+            }
+        ),
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
