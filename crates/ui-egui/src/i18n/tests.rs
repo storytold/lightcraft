@@ -184,6 +184,12 @@ fn lithuanian_update_dialog_is_translated() {
     ];
     let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
     assert!(missing.is_empty(), "Lithuanian update-dialog strings missing: {missing:?}");
+    let untranslated: Vec<&str> = messages
+        .iter()
+        .copied()
+        .filter(|key| catalog.get(*key).is_some_and(|value| value.as_str() == *key))
+        .collect();
+    assert!(untranslated.is_empty(), "Lithuanian update-dialog strings still in English: {untranslated:?}");
     let formats = formats_catalog("lt");
     let dynamic = [
         "by {developer}",
