@@ -168,8 +168,12 @@ impl ImportDialog {
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out
     /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
-            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+        self.candidates.get(i).is_some_and(|c| {
+            c.error.is_none()
+                && (c.duplicate.is_none()
+                    || self.is_trashed(i)
+                    || (c.duplicate.as_deref() == Some("content") && !c.local && c.browsed_twin.is_none()))
+        }) && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
             || self.is_copy_twin(i)
     }
     /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
@@ -198,10 +202,23 @@ impl ImportDialog {
             }
         }
     }
-    /// Candidate `i` is checked by Check All and the file type toggles: with "Leave them", a file in
-    /// Recently Deleted is only checked by hand.
+    /// Candidate `i` is checked by Check All and by file type: importable, and not a content
+    /// duplicate (those are only ever ticked by hand).
     pub fn checked_by_default(&self, i: usize) -> bool {
-        self.importable(i) && !(self.is_trashed(i) && self.on_deleted.is_empty())
+        self.importable(i)
+            && !(self.is_trashed(i) && self.on_deleted.is_empty())
+            && self.candidates.get(i).is_some_and(|c| c.duplicate.is_none() || self.is_trashed(i) || self.is_copy_twin(i))
+    }
+    /// The checked files that import although another photo has their content (`importAnyway`).
+    pub fn import_anyway_paths(&self) -> Vec<String> {
+        let anyway = |i: usize, c: &ImportCandidate| c.duplicate.as_deref() == Some("content") && !self.is_trashed(i) && !self.is_copy_twin(i);
+        self.candidates
+            .iter()
+            .zip(&self.checked)
+            .enumerate()
+            .filter(|(i, (c, on))| **on && self.importable(*i) && anyway(*i, c))
+            .map(|(_, (c, _))| c.path.clone())
+            .collect()
     }
     /// The file types among the candidates (`ARW`, `JPG`…, upper case, sorted) and how many of each.
     pub fn file_types(&self) -> Vec<(String, usize)> {
@@ -254,7 +271,9 @@ impl ImportDialog {
         let Some(on) = self.checked.get(i).map(|c| !c) else { return };
         let from = if shift { self.last_clicked.filter(|a| *a < self.checked.len()).unwrap_or(i) } else { i };
         for k in from.min(i)..=from.max(i) {
+            // (a range doesn't sweep in the content duplicates it passes over)
             if self.importable(k)
+                && (k == i || !on || self.checked_by_default(k))
                 && let Some(c) = self.checked.get_mut(k)
             {
                 *c = on;
@@ -332,7 +351,7 @@ mod tests {
         assert_eq!(grid_height(f32::INFINITY, 300.0, 142.0), DIALOG_SIZE[1] - DEFAULT_BELOW_GRID);
     }
 
-    /// Six candidates, all checked; candidate 3 is a duplicate (unchecked, not importable).
+    /// Six candidates, all checked; candidate 3 is a duplicate by content (unchecked until ticked by hand).
     fn dialog() -> ImportDialog {
         let mut candidates: Vec<ImportCandidate> = (0..6).map(|i| ImportCandidate { path: format!("img{i}.jpg"), ..Default::default() }).collect();
         candidates[3].duplicate = Some("content".into());
@@ -408,7 +427,7 @@ mod tests {
         d.copy = true;
         assert!(!d.importable(0) && !d.importable(1), "browsed photos are not copied");
         assert!(d.importable(2), "the first copy that is a file of its own is");
-        assert!(!d.importable(3), "the next one is a copy of it");
+        assert!(d.importable(3) && !d.checked_by_default(3), "the next copy is available only by manual override");
         d.checked[2] = true;
         assert_eq!(d.selected_paths(), ["c.png"]);
         assert_eq!(dup_counts(&d), (1, 2, 0), "a (browsed) counts as there already; b and d are copies; c is offered");
@@ -533,9 +552,53 @@ mod tests {
         d.click(1, false);
         assert_eq!(d.checked, [true, true, true, false, true, true]);
         d.click(3, false);
-        assert_eq!(d.checked, [true, true, true, false, true, true], "a duplicate can't be checked");
+        assert_eq!(d.checked, [true, true, true, true, true, true], "a duplicate by content can be ticked by hand");
+        d.click(3, false);
+        assert_eq!(d.checked, [true, true, true, false, true, true]);
     }
 
+    /// Issue #1401: a duplicate by content is ticked by hand to import it anyway; one by path never is.
+    #[test]
+    fn a_content_duplicate_can_be_ticked_by_hand_but_a_path_duplicate_cannot() {
+        let mut d = dialog();
+        d.candidates[2].duplicate = Some("path".into());
+        d.checked[2] = false;
+        d.click(2, false);
+        assert!(!d.checked[2] && !d.importable(2), "same path: not importable");
+        assert!(d.importable(3) && !d.checked[3], "content duplicate: importable, unchecked by default");
+        assert!(d.import_anyway_paths().is_empty());
+        d.click(3, false);
+        assert!(d.checked[3]);
+        assert_eq!(d.import_anyway_paths(), ["img3.jpg"]);
+        assert!(d.selected_paths().contains(&"img3.jpg".to_string()));
+        // Check All and the file-type toggles leave it alone; only the hand ticks it
+        d.checked[3] = false;
+        for i in 0..d.candidates.len() {
+            d.checked[i] = d.checked_by_default(i);
+        }
+        assert_eq!(d.checked, [true, true, false, false, true, true]);
+        d.check_type("JPG", true);
+        assert!(!d.checked[3]);
+        // a click range passes over it
+        d.checked.iter_mut().for_each(|c| *c = false);
+        d.click(0, false);
+        d.click(5, true);
+        assert_eq!(d.checked, [true, true, false, false, true, true]);
+        // one in Recently Deleted follows the choice for those files instead
+        let mut d = dialog();
+        d.set_trashed(vec![false, false, false, true, false, false]);
+        assert!(d.checked[3] && d.import_anyway_paths().is_empty(), "restored, not imported anyway");
+    }
+
+    #[test]
+    fn the_summary_counts_the_three_kinds_apart() {
+        let mut d = dialog();
+        d.candidates[1].duplicate = Some("path".into());
+        d.candidates[4].duplicate = Some("content".into());
+        d.candidates[4].earlier = Some("img0.jpg".into());
+        let counts = lightcraft_engine::import::DuplicateCounts::of(&d.candidates);
+        assert_eq!((counts.in_library, counts.copies, counts.repeated), (1, 1, 1));
+    }
     #[test]
     fn shift_click_sets_the_range_to_the_clicked_state() {
         let mut d = dialog();
@@ -571,8 +634,9 @@ mod tests {
         assert!(d.selected_paths().contains(&"img3.jpg".to_string()));
         d.click(3, false);
         assert!(!d.checked[3]);
-        // a plain duplicate (not in Recently Deleted) still can't be checked
+        // a path duplicate (not in Recently Deleted) still can't be checked
         d.set_trashed(vec![false; 6]);
+        d.candidates[3].duplicate = Some("path".into());
         d.click(3, false);
         assert!(!d.checked[3]);
     }

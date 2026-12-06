@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
-use super::job::{Prepared, PreparedItem, ReadyFile};
+use super::job::{Prepared, PreparedItem, ReadyFile, normalize_import_path};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -212,6 +214,21 @@ fn back_up(
     Ok(copy.to_string_lossy().to_string())
 }
 
+/// The library's photos by base content hash (a Duplicate's `:dup<id>` dropped), built once per
+/// commit for the files ticked to import anyway (`wanted`) instead of a catalog scan per file.
+fn photos_by_base_hash(cat: &lightcraft_catalog::Catalog, wanted: bool) -> HashMap<String, Vec<PhotoId>> {
+    let mut by_base: HashMap<String, Vec<PhotoId>> = HashMap::new();
+    if !wanted {
+        return by_base;
+    }
+    for p in cat.photos().filter(|p| !p.local || p.deleted) {
+        if let Some(h) = &p.content_hash {
+            by_base.entry(crate::sync::base_hash(h).to_string()).or_default().push(p.id);
+        }
+    }
+    by_base
+}
+
 /// A trashed photo's file is not where the library had it (never on the web, where paths are
 /// storage keys, not files).
 fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool {
@@ -254,6 +271,59 @@ impl Session {
     }
 }
 
+/// Trashed photos an import set to Fresh replaces, in the order matched, each removed once.
+#[derive(Default)]
+struct FreshTrash {
+    by_hash: HashMap<String, Vec<PhotoId>>,
+    by_path: HashMap<String, PhotoId>,
+    ids: Vec<PhotoId>,
+    purged: HashSet<PhotoId>,
+}
+
+impl FreshTrash {
+    fn new(cat: &lightcraft_catalog::Catalog, on_deleted: OnDeleted) -> Self {
+        let mut trash = Self::default();
+        if on_deleted == OnDeleted::Fresh {
+            for p in cat.photos().filter(|p| p.deleted) {
+                if let Some(h) = &p.content_hash {
+                    trash.by_hash.entry(crate::sync::base_hash(h).to_string()).or_default().push(p.id);
+                }
+                if let Source::File { path } = &p.source {
+                    trash.by_path.insert(path.clone(), p.id);
+                }
+            }
+        }
+        trash
+    }
+
+    fn match_photo(&mut self, hash: Option<&str>, path: Option<&str>) {
+        let content = hash.and_then(|h| self.by_hash.remove(crate::sync::base_hash(h)));
+        let file = path.and_then(|p| self.by_path.remove(p));
+        self.ids.extend(content.into_iter().flatten().chain(file).filter(|old| self.purged.insert(*old)));
+    }
+}
+
+/// A hand-ticked content duplicate gets a distinct hash so it isn't mistaken for the first copy.
+fn import_content_hash(
+    id: PhotoId,
+    path: &str,
+    mut hash: Option<String>,
+    anyway: &HashSet<String>,
+    new_hash: &HashMap<String, PhotoId>,
+    by_base: &HashMap<String, Vec<PhotoId>>,
+    purged: &HashSet<PhotoId>,
+) -> (Option<String>, bool) {
+    if anyway.contains(&normalize_import_path(path))
+        && let Some(h) = &mut hash
+        && (new_hash.get(h.as_str()).is_some_and(|first| *first != id)
+            || by_base.get(h.as_str()).is_some_and(|ids| ids.iter().any(|p| !purged.contains(p))))
+    {
+        *h = format!("{h}:dup{}", id.0);
+        return (hash, true);
+    }
+    (hash, false)
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -261,26 +331,15 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
+    let anyway = prepared.anyway;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
     let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
-    // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (mut trash_hash, mut trash_path): (HashMap<String, PhotoId>, HashMap<String, PhotoId>) = Default::default();
-    if opts.on_deleted == OnDeleted::Fresh {
-        for p in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(h) = &p.content_hash {
-                trash_hash.insert(h.clone(), p.id);
-            }
-            if let Source::File { path } = &p.source {
-                trash_path.insert(path.clone(), p.id);
-            }
-        }
-    }
-    let mut purge: Vec<PhotoId> = Vec::new();
-    let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let mut trash = FreshTrash::new(&s.catalog, opts.on_deleted);
+    let by_base = photos_by_base_hash(&s.catalog, !anyway.is_empty());
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -295,20 +354,26 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content =
                     fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
-                if let Some(old) = content.as_ref().and_then(|h| trash_hash.get(h))
-                    && purged.insert(*old)
-                {
-                    purge.push(*old);
-                }
+                trash.match_photo(content.as_deref(), None);
                 report.imported.push(id.0);
             }
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
-                    let h = hash?;
-                    new_hash
-                        .get(&h)
-                        .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    let hash = hash?;
+                    let h = crate::sync::base_hash(&hash);
+                    new_hash.get(h).copied().or_else(|| {
+                        let mut suffixed = None;
+                        for p in s.catalog.photos().filter(|p| !p.local) {
+                            let Some(stored) = p.content_hash.as_deref() else { continue };
+                            if stored == h {
+                                return Some(p.id);
+                            }
+                            if suffixed.is_none() && crate::sync::base_hash(stored) == h {
+                                suffixed = Some(p.id);
+                            }
+                        }
+                        suffixed
+                    })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
@@ -341,20 +406,19 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 if let Some(h) = &info.content_hash {
-                    new_hash.insert(h.clone(), id);
+                    new_hash.entry(h.clone()).or_insert(id);
                 }
-                for old in info.content_hash.as_ref().and_then(|h| trash_hash.get(h)).into_iter().chain(trash_path.get(&stored)) {
-                    if purged.insert(*old) {
-                        purge.push(*old);
-                    }
-                }
+                trash.match_photo(info.content_hash.as_deref(), Some(&stored));
+                let (hash, forced) = import_content_hash(id, &path, info.content_hash, &anyway, &new_hash, &by_base, &trash.purged);
+                report.imported_anyway += usize::from(forced);
+
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
-                p.content_hash = info.content_hash;
+                p.content_hash = hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.set_preview_only(info.preview_only.clone());
                 if let Some(sc) =
@@ -407,8 +471,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         }
     }
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
-    if !purge.is_empty() {
-        ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
+    if !trash.ids.is_empty() {
+        ops.insert(0, s.catalog.delete_photos_permanently_ops(&trash.ids));
     }
     let log0 = s.pending_log.len();
     let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
