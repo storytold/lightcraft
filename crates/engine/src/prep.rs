@@ -227,6 +227,12 @@ pub struct PrepState {
     steps_in: Option<u64>,
     last_at: Option<PhotoId>,
     steps: usize,
+    /// The view whose previews a finished build left all there, as [`prepared_marker`] says; kept
+    /// in the library's `prefs.json`, so opening the library again doesn't go over its photos.
+    pub prepared: Option<u64>,
+    /// The signature last worked out, with what it was worked out from: (view generation, scope,
+    /// catalog size, signature). A view that hasn't changed isn't hashed again on every frame.
+    sig_cache: Option<(u64, Scope, usize, u64)>,
 }
 
 impl std::fmt::Debug for PrepState {
@@ -329,12 +335,49 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
     h.finish().0 as u64
 }
 
+/// What a finished build of the view `sig` is remembered under: the view and the size its previews
+/// were made at.
+fn prepared_marker(sig: u64, edge: usize) -> u64 {
+    sig.rotate_left(17) ^ (edge as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// How many photos of a view remembered as prepared are looked at before it is trusted again.
+const SPOT_CHECKS: usize = 48;
+
+/// Whether the previews of `ids` (a view remembered as prepared) are still there: a spread of them
+/// is looked at, so a cache that was pruned or cleared since starts the build again.
+fn still_prepared(s: &mut Session, ids: &[u64], at: PhotoId) -> bool {
+    let edge = Some(crate::cmd::previews::standard_edge(s));
+    let step = (ids.len() / SPOT_CHECKS).max(1);
+    let sample = ids.iter().copied().step_by(step).chain(std::iter::once(at.0));
+    sample.into_iter().all(|id| {
+        let jobs = crate::cmd::previews::jobs_for(s, PhotoId(id), edge);
+        // (a photo that has nothing to build says nothing)
+        jobs.is_empty() || crate::cmd::previews::already_built(&jobs)
+    })
+}
+
 /// Whether `id` is a pick, or has stars or a colour label (the [`Scope::Marked`] photos).
 pub fn marked(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::Pick || p.rating > 0 || p.label.is_some())
 }
 
 impl Session {
+    /// The photos of the view and their signature, worked out again only when the view changed.
+    fn view_signature(&mut self, scope: Scope) -> (Arc<[PhotoId]>, u64) {
+        let (generation, ids) = self.visible_shared();
+        let len = self.catalog.len();
+        if scope != Scope::Marked
+            && let Some((g, sc, n, sig)) = self.prep.sig_cache
+            && (g, sc, n) == (generation, scope, len)
+        {
+            return (ids, sig);
+        }
+        let sig = signature(&ids, self, scope);
+        self.prep.sig_cache = Some((generation, scope, len, sig));
+        (ids, sig)
+    }
+
     /// How long until a view whose build couldn't start tries again ([`RETRY_AFTER`]), while one
     /// waits: the app asks for a frame then, so the retry doesn't wait for the next input
     /// (CodeRabbit on #3077/#3080). `None` once the time has come.
@@ -364,7 +407,7 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
-                } else if self.prep.started_for.is_some_and(|sig| sig != signature(&self.visible_cloned(), self, want.scope)) {
+                } else if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(want.scope).1) {
                     // another view (a folder, a filter, another library): this build's photos are
                     // not the ones shown; stopped, and the view now shown is prepared in its place
                     // (not counted as stopped by the user)
@@ -377,6 +420,25 @@ impl Session {
             }
             self.prep.build = None;
             let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, &b));
+            // run to the end with nothing failed: this view's previews are all made, and it isn't
+            // gone over again when the library is next opened
+            if mine
+                && wanted
+                && b.finished.load(Ordering::Relaxed)
+                && !b.cancel.load(Ordering::Relaxed)
+                && b.failed.load(Ordering::Relaxed) == 0
+                && let Some(sig) = self.prep.started_for
+            {
+                let marker = prepared_marker(sig, crate::cmd::previews::standard_edge(self));
+                if self.prep.prepared != Some(marker) {
+                    self.prep.prepared = Some(marker);
+                    if self.library.as_ref().is_some_and(|l| l.on_disk)
+                        && let Err(e) = self.save_prefs()
+                    {
+                        log::warn!("background preparation: {e}");
+                    }
+                }
+            }
             if b.cancel.load(Ordering::Relaxed) {
                 if mine && wanted {
                     // stopped from its row: not again for this view
@@ -391,8 +453,7 @@ impl Session {
             return;
         }
         let Some(at) = at else { return };
-        let ids = self.visible_cloned();
-        let sig = signature(&ids, self, want.scope);
+        let (ids, sig) = self.view_signature(want.scope);
         if self.prep.steps_in != Some(sig) {
             self.prep.steps_in = Some(sig);
             self.prep.steps = 0;
@@ -413,11 +474,17 @@ impl Session {
             return;
         }
         let ids: Vec<u64> = match want.scope {
-            Scope::Marked => ids.into_iter().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
-            _ => ids.into_iter().map(|id| id.0).collect(),
+            Scope::Marked => ids.iter().filter(|id| marked(self, **id)).map(|id| id.0).collect(),
+            _ => ids.iter().map(|id| id.0).collect(),
         };
         self.prep.started_for = Some(sig);
         if ids.is_empty() {
+            return;
+        }
+        // a view a build finished on in an earlier session, whose previews are still there: nothing
+        // to go over (issue #5138)
+        let marker = prepared_marker(sig, crate::cmd::previews::standard_edge(self));
+        if self.prep.prepared == Some(marker) && still_prepared(self, &ids, at) {
             return;
         }
         let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward});
