@@ -378,5 +378,7 @@
   "Auto-Tag {n} Selected Photos": "Automatiškai priskirti vietą {n} pasirinktoms nuotraukoms",
   "{m} of them fall within the track's time range": "{m} iš jų patenka į maršruto laiko intervalą",
   "Tagged {n} photos from the tracklog": "Pagal GPS maršrutą vieta priskirta {n} nuotraukoms",
-  "Backup: {example}": "Atsarginė kopija: {example}"
+  "Backup: {example}": "Atsarginė kopija: {example}",
+  " · {} backed up": " · sukurta atsarginių kopijų: {}",
+  " · {} without a backup copy": " · be atsarginės kopijos: {}"
 }
