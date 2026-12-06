@@ -178,7 +178,14 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount)).unwrap_or_default()))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
-    s.merged(&patch).unwrap_or_else(|_| s.clone())
+    merged_or_keep(s, &patch)
+}
+
+fn merged_or_keep(s: &DevelopSettings, patch: &Value) -> DevelopSettings {
+    s.merged(patch).unwrap_or_else(|e| {
+        log::debug!("preset merge failed, keeping the current settings: {e}");
+        s.clone()
+    })
 }
 
 /// `s` as the base an amount blends from: every group written out, also the ones serialization
@@ -205,7 +212,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
     // panel calls this for every visible row on every frame, so the scaling base is built below only.
     if (amount - 1.0).abs() < 1e-9 {
-        return current.merged(settings).unwrap_or_else(|_| current.clone());
+        return merged_or_keep(current, settings);
     }
     let cur = current.to_json();
     let mut base = blend_base(original);
@@ -221,7 +228,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
-    current.merged(&composed).unwrap_or_else(|_| current.clone())
+    merged_or_keep(current, &composed)
 }
 
 /// The leaves of `patch` that apply at `t` (below 100 %), each computed from the same place in
@@ -408,7 +415,13 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
     let mut next_id = out.next_mask_id();
     let mut used: std::collections::HashSet<u32> = out.masks.iter().map(|q| q.id).collect();
     for m in masks {
-        let Ok(mut m) = serde_json::from_value::<crate::Mask>(m.clone()) else { continue };
+        let mut m = match serde_json::from_value::<crate::Mask>(m.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                log::debug!("skipping a preset mask that does not parse: {e}");
+                continue;
+            }
+        };
         if by_name.get(&m.name).is_some_and(|ix| ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.components == m.components))) {
             continue;
         }
