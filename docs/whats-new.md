@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### A second 6, 7, 8 or 9 takes the colour label off
+- Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
+  ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo
+  decides, as the Info panel's colour circles do. Shift+6 to Shift+9 still set the label and go on (issue #3081).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
