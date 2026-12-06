@@ -342,7 +342,7 @@
   "Imported {profiles} profile{} (Profile browser → their groups)": "Importuota profilių: {profiles}{:.0} (Profilio naršyklė → atitinkamos grupės)",
   "{n} similar photo{} · View → Clear Filters to see all": "Panašių nuotraukų: {n}{:.0} · Rodymas → Išvalyti filtrus, kad matytumėte visas",
   "A keyword name can't end with an asterisk: “{name}”": "Raktažodžio pavadinimas negali baigtis žvaigždute: „{name}“",
-  "Imported {e} mask effect{} (Masking → Effect)": "Importuota kaukių efektų: {e}{0:.0} (Maskavimas → Efektas)",
+  "Imported {e} mask effect{} (Masking → Effect)": "Importuota kaukių efektų: {e}{:.0} (Maskavimas → Efektas)",
   "Moved {name} to {folder}": "„{name}“ perkelta į „{folder}“",
   "Removed “{name}” from {n} photos. Edit → Undo puts it back.": "„{name}“ pašalinta iš nuotraukų ({n}). Redagavimas → Atšaukti grąžina ją.",
   "Move {n} file{} to “{}”": "Perkelti failų: {n}{:.0} į „{}“",
