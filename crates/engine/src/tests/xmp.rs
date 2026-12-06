@@ -2574,6 +2574,34 @@ fn map_move_then_remove_leaves_no_position_in_the_sidecar() {
     assert_eq!(after_read, None, "reading the file brings back a position the user removed");
 }
 
+#[test]
+fn map_move_then_remove_clears_both_nearby_sidecar_positions() {
+    let src = temp_dir("map-move-remove-nearby-positions");
+    let image = src.join("p.png");
+    let xmp = src.join("p.xmp");
+    write_png(&image, 4);
+    // Synthetic positions (0, 0.000126) and (0, 0.000252), in XMP degrees and minutes.
+    let packet = repeated_element_gps_sidecar(("0,0N", "0,0.00756E"), ("0,0N", "0,0.01512E"));
+    std::fs::write(&xmp, &packet).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert!(same_position(catalog_position(&s, id), Some((0.0, 0.000126))), "import takes the first position");
+
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 0.0, "lon": 0.0})).unwrap();
+    assert_eq!(catalog_position(&s, id), Some((0.0, 0.0)));
+    assert_eq!(std::fs::read_to_string(&xmp).unwrap(), packet, "the move has not been saved");
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(saved["failed"], json!([]), "{saved}");
+    let saved_packet = std::fs::read_to_string(&xmp).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let after_read = catalog_position(&s, id);
+    std::fs::remove_dir_all(src).unwrap();
+    assert!(!saved_packet.contains("GPSLatitude") && !saved_packet.contains("GPSLongitude"), "GPS survived the save:\n{saved_packet}");
+    assert_eq!(after_read, None, "reading the file must leave GPS cleared");
+}
+
 /// A Map move followed by removal also clears a geotag previously saved by LightCraft.
 #[test]
 fn map_geotag_save_move_remove_leaves_no_position() {
