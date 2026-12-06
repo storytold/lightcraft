@@ -5183,5 +5183,12 @@
   "GPS Area": "GPS sritis",
   "GPS Radius": "GPS spindulys",
   "is inside": "yra viduje",
-  "is outside": "yra išorėje"
+  "is outside": "yra išorėje",
+  "Stack each burst, best photo on top": "Sugrupuoti kiekvieną seriją, geriausią nuotrauką paliekant viršuje",
+  "Regroup bursts I arranged by hand": "Iš naujo grupuoti mano rankiniu būdu sudėliotas serijas",
+  "Open Settings…": "Atverti nustatymus…",
+  "Starting AI Defringe…": "Paleidžiamas DI spalvinių pakraščių šalinimas…",
+  "The denoise model is installed. Choose a method for an individual photo under Detail.": "Triukšmo slopinimo modelis įdiegtas. Atskiros nuotraukos metodą pasirinkite skiltyje „Detalės“.",
+  "Denoise Method": "Triukšmo slopinimo metodas",
+  "The saved method is unavailable. Choose an installed method or reinstall the saved model.": "Išsaugotas metodas nepasiekiamas. Pasirinkite įdiegtą metodą arba iš naujo įdiekite išsaugotą modelį."
 }
