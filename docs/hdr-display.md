@@ -50,3 +50,9 @@ The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headro
 `hdrDisplay.loupeHdr`. These fields identify the rendition that the app selects.
 A screenshot clips highlights to SDR white. Check above-white output on the physical display.
 `LIGHTCRAFT_HDR_DISPLAY=1` or `0` overrides the startup setting.
+
+The egui checkout also includes a GPU test that can run on an SDR display. Run
+`cargo test --locked -p egui-wgpu --lib --features winit hdr_blit -- --nocapture`.
+The test reads pixels from the GPU after the final output transform. It checks SDR white
+and a brighter highlight in both scRGB and PQ. The output names the adapter if the test
+uses a GPU.
