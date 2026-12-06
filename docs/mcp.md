@@ -23,8 +23,10 @@ it open, `--library` on the same folder fails with "This library is already open
 `--command-tools` also lists one tool per command (see below; by default only the helper tools are
 listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
-When `--command-tools` is enabled, those tools are missing from `tools/list` until the server first reaches the app; it
-announces them with `notifications/tools/list_changed` once it does.
+With `--command-tools`, an initial `tools/list` while the app is offline contains only helper tools.
+The server does not poll while idle. After the app starts, request `tools/list` again to get the full list,
+or make another request to prompt a connection check. A successful check after an incomplete list
+can send `notifications/tools/list_changed`, telling the client to refresh its list.
 A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
 idle-close notice came back in its place (the app closed the idle connection without reading it; see
 [control-protocol.md](control-protocol.md)). If the connection drops after a request
