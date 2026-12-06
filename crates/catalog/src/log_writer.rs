@@ -88,7 +88,13 @@ impl LogWriter {
         let sh = shared.clone();
         let mut w = Writer::new(folder, name);
         w.good = expected;
-        let thread = std::thread::Builder::new().name("catalog-log".into()).spawn(move || w.run(&rx, &sh)).ok()?;
+        let thread = match std::thread::Builder::new().name("catalog-log".into()).spawn(move || w.run(&rx, &sh)) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("can't start the log thread for {name}: {e}");
+                return None;
+            }
+        };
         Some(LogWriter { name: name.to_string(), tx: Some(tx), shared, thread: Some(thread) })
     }
 
@@ -290,7 +296,7 @@ impl Writer {
             }
             Err(e) => {
                 if crate::store::check_staging(&self.folder, &self.tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&self.tmp);
+                    crate::safe_file::discard(&self.tmp);
                 }
                 Err(e)
             }
