@@ -101,6 +101,75 @@ fn gradient_png(path: &std::path::Path) {
     std::fs::write(path, png).unwrap();
 }
 
+/// PERF-CULL-5: `bench-cull` times a folder end to end and writes nothing next to the photos.
+#[test]
+fn bench_cull_times_a_folder_and_leaves_it_untouched() {
+    let dir = tmp("bench-cull-src");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (seed, name) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        // three different pictures (the same bytes would import as one photo)
+        let img = lightcraft_raster::Rgba8::from_fn(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, (seed * 80) as u8, 255]);
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+        std::fs::write(dir.join(name), png).unwrap();
+    }
+    // every file's name and bytes: nothing added, and no photo written into (CodeRabbit on #3577)
+    let listing = |d: &std::path::Path| {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = listing(&dir);
+    let work = tmp("bench-cull-work");
+    let json_out = tmp("bench-cull.json");
+    let r = Command::new(binary())
+        .arg("bench-cull")
+        .arg(&dir)
+        .args(["--n", "3", "--copy", "1", "--work"])
+        .arg(&work)
+        .arg("--json")
+        .arg(&json_out)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    assert!(r.status.success(), "{stdout}{}", String::from_utf8_lossy(&r.stderr));
+    assert!(stdout.contains("browse 3 photos") && stdout.contains("ms wall"), "{stdout}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(v["browse"]["photos"], 3);
+    assert_eq!(v["importAdd"]["photos"], 3);
+    assert_eq!(v["importCopy"]["photos"], 1);
+    assert_eq!(v["rate"]["n"], 3);
+    // a folder smaller than the samples is measured on the photos it has, not reported empty
+    for stage in ["camera1280", "camera2560", "cameraFull", "loupeRender"] {
+        assert_eq!(v[stage]["n"], 3, "{stage}: {}", v[stage]);
+    }
+    assert_eq!(listing(&dir), before, "nothing written next to the photos");
+    // results asked for in the source folder: refused, the photo untouched
+    let photo = std::fs::read(dir.join("a.png")).unwrap();
+    let r = Command::new(binary())
+        .arg("bench-cull")
+        .arg(&dir)
+        .args(["--n", "0", "--work"])
+        .arg(&work)
+        .arg("--json")
+        .arg(dir.join("a.png"))
+        .output()
+        .unwrap();
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--json"), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), photo);
+    assert_eq!(listing(&dir), before);
+    // a sample of the folder, no import
+    let r = Command::new(binary()).arg("bench-cull").arg(&dir).args(["--files", "2", "--n", "0", "--work"]).arg(&work).output().unwrap();
+    let stdout = String::from_utf8_lossy(&r.stdout);
+    assert!(r.status.success() && stdout.contains("browse 2 photos (first files)") && !stdout.contains("import"), "{stdout}");
+    // a bad folder is an error, not a panic
+    let r = Command::new(binary()).args(["bench-cull", "/no/such/folder"]).output().unwrap();
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("not a folder"));
+}
+
 #[test]
 fn calibrate_reads_raf_inputs_and_reports_bad_files() {
     let input = tmp("invalid.RAF");
@@ -145,7 +214,10 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let init = rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc(2, "tools/list", json!({}));
-    assert!(tools["result"]["tools"].as_array().unwrap().len() > 50);
+    // By default only the helper tools are listed; commands run through `command_run`.
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    assert!(names.contains(&"command_run") && names.contains(&"command_list"), "{names:?}");
     let base = tmp("base.png");
     let bright = tmp("bright.png");
     let r = rpc(3, "tools/call", json!({"name": "render_photo", "arguments": {"path": base.to_str().unwrap()}}));
@@ -160,6 +232,64 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let (a, b) = (mean(&base), mean(&bright));
     println!("cli mcp: mean sRGB exposure 0 → {a:.1}, +1 → {b:.1}");
     assert!(b > a + 10.0, "{a} → {b}");
+}
+
+/// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
+/// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
+/// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
+/// only, and `--connect` works without a deprecation notice.
+#[test]
+fn mcp_window_options() {
+    let config = tmp("mcp-window-config");
+    let _ = std::fs::create_dir_all(&config);
+    let mcp = |args: &[&str], flags: &str| {
+        Command::new(binary())
+            .arg("mcp")
+            .args(args)
+            .env("CRAFT_FLAGS", flags)
+            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let r = mcp(&["--when-closed", "later"], "AI-MCP");
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("launch, headless or error"), "{r:?}");
+    for (args, flags) in [(&["--headless", "--when-closed", "launch"][..], "AI-MCP"), (&["--when-closed", "launch"][..], "-AI-MCP")] {
+        let r = mcp(args, flags);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
+    }
+    let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+    // no settings folder: no window to look for, so it works without one, as before
+    let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
+    assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--when-closed", "error", "--command-tools"])
+        .env("CRAFT_FLAGS", "AI-MCP")
+        .env("LIGHTCRAFT_CONFIG_DIR", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
+    let tools = rpc(2, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
+    assert_eq!(r["result"]["structuredContent"]["confined"], json!(false), "{r}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[cfg(unix)]

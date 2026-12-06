@@ -70,6 +70,72 @@ fn write_sidecar(png: &str, rating: u8, age: Duration) {
     f.set_modified(SystemTime::now() - age).unwrap();
 }
 
+/// An original procedural photo and MWG sidecar, initially in agreement with the library.
+fn region_library(dir: &Scratch, kind: &str, name: Option<&str>) -> Session {
+    write_png(&dir.path("portraits/a.png"), 1);
+    let text = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+ <mwg-rs:Regions><rdf:Description><mwg-rs:RegionList><rdf:Bag><rdf:li>
+  <rdf:Description mwg-rs:Name="{}" mwg-rs:Type="{kind}">
+   <mwg-rs:Area stArea:x="0.5" stArea:y="0.5" stArea:w="0.3" stArea:h="0.4" stArea:unit="normalized"/>
+  </rdf:Description>
+ </rdf:li></rdf:Bag></mwg-rs:RegionList></rdf:Description></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        name.unwrap_or_default()
+    );
+    let xmp = dir.path("portraits/a.xmp");
+    std::fs::write(&xmp, text).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.path("portraits")]})).unwrap();
+    // A newer matching sidecar is not news until the catalog's region is edited.
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now()).unwrap();
+    s
+}
+
+fn sync_after_region_edit_matches_a_fresh_scan(remove: bool) {
+    use lightcraft_meta::RegionKind;
+    for (kind, expected) in [("Face", RegionKind::Face), ("Pet", RegionKind::Pet)] {
+        for (name, tag) in [(Some("Ann"), "named"), (None, "manual")] {
+            let dir = Scratch::new(&format!("region-{kind}-{tag}-{remove}"));
+            let mut s = region_library(&dir, kind, name);
+            let id = s.active().unwrap();
+            let original = s.catalog.photo(id).unwrap().meta.regions.clone();
+            assert_eq!(original.len(), 1);
+            assert_eq!(original[0].kind, expected);
+            assert_eq!(original[0].name.as_deref(), name);
+            let folder = dir.path("portraits");
+            let before = std::fs::read(dir.path("portraits/a.xmp")).unwrap();
+            assert!(paths(&scan(&mut s, &folder), "metadata").is_empty(), "matching regions are not news");
+            if remove {
+                s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+            } else {
+                s.execute("photo.setRegion", &json!({"id": id.0, "index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.4, "y1": 0.4}})).unwrap();
+            }
+            assert_ne!(s.catalog.photo(id).unwrap().meta.regions, original);
+            assert_eq!(std::fs::read(dir.path("portraits/a.xmp")).unwrap(), before, "the catalog-only edit did not rewrite XMP");
+            // Direct scanning leaves the command's saved scan in place, so synchronization
+            // must discard that older result itself and agree with this fresh one.
+            let fresh = crate::sync::scan(&mut s, &folder, false).unwrap();
+            assert_eq!(fresh.metadata.iter().map(|p| p.id).collect::<Vec<_>>(), [id.0]);
+            let synced = s.execute("folder.synchronize", &json!({"path": folder, "readMetadata": true})).unwrap();
+            assert_eq!(synced["read"].as_u64(), Some(fresh.metadata.len() as u64), "cached and fresh synchronization agree: {kind}/{tag}: {synced}");
+            assert_eq!(s.catalog.photo(id).unwrap().meta.regions, original, "the sidecar's region and box are read back");
+        }
+    }
+}
+
+#[test]
+fn removing_a_user_region_refreshes_the_saved_scan() {
+    sync_after_region_edit_matches_a_fresh_scan(true);
+}
+
+#[test]
+fn resizing_a_user_region_refreshes_the_saved_scan() {
+    sync_after_region_edit_matches_a_fresh_scan(false);
+}
+
 /// A library holding `trip/a.png` and `trip/day1/b.png`, the session clock at a fixed past time.
 fn library(dir: &Scratch) -> Session {
     write_png(&dir.path("trip/a.png"), 1);
@@ -555,15 +621,24 @@ fn renamed_duplicates_are_each_relinked() {
 fn face_regions_found_meanwhile_leave_the_scan_current() {
     let dir = Scratch::new("faces");
     let mut s = library(&dir);
-    write_png(&dir.path("trip/c.png"), 3);
-    scan(&mut s, &dir.path("trip"));
-    // background face search adds a region to a photo of the folder
     let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
-    let mut meta = s.catalog.photo(a).unwrap().meta.clone();
-    meta.regions.push(lightcraft_meta::Region { rect: Default::default(), kind: lightcraft_meta::RegionKind::Face, name: None, description: None });
-    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id: a, meta: Box::new(meta) }).unwrap();
-    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "scanned": true})).unwrap();
-    assert_eq!(r["imported"], 1, "{r}");
+    let detected = |x| lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: x, y0: 0.2, x1: x + 0.2, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: Some(format!("{}test detector", crate::cmd::face_detect::MARK)),
+    };
+    // The detector can add, reposition or replace its own unnamed boxes without making the
+    // scan stale. Use its real provenance marker, not an unmarked box drawn by a person.
+    for (i, regions) in [vec![detected(0.1)], vec![detected(0.3), detected(0.6)], vec![]].into_iter().enumerate() {
+        write_png(&dir.path(&format!("trip/new-{i}.png")), i as u8 + 3);
+        scan(&mut s, &dir.path("trip"));
+        let mut meta = s.catalog.photo(a).unwrap().meta.clone();
+        meta.regions = regions;
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id: a, meta: Box::new(meta) }).unwrap();
+        let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "scanned": true})).unwrap();
+        assert_eq!(r["imported"], 1, "detector-only change {i} kept the saved scan current: {r}");
+    }
 }
 
 /// Synchronizing in halves, as the app does it: readied on the UI thread without touching the
