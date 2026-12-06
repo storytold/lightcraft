@@ -329,10 +329,15 @@ fn local_records_of_library_photos_files_are_forgotten() {
     let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
     let mut s = open(&lib, &clock);
     s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
-    std::fs::rename(&old, &new).unwrap();
+    // the files browsed at their new place while the old ones were still there (so browsing relinks nothing)
+    std::fs::create_dir_all(&new).unwrap();
+    for name in ["a.png", "b.png", "d.png"] {
+        std::fs::copy(old.join(name), new.join(name)).unwrap();
+    }
     // a file only browsed there, which the library doesn't have: its record is not doubled
     png(&new.join("c.png"), 3);
     s.execute("library.browse", &json!({"path": new.to_string_lossy()})).unwrap();
+    std::fs::remove_dir_all(&old).unwrap();
     let rated = s.catalog.photos().find(|p| p.local && p.file_name == "b.png").unwrap().id;
     s.selection = Selection::single(rated);
     s.execute("photo.rate", &json!({"rating": 3})).unwrap();
