@@ -32,7 +32,7 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     let main = h.view.ctx.clone();
     let shot = h.app.headless_screenshot(&main, true).unwrap();
     assert_eq!(paints.load(Ordering::SeqCst), before, "the CPU screenshot must not paint through the HDR callback");
-    assert!(!h.app.offscreen);
+    assert!(!h.app.drawing_offscreen);
     // and the photo is in it: the middle of the frame is not one flat surround colour
     let [w, hgt] = shot.size;
     let mut colours = std::collections::HashSet::new();

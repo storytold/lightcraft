@@ -42,6 +42,62 @@ fn camera_previews_are_kept_for_a_revisit_and_full_size_ones_are_not() {
     assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
 }
 
+#[test]
+fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
+    use lightcraft_develop::DenoiseModelPin;
+
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_, _| Some(Rgba8::new(16, 16))));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    let mut picked = raw.camera_defaults();
+    picked.enhance.denoise_model = Some(DenoiseModelPin { id: "example".into(), version: "1".into(), sha256: None });
+    raw.develop = Arc::new(picked.clone());
+    let id = raw.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
+    assert!(s.embedded_thumb_is_final(&raw));
+    assert_eq!(s.embedded_full_job(id, 8192).unwrap().run().quick, Some(QuickSource::Embedded));
+
+    let mut preset = picked.clone();
+    preset.light.exposure = 0.5;
+    raw.import_look = Some(Arc::new(preset.clone()));
+    raw.develop = Arc::new(preset);
+    assert!(!raw.is_edited());
+    assert!(!s.embedded_thumb_is_final(&raw), "the camera preview does not include the preset");
+
+    picked.enhance.denoise = 60.0;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(picked), label: "AI Denoise".into(), edited: None }).unwrap();
+    assert!(s.embedded_full_job(id, 8192).is_none(), "active denoising requires a render");
+}
+
+/// Issue #4255: a raw imported before Remove Hot Pixels existed has the box off, and one imported since
+/// has it on: either way its camera JPEG is the picture as imported, so the grid shows it and doesn't
+/// decode the raw for a thumbnail.
+#[test]
+fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
+    let mut s = crate::Session::new();
+    s.media.preview_loader =
+        Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    let imported_now = raw.camera_defaults();
+    assert!(imported_now.detail.nr_outliers, "a raw imported now has the box on");
+    let mut imported_before = imported_now.clone();
+    imported_before.detail.nr_outliers = false;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    for (settings, what) in [(imported_before, "imported before the box"), (imported_now, "imported now")] {
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(settings.clone()), label: "set".into(), edited: None }).unwrap();
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert!(crate::import::has_import_look(p), "{what}");
+        assert!(s.embedded_thumb_is_final(p), "{what}");
+        assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "{what}: the loupe's camera JPEG");
+        let mut edited = settings;
+        edited.light.exposure = 1.0;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
+        assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "{what}: an edit is still rendered");
+    }
+}
+
 /// A virtual copy shares its master's file and, unedited, its settings; its loupe stand-ins
 /// are its own all the same (CodeRabbit on #3080).
 #[test]

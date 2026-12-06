@@ -48,6 +48,11 @@ pub struct RenderJob {
     /// to a 64 px step) and the window would otherwise shrink the texture with 2-tap bilinear sampling, which blurs fine detail at
     /// small ratios and aliases it at large ones. The caches keep the full render.
     pub display_fit: Option<(usize, usize)>,
+    /// AI Defringe's correction of the source picture ([`crate::aidefringe`]), when it is on and the photo has one
+    /// (or, for an export, will make one).
+    pub ai_defringe: Option<crate::aidefringe::ForRender>,
+    /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
+    pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
 }
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
@@ -94,9 +99,32 @@ pub struct RenderResult {
     /// The result as a texture on the window's GPU device ([`RenderJob::on_screen`]); `rendered`
     /// then holds its histogram and an empty image.
     pub frame: Option<ScreenFrame>,
+    /// A slide job's result: the size in pixels of the photo's render the slide was composed
+    /// from, which sets where the slide's layout put the photo ([`RenderJob::with_slide`]).
+    pub slide_photo: Option<[usize; 2]>,
 }
 
 impl RenderJob {
+    /// Sample the selected curve's input using this job's source. Frontends start with a
+    /// thumbnail job to reuse the thumbnail-level source. No rendered thumbnail or view cache is read
+    /// or written; changing this curve or a later one retains the same diagnostic key.
+    pub fn with_curve_input(mut self, input: lightcraft_pipeline::curve_input::CurveInput) -> Self {
+        let salt = |c: lightcraft_pipeline::curve_input::CurveInput| (c as u64 + 1).wrapping_mul(0xa24b_aed4_963e_e407);
+        if let Some(previous) = self.curve_input {
+            self.key ^= previous.settings_key(&self.settings) ^ salt(previous);
+        } else {
+            self.key ^= self.settings.hash64();
+        }
+        self.key ^= input.settings_key(&self.settings) ^ salt(input);
+        self.curve_input = Some(input);
+        self.cache = None;
+        self.view_cache = None;
+        self.preview_cut = None;
+        self.slide = None;
+        self.display_fit = None;
+        self
+    }
+
     /// Render at draft quality (interactive drags). Gets its own result key.
     /// Shrink the full-quality result to fit `w × h` pixels with a Lanczos filter (see
     /// [`Self::display_fit`]). Gets its own result key, so a change of drawn size renders again.
@@ -219,6 +247,7 @@ impl RenderJob {
             quick: None,
             display: None,
             frame: None,
+            slide_photo: None,
         }
     }
 
@@ -238,6 +267,7 @@ impl RenderJob {
         let slide = self.slide.clone();
         let mut r = self.run_photo();
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
+            r.slide_photo = Some([rendered.image.width, rendered.image.height]);
             rendered.image = slide.compose(&rendered.image);
             rendered.deep = None;
         }
@@ -294,6 +324,7 @@ impl RenderJob {
                 quick: Some(QuickSource::Cached),
                 display: None,
                 frame: None,
+                slide_photo: None,
             };
         }
         if let Some((cache, key)) = &self.cache
@@ -313,6 +344,7 @@ impl RenderJob {
                 quick: None,
                 display: None,
                 frame: None,
+                slide_photo: None,
             };
         }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
@@ -334,6 +366,7 @@ impl RenderJob {
                 quick: None,
                 display: None,
                 frame: None,
+                slide_photo: None,
             };
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
@@ -348,7 +381,34 @@ impl RenderJob {
             Ok(source) => {
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
+                // …with AI Defringe's correction
+                let corrected = match &self.ai_defringe {
+                    Some(a) => match a.apply(src) {
+                        Ok(img) => Some(img),
+                        Err(e) => return self.failed(e),
+                    },
+                    None => None,
+                };
+                let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(self.info);
+                if let Some(input) = self.curve_input {
+                    // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
+                    let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered,
+                        gpu_fallback: None,
+                        loaded: (!was_loaded).then_some(source),
+                        quick: None,
+                        display: self.display.as_ref().map(|d| d.id()),
+                        frame: None,
+                        slide_photo: None,
+                    };
+                }
                 // Views and exports use the GPU when there is one (waiting for the device if it is
                 // still being created). Thumbnails (grid, filmstrip, preset and profile previews)
                 // use it once it is ready - ~20-30 % faster than the CPU at 256 px with six jobs
@@ -359,6 +419,22 @@ impl RenderJob {
                 // converted for the display below
                 let clip_view = self.request.overlay.is_clipping();
                 let request = if clip_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(e),
+                        gpu_fallback: None,
+                        loaded: None,
+                        quick: None,
+                        display: None,
+                        frame: None,
+                        slide_photo: None,
+                    };
+                }
                 let pixels_needed =
                     self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && self.request.quality == Quality::Full);
                 // (an HDR display job needs the pixels too: its HDR rendition is rendered beside them)
@@ -382,6 +458,7 @@ impl RenderJob {
                             quick: None,
                             display: None,
                             frame: Some(frame),
+                            slide_photo: None,
                         };
                     }
                     Some(OnScreen::Pixels(r)) => (r, None),
@@ -417,10 +494,18 @@ impl RenderJob {
                     }
                     _ => None,
                 };
-                if let Some((cache, key)) = &self.cache {
+                // A product can disappear after this job gets its key. Show the plain fallback, but
+                // keep it out of the slots reserved for the denoised render.
+                let missing_denoise = self.settings.denoise_amount() > 0.0
+                    && source.denoised.is_none()
+                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                if let Some((cache, key)) = &self.cache
+                    && !missing_denoise
+                {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
+                    && !missing_denoise
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
@@ -447,6 +532,7 @@ impl RenderJob {
                     quick: None,
                     display,
                     frame: None,
+                    slide_photo: None,
                 }
             }
             Err(e) => self.failed(e),

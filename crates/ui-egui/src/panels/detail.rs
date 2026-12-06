@@ -14,17 +14,24 @@ use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
+mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+pub(crate) mod host;
 mod info;
+mod lens_blur;
 mod look_ahead;
 mod masks;
 mod retouch;
 mod window;
 
+pub(crate) use brush::settle_wheel_edit;
+use brush::{brush_drag, brush_wheel};
+#[cfg(test)]
 pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
+pub(crate) use crop::crop_size_text;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
 #[cfg(test)]
@@ -48,10 +55,12 @@ use info::{
     preview_only_pill, quick_name,
 };
 pub(crate) use info::{draw_focus_point, failed_pill, loupe_pill, rendering_overdue};
+use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
 pub(crate) use look_ahead::{Prepare, look_ahead};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
+pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
 pub(crate) use window::overlay_supports_window;
 use window::{WindowCtx, WindowView, draw_window, request_window};
@@ -59,11 +68,20 @@ use window::{WindowCtx, WindowView, draw_window, request_window};
 /// An in-progress on-canvas gesture.
 #[derive(Clone, Debug)]
 pub enum Gesture {
+    /// Lens Blur's fixed focus shape: moving it (`handle` 0) or stretching it sideways (1) or
+    /// up and down (2), from `original` (where it was when the drag began).
+    LensBlurArea {
+        handle: u8,
+        original: lightcraft_develop::FocusArea,
+    },
     Brush {
         points: Vec<Point>,
         /// Pen pressure (0..1) at each point; empty when no pen pressure was reported (a mouse) or the
         /// brush's Pen Pressure switch is off.
         pressure: Vec<f32>,
+        /// A stroke whose effect shows while painting: when (app time) it last went to the photo and
+        /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
+        live: Option<(f64, usize)>,
     },
     Spot {
         points: Vec<Point>,
@@ -152,7 +170,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the full-screen preview shows the photo only: no tool overlays
     let right = if fullscreen { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_ref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
     let area = canvas.shrink(loupe_margin(fullscreen, crop_tool));
@@ -173,6 +191,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
+    brush_wheel(app, ui, &resp, right);
     let navigating = areas.iter().any(|&view_area| {
         let view_img = in_pane(view_area, img_rect);
         navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img)
@@ -376,7 +395,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, &resp, id);
+    loupe_context_menu(app, ui, &resp, id);
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -386,16 +405,17 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 }
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu.
-fn loupe_context_menu(app: &mut LightcraftApp, resp: &egui::Response, id: PhotoId) {
-    crate::widgets::context_menu(resp, |ui| {
-        crate::widgets::menu_button(ui, crate::i18n::tr("Zoom"), |ui| {
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId) {
+    use craft::ui::contract::Show as _;
+    host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
-                if ui.button(crate::i18n::tr(label)).clicked() {
+                if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
                     let _ = app.run(cmd, json!({}));
                 }
             }
         });
-        ui.separator();
+        craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
 }
@@ -526,7 +546,7 @@ fn neighbour_job(
     with_crop: bool,
 ) -> Option<lightcraft_engine::media::RenderJob> {
     let np = app.session.catalog.photo(nid)?;
-    let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, with_crop, np.embedded_lens.as_ref());
+    let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, with_crop, np.embedded_lens.as_deref());
     let na = nf.aspect() as f32;
     let nr = fit_rect(main_area, na, app.ui.zoom, output_px(&nf), ppp, app.ui.pan);
     let nw = app.ui.settings.prefetch_edge(nr.width().max(nr.height()) * ppp, output_px(&nf).into_iter().max().unwrap_or(1), texture_side);
@@ -640,7 +660,7 @@ fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, settled: bool, shown: 
 /// The pill over the photo (the After in two views; in the crop tool's wide margin, under it): the
 /// failure, or View Options' "Show message when loading or rendering photos".
 fn status_pill(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     app: &LightcraftApp,
     photo: &lightcraft_catalog::Photo,
     [canvas, over]: [Rect; 2],
@@ -754,11 +774,16 @@ struct ToolView<'a> {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if brush_drag(app, ui, resp, tv.right, map) {
+        return;
+    }
     match tv.right {
         RightPanel::Crop => crop_overlay(app, ui, resp, map, tv.frame, d, tv.id),
         RightPanel::Masking => mask_overlay(app, ui, resp, map, d),
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
+        RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
+        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map, d),
         _ => {
             // side by side / stacked: Before shows the same frame, so a click in its view (white
             // balance, colour samples, targeted adjustment) means the same point of the photo.
@@ -1015,7 +1040,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot
     match (&app.hdr_presenter, &tex.hdr) {
         // HDR display: an HDR edit's HDR rendition (a headless screenshot draws on the CPU,
         // which has no HDR callbacks: the SDR rendition)
-        (Some(hp), Some(px)) if !app.offscreen => hp.paint(&p.with_clip_rect(clip), image_rect, px),
+        (Some(hp), Some(px)) if !app.drawing_offscreen => hp.paint(&p.with_clip_rect(clip), image_rect, px),
         _ => {
             p.with_clip_rect(clip).image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
@@ -1158,6 +1183,83 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
+/// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
+/// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
+/// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
+/// Smoothness, Feather, a range's edges) keep them.
+pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
+    app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c))
+}
+
+/// Slider ids that change what the mask graphics show rather than the photo's look.
+fn shapes_graphics(id: &str) -> bool {
+    // The local scalar row uses a namespaced marker to own its edit; the overlay only needs the control id.
+    let id = id.strip_prefix("mask-local:").unwrap_or(id);
+    matches!(id, "refine" | "smoothness" | "edge" | "feather")
+}
+
+/// The mask the overlay shows, if any. One rule:
+/// overlay = O / Always, OR (the pointer on the mask's pin or on one of its component rows AND not
+/// adjusting), OR (Auto AND the mask has no settings). The pointer on the mask's own row (name, eye,
+/// menu) shows nothing: that is where its effect is judged, the eye switching it on and off. "Adjusting" is a slider at work ([`adjusting`], which hides every
+/// overlay in [`view_overlay`]) or a mask gesture (a handle or the gradient dragged, a brush
+/// stroke): hovering never shows the overlay while one runs, even with the pointer over the pin
+/// being dragged. A mask with settings (its own, or a preset's) never shows by itself, so its effect
+/// can be judged while it is placed or picked; a mask without settings shows what it selects, also
+/// while it is drawn (there is no effect to see yet). This replaces showing the overlay again on
+/// every new, picked or duplicated mask (#1800): that covered the photo exactly when the user
+/// judges a mask's effect; hovering one of its component rows or its pin, or O, shows it on request.
+pub(crate) fn overlay_mask<'a>(app: &LightcraftApp, d: &'a DevelopSettings) -> Option<&'a lightcraft_develop::Mask> {
+    if !mask_gesture(app)
+        && let Some(photo) = app.session.active()
+        && let Some(m) =
+            app.ui.mask_hover.or(app.ui.mask_hover_prev).filter(|(p, _)| *p == photo).and_then(|(_, id)| d.masks.iter().find(|m| m.id == id))
+    {
+        return Some(m);
+    }
+    let m = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))?;
+    overlay_shown(app, m).then_some(m)
+}
+
+/// Whether the selected mask `m`'s overlay shows (without hovering): O / Always, or Auto and `m`
+/// has no settings ([`overlay_mask`] has the whole rule).
+pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -> bool {
+    // (a mask O hid stays hidden though O showed another since)
+    if app.session.active().is_some_and(|photo| app.ui.mask_overlay_hidden.contains(&(photo, m.id))) {
+        return false;
+    }
+    app.ui.mask_overlay || !mask_has_settings(m)
+}
+
+/// Whether mask `m` changes the photo by itself: any adjustment off its default. (Its shape, Refine
+/// Edges included, is not a setting: it is what the overlay is for.)
+pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
+    m.adjust != lightcraft_develop::LocalAdjustments::default()
+}
+
+/// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
+/// stroke.
+pub(crate) fn mask_gesture(app: &LightcraftApp) -> bool {
+    matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::Brush { .. }))
+}
+
+/// Whether the selected mask `m` has an AI selection (an Object click or a description) still
+/// being computed. Meanwhile no overlay shows for it: a stand-in would look like the result.
+pub(crate) fn ai_computing(app: &LightcraftApp, m: &lightcraft_develop::Mask) -> bool {
+    app.session.segmenter.busy() && ai_unfinished(m)
+}
+
+/// Whether mask `m` has an AI selection without its result yet.
+fn ai_unfinished(m: &lightcraft_develop::Mask) -> bool {
+    m.components.iter().any(|c| matches!(&c.shape, MaskShape::Prompt { seg: None, .. } | MaskShape::Object { seg: None, .. }))
+}
+
+/// Whether the all-masks overlay can show: some visible mask has a shape, and none has an AI
+/// selection still being computed (`busy`), whose stand-in would look like the result.
+pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
+    d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
+}
+
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
@@ -1172,19 +1274,22 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     {
         return o;
     }
+    // a slider at work: the effect shows, not the overlay (it returns afterwards)
+    let shown = !adjusting(app);
     // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
-    // so the shortcut is not shadowed by the always-on single-mask overlay.
-    if app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(|m| m.visible && !m.components.is_empty()) {
+    // so the shortcut is not shadowed by the single-mask overlay.
+    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && all_masks_showable(d, app.session.segmenter.busy()) {
         return Overlay::AllMasks {
             view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
             color: app.ui.mask_overlay_color,
             opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
         };
     }
-    if app.ui.right == RightPanel::Masking
-        && app.ui.mask_overlay
-        && let Some(m) = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))
+    if shown
+        && app.ui.right == RightPanel::Masking
+        && let Some(m) = overlay_mask(app, d)
         && !m.components.is_empty()
+        && !ai_computing(app, m)
     {
         return Overlay::Mask {
             id: m.id.min(u16::MAX as u32) as u16,
@@ -1197,7 +1302,14 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);
     }
     let edit = app.ui.right == RightPanel::Edit;
-    if edit && app.ui.point_color_visualize && app.ui.flyout_open("pointColor") && app.ui.point_color < d.point_colors.len() {
+    // (a B&W photo's mixer shows its B&W mix, not Point Color)
+    if edit
+        && app.ui.point_color_visualize
+        && app.ui.flyout_open("mixer")
+        && app.ui.mixer_tab == "point"
+        && !crate::is_bw(d)
+        && app.ui.point_color < d.point_colors.len()
+    {
         return Overlay::PointColorRange(app.ui.point_color as u8);
     }
     if edit && app.ui.hdr_visualize && d.hdr.enabled {
