@@ -5236,5 +5236,8 @@
   "Auto-Tag Selected Photo": "Automatiškai priskirti vietą pasirinktai nuotraukai",
   "Load Another Tracklog…": "Įkelti kitą GPS maršrutą…",
   "Tagged 1 photo from the tracklog": "Pagal GPS maršrutą vieta priskirta 1 nuotraukai",
-  "Load Tracklog": "Įkelti GPS maršrutą"
+  "Load Tracklog": "Įkelti GPS maršrutą",
+  "Check Again": "Tikrinti dar kartą",
+  "Restart to Update": "Paleisti iš naujo ir atnaujinti",
+  "No backup copy": "Nėra atsarginės kopijos"
 }
