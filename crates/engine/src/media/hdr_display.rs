@@ -3,7 +3,7 @@
 //! [`Rendered::deep`](lightcraft_pipeline::Rendered::deep), next to the usual 8-bit SDR rendition
 //! the histogram, overlays and previews use. The window paints it (`lightcraft-hdr-display`).
 
-use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, Quality, RenderRequest};
+use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, RenderRequest};
 use lightcraft_raster::Rgb32f;
 
 use super::render::{RenderJob, develop};
@@ -49,9 +49,6 @@ pub(super) fn rendition(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
 ) -> Option<DeepImage> {
-    if request.quality == Quality::Draft {
-        return None;
-    }
     let hreq = RenderRequest {
         depth: OutputDepth::F32Hdr,
         space: lightcraft_pipeline::OutputSpace::Srgb,
