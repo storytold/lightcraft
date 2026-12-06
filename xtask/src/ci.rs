@@ -1,7 +1,7 @@
 use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
-use super::{Command, Path, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run};
+use super::{Command, Path, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard};
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
@@ -60,11 +60,15 @@ pub(crate) fn total_ram_gb() -> Option<u64> {
 
 /// The targets the test runs build: no examples (clippy `--all-targets` still checks them).
 /// Doctests run on their own, [`doctests`]: nextest can't run them.
-const TEST_TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
+pub(crate) const TEST_TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 
 /// `args` followed by [`TEST_TARGETS`].
 fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
     args.iter().copied().chain(TEST_TARGETS).collect()
+}
+
+fn nextest_requested() -> bool {
+    std::env::var_os("LIGHTCRAFT_NEXTEST").is_some_and(|v| v == "1")
 }
 
 /// Whether the tests run under `cargo nextest`: only when `LIGHTCRAFT_NEXTEST=1` asks for it and
@@ -75,7 +79,7 @@ fn with_test_targets<'a>(args: &[&'a str]) -> Vec<&'a str> {
 fn nextest() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
-        if std::env::var_os("LIGHTCRAFT_NEXTEST").is_none_or(|v| v != "1") {
+        if !nextest_requested() {
             return false;
         }
         let found = cargo()
@@ -113,50 +117,16 @@ fn doctests() -> (Command, String) {
 /// artifacts from `ci`'s workspace build, so it would recompile ~130 crates. Doc tests are left to
 /// the full `ci`.
 fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, skip_log: &Path) -> Result<(), String> {
-    let manifests: std::collections::BTreeMap<String, String> = metadata()?["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p["manifest_path"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
-        .filter(|(_, name)| packages.contains(name))
-        .collect();
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
-    eprintln!("$ {what} (then the test binaries of {})", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
-    let out = cargo()
-        .args(with_test_targets(&["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]))
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{what}: exited with {}", out.status));
-    }
-    let mut binaries = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
-            continue;
-        }
-        let (Some(exe), Some(manifest)) = (msg["executable"].as_str(), msg["manifest_path"].as_str()) else { continue };
-        if let Some(name) = manifests.get(manifest) {
-            binaries.push((name.clone(), manifest.to_owned(), exe.to_owned()));
-        }
-    }
+    let binaries: Vec<_> = shard::test_binaries()?.into_iter().filter(|b| packages.contains(&b.package)).collect();
     if binaries.is_empty() {
         println!("no test binaries in {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
         return Ok(());
     }
     let mut failed = Vec::new();
-    for (name, manifest, exe) in &binaries {
-        let dir = Path::new(manifest).parent().unwrap_or(root);
-        let mut c = Command::new(exe);
-        c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", name).env(ci_report::SKIP_LOG_ENV, skip_log);
-        if std::env::var_os("RUST_TEST_THREADS").is_none() {
-            // as the cargo runs of ci (`cargo()`): more threads make the frame-budget tests flaky
-            c.env("RUST_TEST_THREADS", std::thread::available_parallelism().map_or(4, |n| n.get()).min(4).to_string());
-        }
-        let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if run(c, &format!("{name}: {file}")).is_err() {
-            failed.push(format!("{name} ({file})"));
+    for binary in &binaries {
+        let file = Path::new(&binary.exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        if run(shard::test_command(root, binary, skip_log), &format!("{}: {file}", binary.package)).is_err() {
+            failed.push(format!("{} ({file})", binary.package));
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
@@ -199,17 +169,33 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
     let quick = args.contains(&"--quick");
+    let lint = args.contains(&"--lint");
     let base_at = args.iter().position(|a| *a == "--base");
     let base = base_at.map(|i| args.get(i + 1).copied().ok_or("ci: --base needs a ref")).transpose()?;
-    let unknown = args
-        .iter()
-        .enumerate()
-        .find(|(i, a)| !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base") && base_at.is_none_or(|b| *i != b + 1));
+    let shard_at = args.iter().position(|a| *a == "--shard");
+    let shard =
+        shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
+    let unknown = args.iter().enumerate().find(|(i, a)| {
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard")
+            && base_at.is_none_or(|b| *i != b + 1)
+            && shard_at.is_none_or(|s| *i != s + 1)
+    });
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
     }
     if base.is_some() && !quick {
         return Err("ci: --base only applies to --quick".into());
+    }
+    // the gate's lint leg and its test shards each run part of a full ci, never with the other or
+    // with --quick's or --hardware's own choice of steps
+    let parts = [lint, shard.is_some(), quick, hardware].iter().filter(|p| **p).count();
+    if (lint || shard.is_some()) && parts > 1 {
+        return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
+    }
+    if shard.is_some() && nextest_requested() {
+        eprintln!(
+            "note: --shard runs the tests under cargo test (a shard owns module paths, not nextest partitions): LIGHTCRAFT_NEXTEST=1 is ignored"
+        );
     }
     let root = root();
     let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
@@ -299,7 +285,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "test",
             Box::new(|| match &plan {
                 Some(p) if !p.workspace_wide => test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
-                _ => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
+                // shard 1 also runs the doctests, as the probe and the translation gaps below
+                _ => match shard {
+                    Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
+                        .and_then(|()| if s.k == 1 { test(doctests(), "test") } else { Ok(()) }),
+                    None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
+                },
             }),
         ),
     ];
@@ -347,6 +338,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             None => steps.push(("wasm", Box::new(cmd_wasm))),
         }
     }
+    // The lint leg keeps feature-enabled HEIF tests; shards only split the workspace test step.
+    if lint {
+        steps.retain(|(name, _)| *name != "test");
+    } else if shard.is_some() {
+        steps.retain(|(name, _)| *name == "test");
+    }
 
     let mut results = Vec::new();
     let mut failure = None;
@@ -356,7 +353,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         let r = f();
         let status = if r.is_ok() { "ok" } else { "fail" };
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" && plan.is_none() {
+        if *name == "test" && plan.is_none() && shard.is_none_or(|s| s.k == 1) {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
             translation_gaps();
@@ -367,7 +364,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         }
     }
     if gpu.borrow().is_null() {
-        let why = if plan.is_some() { "not probed: --quick" } else { "not probed: the test step did not run" };
+        let why = match shard {
+            _ if plan.is_some() => "not probed: --quick",
+            Some(_) => "not probed: shard 1 probes",
+            None => "not probed: the test step did not run",
+        };
         *gpu.borrow_mut() = serde_json::json!({"error": why});
     }
     let done: Vec<&str> = steps.iter().take(results.len()).map(|(n, _)| *n).collect();
