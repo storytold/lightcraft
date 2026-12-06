@@ -5243,5 +5243,8 @@
   "No label": "Be žymos",
   "Move region": "Perkelti sritį",
   "Hide this face": "Slėpti šį veidą",
-  "Confirm all above": "Patvirtinti visus pirmiau esančius"
+  "Confirm all above": "Patvirtinti visus pirmiau esančius",
+  "Only 0 photos": "Atitinka 0 nuotraukų",
+  "A clean-room, pure-Rust photo library and raw developer.": "Savarankiškai nuo pradžių sukurta nuotraukų biblioteka ir RAW failų ryškintuvas, parašytas vien „Rust“ kalba.",
+  "Photo has no GPS coordinates": "Nuotrauka neturi GPS koordinačių."
 }
