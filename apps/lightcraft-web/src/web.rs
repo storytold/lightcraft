@@ -131,7 +131,13 @@ async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys
 /// Show the browser's open dialog; picked files are imported asynchronously.
 fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Context) {
     let Some(doc) = window().and_then(|w| w.document()) else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_multiple(true);
     input.set_accept(&accept_list());
@@ -461,7 +467,10 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         let known: std::collections::HashSet<String> = b
             .list("thumbs")
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| {
+                log::warn!("listing cached thumbnails: {e}");
+                Vec::new()
+            })
             .into_iter()
             .filter(|n| n.ends_with(".jpg"))
             .map(|n| n.trim_end_matches(".jpg").to_string())
@@ -599,7 +608,14 @@ impl WebApp {
         app.try_install_framework(&cc.egui_ctx)?;
         let ui_written = files.get("ui.json").unwrap_or_default();
         // an arrangement from an older docking version starts again from the default
-        let mut saved = serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_default();
+        let mut saved = if ui_written.is_empty() {
+            serde_json::Value::default()
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_else(|e| {
+                log::warn!("ui.json is unreadable, using the default arrangement: {e}");
+                serde_json::Value::default()
+            })
+        };
         if let Some(fields) = saved.as_object_mut() {
             lightcraft_ui_egui::docking::drop_outdated(fields);
             // a stored ui.json means an installation that has been run: due What's New, never
@@ -939,7 +955,13 @@ impl eframe::App for WebApp {
 /// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
 /// as before.
 fn install_browser_language() {
-    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };
+    let navigator = match js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) {
+        Ok(navigator) => navigator,
+        Err(e) => {
+            log::warn!("reading navigator: {e:?}");
+            return;
+        }
+    };
     let mut tags: Vec<String> = Vec::new();
     if let Ok(languages) = js_sys::Reflect::get(&navigator, &"languages".into())
         && let Some(languages) = languages.dyn_ref::<js_sys::Array>()
