@@ -47,12 +47,30 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        let p = p?;
+        match std::fs::read_to_string(&p) {
+            Ok(text) => WindowRenderer::parse(&text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", p.display());
+                }
+                None
+            }
+        }
+    }
+    fn remove_marker(m: &std::path::Path) {
+        if let Err(e) = std::fs::remove_file(m)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("window: could not remove {}: {e}", m.display());
+        }
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(d)
+        {
+            log::warn!("window: could not create {}: {e}", d.display());
         }
         // on disk before the driver is touched: a driver fault can take the machine down with it
         let written = std::fs::File::create(&p).and_then(|mut f| {
@@ -67,7 +85,7 @@ impl Files {
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
         let r = Self::read(Some(m.clone()));
-        let _ = std::fs::remove_file(m);
+        Self::remove_marker(&m);
         r
     }
     /// Before the window opens: record what is being started.
@@ -77,7 +95,7 @@ impl Files {
     /// The window's renderer is up: clear the marker and (Windows) remember it.
     pub fn started(&self, r: WindowRenderer) {
         if let Some(m) = self.marker() {
-            let _ = std::fs::remove_file(m);
+            Self::remove_marker(&m);
         }
         if cfg!(windows) {
             Self::write(self.remembered(), r);
