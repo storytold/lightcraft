@@ -1182,6 +1182,7 @@ fn denoise_serve_runs_tiles_for_another_computer() {
         tile: 64,
         overlap: 16,
         gain: Gain::None,
+        format: Default::default(),
     };
     let onnx = dir.join("model.onnx");
     std::fs::write(&onnx, lightcraft_denoise::synthetic::unet_onnx(64, 8, 2, 7)).unwrap();

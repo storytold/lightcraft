@@ -70,6 +70,7 @@ fn manifest(id: &str) -> DenoiserManifest {
         tile: 64,
         overlap: 16,
         gain: Gain::None,
+        format: Default::default(),
     }
 }
 
@@ -442,6 +443,55 @@ fn inspecting_another_apps_model_folder_says_what_is_missing() {
     let e = inspect();
     assert!(e.contains("not a denoise-model manifest") && e.contains("docs/denoise.md"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The local file paths take ONNX models only: a manifest beside an `.onnx` that declares another format is refused by
+/// both `inspect` and `install`, before anything is loaded, while the same manifest saying ONNX is accepted.
+#[test]
+fn a_local_model_whose_manifest_is_not_onnx_is_refused_by_inspect_and_install() {
+    let mut x = setup("local-format", false);
+    let path = model_files(&x.dir, "not-onnx");
+    let loads = Arc::new(AtomicUsize::new(0));
+    let counted = loads.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Err("the loader is never reached".into())
+    });
+    let mut m = manifest("not-onnx");
+    m.format = lightcraft_denoise::manifest::ModelFormat::NonlocalMatchFilter;
+    std::fs::write(path.with_file_name("denoise-model.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    let e = x.s.execute("denoise.models.inspect", &json!({"path": path})).unwrap_err().to_string();
+    assert!(e.contains("not ONNX"), "{e}");
+    let e = x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true})).unwrap_err().to_string();
+    assert!(e.contains("not ONNX"), "{e}");
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+    assert!(!x.dir.join("denoise-models/not-onnx").exists(), "nothing is installed");
+    m.format = lightcraft_denoise::manifest::ModelFormat::Onnx;
+    std::fs::write(path.with_file_name("denoise-model.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    assert_eq!(x.s.execute("denoise.models.inspect", &json!({"path": path})).unwrap()["model"]["id"], "not-onnx");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Another process installing the same model id holds its lock: this installation is refused before it creates or
+/// cleans up anything in the model's folder, and goes ahead once the lock is let go.
+#[test]
+fn installing_a_model_another_process_is_installing_is_refused() {
+    let mut x = setup("install-lock", false);
+    let path = model_files(&x.dir, "stand-in");
+    let models = x.dir.join("denoise-models");
+    std::fs::create_dir_all(&models).unwrap();
+    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(models.join(".stand-in.installing")).unwrap();
+    other.try_lock().unwrap();
+    let e = x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true})).unwrap_err().to_string();
+    assert!(e.contains("being installed"), "{e}");
+    assert!(!models.join("stand-in").exists(), "nothing was created, so nothing of the other installation is cleaned up");
+    other.unlock().unwrap();
+    drop(other);
+    x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true})).unwrap();
+    assert!(models.join("stand-in/model.onnx").is_file());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

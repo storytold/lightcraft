@@ -62,6 +62,31 @@ pub struct DenoiserManifest {
     /// Cells neighbouring tiles share; the picture is blended across them.
     pub overlap: u32,
     pub gain: Gain,
+    /// What the model file is, and so what runs it (an `.onnx` file when not given).
+    #[serde(default)]
+    pub format: ModelFormat,
+}
+
+/// What a model file is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelFormat {
+    /// An ONNX network in the operator subset the denoise runners read (`model.onnx`).
+    #[default]
+    Onnx,
+    /// The nonlocal matching-and-filtering raw denoiser's PyTorch checkpoint (`model.ckpt`): the network is LightCraft's
+    /// own description of it (`lightcraft_denoise::nlmf`), the file gives its weights.
+    NonlocalMatchFilter,
+}
+
+impl ModelFormat {
+    /// The name of the model file in an installed model's folder.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            ModelFormat::Onnx => "model.onnx",
+            ModelFormat::NonlocalMatchFilter => "model.ckpt",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -167,6 +192,7 @@ mod tests {
             tile: 512,
             overlap: 64,
             gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
+            format: Default::default(),
         }
     }
 

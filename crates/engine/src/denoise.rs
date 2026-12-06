@@ -39,6 +39,8 @@ use crate::{Selection, Session};
 mod builtin;
 mod gpu;
 mod model;
+#[cfg(feature = "denoise")]
+mod nlmf;
 mod products;
 mod session;
 mod settings;
