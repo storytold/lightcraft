@@ -384,5 +384,10 @@
   "Keyword slot {n}, empty": "Raktažodžio vieta {n} – tuščia",
   "All {n} selected photos get this time.": "Visoms {n} pasirinktoms nuotraukoms bus nustatytas šis laikas.",
   "{next} was not imported: {e}": "Nepavyko importuoti „{next}“: {e}",
-  "within {d} of {lat}, {lon}": "ne toliau kaip per {d} nuo taško {lat}, {lon}"
+  "within {d} of {lat}, {lon}": "ne toliau kaip per {d} nuo taško {lat}, {lon}",
+  "by {developer}": "Kūrėjas: {developer}",
+  "All releases are listed at {url}": "Visos versijos pateikiamos adresu {url}",
+  "{app} {version} follows the version chosen in the launcher, so it does not update itself.": "„{app}“ {version} versiją valdo paleidimo programa, todėl ji pati nesinaujina.",
+  "{app} updated to {version}.": "„{app}“ atnaujinta iki versijos {version}.",
+  "{app} {version} is the newest version available.": "Naudojama naujausia „{app}“ versija ({version})."
 }
