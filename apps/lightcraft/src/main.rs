@@ -213,7 +213,13 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
         // translucent UI layers (disabled panels, modal dimming) must not reveal the desktop.
-        egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
+        let background = egui::Color32::from_rgb(12, 12, 12);
+        if self.0.hdr_presenter.is_some() {
+            // The HDR window blends and clears in linear light.
+            egui::Rgba::from(background).to_array()
+        } else {
+            background.to_normalized_gamma_f32()
+        }
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.0.drain_ui_completions(ctx);
