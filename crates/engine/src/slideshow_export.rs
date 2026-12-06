@@ -512,9 +512,12 @@ impl Prepared {
             return Err("no slide could be rendered".into());
         }
         let catalog = if self.request.settings.full_screen { " /PageMode /FullScreen" } else { "" };
-        let file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
-        file.sync_all().map_err(|e| format!("PDF: {e}"))?;
-        let bytes = file.metadata().map_err(|e| format!("PDF: {e}"))?.len();
+        // close the file before the rename below; renaming an open file can fail on Windows
+        let bytes = {
+            let file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
+            file.sync_all().map_err(|e| format!("PDF: {e}"))?;
+            file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
+        };
         part.commit(&self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Pdf, pages, skipped, warnings);
