@@ -117,13 +117,14 @@ fn add_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = name_param(p, C)?;
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
+    let rect = lightcraft_geom::Rect::new(x, y, x1, y1);
+    // Two faces with the same box cannot be told apart by `faces.remove`'s index + box target:
+    // after the first is removed the second moves into its index and matches too. Keep boxes unique.
+    if meta.regions.iter().any(|region| region.kind == lightcraft_meta::RegionKind::Face && region.rect == rect) {
+        return Err(bad(C, "a face with this box already exists in the photo"));
+    }
     let index = meta.regions.len();
-    meta.regions.push(lightcraft_meta::Region {
-        rect: lightcraft_geom::Rect::new(x, y, x1, y1),
-        kind: lightcraft_meta::RegionKind::Face,
-        name: name.clone(),
-        description: None,
-    });
+    meta.regions.push(lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: name.clone(), description: None });
     s.commit("Add Face", Op::SetMeta { id, meta: Box::new(meta) })?;
     s.skip_auto_write = true;
     Ok(json!({"id": id.0, "index": index, "name": name}))
@@ -1282,7 +1283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Face",
             [],
             None,
-            "{id?, rect: [x, y, w, h], name?} → {id, index, name} — draw one face region by hand (normalized 0..1 in the photo's upright frame, wholly inside the photo; a box outside it is refused, never clamped); undoable; the sidecar is not touched",
+            "{id?, rect: [x, y, w, h], name?} → {id, index, name} — draw one face region by hand (normalized 0..1 in the photo's upright frame, wholly inside the photo; a box outside it or equal to an existing face's box is refused, never clamped); undoable; the sidecar is not touched",
             super::always,
             add_face
         ),

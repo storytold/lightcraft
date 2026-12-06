@@ -734,6 +734,25 @@ fn face_add_uses_the_active_photo_and_leaves_the_face_unnamed() {
     assert!(s.catalog.photo(active).unwrap().meta.regions[before].name.is_none());
 }
 
+/// Two face boxes cannot be identical: `faces.remove`'s index + box target would otherwise match
+/// the second face after the first is removed and delete both in turn.
+#[test]
+fn face_add_rejects_a_box_that_already_exists() {
+    let mut s = Session::with_demo();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![]);
+    let rect = [0.1, 0.2, 0.25, 0.4];
+    s.execute("faces.add", &json!({"id": a.0, "rect": rect, "name": "Ann"})).unwrap();
+    let snapshot = s.catalog.to_snapshot();
+    let undo = s.undo.len();
+    let err = s.execute("faces.add", &json!({"id": a.0, "rect": rect, "name": "Copy"})).unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(s.catalog.to_snapshot(), snapshot, "the duplicate adds nothing");
+    assert_eq!(s.undo.len(), undo, "the duplicate adds no undo step");
+    s.execute("faces.remove", &json!({"id": a.0, "index": 0, "rect": rect})).unwrap();
+    assert!(s.catalog.photo(a).unwrap().meta.regions.is_empty(), "removing the first face removes exactly one");
+}
+
 /// A bad box (missing, the wrong shape, not numbers, empty, outside 0..1), a bad name or an
 /// unknown photo is an error that leaves the catalog exactly as it was.
 #[test]
