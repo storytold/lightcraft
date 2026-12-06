@@ -249,6 +249,15 @@ pub(crate) fn framework_host(language: Locale) -> Option<std::sync::Arc<craft::h
         .clone()
 }
 
+/// The host English frames get: no catalogs, so the framework's words stay its own, but it names the app, so the
+/// framework's `{app}` words (Settings › AI Agents: "When LightCraft is closed") don't come out blank. Kept, as
+/// [`framework_host`]'s are: a new host is a new generation.
+pub(crate) fn english_host() -> std::sync::Arc<craft::host::Host> {
+    static HOST: std::sync::OnceLock<std::sync::Arc<craft::host::Host>> = std::sync::OnceLock::new();
+    let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+    std::sync::Arc::clone(HOST.get_or_init(|| std::sync::Arc::new(craft::host::Host::builder(app).build())))
+}
+
 /// The application name the framework's `{app}` words stand for.
 const APP_NAME: &str = "LightCraft";
 
