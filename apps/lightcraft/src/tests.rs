@@ -711,6 +711,195 @@ fn explorer_select_quotes_the_path() {
     assert_eq!(args, [r#"/select,"C:\My Photos\a.jpg""#]);
 }
 
+/// Issue #4652: Linux reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file
+/// manager selects the file instead of opening its folder.
+#[test]
+fn file_uris_encode_for_show_items() {
+    assert_eq!(file_uri("/photos/IMG_0001.CR3"), "file:///photos/IMG_0001.CR3");
+    assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
+    assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
+    assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+}
+
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). Absolute paths stay byte-identical,
+/// and a missing file still resolves (no `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(uri.starts_with("file:///"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.ends_with("/settings/logs/lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(missing.starts_with("file:///"), "missing file must still resolve, got {missing}");
+    assert!(missing.ends_with("/nowhere-lightcraft-relative/a%20b.jpg"), "got {missing}");
+    assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+    assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &str| {
+        opened.borrow_mut().push(dir.to_string());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow()[0].ends_with("nowhere-lightcraft-relative"), "got {}", opened.borrow()[0]);
+    assert!(opened.borrow()[0].starts_with('/'), "fallback must be resolved, got {}", opened.borrow()[0]);
+}
+
+/// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
+/// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
+/// would otherwise cost two reply timeouts on one UI command).
+#[test]
+fn batch_reveal_falls_back_without_a_second_show_items() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::{Cell, RefCell};
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let paths = ["/nowhere-lightcraft-batch/a.jpg", "/nowhere-lightcraft-batch/b.jpg"].map(String::from);
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
+    assert_eq!(opened.borrow().as_slice(), ["/nowhere-lightcraft-batch"]);
+}
+
+/// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+/// A still-pending activation timeout (a slowly starting file manager, review on #4653) counts
+/// as asked: no fallback, so the manager's own window is not doubled by the parent folder. A
+/// terminal `TimedOut` reply is a different failure: the bus dropped the request, so it falls
+/// back (see `terminal_activation_timeout_falls_back_to_the_folder`).
+#[test]
+fn single_reveal_selects_or_falls_back_to_its_parent() {
+    use platform::{parent_dir_for, reveal_files_with, reveal_one_with};
+    use std::cell::{Cell, RefCell};
+    // success: selected, no folder opened
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-single/a.jpg",
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert!(opened.borrow().is_empty());
+    // failure: one attempt, then the parent opens
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-single/a.jpg",
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-single/a.jpg")]);
+    // timeout while the manager starts: asked, no second window via the fallback
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-single/a.jpg",
+        |_: &[String]| Err("org.freedesktop.DBus.Error.Timeout: timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert!(opened.borrow().is_empty());
+    // batch timeout: likewise asked, the first folder is not opened as well
+    let opened = RefCell::new(Vec::new());
+    let paths = ["/nowhere-lightcraft-batch/a.jpg", "/nowhere-lightcraft-batch/b.jpg"].map(String::from);
+    let ok = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("method call timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert!(opened.borrow().is_empty());
+}
+
+/// Review on #4661: a terminal `org.freedesktop.DBus.Error.TimedOut` reply means the bus dropped
+/// the queued `ShowItems` without delivering it, so no window opens — unlike a still-pending
+/// activation timeout, it falls back to the folder. The D-Bus error name (not only "timed out"
+/// text) decides.
+#[test]
+fn terminal_activation_timeout_falls_back_to_the_folder() {
+    use platform::{parent_dir_for, reveal_files_with, reveal_one_with};
+    use std::cell::RefCell;
+    // single reveal opens the parent, not nothing
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        "/nowhere-lightcraft-terminal/a.jpg",
+        |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for("/nowhere-lightcraft-terminal/a.jpg")]);
+    // batch reveal opens the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["/nowhere-lightcraft-terminal/a.jpg", "/nowhere-lightcraft-terminal/b.jpg"].map(String::from);
+    let ok = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("org.freedesktop.DBus.Error.TimedOut: Activation of org.freedesktop.FileManager1 timed out".to_string()),
+        |dir: &str| {
+            opened.borrow_mut().push(dir.to_string());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().as_slice(), ["/nowhere-lightcraft-terminal"]);
+}
+
 #[test]
 fn a_control_port_that_is_not_a_number_is_ignored() {
     assert_eq!(control_port_from("--control", Some("7980".into())), Some(7980));
