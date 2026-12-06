@@ -367,5 +367,6 @@
   "Licence: {licence}": "Licencija: {licence}",
   "{name} ({version})": "{name} (versija {version})",
   "{name} (unavailable)": "{name} (nepasiekiamas)",
-  "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.": "Parodo modelio {} naudojimo sąlygas, tada jį atsisiunčia iš {host}, įdiegia ir nustato kaip numatytąjį. Daugiau nieko nesiunčiama."
+  "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.": "Parodo modelio {} naudojimo sąlygas, tada jį atsisiunčia iš {host}, įdiegia ir nustato kaip numatytąjį. Daugiau nieko nesiunčiama.",
+  "{used} of {total} photos included": "Įtraukta {used} iš {total} nuotraukų"
 }
