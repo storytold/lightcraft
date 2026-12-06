@@ -361,9 +361,11 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
 /// The Masking tool on the photo: outlines and handles of the selected mask, a pin per mask
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
-pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
+///
+/// `clip` is the pane the photo shows in: side by side, only the After pane, so nothing is drawn
+/// or grabbable on the Before pane.
+pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings, clip: Rect) {
     let active = app.session.active_mask;
-    let clip = app.canvas_rect.unwrap_or(map.rect);
     let mut painter = ui.painter_at(clip);
     // a slider at work: no lines, handles or pins over the effect
     if adjusting(app) {
@@ -397,8 +399,11 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
             {
                 let q = map.screen(at);
                 pin(&pins, q, sel);
-                register(ui, format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
-                grips.push((m.id, ci, 0, q));
+                // a pin outside the pane is invisible, so it must not stay grabbable either
+                if clip.contains(q) {
+                    register(ui, format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                    grips.push((m.id, ci, 0, q));
+                }
             }
         }
     }
@@ -448,37 +453,35 @@ fn component_outline(
     let stroke_a: u8 = if sel { 230 } else { 170 };
     match shape {
         MaskShape::Radial { center, rx, ry, angle, .. } => {
-            let pts: Vec<Pos2> = (0..64)
-                .map(|i| {
-                    let a = i as f64 / 64.0 * std::f64::consts::TAU;
-                    let (s, co) = angle.to_radians().sin_cos();
-                    let (x, y) = (rx * a.cos(), ry * a.sin());
-                    let l = frame_long_norm(map);
-                    map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1))
-                })
-                .collect();
-            p.add(egui::Shape::closed_line(pts, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+            for run in radial_outline(map, *center, *rx, *ry, *angle) {
+                p.add(egui::Shape::line(run, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+            }
 
             if sel {
-                let l = frame_long_norm(map);
+                // a grip the warp can't place, or that falls outside the pane, is not drawn or grabbable
+                let on_pane = |n: Point| map.try_screen(n).filter(|q| p.clip_rect().contains(*q));
                 for (i, a_deg) in [0.0_f64, 90.0_f64, 180.0_f64, 270.0_f64].into_iter().enumerate() {
-                    let a_local = a_deg.to_radians();
-                    let (s, co) = angle.to_radians().sin_cos();
-                    let (x, y) = (rx * a_local.cos(), ry * a_local.sin());
-                    let q = map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1));
+                    let Some(q) = on_pane(ellipse_point(map, *center, *rx, *ry, *angle, a_deg.to_radians())) else {
+                        continue;
+                    };
                     p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
                     register(ui, format!("maskHandle:{}:{ci}:{}", mask, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
                     grips.push((mask, ci, i as u8 + 1, q));
                 }
 
+                let l = frame_long_norm(map);
                 let (s, co) = angle.to_radians().sin_cos();
                 let rot_r = rx + 0.08;
-                let rot_q = map.screen(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
-                let h1_q = map.screen(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
-                p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
-                p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
-                register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
-                grips.push((mask, ci, 5, rot_q));
+                let rot_q = on_pane(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
+                let h1_q = on_pane(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
+                if let Some(rot_q) = rot_q {
+                    if let Some(h1_q) = h1_q {
+                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                    }
+                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                    register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
+                    grips.push((mask, ci, 5, rot_q));
+                }
             }
         }
         MaskShape::Linear { start, end } => {
@@ -490,7 +493,7 @@ fn component_outline(
                 }
             }
             if sel {
-                for (i, q) in [a, b].iter().enumerate() {
+                for (i, q) in [a, b].iter().enumerate().filter(|(_, q)| p.clip_rect().contains(**q)) {
                     p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
                     register(ui, format!("maskHandle:{}:{ci}:{i}", mask), Rect::from_center_size(*q, vec2(14.0, 14.0)));
                     grips.push((mask, ci, i as u8 + 1, *q));
@@ -499,6 +502,26 @@ fn component_outline(
         }
         _ => {}
     }
+}
+
+/// The point of a radial's ellipse at parameter `a` (radians), in normalized coordinates: the
+/// radii are in long-edge units and the ellipse is turned by `angle` degrees.
+fn ellipse_point(map: &CanvasMap, center: Point, rx: f64, ry: f64, angle: f64, a: f64) -> Point {
+    let (s, co) = angle.to_radians().sin_cos();
+    let (x, y) = (rx * a.cos(), ry * a.sin());
+    let l = frame_long_norm(map);
+    Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)
+}
+
+/// A radial gradient's ellipse as screen points. Under a lens or perspective warp the inverse can
+/// fail (or fold) for samples far off the photo, so the loop is cut there, and at chords across a
+/// fold, instead of joined by a stray line. An unbroken loop closes (last sample = first).
+pub(super) fn radial_outline(map: &CanvasMap, center: Point, rx: f64, ry: f64, angle: f64) -> Vec<Vec<Pos2>> {
+    const STEPS: usize = 96;
+    split_jumps(runs((0..=STEPS).map(|i| {
+        let a = i as f64 / STEPS as f64 * std::f64::consts::TAU;
+        map.try_screen(ellipse_point(map, center, rx, ry, angle, a))
+    })))
 }
 
 /// A linear gradient's guide through `at` (its start or end): the line at right angles to it, as
