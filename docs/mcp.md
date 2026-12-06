@@ -102,7 +102,7 @@ The release packages ship `lightcraft-cli` alongside the desktop app, so no buil
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightCraft\lightcraft-cli.exe` by default (`C:\Program Files\ArtCraft\LightCraft\lightcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightcraft-cli` |
-| macOS | the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app, so ArtCraft Launcher finds it), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
@@ -134,7 +134,6 @@ During development you can also point the client at `cargo run --release -p ligh
 
 These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
 They are listed in both full and compact mode; existing documented helpers remain listed too.
-There are no hidden compatibility aliases.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -144,9 +143,12 @@ There are no hidden compatibility aliases.
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
-Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect` and
-`ui_screenshot` (the latter has no output-path argument). The existing `inspect_ui`,
-`screenshot`, `list_commands`, `run_command` and `render_photo` keep their documented arguments.
+Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect`,
+`ui_screenshot` and `screenshot`. `render_preview` and `ui_screenshot` only return an image, while
+`render_photo` and `screenshot` can also save it to `path`. The older names `list_commands`,
+`run_command {command, params?}` and `inspect_ui` are no longer listed but stay callable as aliases
+of `command_list`, `command_run {id, params?}` and `ui_inspect`, so existing clients and scripts
+keep working.
 Ports and connect mode are unchanged.
 
 Every listed tool has a title and all four MCP hints. Generated command tools are marked as edits
@@ -182,9 +184,9 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 | Tool | Does |
 |---|---|
-| `list_commands {filter?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `run_command {command, params?}` | Run any command by id |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`run_command photo.renameTokens` lists the tags) |
+| `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
+| `command_run {id, params?}` | Run any command by id |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
 | `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
@@ -206,11 +208,11 @@ selected photo, and `export` uses the selection for batch export, as above.
 | Tool | Does |
 |---|---|
 | `screenshot {maxSize?, format?, path?}` | The app window as an image, after pending renders finish |
-| `inspect_ui` | View, panel, window/image rects, selection, status |
+| `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
-| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `inspect_ui` → `copied` is what was copied |
+| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
 
 In headless mode these return a tool error explaining how to start the app.
@@ -221,8 +223,8 @@ Everything is a command in LightCraft, so `tools/list` also contains one tool pe
 command registry (engine commands, plus the app's UI commands such as `view.detail` when
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `list_commands`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `run_command`
+JSON params (documented in each tool's description and by `command_list`). Pass `--compact` to
+leave these per-command tools out when a client struggles with a large tool list; `command_run`
 still reaches every command.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
@@ -264,7 +266,7 @@ develop settings and history.
 |---|---|
 | `lightcraft://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
 | `lightcraft://photos` | Photos in the current view (`catalog.query`) |
-| `lightcraft://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
+| `lightcraft://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `command_run photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
 | `lightcraft://develop/active` | The active photo's develop settings (`develop.get`) |
 | `lightcraft://controls` | Every develop control with its current value (`develop.controls`) |
 
@@ -363,7 +365,7 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
-Headless direct `export`, `command_run` / `run_command` with `app.export`, and `cmd_app_export`
+Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
 means no notifications. `ping` is answered at photo boundaries; other requests wait in order
