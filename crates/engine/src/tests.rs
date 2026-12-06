@@ -450,6 +450,50 @@ fn find_subject_without_the_model_changes_nothing() {
     assert_eq!(*before, *after);
 }
 
+/// `lensBlur.setDepth` stores a depth map (refusing one that doesn't decode); `lensBlur.useDepth` and
+/// `lensBlur.focusAt` need it, switch Lens Blur on and focus by it, one undo step each.
+#[test]
+fn lens_blur_focuses_by_a_stored_depth_map() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    for c in ["lensBlur.useDepth", "lensBlur.focusAt"] {
+        let e = s.execute(c, &json!({"x": 0.5, "y": 0.5})).unwrap_err();
+        assert!(e.to_string().contains("no depth map"), "{c}: {e}");
+    }
+    let ramp: Vec<u8> = (0..64 * 32).map(|i| (i % 64 * 255 / 63) as u8).collect();
+    let map = lightcraft_develop::DepthMap::from_bytes(64, 32, &ramp).unwrap();
+    for bad in [
+        json!({}),
+        json!({"map": {"width": 64, "height": 33, "data": map.data}}),
+        json!({"map": {"width": 4096, "height": 1, "data": map.data}}),
+        json!({"map": {"width": 64, "height": 32, "data": "not base64 !"}}),
+        json!({"map": "nope"}),
+    ] {
+        assert!(s.execute("lensBlur.setDepth", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(*s.develop_of(id).unwrap(), *before, "refused maps change nothing");
+    s.execute("lensBlur.setDepth", &json!({"map": map})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.depth_map.as_ref(), Some(&map));
+    assert!(!s.develop_of(id).unwrap().lens_blur.enabled, "storing the map alone changes no look");
+
+    let out = s.execute("lensBlur.focusAt", &json!({"x": 0.25, "y": 0.5})).unwrap();
+    let b = s.develop_of(id).unwrap().lens_blur.clone();
+    assert!(b.enabled && b.depth && b.amount > 0.0 && b.focal_range == lightcraft_develop::LensBlur::DEFAULT_FOCAL_RANGE);
+    assert!((b.focal_distance - 25.0).abs() < 2.0, "{}", b.focal_distance);
+    assert_eq!(out["focalDistance"].as_f64(), Some(b.focal_distance));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.develop_of(id).unwrap().lens_blur.enabled, "Focus Here is one undo step");
+
+    s.execute("lensBlur.useDepth", &json!({})).unwrap();
+    assert!(s.develop_of(id).unwrap().lens_blur.depth);
+    s.execute("lensBlur.useDepth", &json!({"on": false})).unwrap();
+    assert!(!s.develop_of(id).unwrap().lens_blur.depth);
+    s.execute("lensBlur.setDepth", &json!({"map": null})).unwrap();
+    assert!(s.develop_of(id).unwrap().lens_blur.depth_map.is_none());
+    assert!(s.execute("lensBlur.focusAt", &json!({"x": f64::NAN, "y": 0.5})).is_err());
+}
+
 /// Deleting the mask that is the Lens Blur focus clears the focus, so a new mask that gets the same
 /// id doesn't become the focus; undo brings both back.
 #[test]
@@ -1185,6 +1229,36 @@ fn auto_sync_carries_only_the_changed_settings() {
     s.execute("develop.autoSync", &json!({"on": false})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
     assert_eq!(s.develop_of(PhotoId(ids[1])).unwrap().light.exposure, 0.7);
+}
+
+#[test]
+fn auto_sync_carries_depth_on_off_but_leaves_each_photos_depth_map() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::DepthMap;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let own = DepthMap::from_bytes(2, 2, &[0, 85, 170, 255]);
+    let mut d = (*s.develop_of(ids[1]).unwrap()).clone();
+    d.lens_blur.depth = true;
+    d.lens_blur.depth_map = own.clone();
+    s.set_develop(ids[1], d, "Setup").unwrap();
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth = true;
+    s.set_develop(ids[0], d, "Setup").unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // the active photo has no map: switching depth off carries, the other photo's map stays
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth = false;
+    s.set_develop(ids[0], d, "Use Depth").unwrap();
+    let other = s.develop_of(ids[1]).unwrap();
+    assert!(!other.lens_blur.depth);
+    assert_eq!(other.lens_blur.depth_map, own);
+    // a map made for the active photo stays with it
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.depth_map = DepthMap::from_bytes(2, 2, &[255, 170, 85, 0]);
+    s.set_develop(ids[0], d, "Depth Map").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.depth_map, own);
 }
 
 #[test]
