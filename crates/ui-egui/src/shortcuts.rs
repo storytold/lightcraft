@@ -976,8 +976,8 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
     // Delete Permanently does in their place (issue #4425)
-    if crate::menubar::selection_deleted(app) {
-        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({})) {
+    if let Some(ids) = trashed_selection(app) {
+        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
             app.toast(ctx, e);
         }
         return true;
@@ -985,6 +985,19 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
     // stay in the library and their folder (issue #1805)
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
+}
+
+/// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
+/// selection kept from another view, or one that adds a photo of the library to the deleted ones,
+/// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
+/// a photo that is not there permanently.
+fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
+        && !ids.is_empty()
+        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    trashed.then(|| ids.iter().map(|id| id.0).collect())
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted
