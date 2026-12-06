@@ -12,6 +12,7 @@ workspace = true
 craft-mime = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-color = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 miniz_oxide = { workspace = true }
