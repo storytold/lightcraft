@@ -4502,3 +4502,36 @@ fn toe_extrapolation_keeps_the_unextended_fit_when_held_out_shadows_disagree() {
         extended.apply(0.006)
     );
 }
+
+#[test]
+fn dark_tone_fallback_keeps_unextended_fit_when_held_out_shadows_disagree() {
+    // Near-black frame (100% below 0.015): 120 linear shadow pixels below knot[0] paired with
+    // 9096 convex upper-shadow pixels. `fit_dark_tone` must reject convex toe extrapolation when
+    // the held-out third disagrees with the bent toe.
+    let mut sensor = Rgb32f::new(96, 96);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < 120 {
+            let x = 0.0004 + (i as f32 / 119.0) * 0.0012;
+            *src = [x; 3];
+            *dst = [2.5 * x; 3];
+        } else {
+            let t = ((i - 120) * 7919 % 9096) as f32 / 9095.0;
+            let x = 0.0016 + t * 0.0016;
+            let y = 0.004 * (x / 0.0016).powf(1.8);
+            *src = [x; 3];
+            *dst = [y; 3];
+        }
+    }
+    let clipped = vec![false; sensor.data.len()];
+    let look = fit_dark_tone(&sensor, &reference, &clipped).expect("near-black tone fallback");
+    let extended = extend_toe(&look.tone);
+    assert_ne!(extended, look.tone, "unconstrained extend_toe would bend the curve below knot[0]");
+    let target = 2.5 * 0.0008;
+    assert!(
+        (look.tone.apply(0.0008) - target).abs() < (extended.apply(0.0008) - target).abs() * 0.5,
+        "near-black holdout must keep unextended fit at 0.0008: selected {} vs extended {} (target {target})",
+        look.tone.apply(0.0008),
+        extended.apply(0.0008)
+    );
+}
