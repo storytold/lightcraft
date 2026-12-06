@@ -118,12 +118,24 @@ fn repeated_keys(path: &std::path::Path) -> Result<Vec<String>, String> {
 /// A translation carries the placeholders of the message it translates.
 #[test]
 fn catalogs_agree_on_placeholders() {
+    // Implicit positional fields ({}) and their explicit equivalents ({0}) name
+    // the same argument. Translations may reorder Lithuanian word order by using
+    // explicit indices, so compare argument identities rather than their spelling.
     let fields = |text: &str| {
         let mut out: Vec<String> = Vec::new();
+        let mut next_positional = 0usize;
         let mut rest = text;
         while let Some(start) = rest.find('{') {
             let Some(end) = rest[start..].find('}') else { break };
-            out.push(rest[start + 1..start + end].split(':').next().unwrap_or("").to_string());
+            let field = rest[start + 1..start + end].split(':').next().unwrap_or("");
+            let identity = if field.is_empty() {
+                let index = next_positional;
+                next_positional += 1;
+                index.to_string()
+            } else {
+                field.to_string()
+            };
+            out.push(identity);
             rest = &rest[start + end + 1..];
         }
         out.sort();
