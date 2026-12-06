@@ -1038,6 +1038,7 @@ mod icon_button;
 mod numeric_entry_tests;
 pub mod progress;
 pub mod rating;
+pub(crate) mod release_settle;
 mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
