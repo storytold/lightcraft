@@ -79,8 +79,27 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     }
     let v = app.session.execute("faces.person", &json!({"name": name})).unwrap_or(Value::Null);
     let page = Arc::new(parse(&v));
+    let old = app.caches.person_page.as_ref().filter(|c| c.0 == name).map(|c| c.4.clone());
+    forget_replaced(&mut app.ui, name, old.as_deref(), &page);
     app.caches.person_page = Some((name.to_string(), rev, indexed, now, page.clone()));
     page
+}
+
+/// Unselects the suggestions on `name`'s page that are gone from `new` or replaced since `old` (a new detection reuses
+/// its number, so a box that moved is another face), and no Shift-click range starts from one, as on the unnamed side.
+fn forget_replaced(ui: &mut crate::state::UiState, name: &str, old: Option<&PersonPage>, new: &PersonPage) {
+    if ui.more_selected.0 != name {
+        return;
+    }
+    let rects = |p: &PersonPage| p.more.iter().map(|f| ((f.photo, f.index), f.rect)).collect::<std::collections::HashMap<_, _>>();
+    let (old, new) = (old.map(rects).unwrap_or_default(), rects(new));
+    let same = |k: &(u64, usize)| new.get(k).is_some_and(|r| old.get(k).is_none_or(|o| o == r));
+    ui.more_selected.1.retain(same);
+    ui.more_anchor = ui.more_anchor.filter(same);
+    if let Some((_, selected, anchor)) = &mut ui.more_before_click {
+        selected.retain(same);
+        *anchor = anchor.filter(same);
+    }
 }
 
 #[derive(PartialEq)]
@@ -648,6 +667,28 @@ mod tests {
         assert_eq!(at_or_above(&shown, 0.80), vec![(1, 0), (4, 0)], "the dismissed face is excluded and the late tie included");
         assert_eq!(at_or_above(&shown, 0.95), vec![(1, 0)], "the highest choice names only itself");
         assert_eq!(at_or_above(&shown, 0.60), vec![(1, 0), (3, 0), (4, 0), (5, 0)], "the lowest choice names the full displayed range");
+    }
+
+    #[test]
+    fn a_suggestion_replaced_at_the_same_number_is_no_longer_selected() {
+        let at = |x0| lightcraft_geom::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.5 };
+        let page = |second: f64| PersonPage {
+            more: vec![Face { photo: 1, index: 0, rect: at(0.1), score: 0.9 }, Face { photo: 2, index: 0, rect: at(second), score: 0.8 }],
+            ..Default::default()
+        };
+        let (before, after) = (page(0.1), page(0.6));
+        let mut ui = crate::state::UiState::default();
+        let both: std::collections::HashSet<_> = [(1, 0), (2, 0)].into();
+        ui.more_selected = ("Jane Doe".into(), both.clone());
+        ui.more_anchor = Some((2, 0));
+        ui.more_before_click = Some(((2, 0), both.clone(), Some((2, 0))));
+        forget_replaced(&mut ui, "Jane Doe", Some(&before), &before);
+        assert_eq!(ui.more_selected.1, both, "an unchanged page keeps the selection");
+        forget_replaced(&mut ui, "Jane Doe", Some(&before), &after);
+        let kept: std::collections::HashSet<_> = [(1, 0)].into();
+        assert_eq!(ui.more_selected.1, kept, "the face whose box moved is another face, and not selected");
+        assert_eq!(ui.more_anchor, None, "nor where a Shift-click range starts");
+        assert_eq!(ui.more_before_click.as_ref().map(|b| (&b.1, b.2)), Some((&kept, None)), "nor brought back by a double click");
     }
 
     #[test]
