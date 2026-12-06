@@ -196,7 +196,9 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
     // stack: the edit on top of the original, expanded so both show
-    let _ = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false}));
+    if let Err(e) = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false})) {
+        log::warn!("the edit copy was added but not stacked with its original: {e}");
+    }
     Ok(json!({"path": out, "id": new, "original": id.0}))
 }
 
