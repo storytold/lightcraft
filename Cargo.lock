@@ -5925,6 +5925,7 @@ dependencies = [
  "lightcraft-develop",
  "lightcraft-faces",
  "lightcraft-fetch",
+ "lightcraft-flickr",
  "lightcraft-geocode",
  "lightcraft-geom",
  "lightcraft-gpu",
@@ -5987,6 +5988,18 @@ name = "lightcraft-film"
 version = "0.23.0"
 dependencies = [
  "libm",
+]
+
+[[package]]
+name = "lightcraft-flickr"
+version = "0.23.0"
+dependencies = [
+ "hmac",
+ "lightcraft-fetch",
+ "log",
+ "serde",
+ "serde_json",
+ "sha1",
 ]
 
 [[package]]
