@@ -148,6 +148,54 @@ fn catalogs_agree_on_placeholders() {
     }
 }
 
+/// The assisted-culling dialog and Bursts window must not silently fall back to English in Lithuanian.
+#[test]
+fn lithuanian_assisted_culling_and_bursts_are_translated() {
+    let catalog = Locale::Lt.catalog();
+    let messages = [
+        "Assisted Culling…",
+        "Check for updates at start",
+        "Photo → Assisted Culling… groups look-alike shots into bursts. They show here to put right by hand.",
+        "Drag a photo to its place: the first of a burst is its pick. Drag one into another burst, or a burst by its title onto another to merge them.",
+        "New burst",
+        "Not in a burst",
+        "Run Assisted Culling on it first",
+        "Run Assisted Culling on these photos first",
+        "Merge into this burst",
+        "Make it the pick",
+        "Put first: the first is the pick",
+        "Move here",
+        "Move to this burst",
+        "Take out of its burst",
+        "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        "Choose Burst Pick",
+        "Rearrange Burst",
+        "Move to Burst",
+        "New Burst",
+        "Remove from Burst",
+        "Only photos Assisted Culling scored can be in a burst: run Photo → Assisted Culling… on them first",
+        "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).",
+        "Reject below focus",
+        "Blurry photos below the score are flagged as rejects.",
+        "0: nothing is rejected.",
+        "Pick the sharpest photo of each burst",
+        "Stack each burst, best photo on top",
+        "Burst: shots at most this far apart",
+        "Burst: how alike (loose … strict)",
+        "Lower it when a panning or moving burst splits into several groups.",
+        "Regroup bursts I arranged by hand",
+        "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+        "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.",
+        "1 day",
+        "Focus (assisted culling)",
+        "Best of Similar Shots",
+    ];
+    let missing: Vec<&str> = messages.iter().copied().filter(|key| !catalog.contains_key(*key)).collect();
+    assert!(missing.is_empty(), "Lithuanian assisted-culling/burst strings missing: {missing:?}");
+    assert_eq!(catalog.get("Assisted Culling…").map(String::as_str), Some("Pagalbinė nuotraukų atranka…"));
+    assert_eq!(catalog.get("Burst").map(String::as_str), Some("Serija"));
+}
+
 /// The tour's text (its pages, and its window and button labels) is in every catalog: a language
 /// missing one of these keys would show that line in English on the first launch. The pages that
 /// name a shortcut carry the live chord through a format message (`menubar::shortcut_text` paints
