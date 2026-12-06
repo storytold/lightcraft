@@ -5203,5 +5203,10 @@
   "Cell": "Langelis",
   "Resize Cell": "Keisti langelio dydį",
   "New Effect Preset": "Nauja efekto išankstinė nuostata",
-  "Each photo moves and zooms slowly while it is up, on a path of its own. Exports show the photos still.": "Kiekviena rodoma nuotrauka pamažu juda ir priartėja pagal savo trajektoriją. Eksportavus nuotraukos lieka nejudančios."
+  "Each photo moves and zooms slowly while it is up, on a path of its own. Exports show the photos still.": "Kiekviena rodoma nuotrauka pamažu juda ir priartėja pagal savo trajektoriją. Eksportavus nuotraukos lieka nejudančios.",
+  "Add Cell": "Pridėti langelį",
+  "New Page": "Naujas puslapis",
+  "Clear Layout": "Išvalyti maketą",
+  "Use Active Photo": "Naudoti aktyvią nuotrauką",
+  "Clear Photo": "Pašalinti nuotrauką"
 }
