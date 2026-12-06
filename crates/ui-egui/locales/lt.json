@@ -5267,5 +5267,10 @@
   "Move to Burst": "Perkelti į seriją",
   "New Burst": "Nauja serija",
   "Remove from Burst": "Pašalinti iš serijos",
-  "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "Įvertina {scope} pagal fokusą ir ekspoziciją, taip pat randa panašius kadrus, nufotografuotus kelių sekundžių intervalu (serijas)."
+  "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "Įvertina {scope} pagal fokusą ir ekspoziciją, taip pat randa panašius kadrus, nufotografuotus kelių sekundžių intervalu (serijas).",
+  "LightCraft Nightly is updated by the ArtCraft Launcher": "„LightCraft Nightly“ naujinimus atlieka „ArtCraft Launcher“.",
+  "Update check is not supported in the web browser.": "Naujinių tikrinimas žiniatinklio naršyklėje nepalaikomas.",
+  "Update error": "Naujinimo klaida",
+  "Update ready. Close {app} to install it.": "Naujinimas paruoštas. Uždarykite „{app}“, kad jį įdiegtumėte.",
+  "The update is installed. Close {app} to finish; it restarts by itself.": "Naujinimas įdiegtas. Uždarykite „{app}“, kad užbaigtumėte; programa bus paleista iš naujo automatiškai."
 }
