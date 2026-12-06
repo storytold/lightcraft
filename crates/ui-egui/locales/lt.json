@@ -5209,5 +5209,8 @@
   "Clear Layout": "Išvalyti maketą",
   "Use Active Photo": "Naudoti aktyvią nuotrauką",
   "Clear Photo": "Pašalinti nuotrauką",
-  "SDR Rendition": "SDR atvaizdavimas"
+  "SDR Rendition": "SDR atvaizdavimas",
+  "Hex": "Šešioliktainis kodas",
+  "Slideshow template": "Skaidrių demonstravimo šablonas",
+  "{title} · {exposure}": "{title} · {exposure}"
 }
