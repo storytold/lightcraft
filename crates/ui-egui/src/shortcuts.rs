@@ -1023,7 +1023,6 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
-    let in_detail = app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen;
     match f {
         // X is both reject (library) and swap crop aspect (crop tool). When both bindings fire,
         // swap once: twice would put the crop straight back (issue #1866).
@@ -1034,9 +1033,8 @@ fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> 
             true
         }
         "crop.rotateAspect" => right != R::Crop,
-        // A is both Visualize Spots and the crop aspect lock: each key only in its own context.
-        // In the grids and full-screen preview neither tool is on screen, so neither runs.
-        "view.visualizeSpots" => !in_detail || right == R::Crop,
+        // A is both Visualize Spots and the crop aspect lock: each key only in its own context
+        "view.visualizeSpots" => right == R::Crop,
         "crop.lockAspect" => right != R::Crop,
         // / refreshes the selected spot's source in the Remove tool (the filmstrip elsewhere)
         "view.filmstrip" if right == R::Remove && app.session.active_spot.is_some() => {

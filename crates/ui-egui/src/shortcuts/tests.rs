@@ -490,26 +490,26 @@ fn delete_stays_with_the_canvas_tool_even_when_tools_panel_is_not_exposed() {
     }
 }
 
-/// A does not trigger Visualize Spots or Crop Aspect Lock in grids or the full-screen preview:
-/// the hidden tool state is left unchanged.
+/// Outside the single-photo view no crop tool is on screen, so A is Visualize Spots whatever the saved
+/// panel, and never toggles the hidden crop's aspect lock.
 #[test]
-fn a_leaves_hidden_tool_state_unchanged_outside_single_photo_view() {
+fn a_is_visualize_spots_and_leaves_the_crop_lock_outside_single_photo_view() {
     use crate::state::{RightPanel as R, ViewMode as V};
     for view in [V::PhotoGrid, V::SquareGrid, V::Compare, V::Survey] {
         for right in [R::Crop, R::Edit, R::None, R::Masking] {
             let mut h = library_in(view, right);
-            let spots_before = h.app.ui.visualize_spots;
+            let aspect_before = h.app.crop_tool_aspect();
             press(&mut h, egui::Key::A);
-            assert_eq!(h.app.ui.right, right, "view {view:?}, right {right:?}");
-            assert_eq!(h.app.ui.visualize_spots, spots_before, "view {view:?}");
+            assert_eq!(h.app.ui.right, R::Remove, "view {view:?}, right {right:?}");
+            assert!(h.app.ui.visualize_spots, "view {view:?}, right {right:?}");
+            assert_eq!(h.app.crop_tool_aspect(), aspect_before, "view {view:?}, right {right:?}");
         }
     }
     let mut h = library_in(V::Detail, R::Crop);
     h.app.ui.fullscreen = true;
-    let spots_before = h.app.ui.visualize_spots;
+    let aspect_before = h.app.crop_tool_aspect();
     press(&mut h, egui::Key::A);
-    assert_eq!(h.app.ui.right, R::Crop, "full screen preview keeps saved right");
-    assert_eq!(h.app.ui.visualize_spots, spots_before);
+    assert_eq!(h.app.crop_tool_aspect(), aspect_before, "the full-screen preview shows no crop tool");
 }
 
 use super::*;
