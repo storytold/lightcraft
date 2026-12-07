@@ -115,12 +115,21 @@ impl Bin for SystemBin {
 fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
     // (deepest first)
     let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err()).collect();
-    let moved = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| rename_no_replace(at, to));
+    // made one at a time from the top, so what was made is known when one can't be
+    let mut made = Vec::new();
+    let mut moved = Ok(());
+    for dir in missing.into_iter().rev() {
+        if let Err(e) = std::fs::create_dir(dir) {
+            moved = Err(e);
+            break;
+        }
+        made.push(dir);
+    }
+    let moved = moved.and_then(|()| rename_no_replace(at, to));
     if moved.is_err() {
-        for dir in missing {
-            // (a folder something was put in since stays, and so do the ones above it)
-            let gone = std::fs::remove_dir(dir).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
-            if gone.is_err() {
+        // deepest first; a folder something was put in since stays, and so do the ones above it
+        for dir in made.into_iter().rev() {
+            if std::fs::remove_dir(dir).is_err() {
                 break;
             }
         }
@@ -751,6 +760,25 @@ mod tests {
     }
 
     /// Feature: moving a file to the Trash
+    ///   Scenario: a file left in the Trash without its note is never replaced
+    ///     Given the Trash's files folder holds "a.jpg" with no note about it
+    ///     When a photo "a.jpg" is moved to the Trash
+    ///     Then it goes in as "a.jpg.1"
+    ///     And the "a.jpg" that was there keeps its contents
+    #[test]
+    fn a_file_left_in_the_trash_without_its_note_is_never_replaced() {
+        let (dir, places) = scratch("orphan");
+        std::fs::create_dir_all(places.home_trash.join("files")).unwrap();
+        std::fs::write(places.home_trash.join("files/a.jpg"), "left").unwrap();
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "new").unwrap();
+        let at = trash(&photo, &places).unwrap();
+        assert_eq!(at, places.home_trash.join("files/a.jpg.1"));
+        assert_eq!(std::fs::read_to_string(places.home_trash.join("files/a.jpg")).unwrap(), "left");
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
+    }
+
+    /// Feature: moving a file to the Trash
     ///   Scenario: a folder is never moved to the Trash
     ///     Given a folder sits where a photo's file was, with a file in it
     ///     When that path is moved to the Trash
@@ -1113,6 +1141,49 @@ mod tests {
         assert!(SystemBin.put_back(&dir.0.join("not in the trash.jpg"), &to).is_err());
         assert!(!dir.0.join("photos/gone").exists());
         assert!(dir.0.join("photos").exists(), "a folder that was there stays");
+    }
+
+    /// Feature: putting a file back from the Trash
+    ///   Scenario: a put-back whose folders can be made only in part leaves none of them
+    ///     Given a photo's folder "photos/gone" no longer exists
+    ///     And the folder below it has a name too long for the disk
+    ///     When the file is put back below it
+    ///     Then the put-back fails
+    ///     And "photos/gone" is not there
+    #[test]
+    fn a_put_back_whose_folders_can_be_made_only_in_part_leaves_none() {
+        let (dir, _) = scratch("back-partial");
+        let to = dir.0.join("photos/gone").join("x".repeat(300)).join("a.jpg");
+        assert!(SystemBin.put_back(&dir.0.join("not in the trash.jpg"), &to).is_err());
+        assert!(!dir.0.join("photos/gone").exists());
+    }
+
+    /// Feature: putting a file back from the Trash
+    ///   Scenario: a Trash that keeps the default put-back never replaces either
+    ///     Given a Trash that only says how to trash (the Finder's, on macOS)
+    ///     And a file was taken to it and a new file now sits at its place
+    ///     When the file is put back
+    ///     Then the put-back fails and the new file keeps its contents
+    ///     When the new file is removed and the file is put back again
+    ///     Then the file is at its place with its own contents
+    #[test]
+    fn a_trash_that_keeps_the_default_put_back_never_replaces_either() {
+        struct OnlyTrash;
+        impl Bin for OnlyTrash {
+            fn trash(&self, _path: &Path) -> Result<Option<PathBuf>, BinError> {
+                Err(BinError::NoTrash)
+            }
+        }
+        let (dir, _) = scratch("back-default");
+        let (at, photo) = (dir.0.join("in the trash.jpg"), dir.0.join("photos/a.jpg"));
+        std::fs::write(&at, "old").unwrap();
+        std::fs::write(&photo, "new").unwrap();
+        assert!(OnlyTrash.put_back(&at, &photo).is_err());
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "new");
+        std::fs::remove_file(&photo).unwrap();
+        OnlyTrash.put_back(&at, &photo).unwrap();
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "old");
+        assert!(!at.exists());
     }
 
     /// The real Trash of this Mac (run by hand: `cargo test -p lightcraft-engine -- --ignored
