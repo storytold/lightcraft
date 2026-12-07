@@ -632,7 +632,7 @@ On a Wayland desktop LightCraft uses native Wayland while **Show HDR photos in H
 (Settings ▸ Performance; off by default on Linux, turn it on for an HDR monitor) is on, because only Wayland windows get an HDR surface. With
 it off, LightCraft runs through XWayland when it is available, because only X11 gives windows file
 drag-and-drop from the file manager. `LIGHTCRAFT_WAYLAND=1` forces native Wayland (sharper
-fractional scaling, HDR, no drop) and `LIGHTCRAFT_WAYLAND=0` forces XWayland (drop, no HDR).
+fractional scaling, HDR, no drop) and `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available (drop, no HDR).
 
 ### FreeBSD
 

@@ -15,8 +15,34 @@ list (author, source, license) is in assets/ATTRIBUTION.md.
 vendor/egui-wgpu contains the egui 0.37.0 renderer from Storytold revision 07c20531, with the
 HDR surface and display changes from commits 1248e05c and 19a95f8d. LightCraft carries additional changes
 for HDR presentation, screenshots and Wayland output tracking. The egui authors license it under MIT or
-Apache-2.0. The license texts are in vendor/egui-wgpu/. For the change history, see
-https://github.com/storytold/egui/pull/101.
+Apache-2.0. Binary packages include LICENSE-APACHE. The renderer’s MIT notice follows.
+For the change history, see https://github.com/storytold/egui/pull/101.
+
+Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. The licence text is
 assets/fonts/OFL-Inter.txt in the source tree; release packages ship it beside NOTICE as
