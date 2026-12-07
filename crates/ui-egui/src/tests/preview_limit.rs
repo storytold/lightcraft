@@ -829,7 +829,16 @@ mod in_the_loupe {
             let before = take(Slot::RegionBefore).expect("Before starts before Main returns");
             assert_eq!(before.level, SourceLevel::Full);
             assert!(matches!(before.source, SourceRef::File { outliers: false, .. }));
+            let decoding = h.app.region_before_view.unwrap();
+            h.app.ui.pan = (0.85, 0.75);
+            h.step();
+            assert_eq!(h.app.region_before_view, Some(decoding), "a pan keeps the Before tile at its original coordinates during decode");
+            assert!(h.app.renderer.is_pending(Slot::RegionBefore));
             work.borrow_mut().finished.push((Slot::RegionBefore, before.run(), 0.0));
+            h.step();
+            assert_ne!(h.app.region_before_view.unwrap().window, decoding.window, "the decoded original supplies the new pan");
+            let panned = take(Slot::RegionBefore).expect("Before requests the new coordinates");
+            work.borrow_mut().finished.push((Slot::RegionBefore, panned.run(), 0.0));
             h.step();
             let old_tile = h.app.region_before_view.expect("Before has a zoom tile");
             assert!(tile(&h, Slot::RegionBefore).is_some() && h.app.renderer.is_pending(Slot::Main));
