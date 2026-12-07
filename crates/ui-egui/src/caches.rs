@@ -372,8 +372,7 @@ impl Caches {
         now: &str,
         ctx: &egui::Context,
     ) -> std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>> {
-        let relative = cat.albums().any(|a| a.smart.as_ref().is_some_and(|f| f.depends_on_now()));
-        let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
+        let (relative, minute) = Self::album_clock(cat, now);
         self.collect_album_recount(library);
         // (album ids start again in every library: another one's counts would be shown on this one's albums)
         if self.album_counts.as_ref().is_some_and(|c| c.library != library) {
@@ -398,6 +397,45 @@ impl Caches {
         self.album_counts.as_ref().map(|c| c.shown.clone()).unwrap_or_default()
     }
 
+    /// Whether a smart album asks about "the last N days", and the minute the counts are of then (else empty).
+    fn album_clock<'a>(cat: &lightcraft_catalog::Catalog, now: &'a str) -> (bool, &'a str) {
+        let relative = cat.albums().any(|a| a.smart.as_ref().is_some_and(|f| f.depends_on_now()));
+        (relative, if relative { now.get(..16).unwrap_or(now) } else { "" })
+    }
+
+    /// [`Caches::album_counts`] for the `albums.list` command, with how far they are from the catalog and the clock as
+    /// they are now, and whether the count of every photo that would bring them up to date failed (it isn't tried
+    /// again for the same library, catalog and minute): the command answers at once from them (marking the albums that
+    /// are behind as pending, or as failed), and never counts a photo on the UI thread.
+    pub fn album_counts_for_list(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        library: u64,
+        now: &str,
+        ctx: &egui::Context,
+    ) -> (std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>>, lightcraft_engine::CountsAge, bool) {
+        use lightcraft_engine::CountsAge;
+        let counts = self.album_counts(cat, library, now, ctx);
+        let (_, minute) = Self::album_clock(cat, now);
+        let age = match self.album_counts.as_ref() {
+            Some(c) if c.library == library && c.tally.revision() == cat.revision => {
+                if c.minute == minute {
+                    CountsAge::Current
+                } else {
+                    CountsAge::ClockBehind
+                }
+            }
+            _ => CountsAge::Behind,
+        };
+        let failed = age != CountsAge::Current && self.album_recount.is_none() && self.album_recount_failed_for(library, cat.revision, minute);
+        (counts, age, failed)
+    }
+
+    /// The count of every photo for this library, catalog revision and minute failed: it isn't tried again.
+    fn album_recount_failed_for(&self, library: u64, revision: u64, minute: &str) -> bool {
+        self.album_recount_failed.as_ref().is_some_and(|(l, r, m)| *l == library && *r == revision && m == minute)
+    }
+
     /// A count of every photo is running ([`Caches::album_counts`]).
     pub fn album_recount_running(&self) -> bool {
         self.album_recount.as_ref().is_some_and(|job| !job.worker.is_finished())
@@ -406,8 +444,7 @@ impl Caches {
     /// Count every photo for [`Caches::album_counts`]: on a worker thread when one can be started, else here.
     fn recount_albums(&mut self, cat: &lightcraft_catalog::Catalog, library: u64, minute: &str, now: &str, relative: bool, ctx: &egui::Context) {
         // one at a time: what it finds is followed up to the catalog as it is by then, or counted again
-        let failed = self.album_recount_failed.as_ref().is_some_and(|(l, r, m)| *l == library && *r == cat.revision && m == minute);
-        if self.album_recount.is_some() || failed {
+        if self.album_recount.is_some() || self.album_recount_failed_for(library, cat.revision, minute) {
             return;
         }
         self.album_count_scans += 1;
@@ -468,6 +505,19 @@ impl Caches {
                 self.album_counts = Some(AlbumCounts { library, minute, tally, shown });
             }
             Err(_) => self.album_recount_failed = Some((library, revision, minute)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Caches {
+    /// The count of every photo under way fails, as one whose count panicked does (`guard::catch` makes that an
+    /// error); the next frame takes the failure.
+    pub(crate) fn fail_album_recount(&mut self) {
+        let (failed, done) = std::sync::mpsc::channel();
+        let _ = failed.send(Err("the count panicked".to_string()));
+        if let Some(job) = self.album_recount.as_mut() {
+            job.done = done;
         }
     }
 }
@@ -541,6 +591,41 @@ mod cache_tests {
         // an hour later the 11:59:30 photo has left "in the last hour", with no catalog change
         assert_eq!(counted(&mut c, &cat, "2026-09-30T13:00:10")[&AlbumId(11)], 0);
         assert_eq!(c.album_count_scans, 3, "new rules and a new minute are counted from every photo; the rating was not");
+        lightcraft_catalog::rules::set_now(None);
+    }
+
+    /// Feature: albums.list says when a count failed
+    ///
+    /// Scenario: A failed count of a new minute leaves the counts failed behind the clock until the next minute
+    ///   Given the counts of a library with an "in the last hour" album are settled at 12:00
+    ///   When the clock moves to 12:01 and the count of every photo for 12:01 fails
+    ///   Then the counts for the list are behind the clock and failed
+    ///   And no new count of every photo starts during 12:01
+    ///   When the clock moves to 12:02
+    ///   Then every photo is counted again and the counts are not failed
+    #[test]
+    fn a_failed_count_of_a_new_minute_is_failed_behind_the_clock_until_the_next_minute() {
+        use lightcraft_engine::CountsAge;
+        let mut cat = Catalog::default();
+        let mut c = super::Caches::default();
+        let ctx = egui::Context::default();
+        cat.apply(photo(1, "2026-09-30T11:59:30", 1)).unwrap();
+        cat.apply(smart(11, serde_json::json!({"rules": [{"field": "captureDate", "op": "inLast", "value": {"n": 1, "unit": "hours"}}]}))).unwrap();
+        counted(&mut c, &cat, "2026-09-30T12:00:00");
+
+        let (_, age, failed) = c.album_counts_for_list(&cat, 0, "2026-09-30T12:01:00", &ctx);
+        assert_eq!((age, failed), (CountsAge::ClockBehind, false), "a new minute: counted again, pending");
+        c.fail_album_recount();
+        for _ in 0..3 {
+            let (_, age, failed) = c.album_counts_for_list(&cat, 0, "2026-09-30T12:01:30", &ctx);
+            assert_eq!((age, failed), (CountsAge::ClockBehind, true));
+        }
+        assert_eq!(c.album_count_scans, 2, "the failed minute is not counted again");
+
+        let (_, _, failed) = c.album_counts_for_list(&cat, 0, "2026-09-30T12:02:00", &ctx);
+        assert!(!failed, "the next minute is counted again");
+        assert_eq!(c.album_count_scans, 3);
+        assert_eq!(counted(&mut c, &cat, "2026-09-30T12:02:00")[&AlbumId(11)], 1);
         lightcraft_catalog::rules::set_now(None);
     }
 

@@ -862,6 +862,20 @@ pub fn set_now(iso: Option<String>) {
     NOW.with(|n| *n.borrow_mut() = iso);
 }
 
+/// Run `f` with "in the last…" rules counting back from `iso`, then put back the time they counted back from before
+/// (also when `f` panics).
+pub fn with_now<R>(iso: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            NOW.with(|n| *n.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(NOW.with(|n| n.replace(iso)));
+    f()
+}
+
 /// The current time as ISO 8601: [`set_now`]'s, else the system clock (UTC).
 pub fn now() -> String {
     if let Some(n) = NOW.with(|n| n.borrow().clone()) {

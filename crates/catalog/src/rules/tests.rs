@@ -1120,3 +1120,23 @@ fn destination_is_at_the_distance_and_unwrapped() {
     let (_, lo) = destination(0.0, 179.9, 90.0, 50_000.0);
     assert!(lo > 180.0, "unwrapped: {lo}");
 }
+
+/// Feature: "in the last…" rules count back from a clock set for one call
+///
+/// Scenario: with_now puts back the rules clock it found, also after a panic
+///   Given the thread's rules clock is 2030-01-01T00:00:00
+///   When `with_now` runs a closure at 2026-09-30T12:00:00
+///   Then the closure sees 2026-09-30T12:00:00
+///   And afterwards the rules clock is 2030-01-01T00:00:00 again
+///   When `with_now` runs a closure at 2026-09-30T12:00:00 that panics
+///   Then after the panic the rules clock is 2030-01-01T00:00:00 again
+#[test]
+fn with_now_puts_back_the_rules_clock_it_found_also_after_a_panic() {
+    set_now(Some("2030-01-01T00:00:00".into()));
+    assert_eq!(with_now(Some("2026-09-30T12:00:00".into()), now), "2026-09-30T12:00:00");
+    assert_eq!(now(), "2030-01-01T00:00:00");
+    let panicked = std::panic::catch_unwind(|| with_now(Some("2026-09-30T12:00:00".into()), || panic!("a rule panicked")));
+    assert!(panicked.is_err());
+    assert_eq!(now(), "2030-01-01T00:00:00");
+    set_now(None);
+}
