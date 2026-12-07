@@ -137,9 +137,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
     // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the content
     // unchanged (the usual moved-file relink) keeps the stamp; a replacement that could not be read has
-    // not been shown to match, so its stamp goes too.
-    if (content.is_some() || !verified) && s.catalog.photo(id).is_some_and(|ph| !ph.lens_checked.is_empty()) {
-        ops.push(Op::SetLensChecked { id, checked: String::new() });
+    // not been shown to match, so its stamp goes too. The photos that share the file (the original and all its
+    // virtual copies) were looked up against it as one, so theirs go with it.
+    if content.is_some() || !verified {
+        for member in crate::cmd::convert::file_family(&s.catalog, id) {
+            if s.catalog.photo(member).is_some_and(|ph| !ph.lens_checked.is_empty()) {
+                ops.push(Op::SetLensChecked { id: member, checked: String::new() });
+            }
+        }
     }
     ops.extend(content);
     let op = match <[Op; 1]>::try_from(ops) {

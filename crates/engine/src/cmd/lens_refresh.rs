@@ -72,10 +72,25 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
+    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
+}
+
+/// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
+/// whether the database knows a lens by name. `known` is asked once per distinct (camera, lens) pair in a call, hit or
+/// miss, and its answer reused for every photo with that pair, virtual copies included: each search scores every lens
+/// in the database, and a large library shares a handful of pairs (#3999). The answers live only for this call, so
+/// the next call (a database loaded or replaced meanwhile) asks again.
+pub(crate) fn missing_with(
+    cat: &Catalog,
+    ids: Option<&[PhotoId]>,
+    again: bool,
+    checked: &str,
+    mut known: impl FnMut(&str, &str) -> bool,
+) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
     let mut seen = std::collections::HashSet::new();
+    let mut pairs: std::collections::HashMap<(&str, &str), bool> = std::collections::HashMap::new();
     let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
-    let checked = crate::lens_profiles::stamp(db);
     let sweep = ids.is_none() && !again;
     let copies = copies_of(cat);
     cat.photos()
@@ -83,17 +98,22 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
         .filter(|p| p.develops_raw())
         .filter(|p| seen.insert(p.id))
-        .filter(|p| {
-            let lens = p.meta.lens.trim();
+        .filter(|&p| {
+            let (camera, lens) = (p.meta.camera.as_str(), p.meta.lens.trim());
             match &p.embedded_lens {
                 None if lens.is_empty() => again,
                 None if sweep && p.lens_checked == checked => false,
-                None => crate::lens_profiles::profile_name(db, &p.meta.camera, lens).is_some(),
+                None => *pairs.entry((camera, lens)).or_insert_with(|| known(camera, lens)),
                 Some(_) => again && from_database(p),
             }
         })
         .filter_map(|p| {
-            p.library_file().map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.clone(), lookup: lookup_key(cat, p, &copies) })
+            p.library_file().map(|path| Missing {
+                id: p.id,
+                path: path.to_string(),
+                checked: checked.to_string(),
+                lookup: lookup_key(cat, p, &copies),
+            })
         })
         .collect()
 }

@@ -367,24 +367,28 @@ pub(crate) fn reload_ops(
             changed.push(c.id);
         }
     }
-    // The same holds the other way: a read of a virtual copy that changed the lookup inputs
-    // stales the original's remembered miss, since the sweep resolves a copy to its original
-    // before it looks at the stamp.
-    if lookup_changed && let Some(orig) = ph.copy_of.and_then(|o| cat.photo(o)).filter(|o| !o.lens_checked.is_empty()) {
-        ops.push(Op::SetLensChecked { id: orig.id, checked: String::new() });
-        if !changed.contains(&orig.id) {
-            changed.push(orig.id);
+    // The lookup keys on the file, not on the record, and the sweep resolves a copy to its original before it looks
+    // at the stamp: a read of any photo of the family that changed the lookup inputs stales the remembered miss of
+    // every other photo that shares the file (the original, and all its copies, not only the one read).
+    if lookup_changed || copy_changed_lookup {
+        for member in file_family(cat, id) {
+            let stale = cat.photo(member).is_some_and(|m| !m.lens_checked.is_empty());
+            let cleared = ops.iter().any(|op| matches!(op, Op::SetLensChecked { id, checked } if *id == member && checked.is_empty()));
+            if stale && !cleared {
+                ops.push(Op::SetLensChecked { id: member, checked: String::new() });
+                if !changed.contains(&member) {
+                    changed.push(member);
+                }
+            }
         }
     }
-    // A copy's read that changed the shared file's lookup inputs stales the original's
-    // remembered miss the same way — the lookup keys on the file, not on the record — so
-    // the original's stamp goes too when its own ops above did not already clear it.
-    if copy_changed_lookup && !lookup_changed && !ph.lens_checked.is_empty() {
-        ops.push(Op::SetLensChecked { id, checked: String::new() });
-        if !changed.contains(&id) {
-            changed.push(id);
-        }
-    }
+}
+
+/// Photo `id`, its original (when it is a virtual copy) and every virtual copy of that original: the photos that
+/// share one file.
+pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId) -> Vec<lightcraft_catalog::PhotoId> {
+    let root = cat.photo(id).and_then(|p| p.copy_of).unwrap_or(id);
+    std::iter::once(root).chain(cat.photos().filter(|c| c.copy_of == Some(root)).map(|c| c.id)).collect()
 }
 
 /// Re-read photos whose files changed on disk (an external editor saved them): new size,

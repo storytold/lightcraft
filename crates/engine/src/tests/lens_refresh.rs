@@ -359,6 +359,66 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_the_originals_stamp_too() {
     }
 }
 
+/// Review of #5132: a reload of one virtual copy that changes the lookup inputs clears the stamp of every photo that
+/// shares the file, a second copy included, not only the copy read and the original.
+#[test]
+fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
+    let mut s = Session::new();
+    let master = raw(1, "50mm F1.8", false);
+    let (mut first, mut second) = (raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false));
+    first.copy_of = Some(PhotoId(1));
+    second.copy_of = Some(PhotoId(1));
+    for p in [master, first, second] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [1, 2, 3].map(PhotoId) {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(2)).unwrap().clone();
+    let info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        embedded_lens: Some(lens(-0.01)),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    for id in [1, 2, 3].map(PhotoId) {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: it shares the file the copy's read changed", id.0);
+    }
+}
+
+/// Review of #5132: relinking to a different file clears the stamp of the photo's virtual copies too.
+#[test]
+fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
+    let dir = temp_dir("relink-copies");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 1);
+    write_png(&b, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let mut copy = (**s.catalog.photo(id).unwrap()).clone();
+    copy.id = s.catalog.alloc_photo_id();
+    copy.copy_of = Some(id);
+    let copy_id = copy.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    for id in [id, copy_id] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { content_hash: Some("another-file".into()), ..Default::default() })));
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    for id in [id, copy_id] {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the old file's miss stamp is invalidated", id.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// CodeRabbit round 5 on #3867: the metadata-only case reaches virtual copies too. The
 /// original's catalog predates the camera/lens fields being read and this read fills them
 /// in with the content unchanged; the copy's own content and lens ops are empty (its record
@@ -458,6 +518,67 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp() {
     s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().lens_checked, "1:old", "same content: still remembered as looked up");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One sweep searches the database once per (camera, lens) pair, whether the database knows the lens or not: a
+/// library of many raws and virtual copies sharing a few pairs costs a few searches, not one per photo (#3999). The
+/// photos listed are the ones each photo's own search would list.
+#[test]
+fn a_sweep_searches_each_camera_and_lens_pair_once() {
+    let mut s = Session::new();
+    // 40 raws: two known pairs (one on another body), one unknown lens, and each raw with a virtual copy
+    let lenses = ["50mm F1.8", "50mm F1.8", "300mm F4", "50mm F1.8"];
+    for i in 0..40u64 {
+        let mut p = raw(i + 1, lenses[(i % 4) as usize], false);
+        if i % 4 == 3 {
+            p.meta.camera = "Testcam TC-2".into();
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut copy = raw(i + 101, lenses[(i % 4) as usize], false);
+        copy.copy_of = Some(PhotoId(i + 1));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut searches: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, &crate::lens_profiles::stamp(&db), |camera, lens| {
+        *searches.entry((camera.to_string(), lens.to_string())).or_default() += 1;
+        crate::lens_profiles::profile_name(&db, camera, lens).is_some()
+    });
+    assert_eq!(searches.len(), 3, "three distinct pairs: {searches:?}");
+    assert!(searches.values().all(|&n| n == 1), "each searched once, the unknown lens too: {searches:?}");
+    assert_eq!(searches.get(&("Testcam TC-1".to_string(), "300mm F4".to_string())), Some(&1), "a miss is remembered for the sweep");
+    // the same list as before: originals whose lens the database knows, once each, in library order
+    let ids: Vec<u64> = listed.iter().map(|m| m.id.0).collect();
+    let expected: Vec<u64> = (0..40u64).filter(|i| i % 4 != 2).map(|i| i + 1).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(listed, crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false), "missing lists the same photos");
+    // the next sweep (a database loaded or replaced meanwhile) searches again
+    let mut again = 0;
+    crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, "stamp", |_, _| {
+        again += 1;
+        false
+    });
+    assert_eq!(again, 3, "answers are kept for one sweep only");
+}
+
+/// A virtual copy asked for on its own uses its original's pair, searched once for both.
+#[test]
+fn virtual_copies_share_their_originals_search() {
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, "50mm F1.8", false)) }).unwrap();
+    for id in [2, 3, 4] {
+        // a copy's own lens name is never searched: the original's is
+        let mut copy = raw(id, "other lens", false);
+        copy.copy_of = Some(PhotoId(1));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    }
+    let mut searched = Vec::new();
+    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, "stamp", |camera, lens| {
+        searched.push((camera.to_string(), lens.to_string()));
+        true
+    });
+    assert_eq!(searched, [("Testcam TC-1".to_string(), "50mm F1.8".to_string())]);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
 }
 
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {
