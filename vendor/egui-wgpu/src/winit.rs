@@ -278,6 +278,11 @@ impl Painter {
         render: &RenderState,
         config: &SurfaceConfig,
     ) -> Result<(), crate::WgpuError> {
+        // A resize can arrive before paint replaces a lost surface. The replacement
+        // will use the latest dimensions and configuration.
+        if state.recreate_after.is_some() {
+            return Ok(());
+        }
         let result = Self::configure_output(state, render, config);
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
