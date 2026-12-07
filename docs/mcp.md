@@ -136,6 +136,10 @@ existing paths. The library path does not relocate settings, logs or optional mo
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
 
+Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
+folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
+beside the catalog remain browsable. Import still attempts explicitly selected files.
+
 `codex mcp list` confirms registration, not a successful tool call. After adding the server,
 restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
 expected library before editing. Configuration options are in the
@@ -214,6 +218,8 @@ Generated `cmd_*` tools and nested command params remain free-form: the registry
 parameter docs, not machine-readable schemas. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
+`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
+Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
 
 `import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
