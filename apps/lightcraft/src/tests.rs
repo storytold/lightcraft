@@ -733,7 +733,7 @@ fn file_uris_encode_for_show_items() {
 #[test]
 fn file_uris_escape_reserved_bytes_for_native_paths() {
     let path = reveal_fixture("lc-uri-fixture").join("My Photos").join("a#b café.jpg");
-    let uri = file_uri(&path.to_string_lossy());
+    let uri = file_uri(&path);
     assert!(uri.starts_with("file://"), "got {uri}");
     assert!(uri.ends_with("a%23b%20caf%C3%A9.jpg"), "got {uri}");
     assert!(uri.contains("My%20Photos"), "got {uri}");
@@ -770,29 +770,26 @@ fn deleted_relative_file_falls_back_to_its_resolved_parent() {
     use platform::reveal_one_with;
     use std::cell::RefCell;
     let failed = |_: &[String]| Err("no service".to_string());
-    let resolved = |dir: &str| {
-        let dir = std::path::Path::new(dir);
-        dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative")
-    };
+    let resolved = |dir: &std::path::Path| dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative");
     // single reveal opens the resolved parent, not the relative one
     let opened = RefCell::new(Vec::new());
-    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &str| {
-        opened.borrow_mut().push(dir.to_string());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
         Ok(())
     });
     assert!(ok.is_ok());
     assert_eq!(opened.borrow().len(), 1);
-    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0]);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
     // batch reveal does the same for the first file's folder
     let opened = RefCell::new(Vec::new());
     let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
-    let ok = reveal_files_with(&paths, failed, |dir: &str| {
-        opened.borrow_mut().push(dir.to_string());
+    let ok = reveal_files_with(&paths, failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
         Ok(())
     });
     assert!(ok.is_ok());
     assert_eq!(opened.borrow().len(), 1);
-    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0]);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
 }
 
 /// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
@@ -812,21 +809,31 @@ fn batch_reveal_falls_back_without_a_second_show_items() {
             attempts.set(attempts.get() + 1);
             Err("no service".to_string())
         },
-        |dir: &str| {
-            opened.borrow_mut().push(dir.to_string());
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
             Ok(())
         },
     );
     assert!(result.is_ok());
     assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
     assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
-    assert_eq!(opened.borrow().as_slice(), [folder.to_string_lossy().to_string()]);
+    assert_eq!(opened.borrow().as_slice(), [folder]);
+}
+
+/// A non-UTF-8 base directory keeps its raw bytes in the URI (`%FF`), not U+FFFD.
+#[cfg(unix)]
+#[test]
+fn file_uri_keeps_non_utf8_bytes_of_the_base_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/lc-\xFF"));
+    let uri = platform::file_uri_in(std::path::Path::new("a b.jpg"), base);
+    assert_eq!(uri, "file:///tmp/lc-%FF/a%20b.jpg");
 }
 
 /// A bare file name's fallback folder is the current directory, not the empty string.
 #[test]
 fn parent_dir_for_a_bare_name_is_the_current_directory() {
-    assert_eq!(platform::parent_dir_for("a.jpg"), ".");
+    assert_eq!(platform::parent_dir_for("a.jpg"), std::path::Path::new("."));
 }
 
 /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
@@ -844,8 +851,8 @@ fn single_reveal_selects_or_falls_back_to_its_parent() {
             attempts.set(attempts.get() + 1);
             Ok(())
         },
-        |dir: &str| {
-            opened.borrow_mut().push(dir.to_string());
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
             Ok(())
         },
     );
@@ -861,8 +868,8 @@ fn single_reveal_selects_or_falls_back_to_its_parent() {
             attempts.set(attempts.get() + 1);
             Err("no service".to_string())
         },
-        |dir: &str| {
-            opened.borrow_mut().push(dir.to_string());
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
             Ok(())
         },
     );

@@ -47,11 +47,35 @@ pub(crate) fn explorer_select_command(path: &str) -> std::process::Command {
 /// resolved against the working directory first, so Help ▸ Open Log Folder with a relative
 /// `LIGHTCRAFT_CONFIG_DIR` (`settings/logs/lightcraft.log`) never mints `file://settings/...`
 /// with `settings` as the URI authority.
-pub(crate) fn file_uri(path: &str) -> String {
-    let absolute = absolute_for_reveal(path);
-    let mut out = String::with_capacity(absolute.len() + 7);
+pub(crate) fn file_uri(path: impl AsRef<std::path::Path>) -> String {
+    encode_file_uri(&absolute_for_reveal(path.as_ref()))
+}
+
+/// `file_uri` with an explicit base directory for relative paths, so tests need not change the
+/// process working directory.
+#[cfg(test)]
+pub(crate) fn file_uri_in(path: &std::path::Path, base: &std::path::Path) -> String {
+    encode_file_uri(&absolute_in(path, base))
+}
+
+/// The native bytes of `path`: exact on Unix (a non-UTF-8 name keeps its bytes), lossy elsewhere.
+fn path_bytes(path: &std::path::Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+fn encode_file_uri(absolute: &std::path::Path) -> String {
+    let bytes = path_bytes(absolute);
+    let mut out = String::with_capacity(bytes.len() + 7);
     out.push_str("file://");
-    for byte in absolute.as_bytes() {
+    for byte in &bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*byte as char),
             _ => {
@@ -68,12 +92,15 @@ pub(crate) fn file_uri(path: &str) -> String {
 /// directory, so the `file://` URI's authority is never a directory name. No `canonicalize`
 /// and no existence check, so a deleted file still reveals its parent folder; the working
 /// directory is read fresh on every call (no cache). Absolute paths pass through untouched.
-fn absolute_for_reveal(path: &str) -> String {
-    let candidate = std::path::Path::new(path);
-    if candidate.is_absolute() {
-        return path.to_string();
+fn absolute_for_reveal(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    std::env::current_dir().map(|cwd| cwd.join(candidate).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
+    std::env::current_dir().map(|cwd| absolute_in(path, &cwd)).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn absolute_in(path: &std::path::Path, base: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
 }
 
 /// `ShowItems` on the running file manager via D-Bus (Linux only: `zbus` is a Linux dependency).
@@ -101,7 +128,7 @@ pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
 /// reported (review on #4653), but an opener that stays up until the file manager closes counts as
 /// started, so the task's activity row ends and a later failure is not reported. Safe because the
 /// reveal runs on a worker thread (`Services::reveal_many`), never the UI thread (issue #4658).
-fn xdg_open_dir(dir: &str) -> Result<(), String> {
+fn xdg_open_dir(dir: &std::path::Path) -> Result<(), String> {
     let child = std::process::Command::new("xdg-open").arg(dir).spawn().map_err(|e| e.to_string())?;
     wait_briefly(child, REVEAL_OPEN_GRACE)
 }
@@ -132,12 +159,8 @@ fn wait_briefly(mut child: std::process::Child, grace: std::time::Duration) -> R
 /// The folder a reveal falls back to opening when selection fails (issue #4652): the file's
 /// parent, or `"."` when the path has none (a bare `a.jpg` has the empty parent). Extracted so the batch fallback opens it directly
 /// instead of retrying `ShowItems` for the first file.
-pub(crate) fn parent_dir_for(path: &str) -> String {
-    std::path::Path::new(path)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(|parent| parent.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".into())
+pub(crate) fn parent_dir_for(path: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    path.as_ref().parent().filter(|parent| !parent.as_os_str().is_empty()).map(std::path::Path::to_path_buf).unwrap_or_else(|| ".".into())
 }
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
@@ -145,10 +168,10 @@ pub(crate) fn parent_dir_for(path: &str) -> String {
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
-    open_dir: impl Fn(&str) -> Result<(), String>,
+    open_dir: impl Fn(&std::path::Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    let resolved = absolute_for_reveal(path);
-    if std::path::Path::new(&resolved).is_dir() {
+    let resolved = absolute_for_reveal(std::path::Path::new(path));
+    if resolved.is_dir() {
         return open_dir(&resolved);
     }
     let uri = file_uri(&resolved);
@@ -165,7 +188,7 @@ pub(crate) fn reveal_one_with(
 pub(crate) fn reveal_files_with(
     paths: &[String],
     show_items: impl Fn(&[String]) -> Result<(), String>,
-    open_dir: impl Fn(&str) -> Result<(), String>,
+    open_dir: impl Fn(&std::path::Path) -> Result<(), String>,
 ) -> Result<(), String> {
     if paths.is_empty() {
         return Err("no photo selected".into());
@@ -173,12 +196,12 @@ pub(crate) fn reveal_files_with(
     if paths.len() == 1 {
         return reveal_one_with(&paths[0], show_items, open_dir);
     }
-    let resolved: Vec<String> = paths.iter().map(|path| absolute_for_reveal(path)).collect();
-    let uris: Vec<String> = resolved.iter().map(|path| file_uri(path)).collect();
+    let resolved: Vec<std::path::PathBuf> = paths.iter().map(|path| absolute_for_reveal(std::path::Path::new(path))).collect();
+    let uris: Vec<String> = resolved.iter().map(file_uri).collect();
     if show_items(&uris).is_ok() {
         return Ok(());
     }
-    if std::path::Path::new(&resolved[0]).is_dir() {
+    if resolved[0].is_dir() {
         return open_dir(&resolved[0]);
     }
     open_dir(&parent_dir_for(&resolved[0]))
