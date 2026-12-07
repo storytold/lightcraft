@@ -72,8 +72,9 @@ fn album_json(a: &Album, all: &[Album], counts: &AlbumCounts, cat: &lightcraft_c
             CountsAge::ClockBehind => crate::filter_depends_on_clock(rules, cat),
             CountsAge::Behind => true,
         };
-        v["countPending"] = json!(behind && !counts.failed);
-        v["countFailed"] = json!(behind && counts.failed);
+        let (pending, failed) = (behind && !counts.failed, behind && counts.failed);
+        v["countPending"] = json!(pending);
+        v["countFailed"] = json!(failed);
         v["smart"] = json!(true);
         v["rules"] = serde_json::to_value(rules).unwrap_or_default();
         v["rulesText"] = json!(rules.describe_with(cat));
