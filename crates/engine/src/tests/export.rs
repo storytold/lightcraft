@@ -1900,7 +1900,7 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
 fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
     use crate::export::subfolder_album_warning;
     let s = Session::with_demo();
-    let warn = |subfolder: &str| subfolder_album_warning(&s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() });
+    let warn = |subfolder: &str| subfolder_album_warning(&s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 1);
     assert_eq!(warn(""), None);
     assert_eq!(warn("deliveries"), None);
     let only = warn("{album}").unwrap();
@@ -1909,4 +1909,18 @@ fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
     assert!(only.contains("export folder"));
     assert!(!mixed.contains("export folder"));
     assert_eq!(warn("{album}/2024").unwrap(), mixed);
+}
+
+/// One photo to an exact file path ignores the subfolder, so the `{album}` warning would be noise; a folder export
+/// or several photos still use it.
+#[test]
+fn album_warning_skipped_when_an_exact_path_overrides_the_subfolder() {
+    use crate::export::{Destination, subfolder_album_warning};
+    let s = Session::with_demo();
+    let o = ExportOptions { subfolder: "deliveries/{album}".into(), ..Default::default() };
+    let exact = Destination { dir: String::new(), exact: Some("/tmp/chosen.png".into()) };
+    let folder = Destination { dir: "/tmp/out".into(), exact: None };
+    assert_eq!(subfolder_album_warning(&s, &o, Some(&exact), 1), None);
+    assert!(subfolder_album_warning(&s, &o, Some(&exact), 2).is_some());
+    assert!(subfolder_album_warning(&s, &o, Some(&folder), 1).is_some());
 }

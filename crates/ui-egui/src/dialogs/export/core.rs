@@ -623,7 +623,7 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
         });
     });
     // `{album}` outside an album view expands to nothing: say so rather than write there silently
-    if let Some(warning) = lightcraft_engine::export::subfolder_album_warning(&app.session, opts) {
+    if let Some(warning) = lightcraft_engine::export::subfolder_album_warning(&app.session, opts, None, 0) {
         ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(&warning)).color(t.caution)).wrap());
     }
     use lightcraft_engine::export::Conflict as K;

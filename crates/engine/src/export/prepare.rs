@@ -101,8 +101,15 @@ pub const SUBFOLDER_ALBUM_PART_EMPTY: &str = "The library isn't showing an album
 
 /// [`SUBFOLDER_ALBUM_EMPTY`] when `o.subfolder` contains `{album}`, the library isn't showing an album and
 /// nothing else is left of the subfolder; [`SUBFOLDER_ALBUM_PART_EMPTY`] when other parts remain; else `None`.
-pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions) -> Option<String> {
+///
+/// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
+/// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
+pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
     if !o.subfolder.contains("{album}") || export_album_name(session).is_some() {
+        return None;
+    }
+    // the same condition under which `Placer::place` skips the subfolder
+    if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
         return None;
     }
     // the template as the export will expand it with no album: empty means the export folder itself
