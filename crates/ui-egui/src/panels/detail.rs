@@ -280,9 +280,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // (the Before render waits for a settled photo like the loupe's own)
     if !settling && (split || show_before || split_view) {
-        // A fitted HDR comparison uses whole frames for both sides, with no sharp tile over Before.
-        let before_size = if hdr_after { [rw, rh] } else { [sw, sh] };
-        request_before(app, &ask, before_size);
+        request_before(app, &ask, [rw, rh], [sw, sh]);
     }
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
@@ -1019,8 +1017,10 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
 }
 
 /// The SDR Before render, fitted to the same rectangle as After.
-fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
-    if let Some(job) = app.session.render_job(a.id, sw.max(8), sh.max(8), true, a.with_crop) {
+fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, main: [usize; 2], stand_in: [usize; 2]) {
+    // A fitted HDR comparison uses whole frames for both sides, with no sharp tile over Before.
+    let [w, h] = if a.hdr_after { main } else { stand_in };
+    if let Some(job) = app.session.render_job(a.id, w.max(8), h.max(8), true, a.with_crop) {
         // (the same display fit as the After view, so both panes are the same texture size)
         let job = if a.interacting { job } else { job.with_display_fit(a.fit_px[0], a.fit_px[1]) };
         app.renderer.request(Slot::Before, job, 90);
