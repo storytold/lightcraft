@@ -177,7 +177,8 @@ pub(super) fn with_converted_dng(path: &str, info: &mut crate::media::ProbeInfo)
     info.height = d.height;
     info.orientation = d.orientation;
     info.as_shot_wb = d.as_shot_wb;
-    info.embedded_lens = d.embedded_lens;
+    // (lens data the DNG lacks stays the NEF's, as the as-shot white balance does in Reload)
+    info.embedded_lens = d.embedded_lens.or(info.embedded_lens);
     info.preview_only = None;
     info.converted_dng = true;
 }

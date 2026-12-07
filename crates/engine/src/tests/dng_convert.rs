@@ -457,3 +457,22 @@ fn converting_keeps_a_white_balance_the_user_set() {
     assert!(after.converted_dng());
     assert_eq!(after.develop.wb, wb, "the white balance stays");
 }
+
+/// A duplicated photo (Photo ▸ Duplicate: its own file, content hash with a `:dup` suffix) converts and develops from
+/// its DNG: the cache name and the reload's lookup agree (review of #4051).
+#[cfg(unix)]
+#[test]
+fn a_duplicated_photo_converts_and_develops_from_its_dng() {
+    let _serial = dc::TEST_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = setup("dup");
+    x.s.execute("library.select", &json!({"ids": [x.id.0], "active": x.id.0})).unwrap();
+    x.s.execute("photo.duplicate", &json!({})).unwrap();
+    let dup = x.s.catalog.photos().find(|p| p.id != x.id && p.copy_of.is_none()).map(|p| p.id).unwrap();
+    assert!(x.s.catalog.photo(dup).unwrap().content_hash.as_deref().is_some_and(|h| h.contains(':')));
+    let conv = copying(&x.dir, &x.dng);
+    dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
+    let r = x.s.execute("photo.convertHighEfficiency", &json!({"ids": [dup.0], "wait": true})).unwrap();
+    dc::set_settings(dc::Settings::default());
+    assert_eq!(r["converted"], json!([dup.0]), "{r}");
+    assert!(x.s.catalog.photo(dup).unwrap().converted_dng());
+}

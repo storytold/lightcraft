@@ -160,7 +160,13 @@ pub fn is_nef_path(path: &Path) -> bool {
 /// never starts with `-`, which the converter would read as an option). Neither the path's folder nor its file name
 /// counts, so a moved or renamed file keeps its DNG.
 pub fn cache_name(content_hash: &str) -> String {
-    format!("{}.dng", lightcraft_preview::hash_bytes(content_hash.as_bytes()))
+    format!("{}.dng", lightcraft_preview::hash_bytes(file_hash(content_hash).as_bytes()))
+}
+
+/// The hash of the file's bytes in a catalog content hash: a duplicated photo's has a `:dup<id>` suffix (Photo ▸
+/// Duplicate), which a fresh probe of the file does not, so the DNG is named and checked by the part before it.
+fn file_hash(content_hash: &str) -> &str {
+    content_hash.split(':').next().unwrap_or(content_hash)
 }
 
 /// Where the DNG of the NEF at `path` with content hash `content_hash` is (or would be) cached. No file-system call.
@@ -287,7 +293,7 @@ fn same_content(path: &Path, content_hash: &str) -> Result<(), String> {
         }
         hasher.update(piece.get(..n).unwrap_or(&[]));
     }
-    let want = content_hash.split(':').next().unwrap_or(content_hash);
+    let want = file_hash(content_hash);
     (hasher.finish().to_string() == want).then_some(()).ok_or_else(changed)
 }
 

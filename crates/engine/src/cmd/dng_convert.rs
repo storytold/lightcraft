@@ -92,11 +92,11 @@ fn drop_smart_preview(s: &Session, id: PhotoId) {
 /// The photos that now develop from their DNG get new render keys (`media::quick::decoder_key`) and lose their smart
 /// preview.
 pub fn apply(s: &mut Session, planned: Vec<Planned>, outcome: Outcome) -> Result<Value> {
-    let mut converted = Vec::new();
+    let mut done = Vec::new();
     let mut failed = Vec::new();
     for (p, r) in planned.iter().zip(&outcome.converted) {
         match r {
-            Ok(_) => converted.push(p.item.id.0),
+            Ok(_) => done.push(p.item.id),
             Err(e) => failed.push(json!({"id": p.item.id.0, "error": e})),
         }
     }
@@ -104,6 +104,16 @@ pub fn apply(s: &mut Session, planned: Vec<Planned>, outcome: Outcome) -> Result
     let reloaded = reload::apply(s, items, outcome.probed)?;
     for id in &reloaded {
         drop_smart_preview(s, *id);
+    }
+    // converted only when the photo now develops from its DNG: a reload that could not read the DNG (or was stopped)
+    // leaves it on its embedded preview
+    let mut converted = Vec::new();
+    for id in done {
+        if s.catalog.photo(id).is_some_and(|p| p.converted_dng()) {
+            converted.push(id.0);
+        } else {
+            failed.push(json!({"id": id.0, "error": "converted, but the DNG could not be read: the photo still shows its embedded preview"}));
+        }
     }
     Ok(json!({"converted": converted, "failed": failed, "reloaded": reloaded.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
