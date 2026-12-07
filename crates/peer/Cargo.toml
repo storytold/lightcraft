@@ -1,0 +1,24 @@
+[package]
+name = "lightcraft-peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LightCraft local-network sync transport: device keys, an encrypted and mutually authenticated channel (Noise XX), pairing by compared codes, discovery (DNS-SD) and file transfer (L0)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+# the network runs natively only (the web build has no sockets)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-sha2", "use-curve25519", "use-getrandom"] }
+mdns-sd = "0.22"
+keyring = "4.2"
+sha2 = { workspace = true }
+hkdf = "0.12"
+zeroize = "1"
+getrandom = "0.3"
