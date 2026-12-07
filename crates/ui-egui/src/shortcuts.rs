@@ -829,7 +829,12 @@ fn pressed_commands(
 /// rating and color-label keys are commands of their own ([`CULLING_KEYS`]). Keys the user gave to a command (`taken`) are left alone.
 fn fixed_photo_keys(i: &egui::InputState, taken: &[(Modifiers, Key)], grid_navigation: bool, fire: &mut Vec<String>) {
     for (n, key) in [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].iter().enumerate() {
-        if matches(i, Modifiers::SHIFT, *key) && !taken.contains(&(Modifiers::SHIFT, *key)) {
+        // a press a command was given by the character it types (`Shift+!` on the 1 key) is that command's alone
+        let typed_taken = i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: typed, physical_key: Some(place), pressed: true, modifiers, .. }
+                if place == key && modifiers.shift && taken.contains(&(*modifiers, *typed)))
+        });
+        if matches(i, Modifiers::SHIFT, *key) && !taken.contains(&(Modifiers::SHIFT, *key)) && !typed_taken {
             fire.push(format!("rate:{n}:1"));
         }
     }

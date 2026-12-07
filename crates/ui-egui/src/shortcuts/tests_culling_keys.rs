@@ -402,6 +402,21 @@ fn the_shift_digit_keys_stay_fixed_keys_that_advance() {
 }
 
 #[test]
+fn a_rating_given_a_shifted_symbol_rates_once_and_the_shift_digit_stops() {
+    // US layout: Shift+1 types `!`, and the 1 key stays under the finger
+    let mut rig = Rig::new();
+    assert!(rig.assign("photo.rate3", "Shift+!").is_empty(), "Shift+! is free");
+    let (fire, aliased) = rig.pressed(vec![press("!", Key::Num1, Modifiers::SHIFT)]);
+    assert_eq!(fire.len(), 1, "one key press queues one rating: {fire:?}");
+    assert!(aliased.is_empty(), "{aliased:?}");
+    rig.event(press("!", Key::Num1, Modifiers::SHIFT));
+    assert_eq!((rig.photo(1).rating, rig.active()), (3, Some(PhotoId(1))), "the bound rating, not the Shift+1 one");
+    // a Shift+digit nothing claims keeps rating and advancing
+    rig.event(press("@", Key::Num2, Modifiers::SHIFT));
+    assert_eq!((rig.photo(1).rating, rig.active()), (2, Some(PhotoId(2))));
+}
+
+#[test]
 fn a_remapped_key_goes_through_the_culling_path() {
     // Compare: the key labels the active photo only, not the whole selection
     let mut rig = Rig::new();
