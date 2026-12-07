@@ -233,6 +233,9 @@ pub struct PrepState {
     /// The signature last worked out, with what it was worked out from: (view generation, scope,
     /// catalog size, signature). A view that hasn't changed isn't hashed again on every frame.
     sig_cache: Option<(u64, Scope, usize, u64)>,
+    /// The marker the running build records if it ends cleanly, with the library it was started
+    /// in: (library generation, marker).
+    pending: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for PrepState {
@@ -342,15 +345,24 @@ fn prepared_marker(sig: u64, edge: usize) -> u64 {
 }
 
 /// How many photos of a view remembered as prepared are looked at before it is trusted again.
-const SPOT_CHECKS: usize = 48;
+// (tests: a small library is sampled, not gone over whole)
+const SPOT_CHECKS: usize = if cfg!(test) { 4 } else { 48 };
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the photos [`still_prepared`] looked at, in order (the tick runs on the calling thread).
+    pub(crate) static SPOT_CHECKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Whether the previews of `ids` (a view remembered as prepared) are still there: a spread of them
 /// is looked at, so a cache that was pruned or cleared since starts the build again.
-fn still_prepared(s: &mut Session, ids: &[u64], at: PhotoId) -> bool {
+fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
     let edge = Some(crate::cmd::previews::standard_edge(s));
     let step = (ids.len() / SPOT_CHECKS).max(1);
-    let sample = ids.iter().copied().step_by(step).chain(std::iter::once(at.0));
+    let sample = ids.iter().copied().step_by(step).chain(at.map(|a| a.0));
     sample.into_iter().all(|id| {
+        #[cfg(test)]
+        SPOT_CHECKED.with(|c| c.borrow_mut().push(id));
         let jobs = crate::cmd::previews::jobs_for(s, PhotoId(id), edge);
         // (a photo that has nothing to build says nothing)
         jobs.is_empty() || crate::cmd::previews::already_built(&jobs)
@@ -419,17 +431,19 @@ impl Session {
                 return;
             }
             self.prep.build = None;
+            // (taken whatever the end was, so it never reaches a later build)
+            let pending = self.prep.pending.take();
             let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, &b));
-            // run to the end with nothing failed: this view's previews are all made, and it isn't
-            // gone over again when the library is next opened
+            // run to the end with nothing failed, in the library it was started in: this view's
+            // previews are all made, and it isn't gone over again when the library is next opened
             if mine
                 && wanted
                 && b.finished.load(Ordering::Relaxed)
                 && !b.cancel.load(Ordering::Relaxed)
                 && b.failed.load(Ordering::Relaxed) == 0
-                && let Some(sig) = self.prep.started_for
+                && let Some((generation, marker)) = pending
+                && generation == self.library_generation()
             {
-                let marker = prepared_marker(sig, crate::cmd::previews::standard_edge(self));
                 if self.prep.prepared != Some(marker) {
                     self.prep.prepared = Some(marker);
                     if self.library.as_ref().is_some_and(|l| l.on_disk)
@@ -483,11 +497,14 @@ impl Session {
         }
         // a view a build finished on in an earlier session, whose previews are still there: nothing
         // to go over (issue #5138)
-        let marker = prepared_marker(sig, crate::cmd::previews::standard_edge(self));
-        if self.prep.prepared == Some(marker) && still_prepared(self, &ids, at) {
+        let edge = crate::cmd::previews::standard_edge(self);
+        let marker = prepared_marker(sig, edge);
+        // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
+        let focus = (want.scope != Scope::Marked || marked(self, at)).then_some(at);
+        if self.prep.prepared == Some(marker) && still_prepared(self, &ids, focus) {
             return;
         }
-        let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward});
+        let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward, "edge": edge});
         // (tests: a start made to fail, as a build thread that can't be spawned fails)
         #[cfg(test)]
         let fail = self.prep.fail_starts.checked_sub(1).map(|left| self.prep.fail_starts = left).is_some();
@@ -501,6 +518,7 @@ impl Session {
         match started {
             Ok(_) => {
                 self.prep.build = self.preview_build.clone();
+                self.prep.pending = Some((self.library_generation(), marker));
                 self.prep.retry_at = None;
             }
             Err(e) => {

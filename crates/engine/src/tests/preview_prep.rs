@@ -291,6 +291,78 @@ fn the_background_preparation_starts_when_culling_and_can_be_stopped() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// skylartaylor on #5145 (issue #5138): a library whose view was prepared isn't gone over again
+/// when it is opened: a spread of its previews is looked at, not every photo's. A preview lost
+/// outside that spread is rendered when the photo is browsed to, and doesn't start the whole
+/// background build again.
+#[test]
+fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
+    let (mut s, root, ids) = library("reopen", 12);
+    let mode = crate::prep::Mode::Library;
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("culling: the view is prepared");
+    for _ in 0..600 {
+        s.prep_tick(mode, Some(ids[2]), false);
+        if !b.running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!b.running(), "built");
+    // (seen finished: the view is remembered as prepared)
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.prep.prepared.is_some(), "a build that ran to the end is remembered");
+    drop(s);
+
+    // opened again: nothing starts, and only a spread of the photos is looked at
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "a prepared view starts no build");
+    let checked = crate::prep::SPOT_CHECKED.with(|c| c.borrow().clone());
+    assert!(!checked.is_empty(), "the previews were looked at");
+    assert!(checked.len() < ids.len(), "a spread was looked at, not every photo: {checked:?}");
+
+    // a preview lost outside the spread
+    let gone = ids.iter().copied().find(|id| !checked.contains(&id.0) && !ids[..3].contains(id)).expect("a photo outside the spread");
+    let p = s.catalog.photo(gone).unwrap().clone();
+    let key = s.view_key(&p, true);
+    let disk_dir = s.media.rendered.disk().expect("a library has a disk cache").dir().to_path_buf();
+    let mut removed = 0;
+    for sub in std::fs::read_dir(&disk_dir).unwrap().flatten() {
+        let Ok(files) = std::fs::read_dir(sub.path()) else { continue };
+        for f in files.flatten() {
+            if f.path().file_stem().is_some_and(|n| n.to_string_lossy() == key.to_string()) {
+                std::fs::remove_file(f.path()).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 0, "the view preview was on disk");
+    drop(s);
+
+    // opened again on other photos: still sampled, so still nothing starts
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "the lost preview isn't in the spread");
+    // browsed to: no whole-view build, the photo is rendered when it is shown
+    s.prep_tick(mode, Some(gone), false);
+    assert!(s.preview_build.is_none(), "the whole build isn't started again");
+    let r = s.loupe_job(gone, 400, 400, true).unwrap().run();
+    assert_ne!(r.quick, Some(QuickSource::Cached), "nothing built is left to take it from");
+    assert!(r.rendered.is_ok(), "rendered on demand");
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// While editing, the whole view's build follows the Library row (its switch and "which photos");
 /// the Editing row's scope is only for the photos kept ready ahead.
 #[test]
