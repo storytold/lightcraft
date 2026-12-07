@@ -89,6 +89,7 @@ impl Headless {
         let write = &mut lightcraft_engine::export::write_file;
         // Add to Apple Photos: refused before anything is written when it can't be done
         let after = self.session.after_export(&opts)?;
+        let warning = lightcraft_engine::export::subfolder_album_warning(&self.session, &opts);
         let items = prepare_batch(&mut self.session, &ids, &opts)?;
         let total = items.len();
         let mut hook = self.progress.take();
@@ -117,6 +118,9 @@ impl Headless {
             out["applePhotos"] = photos;
         }
         out["files"] = json!(files);
+        if let Some(w) = warning {
+            out["warning"] = json!(w);
+        }
         Ok(out)
     }
 }
@@ -303,6 +307,34 @@ mod tests {
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `{album}` in the subfolder is empty outside an album view: the result says so, and files go
+    /// straight into the folder; inside an album they go into its subfolder.
+    #[test]
+    fn export_subfolder_album_warns_outside_an_album() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-album-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        let export = |h: &mut Headless| {
+            let params = json!({"dir": dir.to_string_lossy(), "ids": [id], "longEdge": 32, "format": "png", "subfolder": "{album}"});
+            h.call("engine.execute", json!({"command": "app.export", "params": params})).unwrap()
+        };
+        let r = export(&mut h);
+        assert!(r["warning"].is_string(), "{r}");
+        let file = Path::new(r["files"][0]["path"].as_str().unwrap()).to_path_buf();
+        assert_eq!(file.parent(), Some(dir.as_path()), "{r}");
+
+        let album = h.call("engine.execute", json!({"command": "album.create", "params": {"name": "Best"}})).unwrap()["id"].as_u64().unwrap();
+        h.call("engine.execute", json!({"command": "album.addPhotos", "params": {"id": album, "ids": [id]}})).unwrap();
+        h.call("engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": album}})).unwrap();
+        let r = export(&mut h);
+        assert!(r.get("warning").is_none(), "{r}");
+        let file = Path::new(r["files"][0]["path"].as_str().unwrap()).to_path_buf();
+        assert_ne!(file.parent(), Some(dir.as_path()), "{r}");
+        assert!(file.starts_with(&dir), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

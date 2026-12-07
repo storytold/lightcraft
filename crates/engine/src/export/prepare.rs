@@ -82,6 +82,25 @@ enum Work {
     },
 }
 
+/// What the Export Subfolder template's `{album}` expands to: the name of the album the library
+/// is showing, or `None` when it isn't showing one.
+fn export_album_name(session: &crate::Session) -> Option<String> {
+    match session.source {
+        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
+        _ => None,
+    }
+}
+
+/// The warning shown (and returned by `app.export`) when the Subfolder template uses `{album}` but
+/// the library isn't showing an album, so it expands to nothing. Also the UI's translation key.
+pub const SUBFOLDER_ALBUM_EMPTY: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
+
+/// [`SUBFOLDER_ALBUM_EMPTY`] when `o.subfolder` contains `{album}` and the library isn't showing an
+/// album, else `None`.
+pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions) -> Option<String> {
+    (o.subfolder.contains("{album}") && export_album_name(session).is_none()).then(|| SUBFOLDER_ALBUM_EMPTY.to_string())
+}
+
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
 /// [`prepare_batch`]: it looks at the library's originals once.)
 pub fn prepare_export(
@@ -91,10 +110,7 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
@@ -103,10 +119,7 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
 }
 
