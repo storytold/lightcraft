@@ -359,6 +359,21 @@ fn render_subcommand() {
     }
 }
 
+/// Issue #5036: `render DIR` imported the whole folder, exported only the first photo and exited 0.
+#[test]
+fn render_refuses_a_folder() {
+    let dir = tmp("r-folder-in");
+    std::fs::create_dir_all(&dir).unwrap();
+    gradient_png(&dir.join("a.png"));
+    gradient_png(&dir.join("b.png"));
+    let out = tmp("r-folder-out.jpg");
+    let _ = std::fs::remove_file(&out);
+    let o = Command::new(binary()).args(["render", dir.to_str().unwrap(), "-o", out.to_str().unwrap()]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("folder"));
+    assert!(!out.exists());
+}
+
 /// Issue #1730: `render --settings` took a `.lcpreset` from `preset.export`, ignored its wrapper
 /// and rendered the photo unedited.
 #[test]
