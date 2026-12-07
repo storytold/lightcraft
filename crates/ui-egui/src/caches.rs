@@ -366,9 +366,13 @@ impl LiveCount {
         self.finish(what, stamp, counted)
     }
 
-    /// Take the worker's count once it is done, and let a count of other rules than `what` go (it ends on its own).
+    /// Take the worker's count of `what` once it is done (of whatever catalog revision: it shows, marked, while the
+    /// next is made), and let a count of other rules go unread (it ends on its own).
     #[cfg(not(target_arch = "wasm32"))]
     fn collect(&mut self, what: u64) {
+        if let Some(job) = self.job.take_if(|j| j.what != what) {
+            self.let_go.push(job.worker);
+        }
         if let Some(job) = &self.job {
             let counted = match job.done.try_recv() {
                 Ok(counted) => Some(counted),
@@ -383,9 +387,6 @@ impl LiveCount {
             {
                 self.finish_worker(job.what, job.stamp, counted);
             }
-        }
-        if let Some(job) = self.job.take_if(|j| j.what != what) {
-            self.let_go.push(job.worker);
         }
     }
 
@@ -1230,6 +1231,31 @@ mod cache_tests {
         hold.release();
         assert_eq!(rules_counted_in(&mut c, &cat, &rule_set(3), now, &ctx).1.n, Some(1));
         assert!(!c.count_running(&ctx), "current");
+    }
+
+    /// Going back to rules counted before keeps their count, even when the count of the edit in between has ended
+    /// before the frame that goes back: a count of rules no longer asked for is let go, not shown in their place.
+    #[test]
+    fn a_finished_count_of_rules_left_behind_does_not_replace_the_count_shown() {
+        let cat = rated_library();
+        let mut c = super::Caches::default();
+        let ctx = egui::Context::default();
+        let now = "2026-09-30T12:00:00";
+        assert_eq!(rules_counted(&mut c, &cat, &rule_set(3), now).1.n, Some(1));
+        let (hold, said) = super::Hold::new();
+        c.rules_count.hold = Some(hold.clone());
+        assert_eq!(c.rules_view(&cat, &rule_set(1), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        started(&said, 1);
+        let jobs = c.rules_count.jobs;
+        // the edit's count ends before any frame takes it
+        hold.release();
+        let t0 = std::time::Instant::now();
+        while !c.rules_count.job.as_ref().is_some_and(|job| job.worker.is_finished()) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the edit's count ends");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: Some(1), updating: false });
+        assert_eq!(c.rules_count.jobs, jobs, "the rules gone back to are not counted again");
     }
 
     /// A count that fails at once is the failed state on the first frame, not "counting…" until some other repaint:
