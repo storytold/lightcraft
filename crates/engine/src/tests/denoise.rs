@@ -1479,3 +1479,29 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
+
+#[test]
+fn a_pinned_photo_waits_for_the_first_look_at_the_models_instead_of_failing() {
+    let mut x = setup("pinned-first-look", true);
+    let id = photo(&x.s);
+    x.s.denoise_refresh_active(true);
+    let pin = x.s.denoise_assignment_pin();
+    let mut d = (*x.s.develop_of(id).unwrap()).clone();
+    d.enhance.denoise = 100.0;
+    d.enhance.denoise_on = Some(true);
+    d.enhance.denoise_model = Some(pin);
+    x.s.set_develop(id, d, "Paste Settings").unwrap();
+    x.s.close_library().unwrap();
+    let Setup { dir, s: first, runs } = x;
+    drop(first);
+    // a new start: the pinned model is installed, but its folder has not been looked at yet
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&runs);
+    assert_eq!(s.denoise_photo_state(id), PhotoState::Idle);
+    s.denoise_refresh_active(true);
+    assert!(!matches!(s.denoise_photo_state(id), PhotoState::Failed { .. }), "{:?}", s.denoise_photo_state(id));
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

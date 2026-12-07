@@ -314,8 +314,9 @@ impl Session {
         }
         match self.denoise_lookup(p, &p.develop) {
             Ok(_) => {}
-            // the model folder has not been looked at yet (just started): not "no model" until it has been
-            Err(Unresolved::NoModel(_)) => return if self.denoise.active_seen.is_none() { PhotoState::Idle } else { PhotoState::NoModel },
+            // the model folder has not been looked at yet (just started): not "no model" or "unavailable" until it has been
+            Err(_) if self.denoise.active_seen.is_none() => return PhotoState::Idle,
+            Err(Unresolved::NoModel(_)) => return PhotoState::NoModel,
             Err(Unresolved::Missing(why)) => return PhotoState::Failed { why, unsupported: false },
         }
         if self.denoise_products_dir().is_none() {
