@@ -206,6 +206,7 @@ fn a_failed_count_is_listed_as_failed_and_not_pending_for_good() {
     run(&mut app, "photo.rate", json!({"ids": [2], "rating": 5}));
     let retried = list(&mut app, &ctx);
     assert_eq!(album(&retried, four)["countFailed"], false, "a change to the library counts again: {retried:?}");
+    assert_eq!(album(&retried, four)["countPending"], true, "and it is pending again: {retried:?}");
     let done = settled(&mut app, &ctx, four);
     assert_eq!(album(&done, four)["count"], count_of(&app, four));
     assert_eq!(app.caches.album_count_scans, 3);
