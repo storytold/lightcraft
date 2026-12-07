@@ -1549,10 +1549,11 @@ fn a_failed_import_takes_back_the_originals_it_added() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A catalog of the files `names` below `photos/Photos/` (each written there), with each photo's Lightroom capture time.
-fn catalog_with_capture_times(path: &Path, photos: &Path, names: &[(&str, &str)]) {
+/// A catalog without an id of the files `names` below `photos/Photos/` (each written there), with the collection
+/// "Keepers" holding the first; written to `path`.
+fn catalog_with_files(path: &Path, photos: &Path, names: &[&str]) {
     use SqlValue::{Integer as I, Null as N, Text as T};
-    let rows = |row: fn(i64, &str, &str) -> Vec<SqlValue>| names.iter().zip(1..).map(|(&(name, time), i)| row(i, name, time)).collect();
+    let rows = |row: fn(i64, &str) -> Vec<SqlValue>| names.iter().zip(1..).map(|(&name, i)| row(i, name)).collect();
     let tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> = vec![
         (
             "AgLibraryRootFolder",
@@ -1560,24 +1561,31 @@ fn catalog_with_capture_times(path: &Path, photos: &Path, names: &[(&str, &str)]
             vec![vec![N, T(photos.to_str().unwrap().into()), T("Photos".into()), T(String::new())]],
         ),
         ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![N, I(1), T("Photos/".into())]]),
-        ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", rows(|_, name, _| vec![N, I(1), T(name.into())])),
+        ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", rows(|_, name| vec![N, I(1), T(name.into())])),
         (
             "Adobe_images",
             "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, captureTime",
-            rows(|i, name, time| vec![N, T(format!("image-{name}")), I(i), T("ARW".into()), I(20), I(10), I(4), I(1), T(time.into())]),
+            rows(|i, name| vec![N, T(format!("image-{name}")), I(i), T("ARW".into()), I(20), I(10), I(4), I(1), T("2001-02-03T04:05:06".into())]),
         ),
+        (
+            "AgLibraryCollection",
+            "id_local INTEGER PRIMARY KEY, creationId, name, parent, systemOnly",
+            vec![vec![N, T("com.adobe.ag.library.collection".into()), T("Keepers".into()), N, I(0)]],
+        ),
+        ("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(1)]]),
     ];
     std::fs::create_dir_all(photos.join("Photos")).unwrap();
-    for (name, _) in names {
+    for name in names {
         std::fs::write(photos.join("Photos").join(name), name.as_bytes()).unwrap();
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
 }
 
-/// A photo Lightroom dates by its year alone (a scanned print, #3501) fails the catalog step of an import on this
-/// version. The photos the import's file step touched are then as they were: the one it added is gone, the one
-/// browsed in Local is Local again, the one already in the library is unchanged; the undo and redo history are too.
+/// A failed import leaves the photos its file step touched as they were: the one it added is gone, the one browsed in
+/// Local is Local again, the one already in the library is unchanged; the undo and redo history are too. The failure
+/// is the catalog step's refusal (a catalog without an id at a path an earlier catalog with one had), after the file
+/// step.
 #[test]
 fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     let root = std::env::temp_dir().join(format!("lightcraft-lrcat-failed-capture-{}", std::process::id()));
@@ -1585,11 +1593,13 @@ fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     let photos = root.join("photos");
     let catalog = root.join("Lightroom").join("Cat.lrcat");
     let lib = root.join("Library");
-    catalog_with_capture_times(&catalog, &photos, &[("local.ARW", "2001-02-03T04:05:06"), ("there.ARW", "2002-03-04T05:06:07"), ("new.ARW", "2004")]);
     let file = |name: &str| photos.join("Photos").join(name).to_string_lossy().into_owned();
     let mut s = crate::Session::new();
     s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
     s.open_library(&lib, false).unwrap();
+    // an earlier catalog with an id at this path
+    catalog_with_original(&catalog, &root.join("first"), Some("3C1F5B7A-9D24-4E68-B0A1-72C4D8E96F13"));
+    s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
     let add = |s: &mut crate::Session, name: &str, local: bool| {
         let mut p = Photo::new(s.catalog.alloc_photo_id(), Source::File { path: file(name) }, name, "ARW", 20, 10, "before");
         p.local = local;
@@ -1609,9 +1619,11 @@ fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     let before = photos_now(&s);
     let undo: Vec<_> = s.undo.iter().map(|e| e.label.clone()).collect();
     let redo: Vec<_> = s.redo.iter().map(|e| e.label.clone()).collect();
-    assert_eq!((before.len(), s.redo.len()), (2, 1));
+    assert_eq!((before.len(), s.redo.len()), (3, 1), "the first import's photo, local and there");
+    // the same path, now a catalog without an id, with the two photos above and a new one
+    catalog_with_files(&catalog, &photos, &["local.ARW", "there.ARW", "new.ARW"]);
     let err = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap_err().to_string();
-    assert!(err.contains("not a date: 2004"), "{err}");
+    assert!(err.contains("no stable identity"), "{err}");
     assert_eq!(photos_now(&s), before, "the added photo is gone and the others are as they were (the Local one still Local)");
     assert!(s.catalog.photos().any(|p| p.file_name == "local.ARW" && p.local));
     assert_eq!(s.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), undo);
@@ -1621,7 +1633,7 @@ fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     drop(s);
     let mut reopened = crate::Session::new();
     reopened.open_library(&lib, false).unwrap();
-    assert_eq!(reopened.catalog.len(), 2);
+    assert_eq!(reopened.catalog.len(), before.len());
     assert!(reopened.catalog.photos().all(|p| p.file_name != "new.ARW"));
     assert!(reopened.catalog.photos().any(|p| p.file_name == "local.ARW" && p.local), "still Local after reopening");
     reopened.close_library().unwrap();

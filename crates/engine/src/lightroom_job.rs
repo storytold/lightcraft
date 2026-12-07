@@ -362,10 +362,10 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             applied
         }
         // The file step has made the catalog's originals records, and photos browsed in Local the library's. A catalog
-        // the import then can't apply (a capture time that isn't a full date, collections it can't match safely, an
-        // album id it can't give) must not leave them so, without the catalog's ratings, flags, edits or collections,
-        // while it reports only the error: take that step back, with the redo history and the oldest undo step it would
-        // have dropped. It is records only: Add moves and copies no file.
+        // the import then can't apply (collections it can't match safely, an album id it can't give) must not leave them
+        // so, without the catalog's ratings, flags, edits or collections, while it reports only the error: take that step
+        // back, with the redo history and the oldest undo step it would have dropped. It is records only: Add moves and
+        // copies no file.
         Err(e) => {
             let Some(step) = file_step else {
                 s.step_kept(before);

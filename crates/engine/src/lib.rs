@@ -1050,7 +1050,9 @@ impl Session {
     /// its reversal fails part-way, what is left of it goes to the redo stack, as an undo's does.
     pub(crate) fn take_back(&mut self, step: CommittedStep, before: BeforeStep) -> Result<()> {
         // A later commit changes the count; an undo, a redo or a merge changes the stack's length (at the cap a commit
-        // leaves the length as it was, but changes the count).
+        // leaves the length as it was, but changes the count). Undos and redos that bring the length back, with no commit
+        // between them, bring back the same steps: the top is the command's step again (its reversal is then logged, as
+        // the queue has moved on), so taking it back is still right.
         if self.commits != step.commits || self.undo.len() != step.undo_len {
             self.step_kept(before);
             return Err(EngineError::Other("the step to take back is no longer the last one".into()));
