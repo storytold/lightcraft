@@ -3,6 +3,8 @@
 use super::RenderState;
 use std::time::{Duration, Instant};
 
+pub(crate) const PQ_REFERENCE_WHITE: f32 = 203.0;
+
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct WindowHdr {
@@ -29,7 +31,7 @@ impl Default for WindowHdr {
 impl WindowHdr {
     pub(super) fn refresh(
         &mut self,
-        _window: &winit::window::Window,
+        _window: &std::sync::Arc<winit::window::Window>,
         surface: &wgpu::Surface<'_>,
         render: &RenderState,
         space: wgpu::SurfaceColorSpace,
@@ -64,7 +66,7 @@ impl WindowHdr {
         self.headroom = headroom;
         let white_nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
         self.white = if space == wgpu::SurfaceColorSpace::Bt2100Pq {
-            white_nits.unwrap_or(203.0)
+            white_nits.unwrap_or(PQ_REFERENCE_WHITE)
         } else if cfg!(windows) && self.headroom.is_some_and(|h| h > 1.0) {
             white_nits.unwrap_or(80.0) / 80.0
         } else {
@@ -79,8 +81,6 @@ impl WindowHdr {
         surface: &wgpu::Surface<'_>,
         space: wgpu::SurfaceColorSpace,
     ) {
-        if let Some(levels) = self.wayland.levels {
-            crate::wayland_hdr::set_metadata(device, surface, levels, space);
-        }
+        crate::wayland_hdr::set_metadata(device, surface, self.wayland.levels, space);
     }
 }

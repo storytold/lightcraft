@@ -13,8 +13,8 @@ This product bundles third-party material under its own licenses, listed below. 
 list (author, source, license) is in assets/ATTRIBUTION.md.
 
 vendor/egui-wgpu contains the egui 0.37.0 renderer from Storytold revision 07c20531, with the
-HDR surface and display changes from commits 1248e05c and 19a95f8d. The source and shaders match
-the renderer tested on the three desktop platforms. The egui authors license it under MIT or
+HDR surface and display changes from commits 1248e05c and 19a95f8d. LightCraft carries additional changes
+for HDR presentation, screenshots and Wayland output tracking. The egui authors license it under MIT or
 Apache-2.0. The license texts are in vendor/egui-wgpu/. For the change history, see
 https://github.com/storytold/egui/pull/101.
 

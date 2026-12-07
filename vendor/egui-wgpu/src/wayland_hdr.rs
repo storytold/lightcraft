@@ -2,13 +2,13 @@
 //! Adapted from storytold/lightcraft#1700, copyright 2026 ArtCraft Team and the LightCraft contributors.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::mpsc;
+use std::{collections::HashMap, sync::Arc};
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, delegate_noop,
     protocol::{wl_output, wl_registry},
 };
 use wayland_protocols::wp::color_management::v1::client::{
-    wp_color_management_output_v1::WpColorManagementOutputV1,
+    wp_color_management_output_v1::{self, WpColorManagementOutputV1},
     wp_color_manager_v1::WpColorManagerV1,
     wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
     wp_image_description_v1::{self, WpImageDescriptionV1},
@@ -31,62 +31,113 @@ impl Luminance {
 
 #[derive(Default)]
 pub(super) struct OutputQuery {
-    monitor: Option<u32>,
-    pending: Option<mpsc::Receiver<(u32, Option<Luminance>)>>,
+    session: Option<Session>,
     pub levels: Option<Luminance>,
 }
 
 impl OutputQuery {
-    pub fn read(&mut self, window: &winit::window::Window) -> Option<Luminance> {
-        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        let current = window
-            .window_handle()
-            .ok()
-            .filter(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
-            .and_then(|_| window.current_monitor())
-            .map(|m| m.native_id());
-        if current != self.monitor {
-            self.monitor = current;
+    pub fn read(&mut self, window: &Arc<winit::window::Window>) -> Option<Luminance> {
+        if self.session.is_none() {
+            self.session = Session::new(window);
+        }
+        let session = self.session.as_mut()?;
+        let current = window.current_monitor().map(|m| m.native_id());
+        if session.state.monitor != current {
+            session.state.clear_subscription();
+            session.state.monitor = current;
+        }
+        // winit reads the display socket. Dispatch only events that already arrived on our queue.
+        if session.queue.dispatch_pending(&mut session.state).is_err() {
             self.levels = None;
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok((id, levels)) => {
-                    if current == Some(id) {
-                        self.levels = levels;
-                    }
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => return self.levels,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.levels = None;
-                }
-            }
-        }
-        if let Some(id) = current {
-            let (tx, rx) = mpsc::channel();
-            if std::thread::Builder::new()
-                .name("wayland-hdr-output".into())
-                .spawn(move || {
-                    let _ = tx.send((id, read_output(id)));
-                })
-                .is_ok()
-            {
-                self.pending = Some(rx);
-            }
+        } else {
+            session.state.subscribe(&session.queue.handle());
+            self.levels = session.state.levels;
         }
         self.levels
     }
 }
 
+struct Session {
+    state: State,
+    queue: EventQueue<State>,
+    // Drop the guest backend before releasing the owner of its wl_display.
+    _window: Arc<winit::window::Window>,
+}
+
+impl Session {
+    #[expect(
+        unsafe_code,
+        reason = "winit exposes the Wayland display through a raw display handle"
+    )]
+    fn new(window: &Arc<winit::window::Window>) -> Option<Self> {
+        use winit::raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+        let RawDisplayHandle::Wayland(handle) = window.display_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // SAFETY: this is winit's live wl_display. Session retains the window until all guest
+        // proxies and the queue are dropped. The guest backend never takes ownership of the display.
+        let backend = unsafe {
+            wayland_client::backend::Backend::from_foreign_display(handle.display.as_ptr().cast())
+        };
+        let conn = Connection::from_backend(backend);
+        let queue = conn.new_event_queue();
+        conn.display().get_registry(&queue.handle(), ());
+        Some(Self {
+            state: State::default(),
+            queue,
+            _window: Arc::clone(window),
+        })
+    }
+}
+
 #[derive(Default)]
 struct State {
-    id: u32,
-    output: Option<wl_output::WlOutput>,
-    manager: Option<WpColorManagerV1>,
-    luminance: Luminance,
-    done: bool,
+    outputs: HashMap<u32, wl_output::WlOutput>,
+    manager: Option<(u32, WpColorManagerV1)>,
+    monitor: Option<u32>,
+    subscription: Option<WpColorManagementOutputV1>,
+    description: Option<WpImageDescriptionV1>,
+    info: Option<WpImageDescriptionInfoV1>,
+    incoming: Luminance,
+    levels: Option<Luminance>,
+}
+
+impl State {
+    fn clear_subscription(&mut self) {
+        if let Some(desc) = self.description.take() {
+            desc.destroy();
+        }
+        if let Some(output) = self.subscription.take() {
+            output.destroy();
+        }
+        self.info = None;
+        self.levels = None;
+    }
+
+    fn subscribe(&mut self, qh: &QueueHandle<Self>) {
+        if self.subscription.is_none()
+            && let Some((_, manager)) = &self.manager
+            && let Some(output) = self.monitor.and_then(|id| self.outputs.get(&id))
+        {
+            let subscription = manager.get_output(output, qh, ());
+            self.description = Some(subscription.get_image_description(qh, ()));
+            self.subscription = Some(subscription);
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.clear_subscription();
+        for output in self.outputs.values() {
+            if output.version() >= 3 {
+                output.release();
+            }
+        }
+        if let Some((_, manager)) = self.manager.take() {
+            manager.destroy();
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -98,89 +149,123 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = ev
-        {
-            match interface.as_str() {
-                "wl_output" if name == s.id => {
-                    s.output = Some(reg.bind(name, version.min(4), qh, ()))
+        match ev {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_output" => {
+                    s.outputs
+                        .insert(name, reg.bind(name, version.min(4), qh, ()));
                 }
-                "wp_color_manager_v1" => s.manager = Some(reg.bind(name, version.min(2), qh, ())),
+                "wp_color_manager_v1" if s.manager.is_none() => {
+                    s.manager = Some((name, reg.bind(name, version.min(2), qh, ())))
+                }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if s.monitor == Some(name) {
+                    s.clear_subscription();
+                }
+                if let Some(output) = s.outputs.remove(&name)
+                    && output.version() >= 3
+                {
+                    output.release();
+                }
+                if s.manager.as_ref().is_some_and(|(id, _)| *id == name) {
+                    s.clear_subscription();
+                    if let Some((_, manager)) = s.manager.take() {
+                        manager.destroy();
+                    }
+                }
             }
+            _ => {}
         }
     }
 }
 delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore WpColorManagerV1);
-delegate_noop!(State: ignore WpColorManagementOutputV1);
 
-impl Dispatch<WpImageDescriptionV1, ()> for State {
+impl Dispatch<WpColorManagementOutputV1, ()> for State {
     fn event(
-        _: &mut Self,
-        desc: &WpImageDescriptionV1,
-        ev: wp_image_description_v1::Event,
+        s: &mut Self,
+        output: &WpColorManagementOutputV1,
+        ev: wp_color_management_output_v1::Event,
         _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if matches!(
             ev,
-            wp_image_description_v1::Event::Ready { .. }
-                | wp_image_description_v1::Event::Ready2 { .. }
-        ) {
-            desc.get_information(qh, ());
+            wp_color_management_output_v1::Event::ImageDescriptionChanged
+        ) && s.subscription.as_ref() == Some(output)
+        {
+            if let Some(desc) = s.description.replace(output.get_image_description(qh, ())) {
+                desc.destroy();
+            }
+            s.info = None;
+            s.levels = None;
         }
     }
 }
+
+impl Dispatch<WpImageDescriptionV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        desc: &WpImageDescriptionV1,
+        ev: wp_image_description_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if s.description.as_ref() != Some(desc) {
+            return;
+        }
+        match ev {
+            wp_image_description_v1::Event::Ready { .. }
+            | wp_image_description_v1::Event::Ready2 { .. } => {
+                s.info = Some(desc.get_information(qh, ()));
+                s.incoming = Luminance::default();
+            }
+            wp_image_description_v1::Event::Failed { .. } => s.levels = None,
+            _ => return,
+        }
+        desc.destroy();
+        s.description = None;
+    }
+}
+
 impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
     fn event(
         s: &mut Self,
-        _: &WpImageDescriptionInfoV1,
+        info: &WpImageDescriptionInfoV1,
         ev: wp_image_description_info_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         use wp_image_description_info_v1::Event;
+        if s.info.as_ref() != Some(info) {
+            return;
+        }
         match ev {
             Event::Luminances {
                 max_lum,
                 reference_lum,
                 ..
             } => {
-                s.luminance.max = max_lum;
-                s.luminance.white = reference_lum;
+                s.incoming.max = max_lum;
+                s.incoming.white = reference_lum;
             }
-            Event::TargetLuminance { max_lum, .. } => s.luminance.target = Some(max_lum),
-            Event::Done => s.done = true,
+            Event::TargetLuminance { max_lum, .. } => s.incoming.target = Some(max_lum),
+            Event::Done => {
+                s.levels = s.incoming.headroom().map(|_| s.incoming);
+                s.info = None;
+            }
             _ => {}
         }
     }
-}
-
-fn read_output(id: u32) -> Option<Luminance> {
-    let connection = Connection::connect_to_env().ok()?;
-    let mut queue = connection.new_event_queue();
-    let qh = queue.handle();
-    let _reg = connection.display().get_registry(&qh, ());
-    let mut s = State {
-        id,
-        ..Default::default()
-    };
-    queue.roundtrip(&mut s).ok()?;
-    let output = s.manager.as_ref()?.get_output(s.output.as_ref()?, &qh, ());
-    let _description = output.get_image_description(&qh, ());
-    for _ in 0..3 {
-        queue.roundtrip(&mut s).ok()?;
-        if s.done {
-            return Some(s.luminance);
-        }
-    }
-    None
 }
 
 /// Vulkan requires the device extension at device creation, before the first swapchain exists.
@@ -221,14 +306,13 @@ pub(super) fn open_device(
 pub(super) fn set_metadata(
     device: &wgpu::Device,
     surface: &wgpu::Surface<'_>,
-    levels: Luminance,
+    levels: Option<Luminance>,
     space: wgpu::SurfaceColorSpace,
 ) {
-    let Some(headroom) = levels.headroom() else {
-        return;
-    };
+    // An output without brightness data must replace the previous swapchain metadata.
+    let headroom = levels.and_then(Luminance::headroom).unwrap_or(1.0);
     let white = if space == wgpu::SurfaceColorSpace::Bt2100Pq {
-        levels.white as f32
+        levels.map_or(crate::winit::hdr::PQ_REFERENCE_WHITE, |l| l.white as f32)
     } else {
         80.0
     };

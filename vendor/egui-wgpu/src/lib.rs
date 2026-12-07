@@ -524,7 +524,6 @@ fn hdr_color_space(capabilities: &wgpu::SurfaceCapabilities) -> Option<wgpu::Sur
     // Some Wayland compositors advertise PQ as their only HDR presentation space.
     let format = wgpu::TextureFormat::Rgba16Float;
     (cfg!(all(target_os = "linux", feature = "wayland-hdr"))
-        && capabilities.formats.contains(&format)
         && capabilities
             .color_spaces(format)
             .contains(wgpu::SurfaceColorSpaces::BT2100_PQ))
@@ -679,6 +678,12 @@ mod tests {
         // fp16 offered, but not as scRGB: no HDR
         let srgb_only = capabilities(&[(F::Bgra8Unorm, Cs::SRGB), (F::Rgba16Float, Cs::SRGB)]);
         assert_eq!(preferred_hdr_framebuffer_format(&srgb_only), None);
+        // PQ-only formats are omitted from wgpu's Auto-format list.
+        let mut pq = capabilities(&[(F::Bgra8Unorm, Cs::SRGB), (F::Rgba16Float, Cs::BT2100_PQ)]);
+        pq.formats.retain(|f| *f != F::Rgba16Float);
+        let expected = cfg!(all(target_os = "linux", feature = "wayland-hdr"))
+            .then_some(wgpu::SurfaceColorSpace::Bt2100Pq);
+        assert_eq!(hdr_color_space(&pq), expected);
         // an SDR surface
         let sdr = capabilities(&[(F::Bgra8Unorm, Cs::SRGB)]);
         assert_eq!(preferred_hdr_framebuffer_format(&sdr), None);

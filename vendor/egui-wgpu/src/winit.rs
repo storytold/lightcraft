@@ -9,7 +9,7 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
-mod hdr;
+pub(crate) mod hdr;
 
 struct SurfaceState {
     hdr: hdr::WindowHdr,
@@ -250,19 +250,19 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        let Some(old_state) = self.surfaces.remove(&viewport_id) else {
+        let Some(old_state) = self.surfaces.get(&viewport_id) else {
             return Ok(());
         };
 
         let surface = self.instance.create_surface(Arc::clone(window))?;
-        // The window's size; `width` and `height` may have been fitted.
-        self.install_surface(
-            surface,
-            viewport_id,
+        let (width, height, resizing) = (
             old_state.window_width,
             old_state.window_height,
             old_state.resizing,
         );
+        // Release the lost swapchain before configuring its replacement.
+        self.surfaces.remove(&viewport_id);
+        self.install_surface(surface, viewport_id, width, height, resizing);
         Ok(())
     }
 
@@ -666,6 +666,8 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+            self.context
+                .request_repaint_after_for(std::time::Duration::from_secs(1), viewport_id);
             return vsync_sec;
         }
 

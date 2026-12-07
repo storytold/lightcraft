@@ -138,6 +138,7 @@ default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.wayland-client]
 version = "0.31"
+features = ["system"]
 optional = true
 
 [target.'cfg(target_os = "linux")'.dependencies.wayland-protocols]
