@@ -56,12 +56,7 @@ pub trait Bin: Send + Sync {
 
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
-        use crate::rename::MoveFs;
-        if let Some(dir) = to.parent() {
-            // the folder may have been removed since, when it was left empty
-            std::fs::create_dir_all(dir)?;
-        }
-        crate::rename::RealFs.rename_no_replace(at, to)
+        move_back(at, to)
     }
 
     /// Erase the file at `path` for good: only for a file on a disk without a Trash, after the
@@ -102,16 +97,45 @@ impl Bin for SystemBin {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
-        use crate::rename::MoveFs;
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        crate::rename::RealFs.rename_no_replace(at, to)?;
-        // the Trash's note about it goes with it
-        if let Some(info) = xdg::info_of(at) {
-            let _ = std::fs::remove_file(info);
+        move_back(at, to)?;
+        // the Trash's note about it goes with it (the file is back either way: a note that
+        // can't be removed is written to the log, not reported as a file that stayed out)
+        if let Some(info) = xdg::info_of(at)
+            && let Err(e) = std::fs::remove_file(&info)
+        {
+            log::warn!("{}: the Trash's note about a file put back can't be removed: {e}", info.display());
         }
         Ok(())
+    }
+}
+
+/// Moves a trashed file from `at` back to `to`, never replacing what is at `to` now. The folders
+/// missing on the way (removed since, when they were left empty) are made, and taken away again,
+/// while still empty, when the file can't be moved.
+fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
+    use crate::rename::MoveFs;
+    // (deepest first)
+    let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err()).collect();
+    let moved = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| crate::rename::RealFs.rename_no_replace(at, to));
+    if moved.is_err() {
+        for dir in missing {
+            // (a folder something was put in since stays, and so do the ones above it)
+            let gone = std::fs::remove_dir(dir).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+            if gone.is_err() {
+                break;
+            }
+        }
+    }
+    moved
+}
+
+/// A folder is never moved to the Trash, only a file (a link goes as the link): a folder found
+/// where a photo's file was, such as at a redo after the file was replaced, stays where it is.
+#[cfg(unix)]
+fn refuse_folder(path: &Path) -> Result<(), BinError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Err(BinError::Failed(format!("{}: is a folder, and only files go to the Trash: nothing was changed", path.display()))),
+        _ => Ok(()),
     }
 }
 
@@ -123,6 +147,7 @@ const FEATURE_UNSUPPORTED: isize = 3328;
 fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     let Some(text) = path.to_str() else { return Err(BinError::Failed(format!("{}: not a name the Trash can take", path.display()))) };
+    refuse_folder(path)?;
     // (a pool of its own: this runs on worker threads, which have none)
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(text));
@@ -482,15 +507,11 @@ pub mod xdg {
         let (dir, path) = (dir.as_path(), dir.join(name));
         let top = top.map(real);
         let top = top.as_deref();
+        super::refuse_folder(&path)?;
         let Some(dev) = device(dir) else { return Err(BinError::Failed(format!("{}: its folder can't be read", path.display()))) };
-        // the home Trash for files of its disk, else the disk's own
-        // (a home Trash that can't be made or read is a failure, never "no Trash": the disk
-        // the home folder is on has one, it only needs putting right)
-        private_dirs(&places.home_trash).map_err(|e| failed("the Trash can't be made", e))?;
-        let Some(home_dev) = device(&places.home_trash) else {
-            return Err(BinError::Failed(format!("{}: the Trash can't be read", path.display())));
-        };
-        let home = top.is_none() && home_dev == dev;
+        // the home Trash for files of its disk, else the disk's own. The home Trash's disk is
+        // that of the first folder above it that is there: it is made only for a file of its disk
+        let home = top.is_none() && places.home_trash.ancestors().take(4096).find_map(device) == Some(dev);
         let (bin, relative_to) = if home {
             (places.home_trash.clone(), None)
         } else {
@@ -507,6 +528,9 @@ pub mod xdg {
         };
         let (files, info) = (bin.join("files"), bin.join("info"));
         if home {
+            // (a home Trash that can't be made is a failure, never "no Trash": the disk the home
+            // folder is on has one, it only needs putting right)
+            private_dirs(&places.home_trash).map_err(|e| failed("the Trash can't be made", e))?;
             private_dirs(&files).and_then(|()| private_dirs(&info)).map_err(|e| failed("the Trash can't be written to", e))?;
         } else {
             // (a disk's own Trash is on a disk others may write to: only a private one of ours)
@@ -528,22 +552,25 @@ pub mod xdg {
             use std::os::unix::fs::OpenOptionsExt;
             match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
                 Ok(mut f) => {
+                    use crate::rename::MoveFs;
                     use std::io::Write;
-                    // (a file of that name left in the Trash without its note: the next name)
-                    if std::fs::symlink_metadata(&to).is_ok() {
-                        drop(f);
-                        let _ = std::fs::remove_file(&info_file);
-                        continue;
-                    }
-                    let moved = f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&path, &to));
-                    return match moved {
-                        Ok(()) => Ok(to),
+                    // (never replacing a file of that name in the Trash, even one that came
+                    // after the note was made)
+                    let moved =
+                        f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| crate::rename::RealFs.rename_no_replace(&path, &to));
+                    match moved {
+                        Ok(()) => return Ok(to),
                         Err(e) => {
                             // nothing went: the reservation goes too
+                            drop(f);
                             let _ = std::fs::remove_file(&info_file);
-                            Err(failed("can't be moved to the Trash", e))
+                            // (a file of that name left in the Trash without its note: the next name)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                continue;
+                            }
+                            return Err(failed("can't be moved to the Trash", e));
                         }
-                    };
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 // (a full disk, a name too long…: a failure, never "no Trash")
@@ -672,6 +699,39 @@ mod tests {
         assert!(matches!(e, BinError::Failed(_)), "{e:?}");
         let left: Vec<_> = std::fs::read_dir(places.home_trash.join("info")).unwrap().flatten().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A folder is never moved to the Trash, only a file (a link goes as the link): a folder
+    /// that now sits where a photo's file was stays where it is, with everything in it.
+    #[test]
+    fn a_folder_is_never_moved_to_the_trash() {
+        let (dir, places) = scratch("folder");
+        let folder = dir.0.join("photos/a.jpg");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside.jpg"), "x").unwrap();
+        let e = trash(&folder, &places);
+        assert!(matches!(e, Err(BinError::Failed(_))), "{e:?}");
+        assert!(folder.join("inside.jpg").exists());
+    }
+
+    /// A file on a disk with its own Trash goes there even when the home Trash can't be made:
+    /// the home Trash is made only for the files of its own disk.
+    #[test]
+    fn a_disk_s_own_trash_takes_a_file_when_the_home_trash_can_t_be_made() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (dir, places) = scratch("home-unmakeable");
+        let uid = std::fs::metadata(&dir.0).unwrap().uid();
+        let top = dir.0.join("top");
+        std::fs::create_dir_all(top.join("photos")).unwrap();
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let photo = top.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        // a file where the home Trash's folder would go: no home Trash can be made
+        std::fs::write(dir.0.join("blocked"), "").unwrap();
+        let places = Places { uid, home_trash: dir.0.join("blocked/Trash"), ..places };
+        let at = super::xdg::trash_at_top(&photo, &top, &places).unwrap();
+        assert!(at.starts_with(top.canonicalize().unwrap().join(format!(".Trash-{uid}"))), "{at:?}");
+        assert!(!photo.exists());
     }
 
     /// What goes into the home Trash is private (the specification sets no mode; GLib and KDE make
@@ -978,6 +1038,17 @@ mod tests {
         std::fs::remove_file(&photo).unwrap();
         SystemBin.put_back(&at, &photo).unwrap();
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "old");
+    }
+
+    /// A put-back that fails leaves behind none of the folders it made on the way to the file's
+    /// place.
+    #[test]
+    fn a_failed_put_back_leaves_no_folder_it_made() {
+        let (dir, _) = scratch("back-folders");
+        let to = dir.0.join("photos/gone/deeper/a.jpg");
+        assert!(SystemBin.put_back(&dir.0.join("not in the trash.jpg"), &to).is_err());
+        assert!(!dir.0.join("photos/gone").exists());
+        assert!(dir.0.join("photos").exists(), "a folder that was there stays");
     }
 
     /// The real Trash of this Mac (run by hand: `cargo test -p lightcraft-engine -- --ignored
