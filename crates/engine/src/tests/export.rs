@@ -1893,3 +1893,20 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     assert_eq!((b["format"].as_str(), b["longEdge"].as_u64()), (Some("jpeg"), Some(2048)), "{b}");
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// With no album showing, a template that is only `{album}` sends files to the export folder; one with other parts
+/// keeps them in a subfolder, and the warning must not claim otherwise.
+#[test]
+fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
+    use crate::export::subfolder_album_warning;
+    let s = Session::with_demo();
+    let warn = |subfolder: &str| subfolder_album_warning(&s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() });
+    assert_eq!(warn(""), None);
+    assert_eq!(warn("deliveries"), None);
+    let only = warn("{album}").unwrap();
+    let mixed = warn("deliveries/{album}").unwrap();
+    assert_ne!(only, mixed);
+    assert!(only.contains("export folder"));
+    assert!(!mixed.contains("export folder"));
+    assert_eq!(warn("{album}/2024").unwrap(), mixed);
+}

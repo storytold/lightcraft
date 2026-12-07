@@ -623,8 +623,8 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
         });
     });
     // `{album}` outside an album view expands to nothing: say so rather than write there silently
-    if lightcraft_engine::export::subfolder_album_warning(&app.session, opts).is_some() {
-        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(lightcraft_engine::export::SUBFOLDER_ALBUM_EMPTY)).color(t.caution)).wrap());
+    if let Some(warning) = lightcraft_engine::export::subfolder_album_warning(&app.session, opts) {
+        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(&warning)).color(t.caution)).wrap());
     }
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);

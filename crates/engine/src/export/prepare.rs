@@ -91,14 +91,23 @@ fn export_album_name(session: &crate::Session) -> Option<String> {
     }
 }
 
-/// The warning shown (and returned by `app.export`) when the Subfolder template uses `{album}` but
-/// the library isn't showing an album, so it expands to nothing. Also the UI's translation key.
+/// The warning shown (and returned by `app.export`) when the Subfolder template is only `{album}` and the
+/// library isn't showing an album, so it expands to nothing. Also the UI's translation key.
 pub const SUBFOLDER_ALBUM_EMPTY: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
 
-/// [`SUBFOLDER_ALBUM_EMPTY`] when `o.subfolder` contains `{album}` and the library isn't showing an
-/// album, else `None`.
+/// The same warning for a template with other parts (`deliveries/{album}`): only `{album}` is left empty.
+/// Also the UI's translation key.
+pub const SUBFOLDER_ALBUM_PART_EMPTY: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
+
+/// [`SUBFOLDER_ALBUM_EMPTY`] when `o.subfolder` contains `{album}`, the library isn't showing an album and
+/// nothing else is left of the subfolder; [`SUBFOLDER_ALBUM_PART_EMPTY`] when other parts remain; else `None`.
 pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions) -> Option<String> {
-    (o.subfolder.contains("{album}") && export_album_name(session).is_none()).then(|| SUBFOLDER_ALBUM_EMPTY.to_string())
+    if !o.subfolder.contains("{album}") || export_album_name(session).is_some() {
+        return None;
+    }
+    // the template as the export will expand it with no album: empty means the export folder itself
+    let goes_to_root = super::place::expand_subfolder(&o.subfolder, None, None).is_empty();
+    Some(if goes_to_root { SUBFOLDER_ALBUM_EMPTY } else { SUBFOLDER_ALBUM_PART_EMPTY }.to_string())
 }
 
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use

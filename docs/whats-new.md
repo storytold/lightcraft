@@ -10,8 +10,9 @@
 ## Unreleased
 
 ### Export warns when {album} has no album
-- A Subfolder with `{album}` is left empty while the library isn't showing an album, so the files go straight into the
-  export folder. The Export dialog now says so under the field, and `app.export` returns a `warning` (issue #5182).
+- A Subfolder with `{album}` is left empty while the library isn't showing an album. When `{album}` is all there is,
+  the files go straight into the export folder; with other parts (`deliveries/{album}`) the rest of the subfolder
+  still applies. The Export dialog now says so under the field, and `app.export` returns a `warning` (issue #5182).
 
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
