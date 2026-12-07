@@ -4,7 +4,7 @@ use super::options::{
 use super::place::clean_subfolder;
 use super::prepare::DngCompression;
 use super::watermark::{Anchor, Watermark};
-use super::{ExportOptions, JxlColour, JxlEffort, JxlOptions, OutputDepth, OutputSpace, TiffCompression};
+use super::{ExportOptions, JxlColour, JxlEffort, JxlOptions, OutputDepth, OutputSpace, PngCompression, TiffCompression};
 
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -22,6 +22,7 @@ impl Default for ExportOptions {
             subfolder: String::new(),
             conflict: Conflict::Unique,
             tiff_compression: TiffCompression::Deflate,
+            png_compression: PngCompression::Fast,
             dng_compression: DngCompression::Lossless,
             metadata: MetadataPolicy::All,
             remove_location: false,
@@ -67,6 +68,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "subfolder",
     "conflict",
     "tiffCompression",
+    "pngCompression",
     "dngCompression",
     "metadata",
     "removeLocation",
@@ -316,6 +318,7 @@ impl ExportOptions {
                 "conflict" => parses(k, v, |s| Conflict::parse(s).is_some(), &["unique", "overwrite", "skip"])?,
                 "destinationMode" => one_of(k, v, &["specificFolder", "sameAsOriginal"])?,
                 "tiffCompression" => one_of(k, v, &["none", "lzw", "zip", "deflate"])?,
+                "pngCompression" => one_of(k, v, &["none", "fast", "default", "best"])?,
                 "jxlEffort" => one_of(k, v, &["fast", "normal"])?,
                 "dngCompression" => {
                     serde_json::from_value::<DngCompression>(v.clone())
@@ -486,6 +489,13 @@ impl ExportOptions {
                 Some("lzw") => TiffCompression::Lzw,
                 Some("zip" | "deflate") => TiffCompression::Deflate,
                 _ => d.tiff_compression,
+            },
+            png_compression: match s("pngCompression").map(str::to_ascii_lowercase).as_deref() {
+                Some("none") => PngCompression::None,
+                Some("fast") => PngCompression::Fast,
+                Some("default") => PngCompression::Default,
+                Some("best") => PngCompression::Best,
+                _ => d.png_compression,
             },
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
