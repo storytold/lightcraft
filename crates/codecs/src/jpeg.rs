@@ -90,10 +90,11 @@ fn decode_via_craft_codecs(bytes: &[u8], budget: &DecodeOptions) -> Result<Raw> 
         _ => Model::Rgb,
     };
     let (buf, bit_depth) = match img.sample_type() {
+        craft_image_codecs::SampleType::U8 => (Buf::U8(img.into_data()), 8),
         craft_image_codecs::SampleType::U16 => {
             (Buf::U16(img.to_u16_samples().ok_or_else(|| Error::Malformed(F, "expected 16-bit samples".into()))?), 16)
         }
-        _ => (Buf::U8(img.as_u8().ok_or_else(|| Error::Malformed(F, "expected 8-bit samples".into()))?.to_vec()), 8),
+        _ => return Err(Error::Malformed(F, "expected 8-bit samples".into())),
     };
     Ok(Raw { width: w, height: h, model, alpha: false, premultiplied: false, buf, bit_depth })
 }
