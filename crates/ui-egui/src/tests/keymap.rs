@@ -700,3 +700,67 @@ fn h_keeps_its_binding_when_the_masking_panel_is_not_exposed() {
     assert_eq!(h.app.ui.tool, "remove");
     assert!(h.app.ui.mask_pins, "the pins are untouched");
 }
+
+/// The rating keys (0–5) are rows of the editor like any other command: a key recorded for one rates with it
+/// and the digit it had stops, and Reset All gives the digit back.
+#[test]
+fn a_rating_row_records_a_key_that_rates_and_the_digit_stops() {
+    use crate::shortcuts::shortcut_of;
+    let mut h = demo();
+    let id = h.app.session.active().expect("the demo has an active photo");
+    let rating = |h: &Headless| h.app.session.catalog.photo(id).unwrap().rating;
+    record(&mut h, "photo.rate3", "photo.rate3");
+    key(&mut h, "F3", false);
+    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.rate3"), Some("F3"));
+    close_editor(&mut h);
+    // F3 rates; the 3 is free
+    h.app.run("photo.rate", json!({"rating": 1})).unwrap();
+    key(&mut h, "3", false);
+    assert_eq!(rating(&h), 1);
+    key(&mut h, "F3", false);
+    assert_eq!(rating(&h), 3);
+    // Reset All gives the 3 back and takes F3 away
+    h.app.run("app.resetShortcuts", json!({})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 1})).unwrap();
+    key(&mut h, "F3", false);
+    assert_eq!(rating(&h), 1);
+    key(&mut h, "3", false);
+    assert_eq!(rating(&h), 3);
+}
+
+/// The color-label keys (6–9) are rows of the editor too.
+#[test]
+fn a_label_row_records_a_key_that_labels_and_the_digit_stops() {
+    use crate::shortcuts::shortcut_of;
+    use lightcraft_catalog::ColorLabel;
+    let mut h = demo();
+    let id = h.app.session.active().expect("the demo has an active photo");
+    let label = |h: &Headless| h.app.session.catalog.photo(id).unwrap().label;
+    record(&mut h, "photo.labelRed", "photo.labelRed");
+    key(&mut h, "F6", false);
+    assert_eq!(shortcut_of(&h.app.ui.settings.keymap, "photo.labelRed"), Some("F6"));
+    close_editor(&mut h);
+    // F6 labels; the 6 is free
+    h.app.run("photo.label", json!({"label": "blue"})).unwrap();
+    key(&mut h, "6", false);
+    assert_eq!(label(&h), Some(ColorLabel::Blue));
+    key(&mut h, "F6", false);
+    assert_eq!(label(&h), Some(ColorLabel::Red));
+    // given Alt+6, the sixth keyword's key, the label takes it from the keyword set
+    // (set by command: on Windows and Linux the editor can't record an Alt+digit, the runtime reads one as Alt-code
+    // entry there, #5115)
+    h.app.run("app.setShortcut", json!({"id": "photo.labelRed", "shortcut": "Alt+6"})).unwrap();
+    h.app.run("photo.label", json!({"label": "blue"})).unwrap();
+    press(&mut h, "6", &["alt"]);
+    h.step();
+    assert_eq!(label(&h), Some(ColorLabel::Red));
+}
+
+/// Close Help ▸ Keyboard Shortcuts after a recording: the editor keeps the keyboard focus there, so the first Esc
+/// gives the focus up and the second closes the dialog.
+fn close_editor(h: &mut Headless) {
+    key(h, "Escape", false);
+    assert!(!h.view.ctx.egui_wants_keyboard_input(), "the first Esc gives the focus up");
+    key(h, "Escape", false);
+    assert!(h.app.ui.dialog.is_none());
+}
