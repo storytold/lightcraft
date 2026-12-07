@@ -1293,7 +1293,9 @@ impl Rule {
                 let l = p.label.map_or("none", label_colour);
                 // custom label names count too
                 let named = p.label.is_some_and(|l| cat.custom_label_name(l).map_or(label_colour(l) == want, |n| n.to_lowercase() == want));
-                (l == want || named) == (op == "is")
+                // and any name the check accepts (Lightroom's `Rot`), resolved the same way
+                let resolved = p.label.is_some() && value.as_str().and_then(|s| cat.label_from_name(s)) == p.label;
+                (l == want || named || resolved) == (op == "is")
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
