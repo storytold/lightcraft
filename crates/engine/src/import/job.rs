@@ -277,7 +277,7 @@ impl ImportJob {
         self
     }
 
-    /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
+    /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
         self.expand_report(paths).files
