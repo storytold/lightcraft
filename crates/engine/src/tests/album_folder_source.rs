@@ -281,6 +281,37 @@ fn a_smart_album_limited_to_a_folder_cant_be_moved_into_it() {
     assert_eq!(shown(&mut s), [4, 3, 2, 1], "and it follows the folder");
 }
 
+/// Feature: A smart album can't go into the folder it shows
+///   Scenario: Several albums moved at once into the folder a smart album among them shows
+///     Given a smart album "From Trips" saved from the view of folder "Trips"
+///     And a plain album "Plain" at the top level
+///     When both are moved into "Trips" in one `album.move` call with `ids`
+///     Or "Plain" and a folder holding "From Trips" are
+///     Then the whole call is refused, naming "From Trips" and saying it would include itself
+///     And nothing moves and nothing is added to undo
+///     But the same call without the smart album moves "Plain"
+#[test]
+fn moving_several_albums_at_once_refuses_a_smart_album_into_the_folder_it_shows() {
+    let mut s = Session::new();
+    let trips = trips(&mut s);
+    show(&mut s, trips);
+    let saved = s.execute("album.createSmart", &json!({"name": "From Trips"})).unwrap()["id"].as_u64().unwrap();
+    let plain = album(&mut s, "Plain", None, &[4]);
+    let box_ = make(&mut s, json!({"name": "Box", "folder": true}));
+    s.execute("album.move", &json!({"id": saved, "parent": box_})).unwrap();
+    let steps = s.undo.len();
+    for ids in [json!([plain, saved]), json!([plain, box_])] {
+        let e = s.execute("album.move", &json!({"ids": ids, "parent": trips})).unwrap_err().to_string();
+        assert!(e.contains("From Trips") && e.contains("include itself"), "{ids}: {e}");
+    }
+    assert_eq!(s.undo.len(), steps, "nothing moved");
+    assert_eq!(s.catalog.album(AlbumId(plain)).unwrap().parent, None);
+    assert_eq!(s.catalog.album(AlbumId(box_)).unwrap().parent, None);
+    // without the smart album, the same call moves them
+    s.execute("album.move", &json!({"ids": [plain], "parent": trips})).unwrap();
+    assert_eq!(s.catalog.album(AlbumId(plain)).unwrap().parent, Some(AlbumId(trips)));
+}
+
 #[test]
 fn an_unknown_album_is_no_source() {
     let mut s = Session::new();

@@ -72,6 +72,10 @@ fn move_albums(s: &mut Session, p: &Value) -> Result<Value> {
         if above.contains(id) {
             return Err(bad(C, format!("“{name}” can't go inside itself")));
         }
+        // a smart album that moves (or one inside a folder that does) must not include itself there
+        if let Some(why) = moved_loop_in(&s.catalog, *id, parent) {
+            return Err(bad(C, why));
+        }
     }
     let ops: Vec<Op> = moving.iter().map(|id| Op::MoveAlbum { id: *id, parent }).collect();
     let label = if moving.len() == 1 { "Move Album".to_string() } else { format!("Move {} Albums", moving.len()) };
