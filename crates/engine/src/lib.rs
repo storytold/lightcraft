@@ -1249,6 +1249,18 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
+        // Lens Blur's defaults stated for copy / paste only are compared as stored: recentring the focus area or
+        // clearing a brush stays on the photo it was done on
+        for (json, d) in [(&mut old_json, &*old), (&mut new_json, new)] {
+            let stored = serde_json::json!(d.lens_blur);
+            if let Some(lens_blur) = json.get_mut("lens_blur").and_then(Value::as_object_mut) {
+                for k in lightcraft_develop::LENS_BLUR_COPY_ONLY {
+                    if stored.get(k).is_none() {
+                        lens_blur.remove(k);
+                    }
+                }
+            }
+        }
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
