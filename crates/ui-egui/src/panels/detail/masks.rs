@@ -1091,7 +1091,7 @@ mod press_clip_tests {
         let id = egui::Id::unique("canvas");
         let frame = |events: Vec<egui::Event>| {
             let mut seen = None;
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| seen = click_press_origin(ui, id));
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| seen = click_press_origin(ui, id)).drop_without_applying_deltas();
             seen
         };
         let button =
