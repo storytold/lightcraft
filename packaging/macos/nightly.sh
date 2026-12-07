@@ -37,7 +37,6 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/docs"
 cp "$NIGHTLY_GUI" "$APP/Contents/MacOS/LightCraft"
 chmod 755 "$APP/Contents/MacOS/LightCraft"
 cp "$ROOT/assets/app-icon/lightcraft-nightly.icns" "$APP/Contents/Resources/lightcraft-nightly.icns"
-cp "$HERE/PrivacyInfo.xcprivacy" "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
 # Launcher admits notices under Resources/docs, not beside the icon.
 nightly_copy_notices "$APP/Contents/Resources/docs"
 # The private mktemp cwd is the helper authority root: stage the template inside it.
