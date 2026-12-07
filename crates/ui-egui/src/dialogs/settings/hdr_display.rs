@@ -15,9 +15,8 @@ pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: 
         (false, false) => "Applies after a restart.",
     };
     hint(ui, t, hdr_status);
-    if !crate::state::HDR_DISPLAY_DEFAULT {
-        hint(ui, t, "Off by default on Linux: HDR display needs a native Wayland window, which can't take files dragged in from the file manager.");
-    }
+    #[cfg(target_os = "linux")]
+    hint(ui, t, "Off by default on Linux: HDR display needs a native Wayland window, which can't take files dragged in from the file manager.");
 }
 
 /// Display: an HDR window is colour-managed by the system, so no monitor profile applies.

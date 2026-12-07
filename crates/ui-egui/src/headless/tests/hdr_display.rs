@@ -75,19 +75,11 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     assert!(h.step_until(SETTLE, |_| paints.load(Ordering::SeqCst) > before), "returning to HDR restores the same edit");
 }
 
-/// HDR display is off until turned on on Linux and the BSDs (it means native Wayland, without
-/// file drag-and-drop, before the window can tell whether the monitor is HDR), on elsewhere;
-/// settings saved without the key get the same default (review on #1221).
+/// A settings file from before the HDR option uses the platform default.
 #[test]
-fn hdr_display_is_opt_in_on_linux() {
-    let linux_like = cfg!(all(unix, not(target_os = "macos")));
-    assert_eq!(crate::state::AppSettings::default().hdr_display, !linux_like);
+fn saved_settings_without_hdr_display_use_the_platform_default() {
     let saved: crate::state::AppSettings = serde_json::from_value(json!({"gpu": true})).unwrap();
-    assert_eq!(saved.hdr_display, !linux_like);
-    #[cfg(target_os = "linux")]
-    const {
-        assert!(!crate::state::HDR_DISPLAY_DEFAULT)
-    };
+    assert_eq!(saved.hdr_display, !cfg!(all(unix, not(target_os = "macos"))));
 }
 
 /// An HDR window (scRGB) is colour-managed by the system: its pixels are sRGB primaries, so a

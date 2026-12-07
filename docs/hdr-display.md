@@ -52,7 +52,9 @@ and 4 times reference white, from left to right. Patch 3 is the reference in the
 The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headroom`, and
 `hdrDisplay.loupeHdr`. These fields identify the rendition that the app selects.
 A screenshot clips highlights to SDR white. Check above-white output on the physical display.
-`LIGHTCRAFT_HDR_DISPLAY=1` or `0` overrides the startup setting.
+`LIGHTCRAFT_HDR_DISPLAY` overrides the startup setting. Use `1`, `on`, `true`, or `yes` to enable HDR.
+Use `0`, `off`, `false`, or `no` to disable it. The app ignores case and surrounding whitespace.
+Other values use the saved setting.
 
 The egui checkout also includes a GPU test that can run on an SDR display. Run
 `cargo test --locked -p egui-wgpu --lib --features winit hdr_blit -- --nocapture`.

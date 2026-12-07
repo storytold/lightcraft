@@ -30,24 +30,24 @@ fn output_status(wanted: bool, output: Option<(TextureFormat, Option<SurfaceColo
 /// lightcraft-hdr-display): `LIGHTCRAFT_HDR_DISPLAY` `0` / `1` (`env`) wins over the preference
 /// (`setting`; off on Linux until turned on).
 pub fn surface_wanted(env: Option<&str>, setting: bool) -> bool {
-    match env {
-        Some("0") => false,
-        Some("1") => true,
+    match env.map(str::trim) {
+        Some(s) if ["0", "off", "false", "no"].iter().any(|v| s.eq_ignore_ascii_case(v)) => false,
+        Some(s) if ["1", "on", "true", "yes"].iter().any(|v| s.eq_ignore_ascii_case(v)) => true,
         _ => setting,
     }
 }
 
 /// Whether to run through XWayland on a Wayland desktop (`display`: X11 is there). XWayland gives
 /// file drag-and-drop from the file manager (winit has none on Wayland), but X11 windows get no HDR
-/// surface: with HDR display on, native Wayland is kept. `LIGHTCRAFT_WAYLAND=1` forces native
+/// surface. On Linux, the HDR backend needs native Wayland. `LIGHTCRAFT_WAYLAND=1` forces native
 /// Wayland, `=0` XWayland.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 pub fn use_xwayland(display: bool, wayland_env: Option<&str>, hdr_display: bool) -> bool {
     display
         && match wayland_env {
             Some("0") => true,
             Some(_) => false,
-            None => !hdr_display,
+            None => !(cfg!(target_os = "linux") && hdr_display),
         }
 }
 
@@ -83,14 +83,13 @@ mod tests {
         assert!(output_status(true, Some((F::Rgba16Float, None)), Some(2.0)).starts_with("SDR"));
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn hdr_display_keeps_native_wayland_unless_told_otherwise() {
+    fn hdr_display_selects_native_wayland_only_on_linux() {
         // no X11 to fall back to: native Wayland whatever is asked
         assert!(!use_xwayland(false, None, false));
         assert!(!use_xwayland(false, Some("0"), true));
         // HDR display on: native Wayland (only it gets an HDR surface); off: XWayland for drops
-        assert!(!use_xwayland(true, None, true));
+        assert_eq!(use_xwayland(true, None, true), !cfg!(target_os = "linux"));
         assert!(use_xwayland(true, None, false));
         // LIGHTCRAFT_WAYLAND forces either way
         assert!(!use_xwayland(true, Some("1"), false));
@@ -99,9 +98,15 @@ mod tests {
 
     #[test]
     fn the_hdr_surface_follows_the_variable_then_the_setting() {
-        assert!(!surface_wanted(Some("0"), true));
-        assert!(surface_wanted(Some("1"), false));
-        assert!(surface_wanted(None, true));
-        assert!(!surface_wanted(Some("x"), false));
+        for off in ["0 ", "off", "FALSE", " No"] {
+            assert!(!surface_wanted(Some(off), true), "{off}");
+        }
+        for on in ["1 ", "ON", "true", " yes"] {
+            assert!(surface_wanted(Some(on), false), "{on}");
+        }
+        for setting in [true, false] {
+            assert_eq!(surface_wanted(None, setting), setting);
+            assert_eq!(surface_wanted(Some("x"), setting), setting);
+        }
     }
 }

@@ -231,11 +231,8 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
-/// Whether HDR display is on until the user says otherwise. Off on Linux and the BSDs: there it
-/// needs a native Wayland window, which takes no files dragged in from the file manager, and the
-/// window can't know before it exists whether the monitor is HDR (KDE offers an HDR surface even
-/// with the system's HDR mode off), so SDR users would lose drag-and-drop and their monitor
-/// profile for nothing. On elsewhere (macOS, Windows), where it costs nothing.
+/// Linux uses native Wayland for HDR, which costs file drag-and-drop. Other Unix desktops without
+/// the Wayland HDR backend also default to off. macOS and Windows request HDR by default.
 pub const HDR_DISPLAY_DEFAULT: bool = !cfg!(all(unix, not(target_os = "macos")));
 
 impl Default for AppSettings {
