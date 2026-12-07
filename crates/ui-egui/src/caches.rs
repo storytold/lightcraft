@@ -102,9 +102,10 @@ pub struct LiveCount {
     let_go: Vec<std::thread::JoinHandle<()>>,
     /// The what and stamp of a count that failed (already logged): not tried again for the same catalog.
     failed: Option<(u64, Stamp)>,
-    /// No count of the same rules starts before this: the last one's own duration after it ended.
+    /// The rules (`what`) of the last count to end on the worker, and the time before which no count of them starts
+    /// again: that count's own duration after it ended, whether it counted or failed.
     #[cfg(not(target_arch = "wasm32"))]
-    rest_until: Option<std::time::Instant>,
+    rest: Option<(u64, std::time::Instant)>,
     /// The pass (of the `egui::Context`) of the last call: a dialog that asked for the count in the last pass is
     /// still open. Headless settling waits for a count only while one is.
     asked: Option<u64>,
@@ -128,9 +129,9 @@ pub struct LiveCount {
     pub(crate) no_thread: bool,
 }
 
-/// What a worker's count answers: how many, and how long it took.
+/// What a worker's count answers: how many (or why not), and how long it took.
 #[cfg(not(target_arch = "wasm32"))]
-type Counted = Result<(usize, std::time::Duration), String>;
+type Counted = (Result<usize, String>, std::time::Duration);
 
 /// A count of every photo on a worker thread ([`LiveCount`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -244,9 +245,7 @@ impl LiveCount {
         let before = self.done.filter(|(of, _, _)| *of == what).map(|(_, _, n)| n);
         self.let_go.retain(|w| !w.is_finished());
         if self.job.is_none() && self.let_go.len() < MAX_LET_GO {
-            if before.is_some()
-                && let Some(rest) = self.rest()
-            {
+            if let Some(rest) = self.rest(what) {
                 ctx.request_repaint_after(rest);
             } else if let Some(n) = self.start(cat, what, stamp, filter(), now, ctx) {
                 return Count { n: Some(n), updating: false };
@@ -277,10 +276,14 @@ impl LiveCount {
         Count { n: self.count_here(cat, what, stamp, &filter(), now), updating: false }
     }
 
-    /// How much longer a count of the same rules waits, if it does.
+    /// How much longer a count of `what` waits, if it does (the last count to end was of the same rules).
     #[cfg(not(target_arch = "wasm32"))]
-    fn rest(&self) -> Option<std::time::Duration> {
-        self.rest_until?.checked_duration_since(std::time::Instant::now())
+    fn rest(&self, what: u64) -> Option<std::time::Duration> {
+        let (of, until) = self.rest?;
+        if of != what {
+            return None;
+        }
+        until.checked_duration_since(std::time::Instant::now())
     }
 
     /// Start a count of every photo on a worker thread, and say how many if it ends at once; or, where no thread can
@@ -326,7 +329,7 @@ impl LiveCount {
                     });
                     #[cfg(test)]
                     let counted = counted.and_then(|n| if fails { Err("the count fails".to_string()) } else { Ok(n) });
-                    let _ = tx.send(counted.map(|n| (n, began.elapsed())));
+                    let _ = tx.send((counted, began.elapsed()));
                     worker_ctx.request_repaint();
                 }
             })
@@ -379,7 +382,8 @@ impl LiveCount {
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     log::error!("photo count: the count stopped without an answer");
-                    Some(Err("stopped without an answer".to_string()))
+                    // (how long it ran is not known: no rest)
+                    Some((Err("stopped without an answer".to_string()), std::time::Duration::ZERO))
                 }
             };
             if let Some(counted) = counted
@@ -391,13 +395,11 @@ impl LiveCount {
     }
 
     /// A worker's count of `what` ended: as [`LiveCount::finish`], and the next count of the same rules rests as long
-    /// as this one took.
+    /// as this one took, whether it counted or failed.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_worker(&mut self, what: u64, stamp: Stamp, counted: Counted) -> Option<usize> {
-        if let Ok((_, took)) = counted {
-            self.rest_until = Some(std::time::Instant::now() + took.min(MAX_REST));
-        }
-        self.finish(what, stamp, counted.map(|(n, _)| n))
+    fn finish_worker(&mut self, what: u64, stamp: Stamp, (counted, took): Counted) -> Option<usize> {
+        self.rest = Some((what, std::time::Instant::now() + took.min(MAX_REST)));
+        self.finish(what, stamp, counted)
     }
 
     /// A count of `what` ended: shown from now on, or (when it failed) not tried again for this catalog. Says how many.
@@ -1256,6 +1258,37 @@ mod cache_tests {
         }
         assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: Some(1), updating: false });
         assert_eq!(c.rules_count.jobs, jobs, "the rules gone back to are not counted again");
+    }
+
+    /// A count that failed after counting a while rests before the next count of the same rules, as one that
+    /// succeeded does: a count that keeps failing while an import changes the catalog every frame doesn't keep a
+    /// core counting.
+    #[test]
+    fn a_count_that_failed_rests_before_the_next_count_of_the_same_rules() {
+        let mut cat = rated_library();
+        let mut c = super::Caches::default();
+        // (long enough that the frames below come well within the rest it earns)
+        (c.rules_count.slow, c.rules_count.fails) = (Some(SLOW * 4), true);
+        let ctx = egui::Context::default();
+        let now = "2026-09-30T12:00:00";
+        let rules = rule_set(3);
+        let t0 = std::time::Instant::now();
+        while c.rules_view(&cat, &rules, None, None, now, &ctx).1.updating {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the failure is taken");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(c.rules_count.jobs, 1);
+        cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
+        assert_eq!(c.rules_view(&cat, &rules, None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_count.jobs, 1, "resting");
+        assert!(c.count_running(&ctx), "the count to come is waited for");
+        let t0 = std::time::Instant::now();
+        while c.rules_count.jobs == 1 {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the rest ends");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            c.rules_view(&cat, &rules, None, None, now, &ctx);
+        }
+        assert_eq!(c.rules_count.jobs, 2, "rested, tried again for the changed catalog");
     }
 
     /// A count that fails at once is the failed state on the first frame, not "counting…" until some other repaint:
