@@ -1159,6 +1159,24 @@ mod tests {
     }
 
     /// Feature: putting a file back from the Trash
+    ///   Scenario: a put-back makes again the folders removed since
+    ///     Given a photo was moved to the Trash
+    ///     And its folder "photos/gone/deeper" was removed since
+    ///     When the file is put back
+    ///     Then it is at its place with its own contents
+    #[test]
+    fn a_put_back_makes_again_the_folders_removed_since() {
+        let (dir, places) = scratch("back-remade");
+        let photo = dir.0.join("photos/gone/deeper/a.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        std::fs::write(&photo, "x").unwrap();
+        let at = trash(&photo, &places).unwrap();
+        std::fs::remove_dir_all(dir.0.join("photos/gone")).unwrap();
+        SystemBin.put_back(&at, &photo).unwrap();
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "x");
+    }
+
+    /// Feature: putting a file back from the Trash
     ///   Scenario: a Trash that keeps the default put-back never replaces either
     ///     Given a Trash that only says how to trash (the Finder's, on macOS)
     ///     And a file was taken to it and a new file now sits at its place
