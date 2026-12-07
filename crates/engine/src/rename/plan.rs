@@ -316,8 +316,6 @@ impl Session {
         (msg, inverses)
     }
 
-    /// Physical moves to the final `SetFile` destination of each photo. A merged history
-    /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
     pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> StemShares {
@@ -376,6 +374,8 @@ impl Session {
         shares
     }
 
+    /// Physical moves to the final `SetFile` destination of each photo. A merged history
+    /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
     pub(crate) fn file_moves(&self, op: &Op) -> Vec<(String, String)> {
         let mut pending = vec![op];
         let mut order = Vec::new();

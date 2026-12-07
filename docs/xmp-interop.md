@@ -112,6 +112,10 @@ An import ranks the files it is adding the same way, before they are catalogued:
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).
 
+Files share a stem whatever the case of their paths and whichever separator spells them: a Windows library can
+hold `S:\Photos\2025\P6650.DNG` beside `S:/Photos\2025\P6650.JPG` (one from an import, one from a folder
+synchronization), and the two are still a pair, so the JPEG writes `P6650.JPG.xmp` (issue #4466).
+
 Rename Photos, Move to Folder and their undo and redo follow the same ownership. The file that owns the stem sidecar
 takes it along; the other file takes only its own `<file>.xmp` and leaves the stem sidecar where it is, so no copy of
 its sibling's packet appears under its new name, and the file left behind never finds a copy of the owner's packet

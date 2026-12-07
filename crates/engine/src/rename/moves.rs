@@ -81,7 +81,11 @@ pub(crate) fn share_of(shares: &StemShares, a: &str, b: &str) -> Option<StemShar
 /// Put the decisions `decided` into `shares`, replacing what `shares` has for those moves in either direction.
 pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
     for (key, share) in decided {
-        shares.remove(&(key.1.clone(), key.0.clone()));
+        // (a merged chain can decide both a → b and b → a: each keeps its own, neither drops the other)
+        let reverse = (key.1.clone(), key.0.clone());
+        if !decided.contains_key(&reverse) {
+            shares.remove(&reverse);
+        }
         shares.insert(key.clone(), *share);
     }
 }
@@ -118,10 +122,12 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     // lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
     let present = |(sc, _, upper): &(PathBuf, SidecarNaming, bool)| fs.is_file(sc) && (!*upper || fs.listed(sc));
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
-    let own: Vec<(PathBuf, SidecarNaming, bool)> = sidecars(from)
-        .into_iter()
-        .filter(|(_, naming, _)| !matches!(share, StemShare::Sibling | StemShare::Promoted) || *naming != SidecarNaming::Stem)
-        .collect();
+    // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
+    let all = sidecars(from);
+    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted);
+    let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
+    let own: Vec<(PathBuf, SidecarNaming, bool)> =
+        all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect();
     // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
     // stay behind unmoved, so refuse before anything moves.
     // (an extensionless file's two namings are one path: that is one packet, not two)

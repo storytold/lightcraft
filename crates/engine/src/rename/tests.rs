@@ -873,6 +873,27 @@ fn a_demotion_to_an_extensionless_name_is_refused() {
     assert_eq!(fs.listing(), before);
 }
 
+/// Issue #4713: an extensionless file's own sidecar path is its stem sidecar path, so a sibling move (the file does
+/// not own the stem packet) leaves `a.xmp` where it is instead of taking the owner's packet along.
+#[test]
+fn a_sibling_move_of_an_extensionless_file_leaves_the_stem_packet() {
+    let fs = FakeFs::new(false, &[("/p/a", "Image"), ("/p/a.xmp", "owner's packet"), ("/p/a.dng", "Raw")]);
+    move_file_shared(&fs, "/p/a", "/p/b", StemShare::Sibling).unwrap();
+    let after = fs.listing();
+    assert!(after.iter().any(|(path, _)| path == "/p/a.xmp"), "{after:?}");
+    assert!(after.iter().all(|(path, _)| !path.starts_with("/p/b.")), "{after:?}");
+}
+
+/// Issue #4713: a merged chain (a → t, b → a, t → b) can decide both a → b and b → a; each keeps its own share.
+#[test]
+fn overlaying_both_directions_of_a_move_keeps_both_decisions() {
+    let decided: StemShares = [(share_key("/p/a", "/p/b"), StemShare::Owner), (share_key("/p/b", "/p/a"), StemShare::Sibling)].into();
+    let mut shares = StemShares::new();
+    overlay_shares(&mut shares, &decided);
+    assert_eq!(share_of(&shares, "/p/a", "/p/b"), Some(StemShare::Owner));
+    assert_eq!(share_of(&shares, "/p/b", "/p/a"), Some(StemShare::Sibling));
+}
+
 /// Issue #4713: on a case-insensitive volume one packet answers to `a.XMP` and `a.xmp`; that is one packet, not
 /// two colliding ones, and it goes along once.
 #[test]
