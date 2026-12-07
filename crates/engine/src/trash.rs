@@ -113,10 +113,9 @@ impl Bin for SystemBin {
 /// missing on the way (removed since, when they were left empty) are made, and taken away again,
 /// while still empty, when the file can't be moved.
 fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
-    use crate::rename::MoveFs;
     // (deepest first)
     let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err()).collect();
-    let moved = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| crate::rename::RealFs.rename_no_replace(at, to));
+    let moved = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| rename_no_replace(at, to));
     if moved.is_err() {
         for dir in missing {
             // (a folder something was put in since stays, and so do the ones above it)
@@ -127,6 +126,34 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     moved
+}
+
+/// Renames `a` to `b`, failing (never replacing) when something is at `b`. On Linux and Apple
+/// systems the kernel does this in one step (`renameat2` with `RENAME_NOREPLACE`, `renameatx_np`
+/// with `RENAME_EXCL`), so nothing that appears at `b` in the meantime is replaced. Where the kernel
+/// or the file system refuses the flag (`EINVAL`, `ENOSYS`, `ENOTSUP`), or the two are on different
+/// disks (`EXDEV`), it is [`crate::rename::MoveFs::rename_no_replace`]: a hard link, which fails on
+/// anything at `b`, and only where links can't be made a plain rename after a check, which a file
+/// appearing at `b` between the two can still be replaced by.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    match rustix::fs::renameat_with(rustix::fs::CWD, a, rustix::fs::CWD, b, rustix::fs::RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::XDEV].contains(&e) => {
+            use crate::rename::MoveFs;
+            crate::rename::RealFs.rename_no_replace(a, b)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`crate::rename::MoveFs::rename_no_replace`] where the kernel has no no-replace rename: a hard
+/// link, and where links can't be made a plain rename after a check.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+    use crate::rename::MoveFs;
+    crate::rename::RealFs.rename_no_replace(a, b)
 }
 
 /// A folder is never moved to the Trash, only a file (a link goes as the link): a folder found
@@ -252,14 +279,10 @@ pub mod xdg {
             let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())?;
             let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
             let uid = rustix::process::geteuid().as_raw();
-            let now = deletion_date(chrono::Local::now());
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let now = crate::import::local_civil(i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
             Some(Places { home_trash: data.join("Trash"), uid, now })
         }
-    }
-
-    /// `DeletionDate` text for an instant: its wall-clock time in its own zone, with no zone written.
-    pub(super) fn deletion_date<Tz: chrono::TimeZone>(at: chrono::DateTime<Tz>) -> String {
-        at.naive_local().format("%Y-%m-%dT%H:%M:%S").to_string()
     }
 
     /// The device a path is on (`None`: it can't be asked).
@@ -552,12 +575,10 @@ pub mod xdg {
             use std::os::unix::fs::OpenOptionsExt;
             match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
                 Ok(mut f) => {
-                    use crate::rename::MoveFs;
                     use std::io::Write;
                     // (never replacing a file of that name in the Trash, even one that came
                     // after the note was made)
-                    let moved =
-                        f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| crate::rename::RealFs.rename_no_replace(&path, &to));
+                    let moved = f.write_all(record.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| super::rename_no_replace(&path, &to));
                     match moved {
                         Ok(()) => return Ok(to),
                         Err(e) => {
@@ -636,7 +657,7 @@ mod tests {
         assert_eq!(too_many(MAX_PHOTOS + 1).as_deref(), Some("more than 1000000 photos in one call"));
     }
 
-    use super::xdg::{Places, deletion_date, info_of, trash};
+    use super::xdg::{Places, info_of, trash};
     use super::*;
 
     /// A scratch folder that goes away with the test.
@@ -647,15 +668,43 @@ mod tests {
         }
     }
 
-    /// `DeletionDate` is the wall-clock time of the user's own time zone, with no zone written
-    /// (freedesktop Trash specification): the same instant reads differently in Tokyo and in UTC.
+    /// Feature: the freedesktop Trash's note about a file
+    ///   Scenario: the deletion date is the local time now, with no zone written
+    ///     Given the host has a time zone
+    ///     When the Trash's places are read for this user
+    ///     Then their DeletionDate reads YYYY-MM-DDTHH:MM:SS
+    ///     And it is the host zone's reading of a moment between just before and just after
     #[test]
-    fn the_deletion_date_is_local_time_without_a_zone() {
-        use chrono::{FixedOffset, TimeZone};
-        let tokyo = FixedOffset::east_opt(9 * 3600).unwrap().with_ymd_and_hms(2026, 10, 11, 21, 5, 9).unwrap();
-        assert_eq!(deletion_date(tokyo), "2026-10-11T21:05:09");
-        let la = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 10, 11, 5, 5, 9).unwrap();
-        assert_eq!(deletion_date(la), "2026-10-11T05:05:09");
+    fn the_deletion_date_is_the_local_time_now_without_a_zone() {
+        let secs = || i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).unwrap();
+        let before = crate::import::local_civil(secs());
+        let now = Places::of_this_user().expect("HOME is set").now;
+        let after = crate::import::local_civil(secs());
+        assert!(before <= now && now <= after, "{before} <= {now} <= {after}");
+        let shape: Vec<bool> = now.chars().map(|c| c.is_ascii_digit()).collect();
+        assert_eq!(shape, "0000-00-00T00:00:00".chars().map(|c| c == '0').collect::<Vec<_>>(), "{now}");
+    }
+
+    /// Feature: moving a file into or out of the Trash
+    ///   Scenario: a move never replaces what is at the destination
+    ///     Given a file "a.jpg" and a file "b.jpg" in one folder
+    ///     When "a.jpg" is moved to "b.jpg"
+    ///     Then the move fails as "already exists"
+    ///     And both files keep their contents
+    ///     When "b.jpg" is removed and "a.jpg" is moved to "b.jpg" again
+    ///     Then "b.jpg" holds what "a.jpg" held and "a.jpg" is gone
+    #[test]
+    fn a_move_never_replaces_what_is_at_the_destination() {
+        let (dir, _) = scratch("noreplace");
+        let (a, b) = (dir.0.join("photos/a.jpg"), dir.0.join("photos/b.jpg"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let e = super::rename_no_replace(&a, &b).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("a".into(), "b".into()));
+        std::fs::remove_file(&b).unwrap();
+        super::rename_no_replace(&a, &b).unwrap();
+        assert!(!a.exists() && std::fs::read_to_string(&b).unwrap() == "a");
     }
 
     fn scratch(tag: &str) -> (Scratch, Places) {
@@ -701,8 +750,12 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// A folder is never moved to the Trash, only a file (a link goes as the link): a folder
-    /// that now sits where a photo's file was stays where it is, with everything in it.
+    /// Feature: moving a file to the Trash
+    ///   Scenario: a folder is never moved to the Trash
+    ///     Given a folder sits where a photo's file was, with a file in it
+    ///     When that path is moved to the Trash
+    ///     Then it fails, and is not "no Trash"
+    ///     And the folder and the file in it stay where they are
     #[test]
     fn a_folder_is_never_moved_to_the_trash() {
         let (dir, places) = scratch("folder");
@@ -714,8 +767,13 @@ mod tests {
         assert!(folder.join("inside.jpg").exists());
     }
 
-    /// A file on a disk with its own Trash goes there even when the home Trash can't be made:
-    /// the home Trash is made only for the files of its own disk.
+    /// Feature: moving a file to the Trash of its disk
+    ///   Scenario: a disk's own Trash takes a file when the home Trash can't be made
+    ///     Given a file on a disk whose top folder is ours and not writable by others
+    ///     And the home Trash can't be made, as a file sits where its folder would go
+    ///     When the file is moved to the Trash
+    ///     Then it is in that disk's .Trash-<uid>
+    ///     And it is no longer at its place
     #[test]
     fn a_disk_s_own_trash_takes_a_file_when_the_home_trash_can_t_be_made() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1040,8 +1098,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "old");
     }
 
-    /// A put-back that fails leaves behind none of the folders it made on the way to the file's
-    /// place.
+    /// Feature: putting a file back from the Trash
+    ///   Scenario: a failed put-back leaves no folder it made
+    ///     Given a photo's folder "photos/gone/deeper" no longer exists
+    ///     And the file to put back is not in the Trash
+    ///     When the file is put back to "photos/gone/deeper/a.jpg"
+    ///     Then the put-back fails
+    ///     And "photos/gone" is not there
+    ///     And "photos", which was there before, stays
     #[test]
     fn a_failed_put_back_leaves_no_folder_it_made() {
         let (dir, _) = scratch("back-folders");

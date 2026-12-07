@@ -59,8 +59,6 @@ lightcraft-fetch = { workspace = true }
 jiff = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
-# local time for the Trash's DeletionDate (native only)
-chrono = { workspace = true, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
