@@ -55,37 +55,67 @@ pub fn reveal_label() -> &'static str {
 /// attached to a report without hunting for the settings folder (#260).
 pub(super) fn open_log_folder(app: &mut LightcraftApp) -> Result<Value, String> {
     let path = app.services.log_file.clone().ok_or("this session keeps no log file")?;
-    if let Some(reveal) = app.services.reveal_many.clone() {
-        let paths = vec![path.clone()];
-        reveal_in_background(app, reveal, paths)?;
+    if reveal_path(app, &path)? {
         return Ok(json!({"path": path, "background": true}));
     }
-    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
-    reveal(&path)?;
     Ok(json!({"path": path}))
 }
 
+/// Reveal one path, a file or a folder (Open Log Folder, a sidebar folder row's Show in File
+/// Manager): on a worker thread where the host has `reveal_many` (Linux, whose D-Bus call and
+/// fallback opener can take seconds), else with `reveal` in place. `Ok(true)` when it runs in
+/// the background, so it has only started; its error is then a toast.
+pub fn reveal_path(app: &mut LightcraftApp, path: &str) -> Result<bool, String> {
+    if let Some(reveal) = app.services.reveal_many.clone() {
+        reveal_in_background(app, reveal, vec![path.to_string()])?;
+        return Ok(true);
+    }
+    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+    reveal(path)?;
+    Ok(false)
+}
+
 /// Run a reveal on a worker thread (the file manager's D-Bus call and fallback opener can take
-/// seconds; review on #4653) and toast its error when it ends unsuccessfully. The command's own
-/// result only means the reveal was started.
+/// seconds; review on #4653). When it ends, its error is toasted, and so is a fallback that
+/// opened one folder while other paths are elsewhere. The command's own result only means the
+/// reveal was started.
 fn reveal_in_background(app: &mut LightcraftApp, reveal: crate::services::RevealManyFn, paths: Vec<String>) -> Result<(), String> {
     crate::tasks::spawn(
         app,
         "Show in File Manager",
         Some("revealFiles"),
         move || reveal(&paths),
-        |app, ctx, result| {
-            if let Err(e) = result {
-                app.toast_error(ctx, e);
-            }
+        |app, ctx, result| match result {
+            Ok(crate::services::Revealed::All) => {}
+            Ok(crate::services::Revealed::OneFolder { folder, missed }) => app.toast(ctx, partial_reveal_text(&folder, missed)),
+            Err(e) => app.toast_error(ctx, e),
         },
     )
 }
 
-/// Reveal the selected photos' originals in the system file manager (issue #4652).
-/// `{ids}` / `{id}` or, when omitted, the selection: on hosts with `reveal_many` (Linux
-/// `FileManager1.ShowItems`) every file is selected in one window, otherwise the active photo
-/// is revealed as before (macOS `open -R`, Windows `explorer /select`).
+/// The toast for a reveal that opened only `folder`, with `missed` paths in other folders.
+fn partial_reveal_text(folder: &str, missed: usize) -> String {
+    if missed == 1 {
+        crate::i18n::tr_format!(
+            "The file manager couldn't select the photos, so only {folder} opened; 1 photo in another folder isn't shown",
+            folder = folder
+        )
+    } else {
+        crate::i18n::tr_format!(
+            "The file manager couldn't select the photos, so only {folder} opened; {n} photos in other folders aren't shown",
+            folder = folder,
+            n = missed
+        )
+    }
+}
+
+/// Reveal photos' originals in the system file manager (issue #4652): `{ids}` / `{id}` or, when
+/// omitted, the selection. On hosts with `reveal_many` (Linux `FileManager1.ShowItems`) every
+/// file is selected in one window, the active photo's first; when the file manager can't select
+/// them, only the active photo's folder (or the first listed photo's) opens, and a toast says
+/// how many photos in other folders aren't shown. Elsewhere one photo is revealed (macOS
+/// `open -R`, Windows `explorer /select`): the active photo when it is among the targets, else
+/// the first listed.
 pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let ids = app.session.targets(p).map_err(|e| e.to_string())?;
     if ids.is_empty() {

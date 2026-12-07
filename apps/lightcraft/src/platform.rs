@@ -104,8 +104,8 @@ fn absolute_in(path: &std::path::Path, base: &std::path::Path) -> std::path::Pat
 }
 
 /// `ShowItems` on the running file manager via D-Bus (Linux only: `zbus` is a Linux dependency).
-/// Thunar and other managers without `FileManager1` answer with an error and the caller falls
-/// back to `xdg-open`.
+/// When no installed file manager provides `org.freedesktop.FileManager1`, or the call fails or
+/// times out, this returns an error and the caller falls back to `xdg-open`.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
     let connection = zbus::blocking::connection::Builder::session()
@@ -164,7 +164,8 @@ pub(crate) fn parent_dir_for(path: impl AsRef<std::path::Path>) -> std::path::Pa
 }
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
-/// session bus. A folder opens as before; a file is selected once, then its parent opens.
+/// session bus. A folder opens itself (before #4652 its parent opened); a file is selected once,
+/// and when that fails its parent opens.
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
@@ -183,32 +184,38 @@ pub(crate) fn reveal_one_with(
 
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
 /// call selects them in the same window; when that fails the first file's folder opens
-/// directly (callers put the folder to prefer first, see `show_in_finder`). The fallback never retries `ShowItems` for the first file, so an unresponsive
-/// file manager costs at most one reply timeout on one UI command.
+/// directly (callers put the folder to prefer first, see `show_in_finder`), and the result
+/// counts the files in other folders, which that window does not show. The fallback never
+/// retries `ShowItems` for the first file, so an unresponsive file manager costs at most one
+/// reply timeout per reveal.
 pub(crate) fn reveal_files_with(
     paths: &[String],
     show_items: impl Fn(&[String]) -> Result<(), String>,
     open_dir: impl Fn(&std::path::Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<lightcraft_ui_egui::Revealed, String> {
+    use lightcraft_ui_egui::Revealed;
     if paths.is_empty() {
         return Err("no photo selected".into());
     }
     if paths.len() == 1 {
-        return reveal_one_with(&paths[0], show_items, open_dir);
+        return reveal_one_with(&paths[0], show_items, open_dir).map(|()| Revealed::All);
     }
     let resolved: Vec<std::path::PathBuf> = paths.iter().map(|path| absolute_for_reveal(std::path::Path::new(path))).collect();
     let uris: Vec<String> = resolved.iter().map(file_uri).collect();
     if show_items(&uris).is_ok() {
-        return Ok(());
+        return Ok(Revealed::All);
     }
-    if resolved[0].is_dir() {
-        return open_dir(&resolved[0]);
+    let folder = if resolved[0].is_dir() { resolved[0].clone() } else { parent_dir_for(&resolved[0]) };
+    open_dir(&folder)?;
+    let missed = resolved.iter().filter(|path| **path != folder && parent_dir_for(path) != folder).count();
+    if missed == 0 {
+        return Ok(Revealed::All);
     }
-    open_dir(&parent_dir_for(&resolved[0]))
+    Ok(Revealed::OneFolder { folder: folder.to_string_lossy().into_owned(), missed })
 }
 
-/// Reveal one path on Linux/FreeBSD (issue #4652): a folder opens as before, a file is selected
-/// in the file manager and only falls back to opening its parent folder. Unconditional (with the
+/// Reveal one path on Linux/FreeBSD (issue #4652): a folder opens itself, a file is selected in
+/// the file manager and only falls back to opening its parent folder. Unconditional (with the
 /// D-Bus attempt Linux-only) so every platform build references it via `session`'s runtime `cfg!`.
 pub(crate) fn linux_reveal_one(path: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -218,9 +225,9 @@ pub(crate) fn linux_reveal_one(path: &str) -> Result<(), String> {
 }
 
 /// Reveal several files on Linux (issue #4652): one `ShowItems` call selects them in the same
-/// window; without the service it opens the first file's folder, as a single reveal did before.
-/// Unconditional (D-Bus attempt Linux-only) so every platform build references it.
-pub(crate) fn linux_reveal_files(paths: &[String]) -> Result<(), String> {
+/// window; when that fails it opens the first file's folder and says how many files are in
+/// other folders. Unconditional (D-Bus attempt Linux-only) so every platform build references it.
+pub(crate) fn linux_reveal_files(paths: &[String]) -> Result<lightcraft_ui_egui::Revealed, String> {
     #[cfg(target_os = "linux")]
     return reveal_files_with(paths, linux_show_items, xdg_open_dir);
     #[cfg(not(target_os = "linux"))]

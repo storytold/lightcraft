@@ -500,7 +500,7 @@ fn show_in_finder_reveals_the_selection() {
         let _ = started_tx.send(());
         let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
         captured.lock().unwrap().extend(paths.iter().cloned());
-        Ok(())
+        Ok(crate::Revealed::All)
     }));
     assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
     let ctx = egui::Context::default();
@@ -545,6 +545,20 @@ fn show_in_finder_reveals_the_selection() {
     assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
     assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
     assert!(photos.ui.toast.as_ref().is_some_and(|t| t.0.contains("opening the folder failed")));
+    // a fallback that opened one folder while photos are elsewhere says so, instead of plain success
+    photos.services.reveal_many =
+        Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::OneFolder { folder: "/photos/Trip".to_string(), missed: 3 })));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    let toast = photos.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("/photos/Trip") && toast.contains('3'), "the partial reveal is toasted, got {toast:?}");
+    // full success adds no toast
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::All)));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

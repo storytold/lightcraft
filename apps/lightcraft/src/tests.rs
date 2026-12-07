@@ -814,10 +814,89 @@ fn batch_reveal_falls_back_without_a_second_show_items() {
             Ok(())
         },
     );
-    assert!(result.is_ok());
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All), "the one folder holds every file");
     assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
     assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
     assert_eq!(opened.borrow().as_slice(), [folder]);
+}
+
+/// Issue #4652: several files are selected with one `ShowItems` call carrying every file's URI,
+/// and no folder opens.
+#[test]
+fn batch_reveal_selects_every_file_in_one_show_items_call() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let paths = [reveal_fixture("nowhere-lightcraft-many-a").join("a.jpg"), reveal_fixture("nowhere-lightcraft-many-b").join("b.jpg")]
+        .map(|p| p.to_string_lossy().to_string());
+    let calls = RefCell::new(Vec::new());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |uris: &[String]| {
+            calls.borrow_mut().push(uris.to_vec());
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+    assert_eq!(calls.borrow().as_slice(), [paths.iter().map(platform::file_uri).collect::<Vec<_>>()]);
+    assert!(opened.borrow().is_empty());
+}
+
+/// Review on #5137: when `ShowItems` fails for files in two folders, only the first file's folder
+/// opens and the result says one file is not shown, instead of plain success.
+#[test]
+fn batch_fallback_reports_the_files_in_other_folders() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let first = reveal_fixture("nowhere-lightcraft-split-a");
+    let other = reveal_fixture("nowhere-lightcraft-split-b");
+    let paths = [first.join("a.jpg"), other.join("b.jpg"), first.join("c.jpg")].map(|p| p.to_string_lossy().to_string());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("no service".to_string()),
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&first), "one window, on the first file's folder");
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::OneFolder { folder: first.to_string_lossy().into_owned(), missed: 1 }));
+    // an opener that fails is the error, not a partial success
+    let failed = reveal_files_with(&paths, |_: &[String]| Err("no service".to_string()), |_: &std::path::Path| Err("no opener".to_string()));
+    assert_eq!(failed, Err("no opener".to_string()));
+}
+
+/// A single file through the multi-file entry point: one `ShowItems` call with its URI, and when
+/// that fails its folder opens, which shows everything that was asked for.
+#[test]
+fn batch_reveal_of_one_file_selects_or_opens_its_folder() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::RefCell;
+    let file = reveal_fixture("nowhere-lightcraft-one").join("a b.jpg").to_string_lossy().to_string();
+    for selects in [true, false] {
+        let calls = RefCell::new(Vec::new());
+        let opened = RefCell::new(Vec::new());
+        let result = reveal_files_with(
+            std::slice::from_ref(&file),
+            |uris: &[String]| {
+                calls.borrow_mut().push(uris.to_vec());
+                if selects { Ok(()) } else { Err("no service".to_string()) }
+            },
+            |dir: &std::path::Path| {
+                opened.borrow_mut().push(dir.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+        assert_eq!(calls.borrow().as_slice(), [vec![platform::file_uri(&file)]]);
+        let expected: Vec<std::path::PathBuf> = if selects { Vec::new() } else { vec![parent_dir_for(&file)] };
+        assert_eq!(opened.borrow().as_slice(), expected.as_slice());
+    }
 }
 
 /// A non-UTF-8 base directory keeps its raw bytes in the URI (`%FF`), not U+FFFD.
