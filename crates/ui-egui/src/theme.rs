@@ -342,7 +342,13 @@ pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<Font
 /// Note: on-demand faces register asynchronously over a couple of UI passes (and after Linux's
 /// fontconfig scan for CJK), because `craft::ui::fonts` does not expose a pending-face query.
 pub fn install_fonts_with_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
-    install_fonts_with_chinese(ctx, chinese);
+    install_fonts_with_craft_and_os_fallback(ctx, chinese, lightcraft_engine::CRAFT_FONTS);
+}
+
+fn install_fonts_with_craft_and_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>, craft: &'static [lightcraft_engine::CraftFont]) {
+    let definitions = font_definitions_with_chinese(craft, chinese);
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
+    ctx.set_fonts(definitions);
     #[cfg(not(target_arch = "wasm32"))]
     {
         use craft::ui::fonts::{OnDemandFonts, SystemCandidates, han_for_locale};
@@ -1052,22 +1058,35 @@ mod tests {
         }
     }
 
-    /// With OS system font fallback installed via [`install_fonts_with_os_fallback`], Hindi
-    /// text loads a Devanagari system face on demand and renders without missing-glyph boxes in
-    /// every UI font family even when `CRAFT_FONTS_DIR` is not set.
+    /// With OS system font fallback installed via [`install_fonts_with_craft_and_os_fallback`]
+    /// and no embedded `CRAFT_FONTS`, Hindi text starts uncovered and loads a Devanagari system
+    /// face on demand so it renders without missing-glyph boxes in every UI font family.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hindi_renders_without_boxes_even_without_craft_fonts() {
-        use craft::ui::fonts::{FontCandidates as _, SystemCandidates};
+        use craft::ui::fonts::{FontCandidates as _, SystemCandidates, on_demand_registered};
         if SystemCandidates.files("Deva", None).is_empty() {
             lightcraft_testkit::skip!(System, "no Devanagari system font installed on this host");
             return;
         }
         set_language(Locale::En);
         let ctx = egui::Context::default();
-        install_fonts_with_os_fallback(&ctx, None);
+        install_fonts_with_craft_and_os_fallback(&ctx, None, &[]);
         let text = "नमस्ते दुनिया";
         let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
+        // Pass 1 initializes egui's fonts; OnDemandFonts skips this pass (`skip_pass`), so
+        // Devanagari has no glyphs yet and no on-demand face is registered.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        frame.textures_delta.clear();
+        assert!(on_demand_registered(&ctx).is_empty(), "no OS face registered before drawing Hindi");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(!fonts.has_glyph(&id, ch), "{id:?} unexpectedly covered {ch} (U+{:04X}) before OS fallback", ch as u32);
+                }
+            }
+        });
         let all_covered = || {
             ctx.fonts_mut(|fonts| {
                 families.iter().all(|family| {
@@ -1085,6 +1104,7 @@ mod tests {
                 break;
             }
         }
+        assert!(!on_demand_registered(&ctx).is_empty(), "OS fallback registered at least one face");
         ctx.fonts_mut(|fonts| {
             for family in &families {
                 let id = FontId::new(13.0, family.clone());

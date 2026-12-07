@@ -6,10 +6,18 @@ use super::{
 use crate::startup;
 
 impl LightcraftApp {
+    fn install_ui_fonts(&self, ctx: &egui::Context) {
+        if self.headless_host {
+            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+        } else {
+            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
+        }
+    }
+
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
         if !self.styled {
-            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
+            self.install_ui_fonts(ctx);
             theme::apply(ctx);
             Self::drop_legacy_panel_state(ctx);
             // File → Add from Device lists cards scanned in the background: show hot-plugs
@@ -24,7 +32,7 @@ impl LightcraftApp {
         } else if self.font_language != self.ui.language {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
-            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
+            self.install_ui_fonts(ctx);
             self.font_language = self.ui.language;
         } else {
             self.fonts_ready = true;
