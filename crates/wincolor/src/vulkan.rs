@@ -7,6 +7,13 @@ use super::wayland::Luminance;
 /// Vulkan requires the device extension at device creation, before the first swapchain exists.
 #[allow(unsafe_code, reason = "wgpu has no safe API for enabling a Vulkan device extension")]
 pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let features = desc.required_features;
+    if !adapter.features().contains(features)
+        || !desc.required_limits.check_limits(&adapter.limits())
+        || (features.intersects(wgpu::Features::all_experimental_mask()) && !desc.experimental_features.is_enabled())
+    {
+        return None;
+    }
     // SAFETY: The HAL adapter comes from this adapter. Only the advertised extension is
     // added, and the imported device uses the same features, limits and memory hints.
     unsafe {
@@ -38,7 +45,7 @@ pub async fn configure(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
     levels: Option<Luminance>,
-    pq_reference_white: f32,
+    pq_reference_white: u16,
 ) -> Result<(), wgpu::Error> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -48,12 +55,12 @@ pub async fn configure(
     if let Some(error) = validation.await.or(memory.await).or(internal.await) {
         return Err(error);
     }
-    let white = match config.color_space {
-        wgpu::SurfaceColorSpace::Bt2100Pq => levels.map_or(pq_reference_white, |l| l.white as f32),
+    let fallback_peak = match config.color_space {
+        wgpu::SurfaceColorSpace::Bt2100Pq => f32::from(pq_reference_white),
         wgpu::SurfaceColorSpace::ExtendedSrgbLinear => 80.0,
         _ => return Ok(()),
     };
-    let peak = (levels.and_then(Luminance::headroom).unwrap_or(1.0) * white).clamp(1.0, 10_000.0);
+    let peak = levels.and_then(Luminance::peak_nits).map_or(fallback_peak, |nits| nits as f32).clamp(1.0, 10_000.0);
     set_metadata(device, surface, peak);
     Ok(())
 }

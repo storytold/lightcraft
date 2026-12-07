@@ -23,9 +23,13 @@ pub struct Luminance {
 }
 
 impl Luminance {
+    pub(super) fn peak_nits(self) -> Option<u32> {
+        self.target.filter(|&n| n > 0).or_else(|| (self.max > 0).then_some(self.max))
+    }
+
     pub fn headroom(self) -> Option<f32> {
-        let max = self.target.unwrap_or(self.max);
-        (self.white > 0 && max > 0).then(|| max as f32 / self.white as f32)
+        let peak = self.peak_nits()?;
+        (self.white > 0).then(|| peak as f32 / self.white as f32)
     }
 }
 
@@ -217,5 +221,21 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Luminance;
+
+    #[test]
+    fn peak_luminance_uses_absolute_nits() {
+        let levels = Luminance { white: 200, max: 800, target: Some(1000) };
+        assert_eq!(levels.peak_nits(), Some(1000));
+        assert_eq!(levels.headroom(), Some(5.0));
+        for target in [None, Some(0)] {
+            assert_eq!(Luminance { target, ..levels }.peak_nits(), Some(800));
+        }
+        assert_eq!(Luminance::default().peak_nits(), None);
     }
 }

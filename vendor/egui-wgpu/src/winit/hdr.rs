@@ -3,7 +3,7 @@
 use super::RenderState;
 use web_time::{Duration, Instant};
 
-pub(crate) const PQ_REFERENCE_WHITE: f32 = 203.0;
+pub(crate) const PQ_REFERENCE_WHITE: u16 = 203;
 
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -72,7 +72,7 @@ impl WindowHdr {
         self.headroom = headroom;
         let white_nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
         self.white = if space == wgpu::SurfaceColorSpace::Bt2100Pq {
-            white_nits.unwrap_or(PQ_REFERENCE_WHITE)
+            white_nits.unwrap_or(f32::from(PQ_REFERENCE_WHITE))
         } else if cfg!(windows) && self.headroom.is_some_and(|h| h > 1.0) {
             white_nits.unwrap_or(80.0) / 80.0
         } else {
