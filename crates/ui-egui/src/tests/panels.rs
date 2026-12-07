@@ -1000,6 +1000,72 @@ fn section_chevrons_line_up_with_row_triangles() {
     }
 }
 
+/// Feature: A folder of albums is a source
+///   Scenario: Clicking a folder's row shows the photos of its albums
+///     Given a folder "Trips" holding albums "Rome" and "Paris" that share a photo
+///     When the folder's triangle is clicked
+///     Then the folder folds and opens and the grid still shows All Photos
+///     When the folder's row is clicked
+///     Then the grid shows the three photos of Rome and Paris once each, titled "Trips"
+///     And the folder stays open, and folding it with the triangle keeps it shown
+///     And an album inside it is still a source of its own
+///   Scenario: An empty folder is a source too
+///     Given a folder "Empty" with nothing in it
+///     When its row is clicked
+///     Then the grid shows no photos
+#[test]
+fn clicking_an_album_folder_shows_the_photos_of_its_albums() {
+    use lightcraft_catalog::AlbumId;
+    use lightcraft_engine::LibrarySource;
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
+    let all = h.app.session.visible_cloned().len();
+    let make = |h: &mut Headless, params: serde_json::Value| h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
+    let trips = make(&mut h, json!({"name": "Trips", "folder": true}));
+    let rome = make(&mut h, json!({"name": "Rome", "parent": trips}));
+    let paris = make(&mut h, json!({"name": "Paris", "parent": trips}));
+    let empty = make(&mut h, json!({"name": "Empty", "folder": true}));
+    h.app.session.selection.ids = ids.iter().map(|i| lightcraft_catalog::PhotoId(*i)).collect();
+    h.app.session.execute("album.addPhotos", &json!({"id": rome, "ids": [ids[0], ids[1]]})).unwrap();
+    h.app.session.execute("album.addPhotos", &json!({"id": paris, "ids": [ids[1], ids[2]]})).unwrap();
+    h.step();
+    h.step();
+    assert!(all > 3, "the demo library holds more than the folder will");
+    // the triangle only folds: the grid still shows All Photos
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert!(!has(&h, &format!("source:album:{rome}")), "folded");
+    assert_eq!(h.app.session.source, LibrarySource::All);
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert_eq!(h.app.session.source, LibrarySource::All);
+    // the row is the source; what is inside stays listed
+    click(&mut h, &format!("source:folder:{trips}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(trips)));
+    let mut shown: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    shown.sort_unstable();
+    let mut want = ids[..3].to_vec();
+    want.sort_unstable();
+    assert_eq!(shown, want, "the shared photo once, the fourth photo not at all");
+    assert_eq!(crate::i18n::source_title(&h.app.session), "Trips");
+    assert!(has(&h, &format!("source:album:{rome}")) && has(&h, &format!("source:album:{paris}")), "a click doesn't fold it");
+    // folded, it is still what the grid shows
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert!(!has(&h, &format!("source:album:{rome}")), "folded");
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(trips)));
+    assert_eq!(h.app.session.visible_cloned().len(), 3);
+    click(&mut h, &format!("albumToggle:{trips}"));
+    // an album inside is still its own source
+    click(&mut h, &format!("source:album:{rome}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(rome)));
+    assert_eq!(h.app.session.visible_cloned().len(), 2);
+    // a folder with nothing in it: no triangle, and nothing to show
+    click(&mut h, &format!("source:folder:{empty}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(empty)));
+    assert!(h.app.session.visible_cloned().is_empty());
+    // and back
+    click(&mut h, &format!("source:folder:{trips}"));
+    assert_eq!(h.app.session.visible_cloned().len(), 3);
+}
+
 /// Albums nest in folders like the other sidebar trees: a folder row has a disclosure triangle
 /// (`albumToggle:<id>`), plain albums have none, and folding a folder hides what is inside it.
 #[test]
@@ -1220,6 +1286,40 @@ impl AlbumTree {
         let (from, to) = (self.row(id).center(), self.row(onto).center());
         self.drag(from, &[(to, 3)]);
     }
+}
+
+/// Feature: A smart album can't go into the folder it shows
+///   Scenario: Dragging the view of a folder into it, or beside an album inside it
+///     Given a smart album "Trips view" saved from the view of folder "Trips"
+///     When it is dragged onto "Trips" or onto "Sub" inside it
+///     Or dropped on the top or bottom half of the album "Best" inside "Trips"
+///     Then it isn't dropped: it stays at the top level and no refusal is shown
+///     And the drag ends with nothing added to undo
+///     But dropped onto the folder "Archive" it moves there
+#[test]
+fn a_smart_album_cant_be_dropped_on_the_folder_it_shows() {
+    let mut t = album_tree();
+    t.h.app.session.execute("library.source", &json!({"kind": "album", "id": t.trips})).unwrap();
+    let view = t.h.app.session.execute("album.createSmart", &json!({"name": "Trips view"})).unwrap()["id"].as_u64().unwrap();
+    t.h.step();
+    t.h.step();
+    let steps = t.h.app.session.undo.len();
+    for folder in [t.trips, t.sub] {
+        t.drag_row(view, folder);
+        assert_eq!(t.parent(view), None);
+        assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
+        assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
+    }
+    // beside an album inside the folder (above it, below it) would put it in the folder too
+    for frac in [0.2, 0.8] {
+        t.drag_to(view, t.best, frac);
+        assert_eq!(t.parent(view), None, "dropped at {frac} of Best");
+        assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
+        assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
+    }
+    assert_eq!(t.h.app.session.undo.len(), steps);
+    t.drag_row(view, t.archive);
+    assert_eq!(t.parent(view), Some(t.archive));
 }
 
 /// Given albums and folders in the sidebar, when an album or folder is dragged onto a folder,
