@@ -101,24 +101,28 @@ pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value
         return Err("none of the selected photos has a file (demo scene)".into());
     }
     if let Some(reveal_many) = app.services.reveal_many.clone() {
+        // the host opens the first file's folder when it can't select, so that is the active photo's
+        if let Some(active) = active_file_path(app).and_then(|active| paths.iter().position(|p| *p == active)) {
+            paths[..=active].rotate_right(1);
+        }
         reveal_in_background(app, reveal_many, paths.clone())?;
         let first = paths.first().cloned().unwrap_or_default();
         return Ok(json!({"path": first, "paths": paths, "background": true}));
     }
-    let active_path = app
-        .session
-        .active()
-        .and_then(|id| app.session.catalog.photo(id))
-        .and_then(|photo| match &photo.source {
-            lightcraft_engine::catalog::Source::File { path } => Some(path.clone()),
-            _ => None,
-        })
-        .filter(|active| paths.contains(active))
-        .or_else(|| paths.into_iter().next())
-        .ok_or("no photo selected")?;
+    let active_path =
+        active_file_path(app).filter(|active| paths.contains(active)).or_else(|| paths.into_iter().next()).ok_or("no photo selected")?;
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
     reveal(&active_path)?;
     Ok(json!({"path": active_path}))
+}
+
+/// The active photo's file path, if it has one.
+fn active_file_path(app: &LightcraftApp) -> Option<String> {
+    let photo = app.session.active().and_then(|id| app.session.catalog.photo(id))?;
+    match &photo.source {
+        lightcraft_engine::catalog::Source::File { path } => Some(path.clone()),
+        _ => None,
+    }
 }
 
 /// The folder the active photo was imported from, as the sidebar's Folders section counts it (a
