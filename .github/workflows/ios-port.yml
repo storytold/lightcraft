@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build-ios:
     name: Build PhotoLight for iOS
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 120
     steps:
       - name: Check out PhotoLight
