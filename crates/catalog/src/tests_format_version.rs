@@ -97,7 +97,7 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
-/// eliets2 on #3867: a library from the build before this one's format (v11, before lens lookups were stamped) reports
+/// A library from the build before this one's format (v11, before lens lookups were stamped) reports
 /// the upgrade, so the app can say once that older builds no longer open it; the same library loaded again, now in
 /// this format, reports none.
 #[test]

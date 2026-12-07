@@ -223,11 +223,7 @@ fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
     assert_eq!(ids(&missing(&s, &db, None, false)), [3], "an unread file is not remembered as looked up");
 }
 
-/// CodeRabbit round 1 on #3867: a probe that fell back to the file's embedded preview ran no lens
-/// lookup (the raw couldn't be decoded, so nothing was looked up in the database), so its result
-/// must not be remembered as a lookup: no stamp is set, and a stamp the photo already carries is
-/// dropped, so a later sweep reads the file again once it can be decoded. A read that did run the
-/// lookup and found nothing stamps as before.
+/// A probe that fell back to the embedded preview ran no lookup, so it sets no stamp and drops an existing one.
 #[test]
 fn a_preview_only_result_is_not_remembered_as_a_lookup() {
     let mut s = Session::new();
@@ -250,10 +246,7 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
     assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked, "1:new", "a real lookup that found nothing is remembered");
 }
 
-/// CodeRabbit round 1 on #3867: Reload from Disk (and the preview-only recheck, which shares
-/// `reload_ops`) invalidates the lens miss stamp when the file's content changed — the remembered
-/// lookup read the old file, and this read may have run while no lens database was there. An
-/// unchanged file keeps its stamp.
+/// Reload from Disk (and the preview-only recheck) clears the stamp only when the file's content changed.
 #[test]
 fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
     let mut s = Session::new();
@@ -288,10 +281,7 @@ fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
     }
 }
 
-/// CodeRabbit's Linked Issues check on #3867 (round 3): the stamp also goes when a reload
-/// changes what a lookup keys on without the file's content changing — here the catalog had
-/// no camera/lens fields for the photo (it predates them being read) and this read fills them
-/// in, so the remembered miss was made without the metadata a lookup needs.
+/// A reload clears the stamp when it fills in camera/lens fields a lookup keys on, even with the file's content unchanged.
 #[test]
 fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_content_change() {
     let mut s = Session::new();
@@ -320,11 +310,7 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
     assert!(after.lens_checked.is_empty(), "the stamp read the photo without its lens metadata");
 }
 
-/// CodeRabbit round 4 on #3867: a virtual copy's reload that changes the shared file's
-/// lookup inputs clears the ORIGINAL's miss stamp too — the lookup keys on the file, not
-/// the record. Here the original's own read changes nothing (it already carries the
-/// file's embedded lens data) while the copy, which predates that data being read,
-/// receives it.
+/// A virtual copy's reload that changes the shared file's lookup inputs clears the original's stamp too.
 #[test]
 fn a_copy_reload_that_changes_lookup_inputs_clears_the_originals_stamp_too() {
     let mut s = Session::new();
@@ -359,7 +345,7 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_the_originals_stamp_too() {
     }
 }
 
-/// Review of #5132: a reload of one virtual copy that changes the lookup inputs clears the stamp of every photo that
+/// A reload of one virtual copy that changes the lookup inputs clears the stamp of every photo that
 /// shares the file, a second copy included, not only the copy read and the original.
 #[test]
 fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
@@ -393,7 +379,7 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
     }
 }
 
-/// Review of #5132: relinking to a different file clears the stamp of the photo's virtual copies too.
+/// Relinking to a different file clears the stamp of the photo's virtual copies too.
 #[test]
 fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
     let dir = temp_dir("relink-copies");
@@ -419,11 +405,7 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// CodeRabbit round 5 on #3867: the metadata-only case reaches virtual copies too. The
-/// original's catalog predates the camera/lens fields being read and this read fills them
-/// in with the content unchanged; the copy's own content and lens ops are empty (its record
-/// already matches the probe on those), yet its stamp keyed on the same shared file, so it
-/// goes as well \u2014 a copy left behind by a deleted original is looked up by its own stamp.
+/// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
     let mut s = Session::new();
@@ -475,9 +457,7 @@ fn write_png(path: &std::path::Path, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// CodeRabbit round 1 on #3867: relinking a photo to a different file invalidates the miss stamp
-/// remembered against the old file, so a later sweep reads the replacement instead of skipping it.
-/// Relinking to the same content (the usual moved file) keeps the stamp.
+/// Relinking to a different file drops the stamp remembered against the old one; relinking to the same content keeps it.
 #[test]
 fn relinking_to_a_changed_file_drops_the_miss_stamp() {
     let dir = temp_dir("relink");
@@ -717,10 +697,7 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
     // the guard puts the folder back and removes `root` when it drops
 }
 
-/// CodeRabbit on #5132: a sweep reads files on a worker thread and applies on the UI thread. A reload that changed
-/// the lookup inputs (here through a virtual copy of the shared file) meanwhile cleared the original's stamp; the
-/// sweep's result read the file before that and must not stamp it again, or the next sweep skips a file that needs
-/// another lookup. A result read after the change stamps as usual.
+/// A sweep result read before a reload changed the lookup inputs (here through a virtual copy) stamps nothing; one read after stamps as usual.
 #[test]
 fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing() {
     let mut s = Session::new();
