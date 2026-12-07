@@ -866,7 +866,15 @@ fn press_in_clip(clip: Rect, at: Option<Pos2>) -> bool {
 fn click_press_origin(ui: &egui::Ui, id: egui::Id) -> Option<Pos2> {
     let key = id.with("press-origin");
     if ui.input(|i| i.pointer.primary_pressed()) {
-        let at = ui.input(|i| i.pointer.press_origin());
+        // (a tap can press and release in one frame, when `press_origin` is already cleared: read the event)
+        let at = ui
+            .input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                    _ => None,
+                })
+            })
+            .or_else(|| ui.input(|i| i.pointer.press_origin()));
         ui.data_mut(|d| match at {
             Some(p) => d.insert_temp(key, p),
             None => d.remove::<Pos2>(key),
@@ -1092,6 +1100,12 @@ mod press_clip_tests {
         let release = pos2(210.0, 100.0);
         let seen = frame(vec![egui::Event::PointerMoved(release), button(release, false)]);
         assert!(!press_in_clip(after, seen), "pressed in Before, released in After");
+        // press and release in one frame (a tap)
+        let tap = frame(vec![egui::Event::PointerMoved(before), button(before, true), button(release, false)]);
+        assert!(!press_in_clip(after, tap), "one-frame press in Before, release in After");
+        let inside = pos2(300.0, 100.0);
+        let tap = frame(vec![egui::Event::PointerMoved(inside), button(inside, true), button(inside, false)]);
+        assert!(press_in_clip(after, tap), "one-frame tap inside After counts");
     }
 }
 
