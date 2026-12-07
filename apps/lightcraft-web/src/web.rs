@@ -431,12 +431,20 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             // not knowing which library is in use, any library opened could be the wrong one
             Err(e) => load_error = Some(format!("couldn't read which library is in use from browser storage ({e})")),
         }
+        // A `segments` folder beside the library files is a layout this version doesn't read
+        // (#3962): `preload_start_up` notes it on the mirror, so the catalog store's
+        // `has_folder` check refuses the library before anything is written, as the native
+        // store does. Only a folder counts — a regular file named `segments` is not one, on
+        // either backend. A file that couldn't be read or a probe that couldn't be made stops
+        // start-up rather than risk overwriting the library (#1507). Not knowing which library
+        // is in use, neither is read.
         if load_error.is_none() {
             let mut reads = Vec::new();
             for name in LIBRARY_FILES {
                 reads.push((name, b.read(&library_key(&lib_dir, name)).await));
             }
-            if let Err(e) = crate::files::preload_library(&files, reads) {
+            let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
+            if let Err(e) = crate::files::preload_start_up(&files, reads, segments) {
                 log::error!("{e}");
                 load_error = Some(e);
             }
