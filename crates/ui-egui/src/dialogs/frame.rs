@@ -214,5 +214,6 @@ pub(super) fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ManageEffects { .. }
             | Dialog::ViewOptions
             | Dialog::MergeResult { .. }
+            | Dialog::PairComputer { .. }
     ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
 }

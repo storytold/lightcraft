@@ -24,6 +24,13 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
     flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
+    // the albums and folders shared with the other computers carry a mark
+    let shared = app.session.shared_albums();
+    for row in &mut rows {
+        if let Some(m) = meta.get(&row.key) {
+            row.shared = shared.contains_key(&m.album.id);
+        }
+    }
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
@@ -258,6 +265,8 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
         export_items(app, ui, a);
         rule(ui);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    share_item(app, ui, a);
     move_menu(app, ui, a);
     if entry("album", crate::i18n::tr("Rename…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone() });
@@ -341,6 +350,34 @@ fn export_items(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
             }
         }
     });
+}
+
+/// Share with Other Computers, a check box: network sync sends only what is shared. An album that
+/// a shared folder holds is shared through it, and the box says so instead of turning it off.
+#[cfg(not(target_arch = "wasm32"))]
+fn share_item(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
+    if a.quick {
+        return;
+    }
+    let own = app.session.shared_albums().get(&a.id).copied();
+    let through = own == Some(false);
+    let tip = if through {
+        crate::i18n::tr("Shared because a folder above it is shared.")
+    } else if a.folder {
+        crate::i18n::tr("Your other computers get this folder's albums and their photos. Nothing is shared until you share it.")
+    } else {
+        crate::i18n::tr("Your other computers get this album and its photos. Nothing is shared until you share it.")
+    };
+    let ran = entry("share", crate::i18n::tr("Share with Other Computers"))
+        .checked(own.is_some())
+        .enabled(!through)
+        .tip(tip)
+        .widget(format!("albumShare:{}", a.id.0))
+        .show(ui);
+    if ran && let Err(e) = app.run("album.setShared", json!({"id": a.id.0, "shared": own.is_none()})) {
+        app.toast(ui.ctx(), e);
+    }
+    rule(ui);
 }
 
 /// Move into another folder (not into itself or one of its own subfolders).

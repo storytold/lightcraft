@@ -104,6 +104,8 @@ pub enum Icon {
     GradeHighlights,
     /// Appearance Mode ▸ Auto (follow the system): a monitor on its stand.
     Monitor,
+    /// Two computers that sync (Settings ▸ Other Computers).
+    Computers,
     /// Appearance Mode ▸ Light: a sun (a disc with eight rays).
     Sun,
     /// Appearance Mode ▸ Dark: a crescent moon.
@@ -216,6 +218,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         Sidebar => {
             pen.rect(3.0, 4.0, 17.0, 16.0, 1.5);
             pen.line(&[(8.0, 4.0), (8.0, 16.0)]);
+        }
+        Computers => {
+            // two screens on their stands, and the arrows between them
+            pen.rect(1.5, 3.5, 8.5, 9.5, 1.0);
+            pen.line(&[(5.0, 9.5), (5.0, 11.0)]);
+            pen.line(&[(3.5, 11.0), (6.5, 11.0)]);
+            pen.rect(11.5, 3.5, 18.5, 9.5, 1.0);
+            pen.line(&[(15.0, 9.5), (15.0, 11.0)]);
+            pen.line(&[(13.5, 11.0), (16.5, 11.0)]);
+            pen.line(&[(4.5, 15.5), (15.5, 15.5)]);
+            pen.line(&[(6.5, 13.8), (4.5, 15.5), (6.5, 17.2)]);
+            pen.line(&[(13.5, 13.8), (15.5, 15.5), (13.5, 17.2)]);
         }
         Monitor => {
             pen.rect(2.5, 3.5, 17.5, 13.5, 1.5);

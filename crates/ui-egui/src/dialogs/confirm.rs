@@ -270,6 +270,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         | Dialog::Settings { .. }
         | Dialog::ManageEffects { .. }
         | Dialog::ViewOptions
-        | Dialog::MergeResult { .. } => Ok(serde_json::Value::Null),
+        | Dialog::MergeResult { .. }
+        | Dialog::PairComputer { .. } => Ok(serde_json::Value::Null),
     }
 }

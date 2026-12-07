@@ -6,6 +6,8 @@ pub mod bottombar;
 pub mod bursts;
 pub mod chips;
 pub mod compare;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod computers;
 pub mod crop_overlay;
 pub mod denoise;
 pub mod detail;
