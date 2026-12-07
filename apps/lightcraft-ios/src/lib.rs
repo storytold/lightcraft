@@ -25,7 +25,7 @@ impl eframe::App for PhotoLightHost {
         self.0.ui(ui);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         let _ = self.0.shutdown(std::time::Duration::from_secs(2));
         let _ = self.0.session.close_library();
     }
