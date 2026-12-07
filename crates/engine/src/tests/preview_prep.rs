@@ -1076,6 +1076,85 @@ fn a_plan_left_for_the_grid_carries_on_to_its_build() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// CodeRabbit on #3936: a plan that ends in the grid with a build that can't start is tried again there once the wait
+/// is over, for the view it was of, instead of waiting for the loupe; a view that changed meanwhile is not started.
+#[test]
+fn a_build_that_cant_start_from_the_grid_is_tried_again_there() {
+    let (mut s, root, ids) = library("prep-plan-grid-retry", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    s.prep.fail_starts = 1;
+    for _ in 0..30 {
+        s.prep_tick(mode, None, false);
+        if s.prep.retry_at.is_some() {
+            break;
+        }
+    }
+    assert!(s.preview_build.is_none() && s.prep.retry_at.is_some(), "the start failed in the grid");
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && !s.prep_planning(), "not tried again at once");
+    s.prep.retry_at = s.prep.retry_at.map(|(view, _)| (view, web_time::Instant::now()));
+    for _ in 0..30 {
+        s.prep_tick(mode, None, false);
+        if s.preview_build.is_some() {
+            break;
+        }
+    }
+    let b = s.preview_build.clone().expect("tried again in the grid once the wait is over");
+    assert!(b.background && b.total == 7 && s.prep.retry_at.is_none());
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The retry of a failed start in the grid is for its own view: once the view changes, the grid starts nothing.
+#[test]
+fn a_retry_due_in_the_grid_does_not_start_another_view() {
+    let (mut s, root, ids) = library("prep-plan-grid-retry-view", 7);
+    let mode = crate::prep::Mode::Library;
+    let _hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    s.prep.fail_starts = 1;
+    for _ in 0..30 {
+        s.prep_tick(mode, None, false);
+        if s.prep.retry_at.is_some() {
+            break;
+        }
+    }
+    assert!(s.prep.retry_at.is_some(), "the start failed in the grid");
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: ids[6] }).unwrap();
+    s.prep.retry_at = s.prep.retry_at.map(|(view, _)| (view, web_time::Instant::now()));
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && !s.prep_planning(), "no plan from the grid for another view");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to
+/// 3000): the plan's jobs are of the old edge, so it is planned again at the new one, and the build it starts makes
+/// previews as big as the loupe now asks for. (The photos here are smaller than either edge, so the plan's edge is
+/// what shows it.)
+#[test]
+fn a_loupe_size_change_while_planning_plans_at_the_new_edge() {
+    let (mut s, root, ids) = library("prep-plan-edge", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    s.loupe_edge = 3000;
+    assert_ne!(crate::cmd::previews::standard_edge(&s), crate::cmd::previews::STANDARD_EDGE);
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert_eq!(s.prep.plan_edge(), Some(crate::cmd::previews::standard_edge(&s)), "planned again at the new edge");
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A plan whose view changes while the grid is shown ends there, with its row, instead of waiting for the loupe.
 #[test]
 fn a_view_changed_in_the_grid_ends_the_plan_and_its_row() {

@@ -259,6 +259,14 @@ struct Planning {
     revision: u64,
 }
 
+#[cfg(test)]
+impl PrepState {
+    /// Tests: the preview edge the plan under way was made for.
+    pub(crate) fn plan_edge(&self) -> Option<usize> {
+        self.plan.as_ref().and_then(|p| p.plan.edge())
+    }
+}
+
 impl std::fmt::Debug for PrepState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrepState").field("app", &self.app).field("library", &self.library).field("steps", &self.steps).finish()
@@ -426,7 +434,10 @@ impl Session {
             self.drop_plan();
             return;
         }
-        if at.is_none() && self.prep.plan.is_none() {
+        // a view whose build failed to start (its plan may have ended in the grid) is tried again where it is, once its
+        // wait is over (CodeRabbit on #3936); which view that is gets checked below
+        let retry_due = self.prep.retry_at.is_some_and(|(_, at)| web_time::Instant::now() >= at);
+        if at.is_none() && self.prep.plan.is_none() && !retry_due {
             // (the grid: no photo to build from, and no frame wanted for it)
             self.prep.advancing = false;
             return;
@@ -468,9 +479,13 @@ impl Session {
             }
             return;
         }
-        let Some(at) = at else { return };
+        // the grid starts only the retry of the view whose start failed (no photo there to count steps by)
+        if at.is_none() && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
+            self.prep.advancing = false;
+            return;
+        }
         if busy
-            || self.prep.steps < STEPS_BEFORE_BUILD
+            || (at.is_some() && self.prep.steps < STEPS_BEFORE_BUILD)
             || self.prep.started_for == Some(sig)
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
@@ -484,7 +499,7 @@ impl Session {
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
         self.prep.plan = Some(Planning { sig, plan, cache, generation, revision });
-        self.advance_plan(Some(at), backward);
+        self.advance_plan(at, backward);
     }
 
     /// Whether the build's photos are still being planned: the app asks for another frame to go on.
@@ -517,11 +532,14 @@ impl Session {
     /// cache as it was and fail), or a photo's settings, file or presence changed since the plan was last found
     /// current (its jobs would render, and be keyed, as it was). A rating, a keyword or a photo's analysis (which no
     /// job reads) changes none of them. (A catalog the library has just loaded doesn't know what changed since its
-    /// revision, but nothing has when the revision is the same.)
+    /// revision, but nothing has when the revision is the same.) The standard preview edge changing (the loupe's size)
+    /// outdates every job.
     fn plan_outdated(&self, p: &Planning) -> bool {
         const RENDERED_FROM: lightcraft_catalog::Aspects =
             lightcraft_catalog::Aspects::DEVELOP.with(lightcraft_catalog::Aspects::FILE).with(lightcraft_catalog::Aspects::PRESENCE);
-        !Arc::ptr_eq(&p.cache, &self.media.rendered)
+        // (the loupe's size changed the standard edge: the jobs would make previews of the old size; CodeRabbit on #3936)
+        p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
+            || !Arc::ptr_eq(&p.cache, &self.media.rendered)
             || p.cache.generation() != p.generation
             || (self.catalog.revision != p.revision && self.catalog.aspects_since(p.revision).is_none_or(|changed| changed.any_of(RENDERED_FROM)))
     }
