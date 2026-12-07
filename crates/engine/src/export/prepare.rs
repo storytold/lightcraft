@@ -116,8 +116,8 @@ fn album_name(session: &crate::Session) -> Option<String> {
 /// The library's originals ([`crate::originals::OriginalGuard`]) are indexed in slices first, then
 /// the photos are prepared in order, so the items and the first error are those of
 /// [`prepare_batch`] on the library as it is when each photo's turn comes. The library can change
-/// between slices: each slice first protects the file of every photo pointed at another file, or
-/// added, since the last one, so the batch never writes over an original it points at by then.
+/// between slices: the file of every photo pointed at another file, or added, since the last slice is
+/// protected first, in slices too, so the batch never writes over an original it points at by then.
 pub struct BatchPrep {
     ids: Vec<lightcraft_catalog::PhotoId>,
     items: Vec<PreparedExport>,
@@ -128,8 +128,10 @@ pub struct BatchPrep {
     guard: crate::originals::OriginalGuard,
     /// Indexing the originals, resuming after the photo given; `None` once every photo is in.
     indexing: Option<Option<lightcraft_catalog::PhotoId>>,
-    /// The catalog's revision when `guard` last caught up with it.
+    /// The catalog's revision when `changed` last caught up with it.
     seen: u64,
+    /// Photos relinked, renamed or added since the walk passed them, whose files are still to be protected.
+    changed: std::collections::BTreeSet<lightcraft_catalog::PhotoId>,
     /// What the prepared photos carry until [`Self::into_items`] gives them `guard`.
     pending: std::sync::Arc<crate::originals::OriginalGuard>,
 }
@@ -145,6 +147,7 @@ impl BatchPrep {
             guard: Default::default(),
             indexing: Some(None),
             seen: session.catalog.revision,
+            changed: Default::default(),
             pending: Default::default(),
         }
     }
@@ -159,11 +162,24 @@ impl BatchPrep {
         self.items.len()
     }
 
-    /// Do some of the work: at least one step (one photo's originals, or one photo), then more
-    /// while `more()`. `Ok(true)` once every photo is prepared ([`Self::into_items`]); the first
-    /// photo that can't be exported is an error, as in [`prepare_batch`].
+    /// Do some of the work: at least one step (one changed photo's original, one photo's originals
+    /// in the walk, or one photo), then more while `more()`. The changed photos' originals come
+    /// first, so no photo is prepared, nor the batch handed over, before they are protected.
+    /// `Ok(true)` once every photo is prepared ([`Self::into_items`]); the first photo that can't be
+    /// exported is an error, as in [`prepare_batch`].
     pub fn advance(&mut self, session: &mut crate::Session, o: &ExportOptions, more: &mut dyn FnMut() -> bool) -> Result<bool, String> {
+        use lightcraft_catalog::Source;
         self.catch_up(&session.catalog);
+        while let Some(id) = self.changed.pop_first() {
+            if let Some(p) = session.catalog.photo(id)
+                && let Source::File { path } = &p.source
+            {
+                self.guard.add(std::path::Path::new(path), &p.file_name);
+            }
+            if !more() {
+                return Ok(false);
+            }
+        }
         if let Some(after) = self.indexing {
             self.indexing = self.guard.extend(&session.catalog, after, more).map(Some);
             if self.indexing.is_some() {
@@ -179,29 +195,23 @@ impl BatchPrep {
         Ok(self.items.len() == self.ids.len())
     }
 
-    /// Protect the files of the photos relinked, renamed or added since the last slice (the walk
-    /// over the library has not seen them as they are now). When the catalog no longer knows what
-    /// changed, the library is indexed again; the files protected so far stay protected.
+    /// Note the photos relinked, renamed or added since the last slice (the walk over the library has
+    /// not seen them as they are now): [`Self::advance`] protects their files. When the catalog no
+    /// longer knows what changed, the library is indexed again; the files protected so far stay protected.
     fn catch_up(&mut self, catalog: &lightcraft_catalog::Catalog) {
-        use lightcraft_catalog::{Aspects, Source};
+        use lightcraft_catalog::Aspects;
         if catalog.revision == self.seen {
             return;
         }
         match catalog.photos_changed_since(self.seen, Aspects::FILE.with(Aspects::PRESENCE)) {
+            // (one the walk has still to reach is indexed as it is then)
             Some(changed) => {
-                for id in changed {
-                    // (one the walk has still to reach is indexed as it is then)
-                    if matches!(self.indexing, Some(after) if after.is_none_or(|a| id > a)) {
-                        continue;
-                    }
-                    if let Some(p) = catalog.photo(id)
-                        && let Source::File { path } = &p.source
-                    {
-                        self.guard.add(std::path::Path::new(path), &p.file_name);
-                    }
-                }
+                self.changed.extend(changed.into_iter().filter(|id| !matches!(self.indexing, Some(after) if after.is_none_or(|a| *id > a))))
             }
-            None => self.indexing = Some(None),
+            None => {
+                self.indexing = Some(None);
+                self.changed.clear();
+            }
         }
         self.seen = catalog.revision;
     }
@@ -213,6 +223,12 @@ impl BatchPrep {
             item.guard = guard.clone();
         }
         self.items
+    }
+
+    /// `path` is protected by what is indexed so far.
+    #[cfg(test)]
+    pub(super) fn protects(&self, path: &std::path::Path) -> bool {
+        self.guard.check(path).is_err()
     }
 }
 

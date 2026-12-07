@@ -1828,3 +1828,55 @@ fn a_photo_relinked_while_its_batch_is_prepared_keeps_its_new_original_protected
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Many photos pointed at other files (Relink) at once, after the walk over the originals has passed
+// them: protecting their new files keeps to the slice budget (a call told to stop protects at most one),
+// and no further photo is prepared, nor the batch handed over, before all of them are protected
+#[test]
+fn originals_relinked_in_bulk_are_protected_a_slice_at_a_time_before_more_photos_are_prepared() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = std::env::temp_dir().join(format!("lc-prep-bulk-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = encode_with_metadata(&test_image(), &ExportOptions { format: ExportFormat::Png, ..Default::default() }, None).unwrap();
+    let mut s = crate::Session::with_demo();
+    let library: Vec<_> = s.visible().iter().copied().take(5).collect();
+    assert_eq!(library.len(), 5, "the demo library has photos to relink");
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
+    let mut prep = BatchPrep::new(&s, library[..2].to_vec());
+    // the walk is over once the first photo is prepared
+    while prep.prepared() == 0 {
+        assert!(!prep.advance(&mut s, &o, &mut || false).unwrap(), "a batch of two is not done after its first photo");
+    }
+    let mut paths = Vec::new();
+    for (n, id) in library.iter().enumerate() {
+        let name = format!("moved-{n}.png");
+        let path = dir.join(&name);
+        std::fs::write(&path, &png).unwrap();
+        let source = Source::File { path: path.to_string_lossy().to_string() };
+        s.catalog.apply(Op::Relink { id: *id, file_name: name, source, format: None }).unwrap();
+        paths.push(path);
+    }
+    let protected = |prep: &BatchPrep| paths.iter().filter(|p| prep.protects(p)).count();
+    let mut calls = 0;
+    loop {
+        let (before, prepared) = (protected(&prep), prep.prepared());
+        let done = prep.advance(&mut s, &o, &mut || false).unwrap();
+        calls += 1;
+        let after = protected(&prep);
+        assert!(after <= before + 1, "call {calls}, told to stop, protected {} relinked originals", after - before);
+        if prep.prepared() > prepared || done {
+            assert_eq!(before, paths.len(), "call {calls} went on before every relinked original was protected");
+        }
+        if done {
+            break;
+        }
+        assert!(calls < 10_000, "the batch gets prepared");
+    }
+    for item in prep.into_items() {
+        for path in &paths {
+            assert!(item.guard.check(path).is_err(), "{} can be written over by the export of {:?}", path.display(), item.photo);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
