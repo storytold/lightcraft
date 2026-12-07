@@ -97,27 +97,11 @@ impl WgpuSetup {
     pub async fn new_instance(&self) -> wgpu::Instance {
         match self {
             Self::CreateNew(create_new) => {
-                #[allow(clippy::allow_attributes, unused_mut)]
-                let mut backends = create_new.instance_descriptor.backends;
-
-                // Don't try WebGPU if we're not in a secure context.
-                // Emscripten uses the native wgpu backend.
-                #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
-                if backends.contains(wgpu::Backends::BROWSER_WEBGPU) {
-                    let is_secure_context =
-                        web_sys::window().is_some_and(|w| w.is_secure_context());
-                    if !is_secure_context {
-                        log::info!(
-                            "WebGPU is only available in secure contexts, i.e. on HTTPS and on localhost."
-                        );
-                        backends.remove(wgpu::Backends::BROWSER_WEBGPU);
-                    }
-                }
-
-                log::debug!("Creating wgpu instance with backends {backends:?}");
+                // wgpu probes navigator.gpu in both windows and workers and falls back when unavailable.
                 let desc = &create_new.instance_descriptor;
+                log::debug!("Creating wgpu instance with requested backends {:?}", desc.backends);
                 let descriptor = wgpu::InstanceDescriptor {
-                    backends,
+                    backends: desc.backends,
                     flags: desc.flags,
                     backend_options: desc.backend_options.clone(),
                     memory_budget_thresholds: desc.memory_budget_thresholds,

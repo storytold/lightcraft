@@ -129,10 +129,6 @@ default-features = false
 version = "1.0"
 optional = true
 
-[target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.web-sys]
-version = "0.3"
-features = ["Window"]
-
 [target.'cfg(target_os = "linux")'.dependencies.lightcraft-wincolor]
 path = "../../crates/wincolor"
 features = ["vulkan-hdr"]
