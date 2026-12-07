@@ -3264,12 +3264,11 @@ dependencies = [
  "document-features",
  "egui",
  "epaint",
+ "lightcraft-wincolor",
  "log",
  "profiling",
  "thiserror 2.0.21",
  "type-map",
- "wayland-client",
- "wayland-protocols",
  "web-time",
  "wgpu",
  "wgpu-hal",
@@ -6227,6 +6226,9 @@ name = "lightcraft-wincolor"
 version = "0.22.0"
 dependencies = [
  "lightcraft-testkit",
+ "raw-window-handle",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
 ]
 

@@ -13,7 +13,7 @@ pub(super) struct WindowHdr {
     /// SDR white in scRGB units, or in nits for a PQ surface.
     pub(super) white: f32,
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-    wayland: crate::wayland_hdr::OutputQuery,
+    wayland: Option<crate::wayland_hdr::OutputQuery>,
 }
 
 impl Default for WindowHdr {
@@ -53,8 +53,12 @@ impl WindowHdr {
         };
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
         let (headroom, white_nits) = {
-            let previous = self.wayland.levels;
-            let levels = self.wayland.read(_window);
+            use winit::platform::wayland::MonitorHandleExtWayland as _;
+            let previous = self.wayland.as_ref().and_then(|query| query.levels());
+            if self.wayland.is_none() {
+                self.wayland = crate::wayland_hdr::OutputQuery::new(_window.clone());
+            }
+            let levels = self.wayland.as_mut().and_then(|query| query.read(_window.current_monitor().map(|m| m.native_id())));
             if levels != previous {
                 self.set_metadata(&render.device, surface, space);
             }
@@ -81,6 +85,6 @@ impl WindowHdr {
         surface: &wgpu::Surface<'_>,
         space: wgpu::SurfaceColorSpace,
     ) {
-        crate::wayland_hdr::set_metadata(device, surface, self.wayland.levels, space);
+        crate::wayland_hdr::set_metadata(device, surface, self.wayland.as_ref().and_then(|query| query.levels()), space);
     }
 }
