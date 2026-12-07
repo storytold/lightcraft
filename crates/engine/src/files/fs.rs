@@ -112,7 +112,8 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 /// reading it would download it. Showing it in the loupe, exporting it or asking for its previews
 /// reads it, and the sync client downloads it then (#4857).
 pub(crate) fn online_only_error(path: &str) -> String {
-    format!("{path}: {}", crate::cloud_files::ONLINE_ONLY)
+    log::debug!("{path}: online only, not read");
+    crate::cloud_files::ONLINE_ONLY.to_string()
 }
 
 /// What the file system says of `path` when it is an online-only file of a cloud folder

@@ -228,7 +228,7 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace, by_itself: b
                 // a decoder bug in one file is that file's problem, not the job's end
                 let outcome = match crate::guard::catch("reading a focus point", || {
                     if by_itself && crate::cloud_files::path_is_placeholder(std::path::Path::new(&path)) {
-                        return Err(format!("{path}: {}", crate::cloud_files::ONLINE_ONLY));
+                        return Err(crate::cloud_files::ONLINE_ONLY.to_string());
                     }
                     read_focus(&path)
                 }) {

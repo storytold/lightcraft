@@ -353,7 +353,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 "A filter is hiding this view's photos: change it, or clear it (View → Clear Filters)",
             );
         } else if app.session.source == lightcraft_engine::LibrarySource::Folder {
-            super::empty_message(ui, ui.max_rect(), "No photos in this folder", "Turn on Include subfolders, or pick another folder under Local");
+            super::empty_message(ui, ui.max_rect(), "No photos in this folder", empty_folder_hint(app.session.browse.as_ref()));
         } else if super::empty_library::shown(&app.session) {
             super::empty_library::show(app, ui, ui.max_rect());
         } else {
@@ -1010,6 +1010,15 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     hr
 }
 
+/// The line under "No photos in this folder". It names Include subfolders only while the
+/// folder header shows that option turned off.
+fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str {
+    match browse {
+        Some(b) if !b.subfolders => "Turn on Include subfolders, or pick another folder under Local",
+        _ => "Pick another folder under Local",
+    }
+}
+
 /// The header of a Local folder view: the path as a breadcrumb (each part opens that folder),
 /// Include subfolders, Add to My Photos.
 fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, ids: &[PhotoId], local_n: usize, cnt: &str) -> Rect {
@@ -1624,6 +1633,9 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
+    if Row::new(crate::i18n::tr("Show in Map")).show(ui) {
+        let _ = app.run("photo.showInMap", json!({"id": id.0}));
+    }
     if Row::new(crate::i18n::tr("Export…")).show(ui) {
         let _ = app.run("dialog.export", json!({}));
     }
@@ -1672,6 +1684,15 @@ mod tests {
         let album = lightcraft_engine::LibrarySource::Album(lightcraft_catalog::AlbumId(9));
         assert!(!follow_changed(Some(id), all, 4, Some(id), all, 5));
         assert!(follow_changed(Some(id), all, 4, Some(id), album, 5));
+    }
+
+    #[test]
+    fn an_empty_folder_suggests_include_subfolders_only_while_it_is_off() {
+        let off = lightcraft_engine::Browse { path: "/photos".into(), subfolders: false };
+        let on = lightcraft_engine::Browse { path: "/photos".into(), subfolders: true };
+        assert_eq!(empty_folder_hint(Some(&off)), "Turn on Include subfolders, or pick another folder under Local");
+        assert_eq!(empty_folder_hint(Some(&on)), "Pick another folder under Local");
+        assert_eq!(empty_folder_hint(None), "Pick another folder under Local");
     }
 
     #[test]

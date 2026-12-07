@@ -12,25 +12,23 @@
 
 use std::path::Path;
 
-// The platform checks are compiled where they are used, and everywhere for their tests.
-
 /// `SF_DATALESS` (`<sys/stat.h>`): the file's contents are not on this computer.
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAC_DATALESS: u32 = 0x4000_0000;
 
 /// `FILE_ATTRIBUTE_OFFLINE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN` and
 /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` (`winnt.h`).
-#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_NOT_LOCAL: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
 
 /// Whether macOS `st_flags` mark a placeholder.
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn mac_flags_are_placeholder(flags: u32) -> bool {
     flags & MAC_DATALESS != 0
 }
 
 /// Whether Windows file attributes mark a placeholder.
-#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_attributes_are_placeholder(attributes: u32) -> bool {
     attributes & WINDOWS_NOT_LOCAL != 0
 }
@@ -57,9 +55,17 @@ pub fn is_placeholder(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Whether `path` is a file whose contents are online only (`false` when it can't be looked at).
-/// Only macOS and Windows mark such files, so elsewhere this asks the file system nothing.
 pub fn path_is_placeholder(path: &Path) -> bool {
-    cfg!(any(target_os = "macos", windows)) && std::fs::metadata(path).is_ok_and(|m| is_placeholder(&m))
+    // (no system call where nothing is a placeholder: on a network share it would be a round trip per file)
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| is_placeholder(&m))
+    }
 }
 
 /// Online-only files whose reading was asked for (Reload from Disk, or opening a photo listed
@@ -77,12 +83,13 @@ pub fn take_reading_request(path: &str) -> bool {
     REQUESTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path)
 }
 
-/// How a load that left an online-only file alone says so (the end of its error text).
-pub const ONLINE_ONLY: &str = "online only: not downloaded for a thumbnail";
+/// How a load that left an online-only file alone says so: the same answer a grid thumbnail job
+/// gives ([`crate::media::ONLINE_ONLY`]), so every view shows it the same way.
+pub use crate::media::ONLINE_ONLY;
 
-/// Whether a load's error is [`ONLINE_ONLY`]'s: the file was left alone, not found unreadable.
+/// Whether a load's error is [`ONLINE_ONLY`]: the file was left alone, not found unreadable.
 pub fn is_online_only_error(error: &str) -> bool {
-    error.ends_with(ONLINE_ONLY)
+    error == ONLINE_ONLY
 }
 
 /// The extensions of [`crate::import::is_supported`] that are pictures rather than camera raws (DNG

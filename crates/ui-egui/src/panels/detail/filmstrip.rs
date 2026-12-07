@@ -99,14 +99,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     continue;
                 }
                 let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
-                let failure = if app.renderer.thumb(*id).is_none() { app.renderer.thumb_failure(*id) } else { None };
+                let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
                 let name = app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str());
                 let spoken = match failure {
-                    // the file is only online, not broken (#4857)
-                    Some(e) if lightcraft_engine::cloud_files::is_online_only_error(e) => {
-                        format!("{name}, {}", crate::i18n::tr("Online only · not downloaded"))
-                    }
-                    f => film_spoken(name, f.is_some()),
+                    // not a failure: opening the photo downloads it
+                    Some(e) if crate::thumb::online_only(e) => film_spoken_online_only(name),
+                    other => film_spoken(name, other.is_some()),
                 };
                 crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
@@ -199,6 +197,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
         },
     );
+}
+
+/// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark).
+pub(crate) fn film_spoken_online_only(file_name: &str) -> String {
+    let hint = crate::i18n::tr("Online only · no preview kept");
+    if file_name.is_empty() { hint.to_string() } else { format!("{file_name}, {hint}") }
 }
 
 /// What a screen reader says for a filmstrip thumbnail: the file, and why there is no picture

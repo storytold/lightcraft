@@ -15,6 +15,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod brush_live;
 pub mod canvas_keys;
 pub mod channel;
@@ -186,6 +188,9 @@ pub struct LightcraftApp {
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: agents::Agents,
     pending_screenshots: Vec<PendingShot>,
     /// Synthetic-input control requests waiting for a fresh layout and delivery (plan §4.5).
     pending_gestures: Vec<PendingGesture>,
@@ -288,6 +293,14 @@ pub struct LightcraftApp {
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
+    /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
+    pub map_drawn: panels::map::MapDrawn,
+    /// The Map view's pins: the current list's positions, projected once per change of the list.
+    pub map_points: panels::map::Points,
+    /// What the Info panel's map drew this frame (`map.state` → `miniMap`); reset every frame.
+    pub mini_map: Option<panels::map::MiniShown>,
+    /// What the Map view draws of the track log (simplified levels, clipped lines, marks).
+    pub map_tracks: panels::map::tracks::TrackState,
     /// Widget registry from the last completed, nondiscarded frame (automation ids → rects).
     pub widgets: Vec<(String, egui::Rect)>,
     /// Egui hit owners for [`Self::widgets`] from the same completed pass. A press is delivered
@@ -357,8 +370,12 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
-    /// A completed import result waiting for another modal dialog to close.
-    pub(crate) lightroom_result: Option<state::Dialog>,
+    /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
+    /// the ones still to import, bound to the import they follow ([`lightroom_import::Batch`]).
+    pub lightroom_queue: Option<lightroom_import::Batch>,
+    /// Completed import results waiting for another modal dialog to close, oldest first: each catalog of a
+    /// batch keeps its own.
+    pub(crate) lightroom_results: Vec<state::Dialog>,
     /// The import review of a finished scan, waiting for another dialog to close.
     pub(crate) review_pending: Option<state::Dialog>,
     /// The folders that review's scan listed; they become [`Self::review_listed`] when the review opens.

@@ -108,7 +108,10 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
     let full = p.width.max(p.height) as usize;
     let e = edge.unwrap_or(full).min(full.max(1)).max(1);
     let thumb = THUMB_SIZES[THUMB_SIZES.len() - 1];
-    let (view, grid) = (s.loupe_job(id, e, e, true), s.thumb_job(id, thumb));
+    // (a build renders an online-only original too: it was asked for, or the background preparation, which leaves
+    // those photos alone, decided so; the grid's own thumbnail jobs only read the cache)
+    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: None, ..j });
+    let view = s.loupe_job(id, e, e, true);
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
     if e >= thumb { view.into_iter().chain(grid).collect() } else { grid.into_iter().chain(view).collect() }
@@ -1103,7 +1106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             smart_location
         ),
-        cmd!(query "photo.smartPreview", "Smart Preview Status", [], None, "{id?} → {smartPreview: bool, originalOnline: bool}", always, |s, p| {
+        cmd!(read "photo.smartPreview", "Smart Preview Status", [], None, "{id?} → {smartPreview: bool, originalOnline: bool}", always, |s, p| {
             let id = s.targets(p)?.first().copied().ok_or_else(|| bad("photo.smartPreview", "no photo"))?;
             let online = match s.catalog.photo(id).map(|p| p.source.clone()) {
                 Some(lightcraft_catalog::Source::File { path }) => std::path::Path::new(&path).exists(),
@@ -1120,10 +1123,10 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(query "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, running, cancelled, what, error} | null", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, running, cancelled, what, error} | null", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
-        cmd!(query "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = photos kept decoded ready to edit, scope)", always, |s, _| {
+        cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = photos kept decoded ready to edit, scope)", always, |s, _| {
             Ok(s.prep_json())
         }),
         cmd!(
@@ -1131,12 +1134,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Background Preparation",
             [],
             None,
-            "{settings?: partial {culling?, library?, develop?}, library?: bool (this library's own settings; else the app-wide ones), reset?: bool (this library goes back to the app-wide settings)} → as prefs.backgroundPrep",
+            "{settings?: partial {culling?, library?, develop?} (unknown fields rejected), library?: bool (this library's own settings; else the app-wide ones), reset?: bool (requires an open library and cannot be combined with settings)} → as prefs.backgroundPrep",
             always,
             |s, p| {
                 const C: &str = "prefs.setBackgroundPrep";
-                let library = p.get("library").and_then(Value::as_bool).unwrap_or(false);
-                if p.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                let library = match p.get("library") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(bad(C, "library must be a boolean")),
+                    None => false,
+                };
+                let reset = match p.get("reset") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(bad(C, "reset must be a boolean")),
+                    None => false,
+                };
+                if reset {
+                    if p.get("settings").is_some() {
+                        return Err(bad(C, "settings cannot be combined with reset"));
+                    }
+                    if s.library.is_none() {
+                        return Err(bad(C, "no library is open"));
+                    }
                     s.clear_library_prep()?;
                     return Ok(s.prep_json());
                 }

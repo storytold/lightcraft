@@ -82,6 +82,89 @@ fn a_catalog_original_that_is_not_a_photo_file_is_not_imported() {
     assert!(warnings.contains("image 4: not imported"), "the virtual copy of the refused original goes with it: {warnings}");
 }
 
+/// `sample()` (or its master alone) plus a photo `id` whose original is refused, and the
+/// import's report.
+fn import_with_refused(with_copy: bool, id: i64) -> (crate::Session, Value) {
+    let mut data = sample();
+    if !with_copy {
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+    }
+    let mut far = data.photos[data.photos.len() - 1].clone();
+    far.source_id = id;
+    far.uuid = format!("image-{id}");
+    far.path = "//server/share/far.ARW".into();
+    far.image = row(json!({"id_local": id, "fileFormat": "ARW"}));
+    far.original = Original::Refused("it is on another computer".into());
+    data.photos.push(far);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("with_copy {with_copy}, refused id {id}: {e:?}"));
+    (s, r)
+}
+
+/// The sample's master (rating 5) has its catalog record, its virtual copy (rating 2) has one when
+/// `with_copy`, and no record is the refused photo's.
+fn assert_only_the_sample_imported(s: &crate::Session, r: &Value, with_copy: bool) {
+    let mut mapped: Vec<_> = r["mapping"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    mapped.sort();
+    let kept: &[&str] = if with_copy { &["1", "2"] } else { &["1"] };
+    assert_eq!(mapped, kept, "the sample's master (and its copy) are imported: {r}");
+    assert_eq!(s.catalog.len(), kept.len(), "{r}");
+    let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap_or_else(|| panic!("no master record: {r}"));
+    assert!(matches!(&master.source, Source::File { path } if path == "/missing/test.ARW"), "{:?}", master.source);
+    assert_eq!(master.rating, 5, "the master's catalog data arrived");
+    let copies: Vec<_> = s.catalog.photos().filter(|p| p.copy_of == Some(master.id)).map(|p| (p.copy_name.clone(), p.rating)).collect();
+    let expected = if with_copy { vec![(Some("Mono".to_string()), 2)] } else { Vec::new() };
+    assert_eq!(copies, expected, "{r}");
+    assert!(
+        s.catalog.photos().all(|p| !matches!(&p.source, Source::File { path } if path.ends_with("far.ARW"))),
+        "the refused photo became a record"
+    );
+}
+
+/// A refused photo whose id reads as 0 (a malformed catalog) refuses only itself: `masterImage`
+/// is 0 for every master, so every master was skipped with it and got no catalog record.
+#[test]
+fn a_refused_photo_with_id_zero_refuses_only_itself() {
+    let (s, r) = import_with_refused(false, 0);
+    assert_only_the_sample_imported(&s, &r, false);
+    assert!(r["missing"].as_array().is_some_and(|m| m.contains(&json!("//server/share/far.ARW"))), "the refused photo is listed as missing: {r}");
+}
+
+/// The same with a virtual copy: its master was skipped, so the copy failed the import with
+/// "virtual copy 2: missing master".
+#[test]
+fn a_refused_photo_with_id_zero_leaves_other_virtual_copies_their_master() {
+    let (s, r) = import_with_refused(true, 0);
+    assert_only_the_sample_imported(&s, &r, true);
+}
+
+/// A virtual copy of a refused original has no original of its own, so it is refused with it,
+/// even when the catalog gives the copy a path of its own that isn't refused.
+#[test]
+fn a_virtual_copy_of_a_refused_original_is_refused_with_it() {
+    let mut data = sample();
+    let mut far = data.photos[1].clone();
+    far.source_id = 3;
+    far.uuid = "image-3".into();
+    far.path = "//server/share/far.ARW".into();
+    far.image = row(json!({"id_local": 3, "fileFormat": "ARW"}));
+    far.original = Original::Refused("it is on another computer".into());
+    let mut far_copy = far.clone();
+    far_copy.source_id = 4;
+    far_copy.uuid = "image-4".into();
+    far_copy.image = row(json!({"id_local": 4, "masterImage": 3, "copyName": "Far copy"}));
+    far_copy.path = "/missing/far-copy.ARW".into();
+    far_copy.original = Original::Local;
+    // the copy comes before its master, as a catalog's table order may have it
+    data.photos.insert(0, far_copy);
+    data.photos.push(far);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_only_the_sample_imported(&s, &r, true);
+    assert!(s.catalog.photos().all(|p| p.copy_name.as_deref() != Some("Far copy")), "the refused original's copy became a record: {r}");
+}
+
 #[test]
 fn offline_local_master_and_copy_join_library_with_one_undo_step() {
     let mut s = crate::Session::new();
@@ -1567,7 +1650,7 @@ fn leaf(page: &mut [u8], offset: usize, rows: &[Vec<SqlValue>]) {
     page[offset + 5..offset + 7].copy_from_slice(&(end as u16).to_be_bytes());
 }
 /// A one-row-per-table SQLite file: `(name, columns, row)` each.
-fn native_catalog(tables: &[(&str, &str, Vec<SqlValue>)]) -> Vec<u8> {
+pub(crate) fn native_catalog(tables: &[(&str, &str, Vec<SqlValue>)]) -> Vec<u8> {
     native_catalog_with_last_table_page(tables, None)
 }
 /// [`native_catalog`] whose last table claims `last_page` as its root page.
@@ -1577,7 +1660,7 @@ fn native_catalog_with_last_table_page(tables: &[(&str, &str, Vec<SqlValue>)], l
 }
 /// A SQLite file with one leaf page per table: `(name, columns, rows)` each. `last_page` overrides the last
 /// table's root page.
-fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>) -> Vec<u8> {
+pub(crate) fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>) -> Vec<u8> {
     use SqlValue::{Integer as I, Text as T};
     // the schema page, then one page per table (at least four: the photo tables)
     let pages = (tables.len() + 1).max(5);
@@ -1607,7 +1690,7 @@ fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: O
     bytes
 }
 
-fn photo_tables(root: (&str, &str)) -> Vec<(&'static str, &'static str, Vec<SqlValue>)> {
+pub(crate) fn photo_tables(root: (&str, &str)) -> Vec<(&'static str, &'static str, Vec<SqlValue>)> {
     use SqlValue::{Integer as I, Null as N, Text as T};
     vec![
         (
@@ -2070,4 +2153,49 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
         "the two damaged steps within 1 MiB are tried; the other two aren't"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+/// Lightroom stores `0000-00-00T00:00:00` for an "Unknown Date" photo. Importing it twice used to fail the whole
+/// batch on the second import, when `SetCaptured` refused the value (#5001); now the date is skipped with a warning.
+#[test]
+fn a_zeroed_capture_date_is_skipped_with_a_warning_instead_of_failing_the_import() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    data.photos[1].image.insert("captureTime".into(), json!(ZERO));
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // the second import finds the photos in the library and sets their capture time again
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photos().count() >= 2);
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    for r in [&first, &second] {
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains(ZERO));
+        assert!(warned, "{r}");
+    }
+}
+
+/// A library record that an earlier release stored with the zeroed date (#5001) imports again: the
+/// unreadable date is cleared with a warning instead of `SetCaptured` refusing the whole batch.
+#[test]
+fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut data = sample();
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let first = import_indexed(&mut s, data.clone(), &mut index).unwrap();
+    // what an earlier release left: the zeroed value stored unchecked on the photo record
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(ZERO.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    for photo in &mut data.photos {
+        photo.image.insert("captureTime".into(), json!(ZERO));
+    }
+    let second = import_indexed(&mut s, data, &mut index).unwrap();
+    assert_eq!(second["mapping"], first["mapping"], "{second}");
+    assert!(s.catalog.photo(id).is_some_and(|p| p.captured.is_none()), "the unreadable date is cleared");
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
+    let warned = second["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
+    assert!(warned, "{second}");
 }

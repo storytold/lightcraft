@@ -286,7 +286,7 @@ mod tests {
                 return Err(format!("{path}: gone"));
             }
             if crate::memory::is_background() && seen.online_only.lock().unwrap().iter().any(|f| f == path) {
-                return Err(format!("{path}: {}", crate::cloud_files::ONLINE_ONLY));
+                return Err(crate::cloud_files::ONLINE_ONLY.to_string());
             }
             let across = path.bytes().filter(u8::is_ascii_digit).any(|b| b % 2 == 1);
             let image = Rgb32f::from_fn(64, 64, |x, y| {

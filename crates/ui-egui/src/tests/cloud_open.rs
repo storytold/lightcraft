@@ -139,7 +139,7 @@ fn a_grid_thumbnail_never_reads_an_online_only_file() {
     let counted = reads.clone();
     session.media.file_loader = Some(Arc::new(move |p: &str, _, _| {
         if is_background() {
-            return Err(format!("{p}: {ONLINE_ONLY}"));
+            return Err(ONLINE_ONLY.to_string());
         }
         counted.fetch_add(1, Ordering::SeqCst);
         Err(format!("{p}: read"))
@@ -147,7 +147,7 @@ fn a_grid_thumbnail_never_reads_an_online_only_file() {
     let counted = reads.clone();
     session.media.reduced_loader = Some(Arc::new(move |p: &str, _, _| {
         if is_background() {
-            return Err(format!("{p}: {ONLINE_ONLY}"));
+            return Err(ONLINE_ONLY.to_string());
         }
         counted.fetch_add(1, Ordering::SeqCst);
         Err(format!("{p}: read"))
