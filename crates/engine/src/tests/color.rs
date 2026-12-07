@@ -653,8 +653,8 @@ fn targeted_mixer_follows_the_v18_bands() {
     let o = r.as_object().unwrap();
     let top = o.iter().max_by(|a, b| a.1.as_f64().unwrap().abs().total_cmp(&b.1.as_f64().unwrap().abs())).unwrap().0;
     assert_eq!(top, "mixer.orange.sat", "{r}");
-    // V18's Red is narrower than the earlier one: it takes well under half of the drag there (the earlier bands give
-    // it about 0.7 of Orange's)
-    let red = o.get("mixer.red.sat").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    assert!(red.abs() < 0.4 * 30.0, "{r}");
+    // V18's Red is narrower than the earlier one: it takes well under half of what Orange takes there (the earlier
+    // bands give it about 0.7 of Orange's)
+    let share = |band: &str| o.get(&format!("mixer.{band}.sat")).and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
+    assert!(share("red") < 0.5 * share("orange"), "{r}");
 }
