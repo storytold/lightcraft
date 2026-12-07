@@ -882,8 +882,21 @@ impl Painter {
         }
 
         surface_state.pending_captures.extend(capture_data);
-        let Some(output) = surface_state.output else {
-            if viewport_id == ViewportId::ROOT {
+        let new_levels = surface_state
+            .output
+            .and_then(|o| o.space)
+            .is_some_and(|space| {
+                surface_state
+                    .hdr
+                    .refresh(window, &surface_state.surface, render_state, space)
+            });
+        if new_levels {
+            // Keep the last frame visible until the next paint installs the matching metadata.
+            surface_state.needs_reconfigure = true;
+            self.context.request_repaint_of(viewport_id);
+        }
+        let Some(output) = surface_state.output.filter(|_| !new_levels) else {
+            if viewport_id == ViewportId::ROOT && surface_state.output.is_none() {
                 *render_state.display_output.write() = Default::default();
             }
             render_state.queue.submit([]);
@@ -900,15 +913,6 @@ impl Painter {
         };
         let capture_data = std::mem::take(&mut surface_state.pending_captures);
         let capture = !capture_data.is_empty();
-        if let Some(space) = output.space
-            && surface_state
-                .hdr
-                .refresh(window, &surface_state.surface, render_state, space)
-        {
-            // New Wayland luminance must reach this swapchain. Configure before the next acquisition.
-            surface_state.needs_reconfigure = true;
-            self.context.request_repaint_of(viewport_id);
-        }
         if render_state.hdr_scene {
             if viewport_id == ViewportId::ROOT {
                 let current = surface_state.display_output();
@@ -949,6 +953,7 @@ impl Painter {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 surface_state.needs_reconfigure = true;
+                self.context.request_repaint_of(viewport_id);
                 Some(frame)
             }
             other => {
