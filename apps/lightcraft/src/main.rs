@@ -635,7 +635,7 @@ fn main() -> eframe::Result {
             set("DISPLAY"),
             set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
             std::env::var("LIGHTCRAFT_WAYLAND").ok().as_deref(),
-            renderer,
+            window_renderer,
             cfg!(target_os = "linux") && hdr_display,
         );
         match display {

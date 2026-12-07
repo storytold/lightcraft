@@ -1,29 +1,27 @@
 //! Startup preferences and diagnostics for the native HDR window.
 //! egui negotiates the surface. The presenter checks the current headroom as the window moves.
 
-use eframe::wgpu::{SurfaceColorSpace, TextureFormat};
+use eframe::egui_wgpu::DisplayOutput;
+use eframe::wgpu::TextureFormat;
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+use lightcraft_engine::gpu::backend::{Backends, WindowRenderer};
 
 /// Log the format and color space that egui actually selected.
 pub fn report(wanted: bool, state: Option<&eframe::egui_wgpu::RenderState>) {
     let current = state.map(|s| *s.display_output.read()).unwrap_or_default();
-    let output = state.map(|s| (s.target_format, current.color_space));
+    let scene = state.map(|s| s.target_format);
     let headroom = current.headroom;
-    let message = output_status(wanted, output, headroom);
-    log::info!(
-        "display: {message} (scene {:?}, surface {:?}, color space {:?}, headroom {headroom:?})",
-        state.map(|s| s.target_format),
-        current.format,
-        current.color_space
-    );
+    let message = output_status(wanted, scene, current);
+    log::info!("display: {message} (scene {:?}, surface {:?}, color space {:?}, headroom {headroom:?})", scene, current.format, current.color_space);
 }
 
-fn output_status(wanted: bool, output: Option<(TextureFormat, Option<SurfaceColorSpace>)>, headroom: Option<f32>) -> &'static str {
+fn output_status(wanted: bool, scene: Option<TextureFormat>, output: DisplayOutput) -> &'static str {
     if !wanted {
         return "SDR (HDR display is switched off)";
     }
-    match output {
+    match scene {
         None => "SDR (the window renderer is not wgpu)",
-        Some((format, space)) if lightcraft_hdr_display::HdrDisplay::supports(format, space) => match headroom {
+        Some(format) if lightcraft_hdr_display::HdrDisplay::supports(format, output.color_space) => match output.headroom {
             Some(h) if h.is_finite() && h > 1.0 => "HDR",
             Some(h) if h.is_finite() && h >= 1.0 => "SDR (the HDR window has no available headroom)",
             _ => "SDR (the HDR window has unknown headroom)",
@@ -52,11 +50,13 @@ pub enum UnixDisplay {
 }
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer: eframe::Renderer, native_hdr: bool) -> UnixDisplay {
+pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer: WindowRenderer, native_hdr: bool) -> UnixDisplay {
     match preference {
         Some("1") => UnixDisplay::Wayland,
         Some("0") if x11 => UnixDisplay::X11,
-        None if x11 && wayland && native_hdr && renderer == eframe::Renderer::Wgpu => UnixDisplay::WaylandWithX11Fallback,
+        None if x11 && wayland && native_hdr && matches!(renderer, WindowRenderer::Wgpu(backends) if backends.contains(Backends::VULKAN)) => {
+            UnixDisplay::WaylandWithX11Fallback
+        }
         None if x11 => UnixDisplay::X11,
         _ => UnixDisplay::Default,
     }
@@ -67,45 +67,53 @@ mod tests {
     use super::*;
     use TextureFormat as F;
 
+    use eframe::wgpu::SurfaceColorSpace;
+
     #[test]
     fn eight_bit_surfaces_are_sdr() {
         for format in [F::Bgra8Unorm, F::Bgra8UnormSrgb, F::Rgba8Unorm] {
-            assert!(output_status(true, Some((format, None)), Some(4.0)).starts_with("SDR"));
+            let output = DisplayOutput { format: Some(format), color_space: None, headroom: Some(4.0) };
+            assert!(output_status(true, Some(format), output).starts_with("SDR"));
         }
     }
 
     #[test]
     fn hdr_needs_a_negotiated_window_and_current_headroom() {
-        let hdr = Some((F::Rgba16Float, Some(SurfaceColorSpace::ExtendedSrgbLinear)));
-        assert_eq!(output_status(true, hdr, Some(2.0)), "HDR");
+        let scene = Some(F::Rgba16Float);
+        let output = DisplayOutput { format: scene, color_space: Some(SurfaceColorSpace::ExtendedSrgbLinear), headroom: Some(2.0) };
+        assert_eq!(output_status(true, scene, output), "HDR");
         for headroom in [None, Some(1.0), Some(f32::NAN)] {
-            assert!(output_status(true, hdr, headroom).starts_with("SDR"));
+            assert!(output_status(true, scene, DisplayOutput { headroom, ..output }).starts_with("SDR"));
         }
-        assert!(output_status(false, hdr, Some(4.0)).starts_with("SDR"));
-        assert!(output_status(true, None, Some(4.0)).starts_with("SDR"));
+        assert!(output_status(false, scene, output).starts_with("SDR"));
+        assert!(output_status(true, None, output).starts_with("SDR"));
     }
 
     #[test]
-    fn both_hdr_color_spaces_require_the_negotiated_float_target() {
-        for space in [SurfaceColorSpace::ExtendedSrgbLinear, SurfaceColorSpace::Bt2100Pq] {
-            assert_eq!(output_status(true, Some((F::Rgba16Float, Some(space))), Some(2.0)), "HDR");
-            assert!(output_status(true, Some((F::Rgb10a2Unorm, Some(space))), Some(2.0)).starts_with("SDR"));
-        }
-        assert!(output_status(true, Some((F::Rgba16Float, None)), Some(2.0)).starts_with("SDR"));
+    fn a_float_scene_can_present_to_a_packed_pq_or_sdr_surface() {
+        let scene = Some(F::Rgba16Float);
+        let pq = DisplayOutput { format: Some(F::Rgb10a2Unorm), color_space: Some(SurfaceColorSpace::Bt2100Pq), headroom: Some(2.0) };
+        assert_eq!(output_status(true, scene, pq), "HDR");
+        assert!(output_status(true, pq.format, pq).starts_with("SDR"));
+        let sdr = DisplayOutput { format: Some(F::Bgra8Unorm), color_space: None, ..pq };
+        assert!(output_status(true, scene, sdr).starts_with("SDR"));
     }
 
     #[test]
     fn only_automatic_hdr_with_both_displays_can_retry_on_x11() {
         use UnixDisplay::{Default, Wayland, WaylandWithX11Fallback, X11};
-        use eframe::Renderer::{Glow, Wgpu};
-        assert_eq!(unix_display(true, true, None, Wgpu, true), WaylandWithX11Fallback);
+        use WindowRenderer::{Glow, Wgpu};
+        let vulkan = Wgpu(Backends::VULKAN);
+        assert_eq!(unix_display(true, true, None, vulkan, true), WaylandWithX11Fallback);
         assert_eq!(unix_display(true, true, None, Glow, true), X11);
-        assert_eq!(unix_display(true, true, None, Wgpu, false), X11);
-        assert_eq!(unix_display(true, false, None, Wgpu, true), X11);
-        assert_eq!(unix_display(false, true, None, Wgpu, true), Default);
+        assert_eq!(unix_display(true, true, None, Wgpu(Backends::GL), true), X11);
+        assert_eq!(unix_display(true, true, Some("1"), Wgpu(Backends::GL), true), Wayland);
+        assert_eq!(unix_display(true, true, None, vulkan, false), X11);
+        assert_eq!(unix_display(true, false, None, vulkan, true), X11);
+        assert_eq!(unix_display(false, true, None, vulkan, true), Default);
         assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
-        assert_eq!(unix_display(true, true, Some("0"), Wgpu, true), X11);
-        assert_eq!(unix_display(false, true, Some("0"), Wgpu, true), Default);
+        assert_eq!(unix_display(true, true, Some("0"), vulkan, true), X11);
+        assert_eq!(unix_display(false, true, Some("0"), vulkan, true), Default);
     }
 
     #[test]
