@@ -316,7 +316,20 @@ impl RenderState {
             )
             && {
                 use wgpu::TextureFormatFeatureFlags as Flags;
-                let float = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+                let format = wgpu::TextureFormat::Rgba16Float;
+                let features = device.features();
+                // Match wgpu's device validation for both WebGPU and downlevel adapters.
+                let adapter_formats = features
+                    .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                    || !adapter
+                        .get_downlevel_capabilities()
+                        .flags
+                        .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+                let float = if adapter_formats {
+                    adapter.get_texture_format_features(format)
+                } else {
+                    format.guaranteed_format_features(features)
+                };
                 let samples = options.msaa_samples.max(1);
                 float.allowed_usages.contains(
                     wgpu::TextureUsages::RENDER_ATTACHMENT

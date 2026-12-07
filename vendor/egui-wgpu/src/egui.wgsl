@@ -152,7 +152,7 @@ fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
 
 fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
     let hardware = r_tex_flags.y != 0u;
-    if (linear && hardware) || (!linear && r_locals.predictable_texture_filtering == 0) {
+    if r_locals.predictable_texture_filtering == 0 && (!linear || hardware) {
         // Hardware filtering: fast, but varies across GPUs and drivers.
         let texel = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
         if linear { return to_linear_premultiplied(texel); }
