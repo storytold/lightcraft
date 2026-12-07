@@ -141,8 +141,7 @@ pub struct AppSettings {
     pub gpu: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
-    /// Show HDR edits in HDR on an HDR display (needs a restart: the window's surface is chosen
-    /// when it is created). Default: [`HDR_DISPLAY_DEFAULT`].
+    /// Prepare the floating-point renderer at startup for HDR display. Default: [`HDR_DISPLAY_DEFAULT`].
     pub hdr_display: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old

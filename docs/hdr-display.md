@@ -13,8 +13,8 @@ Testers who use a prebuilt package only need the package for their operating sys
 
 ## Display Output
 
-LightCraft requests a floating-point window from egui. The renderer draws the photo and the controls
-in linear sRGB. White in the controls stays at the display’s SDR reference level.
+LightCraft renders the photo and controls in linear sRGB in a floating-point texture.
+It selects a presentation format for the current monitor. White in the controls stays at the display’s SDR reference level.
 The renderer checks the output that contains the window about once a second while the window draws.
 When the current headroom reaches 1× or becomes unknown, LightCraft shows the photo’s SDR rendition.
 
@@ -25,9 +25,9 @@ When the current headroom reaches 1× or becomes unknown, LightCraft shows the p
 | Linux Wayland | Extended linear sRGB or BT.2100 PQ | Reference and peak luminance from the compositor |
 | Linux X11 and XWayland | SDR | HDR output unavailable |
 
-Windows selects a floating-point window only when HDR is available at startup. Restart LightCraft
-if you enable system HDR after an SDR startup. Linux needs a compositor that reports output
-luminance. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
+Windows uses scRGB when the current monitor reports HDR headroom. With HDR display enabled in LightCraft,
+a window can start on SDR and switch to HDR when it moves. Linux needs a compositor that reports output
+luminance. A Wayland compositor can use a packed 10-bit PQ surface with the same floating-point scene. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
 new swapchain. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
 luminance with ST 2084.
 
@@ -49,6 +49,7 @@ and 4 times reference white, from left to right. Patch 3 is the reference in the
 2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
+5. Start LightCraft on the SDR display. Move the window to the HDR display and repeat the patch check.
 
 The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headroom`, and
 `hdrDisplay.loupeHdr`. These fields identify the rendition that the app selects.

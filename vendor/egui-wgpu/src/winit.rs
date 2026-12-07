@@ -33,8 +33,33 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    fn select_output(
+        &self,
+        render: &RenderState,
+        caps: &wgpu::SurfaceCapabilities,
+    ) -> Option<SurfaceOutput> {
+        if !render.hdr_scene {
+            return caps
+                .formats
+                .contains(&render.target_format)
+                .then_some(SurfaceOutput {
+                    format: render.target_format,
+                    space: None,
+                });
+        }
+        // DWM can change SDR colors if it receives an FP16 swapchain on an SDR monitor.
+        let allow_hdr = !cfg!(windows)
+            || self
+                .surface
+                .display_hdr_info(&render.adapter)
+                .tone_map_headroom()
+                .is_some_and(|h| h > 1.0);
+        SurfaceOutput::for_hdr_scene(caps, allow_hdr)
+    }
+
     fn display_output(&self) -> crate::DisplayOutput {
         crate::DisplayOutput {
+            format: self.output.map(|output| output.format),
             color_space: self.output.and_then(|output| output.space),
             headroom: self.hdr.headroom,
         }
@@ -48,36 +73,44 @@ struct SurfaceOutput {
 }
 
 impl SurfaceOutput {
-    fn select(
-        caps: &wgpu::SurfaceCapabilities,
-        render_format: wgpu::TextureFormat,
-        hdr: Option<wgpu::SurfaceColorSpace>,
-    ) -> Option<Self> {
-        use wgpu::TextureFormat as F;
-        if let Some(space) = hdr {
-            if space
-                .to_color_spaces()
-                .is_some_and(|flags| caps.color_spaces(render_format).contains(flags))
-            {
+    fn for_hdr_scene(caps: &wgpu::SurfaceCapabilities, allow_hdr: bool) -> Option<Self> {
+        use wgpu::{SurfaceColorSpace as S, SurfaceColorSpaces as Cs, TextureFormat as F};
+        if allow_hdr {
+            if let Some(format) = crate::preferred_hdr_framebuffer_format(caps) {
                 return Some(Self {
-                    format: render_format,
-                    space: Some(space),
+                    format,
+                    space: Some(S::ExtendedSrgbLinear),
                 });
             }
-            // Keep drawing with the shared linear pipeline. The final blit converts to this window's SDR format.
-            let format = caps.formats.iter().copied().find(|f| {
+            // PQ-only pairs need not appear in the list of formats that accept Auto.
+            if cfg!(all(target_os = "linux", feature = "wayland-hdr"))
+                && let Some(format) = [F::Rgba16Float, F::Rgb10a2Unorm]
+                    .into_iter()
+                    .find(|&f| caps.color_spaces(f).contains(Cs::BT2100_PQ))
+            {
+                return Some(Self {
+                    format,
+                    space: Some(S::Bt2100Pq),
+                });
+            }
+        }
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
                 matches!(
                     f,
                     F::Bgra8Unorm | F::Rgba8Unorm | F::Bgra8UnormSrgb | F::Rgba8UnormSrgb
                 )
+            })
+            .or_else(|| {
+                caps.formats
+                    .contains(&F::Rgb10a2Unorm)
+                    .then_some(F::Rgb10a2Unorm)
             })?;
-            return Some(Self {
-                format,
-                space: None,
-            });
-        }
-        caps.formats.contains(&render_format).then_some(Self {
-            format: render_format,
+        Some(Self {
+            format,
             space: None,
         })
     }
@@ -294,12 +327,9 @@ impl Painter {
         let caps = surface_state
             .surface
             .get_capabilities(&render_state.adapter);
-        let output = SurfaceOutput::select(
-            &caps,
-            render_state.target_format,
-            render_state.hdr_color_space,
-        )
-        .ok_or(crate::WgpuError::NoSurfaceFormatsAvailable)?;
+        let output = surface_state
+            .select_output(render_state, &caps)
+            .ok_or(crate::WgpuError::NoSurfaceFormatsAvailable)?;
         let surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: output.format,
@@ -825,7 +855,7 @@ impl Painter {
             && surface_state.height > 0
             && surface_state.recreate_after.is_none()
             && !surface_state.needs_reconfigure
-            && render_state.hdr_color_space.is_some()
+            && render_state.hdr_scene
             && surface_state
                 .checked_output
                 .is_none_or(|last| last.elapsed() >= hdr::REFRESH_INTERVAL)
@@ -834,11 +864,8 @@ impl Painter {
             let caps = surface_state
                 .surface
                 .get_capabilities(&render_state.adapter);
-            surface_state.needs_reconfigure = SurfaceOutput::select(
-                &caps,
-                render_state.target_format,
-                render_state.hdr_color_space,
-            ) != surface_state.output;
+            surface_state.needs_reconfigure =
+                surface_state.select_output(render_state, &caps) != surface_state.output;
         }
         if surface_state.needs_reconfigure && surface_state.recreate_after.is_none() {
             let _ = Self::configure_surface(
@@ -877,7 +904,7 @@ impl Painter {
             surface_state.needs_reconfigure = true;
             self.context.request_repaint_of(viewport_id);
         }
-        if render_state.hdr_color_space.is_some() {
+        if render_state.hdr_scene {
             if viewport_id == ViewportId::ROOT {
                 let current = surface_state.display_output();
                 let mut published = render_state.display_output.write();
@@ -1140,25 +1167,55 @@ mod tests {
     use super::surface_fit;
 
     #[test]
-    fn an_sdr_viewport_uses_its_own_format_with_an_hdr_renderer() {
-        use wgpu::{SurfaceColorSpace as S, TextureFormat as F};
-        let caps = wgpu::SurfaceCapabilities {
+    fn a_float_scene_follows_the_formats_of_each_monitor() {
+        use super::SurfaceOutput;
+        use wgpu::{SurfaceColorSpace as S, SurfaceColorSpaces as Cs, TextureFormat as F};
+        let mut caps = wgpu::SurfaceCapabilities {
             formats: vec![F::Bgra8Unorm],
             ..Default::default()
         };
-        let output =
-            super::SurfaceOutput::select(&caps, F::Rgba16Float, Some(S::ExtendedSrgbLinear));
+        let sdr = Some(SurfaceOutput {
+            format: F::Bgra8Unorm,
+            space: None,
+        });
+        assert_eq!(SurfaceOutput::for_hdr_scene(&caps, true), sdr);
+        for format in [F::Rgb10a2Unorm, F::Rgba16Float] {
+            caps.format_capabilities = vec![wgpu::SurfaceFormatCapabilities {
+                format,
+                color_spaces: Cs::BT2100_PQ,
+            }];
+            let expected = if cfg!(all(target_os = "linux", feature = "wayland-hdr")) {
+                Some(SurfaceOutput {
+                    format,
+                    space: Some(S::Bt2100Pq),
+                })
+            } else {
+                sdr
+            };
+            assert_eq!(SurfaceOutput::for_hdr_scene(&caps, true), expected);
+        }
+        caps.format_capabilities
+            .push(wgpu::SurfaceFormatCapabilities {
+                format: F::Rgba16Float,
+                color_spaces: Cs::EXTENDED_SRGB_LINEAR,
+            });
         assert_eq!(
-            output,
-            Some(super::SurfaceOutput {
-                format: F::Bgra8Unorm,
+            SurfaceOutput::for_hdr_scene(&caps, true),
+            Some(SurfaceOutput {
+                format: F::Rgba16Float,
+                space: Some(S::ExtendedSrgbLinear)
+            })
+        );
+        assert_eq!(SurfaceOutput::for_hdr_scene(&caps, false), sdr);
+        caps.formats = vec![F::Rgb10a2Unorm];
+        assert_eq!(
+            SurfaceOutput::for_hdr_scene(&caps, false),
+            Some(SurfaceOutput {
+                format: F::Rgb10a2Unorm,
                 space: None
             })
         );
-        assert!(
-            super::SurfaceOutput::select(&Default::default(), F::Rgba16Float, Some(S::Bt2100Pq))
-                .is_none()
-        );
+        assert!(SurfaceOutput::for_hdr_scene(&Default::default(), true).is_none());
     }
 
     #[test]

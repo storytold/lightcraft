@@ -114,6 +114,8 @@ impl SurfaceConfig {
 /// The configured HDR color space and current headroom of the root viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DisplayOutput {
+    /// Configured presentation format, absent while the surface is unavailable.
+    pub format: Option<wgpu::TextureFormat>,
     /// Absent for SDR or while the surface is unavailable.
     pub color_space: Option<wgpu::SurfaceColorSpace>,
     /// Peak relative to SDR white, if the display reports it.
@@ -142,11 +144,11 @@ pub struct RenderState {
     /// Wgpu queue used for rendering, created from the adapter.
     pub queue: wgpu::Queue,
 
-    /// The target texture format used for presenting to the window.
+    /// The scene render target format. The native painter may convert it for presentation.
     pub target_format: wgpu::TextureFormat,
 
-    /// Color space of the HDR window, when the application requested one.
-    pub hdr_color_space: Option<wgpu::SurfaceColorSpace>,
+    /// The scene uses linear HDR pixels and can present to either an HDR or an SDR surface.
+    pub hdr_scene: bool,
 
     /// The native painter publishes output changes after surface configuration.
     pub display_output: Arc<RwLock<DisplayOutput>>,
@@ -304,18 +306,28 @@ impl RenderState {
             || vec![wgpu::TextureFormat::Rgba8Unorm],
             |c| c.formats.clone(),
         );
-        let info = compatible_surface
-            .filter(|_| config.prefer_hdr)
-            .map(|s| s.display_hdr_info(&adapter));
-        let headroom = info
-            .as_ref()
-            .and_then(wgpu::DisplayHdrInfo::tone_map_headroom);
-        // DWM can change the appearance of an FP16 window on SDR-only outputs.
-        let hdr_color_space = capabilities
-            .as_ref()
-            .filter(|_| config.prefer_hdr && (!cfg!(windows) || headroom.is_some_and(|h| h > 1.0)))
-            .and_then(hdr_color_space);
-        let target_format = if hdr_color_space.is_some() {
+        // The window can move to an HDR monitor after startup. Keep the scene format stable
+        // across monitor changes, and select the presentation format for each surface separately.
+        let hdr_scene = config.prefer_hdr
+            && compatible_surface.is_some()
+            && matches!(
+                adapter.get_info().backend,
+                wgpu::Backend::Metal | wgpu::Backend::Dx12 | wgpu::Backend::Vulkan
+            )
+            && {
+                use wgpu::TextureFormatFeatureFlags as Flags;
+                let float = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+                let samples = options.msaa_samples.max(1);
+                float.allowed_usages.contains(
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                ) && float.flags.contains(Flags::BLENDABLE | Flags::FILTERABLE)
+                    && float.flags.sample_count_supported(samples)
+                    && (samples == 1 || float.flags.contains(Flags::MULTISAMPLE_RESOLVE))
+            };
+        let target_format = if hdr_scene {
             wgpu::TextureFormat::Rgba16Float
         } else {
             crate::preferred_framebuffer_format(&surface_formats)?
@@ -341,7 +353,7 @@ impl RenderState {
             device,
             queue,
             target_format,
-            hdr_color_space,
+            hdr_scene,
             display_output: Default::default(),
             renderer: Arc::new(RwLock::new(renderer)),
         })
@@ -402,8 +414,8 @@ pub struct WgpuConfiguration {
 
     /// Prefer a floating-point HDR window when the surface supports it. The native
     /// painter uses extended linear sRGB or, with `wayland-hdr`, BT.2100 PQ.
-    /// On Windows this requires an HDR display at startup. The renderer reads this
-    /// option once. Window screenshots use SDR sRGB and clip highlights above white.
+    /// Windows uses HDR presentation only while the current monitor reports HDR headroom.
+    /// Window screenshots use SDR sRGB and clip highlights above white.
     /// Defaults to `false`.
     pub prefer_hdr: bool,
 }
@@ -515,24 +527,10 @@ pub fn preferred_hdr_framebuffer_format(
     capabilities: &wgpu::SurfaceCapabilities,
 ) -> Option<wgpu::TextureFormat> {
     let format = wgpu::TextureFormat::Rgba16Float;
-    (capabilities.formats.contains(&format)
-        && capabilities
-            .color_spaces(format)
-            .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR))
-    .then_some(format)
-}
-
-fn hdr_color_space(capabilities: &wgpu::SurfaceCapabilities) -> Option<wgpu::SurfaceColorSpace> {
-    if preferred_hdr_framebuffer_format(capabilities).is_some() {
-        return Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
-    }
-    // Some Wayland compositors advertise PQ as their only HDR presentation space.
-    let format = wgpu::TextureFormat::Rgba16Float;
-    (cfg!(all(target_os = "linux", feature = "wayland-hdr"))
-        && capabilities
-            .color_spaces(format)
-            .contains(wgpu::SurfaceColorSpaces::BT2100_PQ))
-    .then_some(wgpu::SurfaceColorSpace::Bt2100Pq)
+    capabilities
+        .color_spaces(format)
+        .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+        .then_some(format)
 }
 
 /// Take's epi's depth/stencil bits and returns the corresponding wgpu format.
@@ -683,12 +681,6 @@ mod tests {
         // fp16 offered, but not as scRGB: no HDR
         let srgb_only = capabilities(&[(F::Bgra8Unorm, Cs::SRGB), (F::Rgba16Float, Cs::SRGB)]);
         assert_eq!(preferred_hdr_framebuffer_format(&srgb_only), None);
-        // PQ-only formats are omitted from wgpu's Auto-format list.
-        let mut pq = capabilities(&[(F::Bgra8Unorm, Cs::SRGB), (F::Rgba16Float, Cs::BT2100_PQ)]);
-        pq.formats.retain(|f| *f != F::Rgba16Float);
-        let expected = cfg!(all(target_os = "linux", feature = "wayland-hdr"))
-            .then_some(wgpu::SurfaceColorSpace::Bt2100Pq);
-        assert_eq!(hdr_color_space(&pq), expected);
         // an SDR surface
         let sdr = capabilities(&[(F::Bgra8Unorm, Cs::SRGB)]);
         assert_eq!(preferred_hdr_framebuffer_format(&sdr), None);

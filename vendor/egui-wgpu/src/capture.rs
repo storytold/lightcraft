@@ -243,7 +243,9 @@ impl CaptureState {
         let encode_srgb = self.texture.format() == wgpu::TextureFormat::Rgba16Float
             && matches!(
                 self.output_format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                wgpu::TextureFormat::Bgra8Unorm
+                    | wgpu::TextureFormat::Rgba8Unorm
+                    | wgpu::TextureFormat::Rgb10a2Unorm
             );
         queue.write_buffer(
             &self.output,
@@ -434,6 +436,7 @@ mod tests {
             (Rgba16Float, 2.0, false, [4.0, 2.0, 1.0]),
             (Rgba16Float, 100.0, true, [0.556326, 0.514262, 0.452572]),
             (Rgba8Unorm, 1.0, false, [255.0, 255.0, 188.0]),
+            (Rgb10a2Unorm, 1.0, false, [255.0, 255.0, 187.0]),
             (Rgb10a2Unorm, 100.0, true, [142.0, 131.0, 115.0]),
         ] {
             let scene = CaptureState::for_output(&device, size, Rgba16Float, format);
@@ -470,7 +473,18 @@ mod tests {
             rx.recv().unwrap().unwrap();
             let data = readback.buffer.slice(..).get_mapped_range().unwrap();
             if readback.format == Rgba8Unorm {
-                assert_eq!(&data[..3], &expected.map(|v| v as u8));
+                if format == Rgb10a2Unorm && !pq {
+                    // Quantizing sRGB(0.5) through ten and then eight bits yields 187 or 188
+                    // on Metal and Mesa. Linear output would yield 128.
+                    assert_eq!(&data[..2], &[255, 255]);
+                    assert!(
+                        (187..=188).contains(&data[2]),
+                        "packed SDR blue: {}",
+                        data[2]
+                    );
+                } else {
+                    assert_eq!(&data[..3], &expected.map(|v| v as u8));
+                }
                 continue;
             }
             for (bytes, expected) in data.chunks_exact(2).zip(expected) {

@@ -223,10 +223,9 @@ impl CallbackTrait for Callback {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(r) = resources.get_mut::<Resources>() {
-            r.upload(device, queue, &self.pixels, self.size);
-            *self.binding.lock() = r.binding(device, params_bytes(self.headroom, self.rect, screen.pixels_per_point));
-        }
+        let r = resources.entry::<Resources>().or_insert_with(|| Resources::new(device, wgpu::TextureFormat::Rgba16Float));
+        r.upload(device, queue, &self.pixels, self.size);
+        *self.binding.lock() = r.binding(device, params_bytes(self.headroom, self.rect, screen.pixels_per_point));
         Vec::new()
     }
 
@@ -253,14 +252,12 @@ impl HdrDisplay {
             && matches!(color_space, Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear | wgpu::SurfaceColorSpace::Bt2100Pq))
     }
 
-    /// The presenter for this window, if its surface is HDR (`Rgba16Float`, scRGB): sets up the
-    /// pipeline in egui-wgpu's callback resources. `None` for SDR windows (and without wgpu).
+    /// The presenter follows the current output of a floating-point scene, including an SDR startup.
     pub fn new(render_state: Option<&RenderState>) -> Option<HdrDisplay> {
         let rs = render_state?;
-        if !Self::supports(rs.target_format, rs.hdr_color_space) {
+        if !rs.hdr_scene {
             return None;
         }
-        rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, rs.target_format));
         Some(HdrDisplay { max_side: rs.device.limits().max_texture_dimension_2d, output: rs.display_output.clone() })
     }
 }

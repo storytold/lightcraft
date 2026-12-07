@@ -62,7 +62,7 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
         return vec4f(pq(to_2020 * rgb), rgba.a);
     }
     if output_params.z != 0.0 {
-        // An 8-bit unorm surface expects sRGB code values. An sRGB attachment encodes in hardware.
+        // An SDR unorm surface expects sRGB code values. An sRGB attachment encodes in hardware.
         if rgba.a == 0.0 || rgba.a == 1.0 { return vec4f(srgb(rgb), rgba.a); }
         let covered = min(rgb, vec3f(rgba.a));
         let additive = max(rgb - covered, vec3f(0.0));

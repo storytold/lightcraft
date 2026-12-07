@@ -9,7 +9,12 @@ pub fn report(wanted: bool, state: Option<&eframe::egui_wgpu::RenderState>) {
     let output = state.map(|s| (s.target_format, current.color_space));
     let headroom = current.headroom;
     let message = output_status(wanted, output, headroom);
-    log::info!("display: {message} (surface {output:?}, headroom {headroom:?})");
+    log::info!(
+        "display: {message} (scene {:?}, surface {:?}, color space {:?}, headroom {headroom:?})",
+        state.map(|s| s.target_format),
+        current.format,
+        current.color_space
+    );
 }
 
 fn output_status(wanted: bool, output: Option<(TextureFormat, Option<SurfaceColorSpace>)>, headroom: Option<f32>) -> &'static str {
