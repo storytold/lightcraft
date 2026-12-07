@@ -145,6 +145,33 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// The most undo steps the history keeps; a commit past it drops the oldest.
+const UNDO_LIMIT: usize = 1000;
+
+/// [`Session::before_step`]: the commit count, the length of the queue of ops not yet written to the library's log, and
+/// the history the step's commit would drop, set aside until the step is kept ([`Session::step_kept`]) or taken back
+/// ([`Session::take_back`]).
+#[derive(Debug)]
+pub(crate) struct BeforeStep {
+    commits: u64,
+    log: usize,
+    /// The redo history, taken out of the session (a commit clears it).
+    redo: Vec<UndoEntry>,
+    /// The oldest undo step, taken out when the history was at [`UNDO_LIMIT`] (a commit would push it out).
+    oldest: Option<UndoEntry>,
+}
+
+/// One step a command has just committed ([`Session::committed_step`]), to take back if the command then fails.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommittedStep {
+    /// [`Session::commits`] with the step committed.
+    commits: u64,
+    /// The undo stack's length with the step on top.
+    undo_len: usize,
+    /// Where the step's op waits in the queue for the library's log, while it hasn't been written.
+    pending: Option<usize>,
+}
+
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
@@ -814,7 +841,7 @@ impl Session {
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
         self.commits = self.commits.wrapping_add(1);
-        if self.undo.len() > 1000 {
+        if self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
@@ -964,6 +991,96 @@ impl Session {
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
         });
+    }
+
+    /// Where things stand before a command commits a step it may have to take back if it then fails
+    /// ([`Session::committed_step`]). It sets aside what that commit would drop: the redo history, and the oldest undo
+    /// step when the history is full. The caller MUST hand the value back through [`Session::take_back`] or
+    /// [`Session::step_kept`], or that history is lost.
+    #[must_use]
+    pub(crate) fn before_step(&mut self) -> BeforeStep {
+        let redo = std::mem::take(&mut self.redo);
+        let oldest = (self.undo.len() >= UNDO_LIMIT).then(|| self.undo.remove(0));
+        BeforeStep { commits: self.commits, log: self.pending_log.len(), redo, oldest }
+    }
+
+    /// The one step committed since `before`, for [`Session::take_back`]; `None` when no step, or more than one, was
+    /// committed since.
+    pub(crate) fn committed_step(&self, before: &BeforeStep) -> Option<CommittedStep> {
+        (self.commits == before.commits.wrapping_add(1) && !self.undo.is_empty()).then(|| CommittedStep {
+            commits: self.commits,
+            undo_len: self.undo.len(),
+            pending: (self.pending_log.len() == before.log.saturating_add(1)).then_some(before.log),
+        })
+    }
+
+    /// The command keeps what it committed since `before`: the oldest undo step goes back (and the history is cut to
+    /// [`UNDO_LIMIT`] again, as a commit does), and so does the redo history when nothing was committed to clear it;
+    /// otherwise it is dropped as a commit drops it.
+    pub(crate) fn step_kept(&mut self, before: BeforeStep) {
+        let BeforeStep { commits, redo, oldest, .. } = before;
+        if let Some(oldest) = oldest {
+            self.undo.insert(0, oldest);
+        }
+        while self.undo.len() > UNDO_LIMIT {
+            let mut dropped = self.undo.remove(0);
+            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+        }
+        if self.commits == commits {
+            self.restore_redo(redo);
+        } else {
+            for mut dropped in redo {
+                self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+            }
+        }
+    }
+
+    /// Put `redo`, set aside by [`Session::before_step`], in front of what the redo history holds now.
+    fn restore_redo(&mut self, mut redo: Vec<UndoEntry>) {
+        redo.append(&mut self.redo);
+        self.redo = redo;
+    }
+
+    /// Take back `step`, the step a command committed before it failed, as an undo would, as if it had never been
+    /// committed: the redo history and an undo step the commit pushed out at the cap come back from `before`. Only
+    /// that step: when anything was committed, undone or merged ([`Session::merge_undo`]) since it, the top of the
+    /// undo stack may be a step that isn't the command's, and this refuses instead. When the step isn't written to the
+    /// library's log yet, it leaves the queue, so neither it nor its reversal reaches the disk; otherwise the reversal
+    /// is logged like an undo. A step that can't be taken back stays on the undo stack, and the error says why; when
+    /// its reversal fails part-way, what is left of it goes to the redo stack, as an undo's does.
+    pub(crate) fn take_back(&mut self, step: CommittedStep, before: BeforeStep) -> Result<()> {
+        // A later commit changes the count; an undo, a redo or a merge changes the stack's length (at the cap a commit
+        // leaves the length as it was, but changes the count). Undos and redos that bring the length back, with no commit
+        // between them, bring back the same steps: the top is the command's step again (its reversal is then logged, as
+        // the queue has moved on), so taking it back is still right.
+        if self.commits != step.commits || self.undo.len() != step.undo_len {
+            self.step_kept(before);
+            return Err(EngineError::Other("the step to take back is no longer the last one".into()));
+        }
+        let Some(mut e) = self.undo.pop() else {
+            self.step_kept(before);
+            return Err(EngineError::Other("nothing to take back".into()));
+        };
+        if let Err(err) = self.apply_with_files(&mut e, &rename::RealFs) {
+            match self.rest_of_partial_step(&mut e, &err) {
+                Some(rest) => self.redo.push(rest),
+                None => self.undo.push(e),
+            }
+            self.step_kept(before);
+            return Err(err);
+        }
+        // Dropping the queued step, rather than logging its reversal after it, keeps a write cut short (a crash, a full
+        // disk) from saving the step without its reversal: each op is its own record in the log.
+        match step.pending.filter(|at| at.saturating_add(1) == self.pending_log.len()) {
+            Some(at) => self.pending_log.truncate(at),
+            None => self.pending_log.push(e.op),
+        }
+        // The step is gone, so what it displaced comes back (popping it made room for the oldest step).
+        if let Some(oldest) = before.oldest {
+            self.undo.insert(0, oldest);
+        }
+        self.restore_redo(before.redo);
+        Ok(())
     }
 
     /// Apply without recording undo (interactive previews).
