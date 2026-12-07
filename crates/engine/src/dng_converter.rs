@@ -375,12 +375,19 @@ pub fn convert_all(converter: &Path, jobs: &[Job], timeout: Duration, cancel: &A
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::atomic::AtomicUsize;
+        // jobs with one DNG (a photo and its duplicate: the same bytes) are converted once, by the first of them; the
+        // others take its result (two at once would have the second refused as "already being converted")
+        let first: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, j)| jobs.iter().position(|k| file_hash(&k.content_hash) == file_hash(&j.content_hash)).unwrap_or(i))
+            .collect();
+        let leaders: Vec<usize> = (0..jobs.len()).filter(|i| first.get(*i) == Some(i)).collect();
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let results: Vec<Mutex<Option<Result<PathBuf, String>>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
         let worker = || {
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
+            while let Some(&i) = leaders.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let Some(job) = jobs.get(i) else { break };
                 let r = if cancel.load(Ordering::Relaxed) {
                     Err("the conversion was stopped".to_string())
@@ -390,7 +397,7 @@ pub fn convert_all(converter: &Path, jobs: &[Job], timeout: Duration, cancel: &A
                 if let Some(slot) = results.get(i) {
                     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
                 }
-                done.fetch_add(1, Ordering::Relaxed);
+                done.fetch_add(first.iter().filter(|f| **f == i).count(), Ordering::Relaxed);
             }
         };
         std::thread::scope(|sc| {
@@ -414,10 +421,9 @@ pub fn convert_all(converter: &Path, jobs: &[Job], timeout: Duration, cancel: &A
             }
         });
         progress(done.load(Ordering::Relaxed));
-        results
-            .into_iter()
-            .map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(|| Err("the conversion stopped unexpectedly".to_string())))
-            .collect()
+        let results: Vec<Option<Result<PathBuf, String>>> =
+            results.into_iter().map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner)).collect();
+        first.iter().map(|f| results.get(*f).cloned().flatten().unwrap_or_else(|| Err("the conversion stopped unexpectedly".to_string()))).collect()
     }
 }
 

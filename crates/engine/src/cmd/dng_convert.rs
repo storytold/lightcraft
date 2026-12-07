@@ -112,7 +112,7 @@ pub fn apply(s: &mut Session, planned: Vec<Planned>, outcome: Outcome) -> Result
         if s.catalog.photo(id).is_some_and(|p| p.converted_dng()) {
             converted.push(id.0);
         } else {
-            failed.push(json!({"id": id.0, "error": "converted, but the DNG could not be read: the photo still shows its embedded preview"}));
+            failed.push(json!({"id": id.0, "error": "converted, but reading the photo again did not develop it from its DNG (stopped, or the file or the DNG could not be read): it still shows its embedded preview"}));
         }
     }
     Ok(json!({"converted": converted, "failed": failed, "reloaded": reloaded.iter().map(|i| i.0).collect::<Vec<_>>()}))

@@ -304,6 +304,12 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         match r {
             Err(e) => app.toast_error(ctx, e.to_string()),
             Ok(v) => {
+                // (also the photos converted but not developed from their DNG after the re-read: their notice says why)
+                for f in v["failed"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(e)) = (f["id"].as_u64(), f["error"].as_str()) {
+                        app.dng.failed.entry(PhotoId(id)).or_insert_with(|| e.to_string());
+                    }
+                }
                 let converted = v["converted"].as_array().map_or(0, Vec::len);
                 let failed = v["failed"].as_array().map_or(0, Vec::len);
                 let message = match (converted, failed) {

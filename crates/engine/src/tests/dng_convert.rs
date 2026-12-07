@@ -471,8 +471,11 @@ fn a_duplicated_photo_converts_and_develops_from_its_dng() {
     assert!(x.s.catalog.photo(dup).unwrap().content_hash.as_deref().is_some_and(|h| h.contains(':')));
     let conv = copying(&x.dir, &x.dng);
     dc::set_settings(dc::Settings { path: Some(conv), ..Default::default() });
-    let r = x.s.execute("photo.convertHighEfficiency", &json!({"ids": [dup.0], "wait": true})).unwrap();
+    // the photo and its duplicate in one batch: one DNG, converted once, for both
+    let r = x.s.execute("photo.convertHighEfficiency", &json!({"ids": [x.id.0, dup.0], "wait": true})).unwrap();
     dc::set_settings(dc::Settings::default());
-    assert_eq!(r["converted"], json!([dup.0]), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["converted"], json!([x.id.0, dup.0]), "{r}");
     assert!(x.s.catalog.photo(dup).unwrap().converted_dng());
+    assert_eq!(std::fs::read_dir(&x.cache).unwrap().count(), 1, "one DNG");
 }
