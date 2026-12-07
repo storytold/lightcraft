@@ -1285,8 +1285,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             missing.push(src.path.clone());
         }
         // A refused path must not become a library record the app would look at later; its
-        // virtual copies go with it.
-        if refused.contains(&src.source_id) || refused.contains(&master) {
+        // virtual copies go with it. (`masterImage` is 0 for a master, so a refused id of 0, from
+        // a malformed catalog, must not refuse every master.)
+        if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
             continue;
         }
         let indexed = index
@@ -1412,8 +1413,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             _ => Flag::None,
         };
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
-        if !text(&src.image, "captureTime").is_empty() {
-            p.captured = Some(text(&src.image, "captureTime").into());
+        let capture_time = text(&src.image, "captureTime");
+        if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+            p.captured = Some(capture_time.into());
+        } else if !capture_time.is_empty() {
+            warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
         }
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
@@ -1463,6 +1467,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
             }
+            // a record an earlier release stored with Lightroom's zeroed date keeps it when this
+            // import's value is left out too, and `SetCaptured` would refuse it and the whole batch
+            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
+                warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
+                p.captured = None;
+            }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },
                 Op::SetFlag { id: p.id, flag: p.flag },
@@ -1506,4 +1516,4 @@ fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

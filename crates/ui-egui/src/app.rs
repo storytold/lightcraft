@@ -9,18 +9,54 @@ use super::{
     merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 
+mod completion;
 mod control;
 mod frame;
 mod input;
 mod prefs;
 mod screenshot;
+mod shell;
 
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
+/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
+    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    ctx.options(|options| {
+        spec.wheel.zoom = options.input_options.zoom_modifier;
+        spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
+    });
+    // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
+    ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    match craft::ui::install(ctx, spec) {
+        Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
+        Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
+    }
+}
+
 impl LightcraftApp {
+    /// Installs the framework runtime before this context's first pass and supplies the shell's
+    /// presentation values. It does not replace LightCraft's fonts, commands or saved workspace.
+    pub fn install_framework(&self, ctx: &egui::Context) {
+        // A host that cannot install the runtime cannot draw the app at all; `assert!` reports it,
+        // since the crate denies `expect` and `panic!`.
+        let installed = self.try_install_framework(ctx);
+        assert!(installed.is_ok(), "LightCraft requires the UI runtime before the first pass: {installed:?}");
+    }
+
+    /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
+        install_runtime(ctx)?;
+        // (before LightCraft's own fonts reach the context in its first pass)
+        theme::tell_framework_fonts(ctx);
+        completion::install(ctx);
+        shell::prepare(self, ctx);
+        Ok(())
+    }
+
     /// Build the app with default UI, renderer, cache and control state, and move AI segmentation
     /// to a worker so frames apply results instead of waiting.
     pub fn new(mut session: Session, services: Services) -> Self {
@@ -44,8 +80,11 @@ impl LightcraftApp {
             updates_rt: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
+            smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,
@@ -71,6 +110,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
@@ -90,6 +130,10 @@ impl LightcraftApp {
             image_rect: None,
             grid_scroll: None,
             film_scroll: None,
+            map_drawn: Default::default(),
+            map_points: Default::default(),
+            mini_map: None,
+            map_tracks: Default::default(),
             widgets: vec![],
             widget_hits: vec![],
             next_widgets: vec![],
@@ -122,7 +166,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
-            lightroom_result: None,
+            lightroom_queue: None,
+            lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
@@ -168,6 +213,19 @@ impl LightcraftApp {
         self.control_rx = Some(rx);
         // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
         self.renderer.keep_pixels = true;
+        self
+    }
+
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
         self
     }
 
@@ -477,6 +535,8 @@ impl LightcraftApp {
         }
         let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
@@ -675,8 +735,9 @@ impl LightcraftApp {
     /// inside the GPU driver when it does (issue #620: a render running on a worker thread while
     /// the process exits crashes in the driver). No GPU work starts from here on; the render
     /// workers get up to `timeout` to finish their jobs, and what is left of it goes to GPU work
-    /// on other threads (export, denoise, the device warm-up). `false`: the deadline passed first
-    /// (the host exits anyway). The app renders nothing afterwards.
+    /// on other threads (export, denoise). A device warm-up still inside the driver can't be given
+    /// up on, so it is waited for past `timeout`, up to [`WARM_UP_EXIT_WAIT`]. `false`: a deadline
+    /// passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lightcraft_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
@@ -685,6 +746,13 @@ impl LightcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
         let idle = lightcraft_engine::gpu::wait_idle(timeout);
+        // The device warm-up is not a render that can be given up on: it can't be called off once
+        // it is inside the driver, and a process that ends meanwhile blocks in the Vulkan loader's
+        // teardown until it leaves, then crashes there (issue #620: a quit while a slow device
+        // start-up was still loading the driver). So it gets the time it needs, past `timeout`
+        // (bounded), as dropping the app gives it when the process ends without this.
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT) && idle;
         stopped && idle
     }
 
@@ -692,6 +760,7 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        self.drain_ui_completions(ctx);
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
@@ -741,10 +810,15 @@ impl LightcraftApp {
     /// button in no layout (full screen and the slideshow don't run the panels that end it).
     /// The frame a button is released in is left to the drop targets, except in full screen, which has none.
     fn end_drags(&mut self, ctx: &egui::Context) {
-        if self.drawing_offscreen || !self.ui.drag_active() {
+        if self.drawing_offscreen {
+            return;
+        }
+        let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        if !self.ui.drag_active() {
             return;
         }
         let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = escape_requested || esc;
         // a release is left to the drop targets, except in full screen, where there are none: the
         // drag ends on that frame, so an Esc on the next one can't find it still going
         if !esc && (down || (released && !self.ui.fullscreen)) {
@@ -766,16 +840,38 @@ impl LightcraftApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.drain_ui_completions(&ctx);
         if !self.fonts_ready {
             ctx.request_repaint();
             return;
         }
         self.sync_theme(&ctx);
+        crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
-        self.finish_ui_pass(&ctx);
+        self.capture_ui_completion(&ctx);
     }
 }
+
+/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
+/// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
+/// which decides that itself; any other end (a test returning, a headless run) passes through here
+/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
+/// and the web host moves fields out of the app.)
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LightcraftApp {
+    fn drop(&mut self) {
+        if !lightcraft_engine::gpu::shutting_down() {
+            let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
+        }
+    }
+}
+
+/// How long ending the process waits for a device warm-up still inside the driver
+/// ([`LightcraftApp::shutdown`], and dropping the app without it).
+#[cfg(not(target_arch = "wasm32"))]
+const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
 pub(crate) fn detect_summary(v: &Value) -> String {
