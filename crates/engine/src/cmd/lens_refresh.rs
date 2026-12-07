@@ -169,6 +169,10 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
             // read against this database: remembered when it gave nothing, so the next start doesn't read it again.
             // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
             // database): it stamps nothing, so the file is read again once it can be decoded.
+            // A copy relinked to another file wasn't read: its stamp is left as it is.
+            if p.library_file() != Some(item.path.as_str()) {
+                continue;
+            }
             let checked = if info.embedded_lens.is_none() && info.preview_only.is_none() && !stale { item.checked.as_str() } else { "" };
             if p.lens_checked != checked {
                 ops.push(Op::SetLensChecked { id, checked: checked.to_string() });

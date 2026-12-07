@@ -405,6 +405,25 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sweep stamps only the photos whose own file it read: a copy relinked to another file keeps its stamp as it was.
+#[test]
+fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
+    let mut s = Session::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    copy.source = Source::File { path: "/photos/elsewhere.cr3".into() };
+    for p in [raw(1, "50mm F1.8", false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    let results = listed.into_iter().map(|m| (m, Ok(crate::media::ProbeInfo::default()))).collect();
+    crate::cmd::lens_refresh::apply(&mut s, results).unwrap();
+    assert!(!s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "the file read is remembered");
+    assert!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked.is_empty(), "the copy's own file wasn't read");
+}
+
 /// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
