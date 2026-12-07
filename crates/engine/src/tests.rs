@@ -52,6 +52,7 @@ mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_ids;
 mod presets_scale;
 mod preview_prep;
 mod print;
@@ -639,6 +640,41 @@ fn auto_skips_a_selected_photo_it_cannot_read() {
     s.execute("library.select", &json!({"ids": [missing.0], "active": missing.0})).unwrap();
     assert!(s.execute("develop.auto", &json!({})).is_err(), "with nothing readable the error is reported");
     assert!(s.execute("develop.auto", &json!({"ids": [good.0, 999_999]})).is_err(), "a wrong id is refused, not skipped");
+}
+
+/// A call that names its photos (`ids`, or `id`) is not held back by the selection, as `develop.updateProcess`'s is
+/// not: an agent's `develop.auto {ids}` works with nothing selected (#1752). A list that names none is refused, as
+/// `develop.updateProcess` refuses it, not a success that set nothing.
+#[test]
+fn auto_on_named_photos_needs_no_selection() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    let (ids, single, bystander) = (ids[..2].to_vec(), ids[2], ids[3]);
+    let dev = |s: &Session, id: u64| s.develop_of(PhotoId(id)).map(|d| (*d).clone()).unwrap_or_default();
+    s.selection = Default::default();
+    // Shift+A from the UI sends no `ids`: with nothing selected it still gets the selection gate's message
+    let e = s.execute("develop.auto", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no photos selected"), "nothing named and nothing selected: {e}");
+    assert!(s.execute("develop.auto", &json!({"ids": [999_999]})).is_err(), "a wrong id is still refused");
+    assert!(s.execute("develop.auto", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id refuses the whole call");
+    assert!(s.execute("develop.auto", &json!({"ids": []})).is_err(), "an empty list names no photos");
+    for id in &ids {
+        assert!(dev(&s, *id).is_unedited(), "photo {id} is untouched by the refused calls");
+    }
+    // named photos need no selection
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    for id in &ids {
+        assert_eq!(dev(&s, *id).color.vibrance, 30.0, "photo {id} got Auto with nothing selected");
+    }
+    // and a selected photo is not a target when the call names its photos
+    s.selection.active = Some(PhotoId(bystander));
+    let untouched = dev(&s, bystander);
+    s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
+    assert_eq!(dev(&s, bystander), untouched, "the selected photo is not a target of a call that names its photos");
+    s.execute("develop.auto", &json!({"id": single})).unwrap();
+    assert_eq!(dev(&s, single).color.vibrance, 30.0, "the photo named by `id` got Auto");
+    assert_eq!(dev(&s, bystander), untouched, "nor of a call that names one photo by `id`");
 }
 
 #[test]
@@ -1631,6 +1667,82 @@ fn rating_exactly_or_at_most_zero_shows_the_unrated_photos() {
         s.execute("library.source", &json!({"kind": "album", "id": saved["id"]})).unwrap();
         assert_eq!(s.visible_cloned(), expected_ids, "{name}: reopen saved view");
     }
+}
+
+/// The filter bar's Originals / Virtual copies choice shows the photos of one side only, combines with the other rules,
+/// and its chip names it and clears it (#5029).
+#[test]
+fn originals_or_virtual_copies_filter_shows_one_side() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let copies: Vec<u64> = made["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(copies.len(), 2);
+    let total = s.catalog.len();
+    let is_copy = |s: &crate::Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().copy_of.is_some();
+
+    s.execute("library.filter", &json!({"virtualCopy": true})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), copies.len(), "only the virtual copies");
+    assert!(copies.iter().all(|id| s.filter.matches(s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap(), &s.catalog)));
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog).iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Virtual copies"]);
+
+    s.execute("library.filter", &json!({"virtualCopy": false})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), total - copies.len(), "only the originals");
+    assert!(ids.iter().all(|id| !is_copy(&s, *id)));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Originals"]);
+
+    // it narrows together with the other rules: a copy rated 5 and the copies are one photo
+    s.execute("photo.rate", &json!({"rating": 5, "ids": [copies[0]]})).unwrap();
+    s.execute("library.filter", &json!({"virtualCopy": true, "rating": 5, "ratingOp": "exactly"})).unwrap();
+    assert_eq!(s.catalog.count(&s.filter), 1);
+
+    // the chip clears it
+    s.execute("library.filter", &json!({"rating": 0, "ratingOp": "atLeast"})).unwrap();
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.catalog.count(&s.filter), total);
+}
+
+/// The filter bar's No label choice shows the photos without a colour label, alone or as one more choice next to the
+/// colours, and its chip names it and clears it (#5028).
+#[test]
+fn no_label_shows_the_photos_without_a_colour_label() {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert!(ids.len() >= 3);
+    s.execute("photo.label", &json!({"label": null, "ids": ids})).unwrap();
+    s.execute("photo.label", &json!({"label": "red", "ids": [ids[0]]})).unwrap();
+    s.execute("photo.label", &json!({"label": "blue", "ids": [ids[1]]})).unwrap();
+    let unlabeled = ids.len() - 2;
+    let label = |s: &crate::Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).unwrap().label;
+
+    s.execute("library.filter", &json!({"unlabeled": true})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled);
+    assert!(shown.iter().all(|id| label(&s, *id).is_none()), "only the photos without a label");
+    assert_eq!(s.catalog.count(&s.filter), unlabeled);
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Label: No label"]);
+
+    // with a colour, either passes
+    s.execute("library.filter", &json!({"labels": ["red"]})).unwrap();
+    let shown = s.visible_cloned();
+    assert_eq!(shown.len(), unlabeled + 1);
+    assert!(shown.contains(&lightcraft_catalog::PhotoId(ids[0])) && !shown.contains(&lightcraft_catalog::PhotoId(ids[1])));
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert_eq!(chips[0].label, "Label: Red or No label");
+
+    // the chip clears both
+    s.execute("library.filter", &chips[0].clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    assert_eq!(s.visible_cloned().len(), ids.len());
+
+    // one colour (`label`) and No label exclude each other: nothing passes, and the chip says why
+    s.execute("library.filter", &json!({"label": "red", "unlabeled": true})).unwrap();
+    assert!(s.visible_cloned().is_empty());
+    assert_eq!(crate::filter_chips(&s.filter, &s.catalog)[0].label, "Label: Red and No label");
 }
 
 #[test]

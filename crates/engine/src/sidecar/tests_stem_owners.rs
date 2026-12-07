@@ -231,3 +231,121 @@ fn the_key_in_a_buffer_is_the_key() {
     }
     assert_eq!(tried, (0..=6).map(|n| 6usize.pow(n)).sum::<usize>());
 }
+
+/// Given a raw and a JPEG that share a stem in a folder spelled two ways (the raw's path from an
+/// import, all `\`; the JPEG's from a folder synchronization, the root with `/`), when their
+/// sidecars are named, then the raw owns the stem sidecar and the JPEG writes its own, as for any
+/// pair: the JPEG never writes over the raw's settings in `P6650.xmp` (issue #4466).
+#[test]
+fn files_sharing_a_stem_share_it_whatever_the_separators() {
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [
+        ("S:\\Photos\\Lightroom\\2025\\12\\2025-12-29-P6650.DNG", MediaKind::Raw),
+        ("S:/Photos/Lightroom\\2025\\12\\2025-12-29-P6650.JPG", MediaKind::Image),
+        ("S:/Photos/Lightroom/2025/12/2025-12-29-P6651.JPG", MediaKind::Image),
+    ] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    let expected = [SidecarNaming::Stem, SidecarNaming::Full, SidecarNaming::Stem];
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), expected);
+    assert_eq!(namings(&StemOwners::among(&c, &ids[1..2]), &c, &ids[1..2]), [SidecarNaming::Full], "the JPEG alone");
+    assert_eq!(namings(&StemOwners::among(&c, &ids), &c, &ids), expected);
+}
+
+/// Given a raw the library holds under one spelling of its folder, when the same file arrives in an
+/// import under the other spelling (a trashed photo imported again), then it owns the stem sidecar
+/// as it would arriving under its own spelling: its own record is no rival, and a JPEG of its stem
+/// in the library still isn't one (issue #4466).
+#[test]
+fn an_arriving_file_is_no_rival_of_its_own_record_spelled_with_other_separators() {
+    let mut c = Catalog::new();
+    for (path, kind) in [("S:/Photos/2025/P6650.DNG", MediaKind::Raw), ("S:/Photos/2025/P6650.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for arriving in ["S:/Photos/2025/P6650.DNG", "S:\\Photos\\2025\\P6650.DNG", "S:/Photos\\2025\\P6650.DNG"] {
+        let stems = ImportStems::for_import(Some(&c), [(arriving, MediaKind::Raw)].into_iter());
+        assert!(stems.owns(arriving), "{arriving:?}");
+    }
+    // the JPEG of that stem, arriving under another spelling, still gives way to the library's raw
+    let jpeg = "S:\\Photos\\2025\\P6650.JPG";
+    assert!(!ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
+}
+
+/// A UNC share written with `\\` and the same share written with `//` as its root and `\` below (a Windows import and
+/// a folder synchronization) are one folder: a raw and a JPEG of one stem there share a stem sidecar, so the raw owns it
+/// and the JPEG writes its own, however each path is spelled.
+#[test]
+fn files_of_a_unc_share_share_a_stem_whatever_the_root_separators() {
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("\\\\server\\share\\IMG.CR3", MediaKind::Raw), ("//server/share\\IMG.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Full]);
+}
+
+/// Review of #4467: on a POSIX path a `\\` is part of a name, not a separator. A raw named `a\\b.CR2` and a JPEG
+/// `b.JPG` in a folder `a` are separate files with separate stem sidecars, so both keep their own stem sidecar.
+#[test]
+fn a_backslash_in_a_posix_name_is_no_separator() {
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("/photos/a\\b.CR2", MediaKind::Raw), ("/photos/a/b.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Stem], "two stems, one each");
+    // and arriving, the JPEG is no rival of the raw's record, nor the raw of the JPEG's
+    let jpeg = "/photos/a/b.JPG";
+    assert!(ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
+}
+
+/// Review of #4467: a file ranks by the same folded path as its stem key, so catalog and import ownership agree on
+/// which of two files sharing a stem comes first, whichever way each path is spelled.
+#[test]
+fn files_rank_the_same_whatever_the_separators() {
+    assert_eq!(rank_of("C:\\photos\\IMG.JPG", MediaKind::Image, 1).1, rank_of("C:/photos/IMG.JPG", MediaKind::Image, 1).1);
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("C:\\photos\\IMG.JPG", MediaKind::Image), ("C:/photos/IMG.PNG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        ids.push(id);
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "P", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    // the JPEG (`jpg` before `png`) owns the shared stem in the catalog, and so arriving under the other spelling it still owns it
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Full]);
+    let jpeg = "C:/photos/IMG.JPG";
+    assert!(ImportStems::for_import(Some(&c), [(jpeg, MediaKind::Image)].into_iter()).owns(jpeg));
+}
+
+/// Review of #4467: `C:` and `c:` are one drive, so a file arriving under another drive-letter case and other
+/// separators is still no rival of its own record.
+#[test]
+fn an_arriving_file_is_no_rival_of_its_own_record_spelled_with_another_drive_letter_case() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "C:/photos/IMG.CR3".to_string() }, "P", "X", 6, 4, "2026-01-01");
+    p.kind = MediaKind::Raw;
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    for arriving in ["c:\\photos\\IMG.CR3", "c:/photos/IMG.CR3"] {
+        let stems = ImportStems::for_import(Some(&c), [(arriving, MediaKind::Raw)].into_iter());
+        assert!(stems.owns(arriving), "{arriving:?}");
+    }
+}
