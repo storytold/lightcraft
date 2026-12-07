@@ -375,6 +375,12 @@ mod imp {
         Some(Prepared { tag, epoch: s.faces.epoch, id, content: crate::media::content_key(&photo), job, preview, todo, detect, detector })
     }
 
+    /// Whether `id`'s file is an online-only file of a cloud folder ([`crate::cloud_files`]).
+    fn online_only(s: &Session, id: PhotoId) -> bool {
+        matches!(s.catalog.photo(id).map(|p| &p.source), Some(lightcraft_catalog::Source::File { path })
+            if crate::cloud_files::path_is_placeholder(std::path::Path::new(path)))
+    }
+
     /// The faces the detector found in a photo that had none become its face regions: unnamed, marked as detected (so a
     /// manual Detect Faces replaces them), and not an undo step, since the user did not do this.
     fn add_found(s: &mut Session, id: PhotoId, found: &[Rect]) {
@@ -685,6 +691,11 @@ mod imp {
         lightcraft_gpu::faces::set_pace(runs, share);
         while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
             let Some(id) = s.faces.queue.pop() else { break };
+            // an online-only file of a cloud folder is left alone: reading it would download it (#4857); it
+            // is queued again with the next library change, its download (opening it in the loupe) among them
+            if online_only(s, id) {
+                continue;
+            }
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
                 s.faces.in_flight.insert(id);

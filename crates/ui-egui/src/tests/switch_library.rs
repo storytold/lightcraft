@@ -101,6 +101,18 @@ fn switching_libraries_forgets_the_masks_hidden_with_o() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The photos re-read on open for their size (#4857) are keyed by photo ID, local to a library: a
+/// photo of the new library with the same ID is still re-read when it is opened.
+#[test]
+fn switching_libraries_forgets_the_photos_re_read_on_open() {
+    let dir = temp("switch-sized-on-open");
+    let mut app = app_in(&dir);
+    app.ui.sized_on_open = Some((1, 0));
+    app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
+    assert_eq!(app.ui.sized_on_open, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn recent_submenu(app: &LightcraftApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);

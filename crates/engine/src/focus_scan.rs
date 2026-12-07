@@ -199,8 +199,10 @@ fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     out
 }
 
-/// Start reading `list` on a worker thread.
-fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::result::Result<(), String> {
+/// Start reading `list` on a worker thread. A run that started `by_itself` leaves an online-only file
+/// of a cloud folder alone (reading its header would download it: #4857): it is tried again at the
+/// next opening, once its bytes may be here; a run the user asked for reads it.
+fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace, by_itself: bool) -> std::result::Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let pace = Arc::new(AtomicU8::new(pace as u8));
     let (tx, rx) = mpsc::channel();
@@ -224,7 +226,12 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::resu
                     std::thread::sleep(LIGHT_REST);
                 }
                 // a decoder bug in one file is that file's problem, not the job's end
-                let outcome = match crate::guard::catch("reading a focus point", || read_focus(&path)) {
+                let outcome = match crate::guard::catch("reading a focus point", || {
+                    if by_itself && crate::cloud_files::path_is_placeholder(std::path::Path::new(&path)) {
+                        return Err(crate::cloud_files::ONLINE_ONLY.to_string());
+                    }
+                    read_focus(&path)
+                }) {
                     Ok(Ok(r)) => Outcome::Read { id, focus: r.focus, bytes: r.bytes_read },
                     Ok(Err(e)) => {
                         log::debug!("focus point: {e}");
@@ -376,7 +383,7 @@ pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
         s.focus_scan.auto_checked = true;
         let list = candidates(s, None);
         if !list.is_empty()
-            && let Err(e) = start(s, list, pace)
+            && let Err(e) = start(s, list, pace, true)
         {
             log::warn!("{e}");
         }
@@ -407,7 +414,7 @@ pub(crate) fn read_points(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"queued": 0, "running": false}));
     }
     let wait = p.get("wait").and_then(Value::as_bool) == Some(true);
-    start(s, list, if wait { Pace::Normal } else { s.focus_scan.pace }).map_err(|e| crate::cmd::bad(C, e))?;
+    start(s, list, if wait { Pace::Normal } else { s.focus_scan.pace }, false).map_err(|e| crate::cmd::bad(C, e))?;
     // a run asked for counts as this library opening's automatic one
     s.focus_scan.auto_checked = true;
     if !wait {

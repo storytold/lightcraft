@@ -68,6 +68,40 @@ pub fn path_is_placeholder(path: &Path) -> bool {
     }
 }
 
+/// Online-only files whose reading was asked for (Reload from Disk, or opening a photo listed
+/// from its metadata): the next probe of each reads the file, and the sync client downloads it.
+static REQUESTED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Ask for `paths` to be read even when they are online only: the next probe of each downloads it.
+pub fn request_reading<'a>(paths: impl IntoIterator<Item = &'a str>) {
+    let mut set = REQUESTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.extend(paths.into_iter().map(str::to_string));
+}
+
+/// Whether `path`'s reading was asked for ([`request_reading`]); the request is used up.
+pub fn take_reading_request(path: &str) -> bool {
+    REQUESTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path)
+}
+
+/// How a load that left an online-only file alone says so: the same answer a grid thumbnail job
+/// gives ([`crate::media::ONLINE_ONLY`]), so every view shows it the same way.
+pub use crate::media::ONLINE_ONLY;
+
+/// Whether a load's error is [`ONLINE_ONLY`]: the file was left alone, not found unreadable.
+pub fn is_online_only_error(error: &str) -> bool {
+    error == ONLINE_ONLY
+}
+
+/// The extensions of [`crate::import::is_supported`] that are pictures rather than camera raws (DNG
+/// is a raw): how an online-only file, whose bytes can't be read, is catalogued until they are.
+const PICTURE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp", "psd", "psb", "jxl", "gif", "bmp", "heic", "heif", "avif"];
+
+/// The kind of photo a file of this name is, from its extension alone.
+pub fn kind_by_name(path: &str) -> lightcraft_catalog::MediaKind {
+    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if PICTURE_EXTENSIONS.contains(&ext.as_str()) { lightcraft_catalog::MediaKind::Image } else { lightcraft_catalog::MediaKind::Raw }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +124,24 @@ mod tests {
         // archive, read-only, pinned (0x80000), unpinned (0x100000) alone: the bytes are here
         assert!(!windows_attributes_are_placeholder(0x20 | 0x1 | 0x0008_0000));
         assert!(!windows_attributes_are_placeholder(0x20 | 0x0010_0000));
+    }
+
+    #[test]
+    fn an_online_only_file_is_catalogued_by_its_extension() {
+        use lightcraft_catalog::MediaKind;
+        assert_eq!(kind_by_name("/cloud/a.JPG"), MediaKind::Image);
+        assert_eq!(kind_by_name("/cloud/b.heic"), MediaKind::Image);
+        assert_eq!(kind_by_name("/cloud/c.CR3"), MediaKind::Raw);
+        assert_eq!(kind_by_name("/cloud/d.dng"), MediaKind::Raw);
+    }
+
+    #[test]
+    fn a_reading_request_holds_for_one_probe() {
+        let path = "/cloud/requested-once.jpg";
+        assert!(!take_reading_request(path), "nothing asked yet");
+        request_reading([path]);
+        assert!(take_reading_request(path), "asked for");
+        assert!(!take_reading_request(path), "used up by the probe that read it");
     }
 
     #[test]

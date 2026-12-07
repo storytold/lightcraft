@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Cloud folders are browsed without downloading them
+- A folder kept in OneDrive, iCloud Drive, Dropbox or another sync client on Windows or macOS can be browsed and
+  imported without its online-only files being downloaded: each is listed from its name, size and date, and its
+  thumbnail shows a cloud instead of reading the file. Opening a photo in the loupe downloads it and reads its size
+  and details, as Reload from Disk does (#4857).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,

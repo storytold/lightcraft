@@ -145,6 +145,29 @@ pub enum Gesture {
     },
 }
 
+/// Read a photo with no size in pixels (an online-only file of a cloud folder, listed from its
+/// metadata) when it is opened, as Reload from Disk reads it: the sync client downloads it and the
+/// photo gets its size, details and thumbnail (#4857). Once per opening, not every frame: a read
+/// that failed (the computer was offline) is tried again the next time the photo is opened, from
+/// another photo or from the grid alike. `pass`: the drawing pass the loupe is drawn in.
+fn read_if_unsized(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo, pass: u64) {
+    let id = photo.id.0;
+    // the same opening: this photo, and the loupe drawn in the pass before (it is drawn in every pass while shown)
+    if let Some((asked, seen)) = app.ui.sized_on_open
+        && asked == id
+        && seen.saturating_add(1) >= pass
+    {
+        app.ui.sized_on_open = Some((id, pass));
+        return;
+    }
+    app.ui.sized_on_open = None;
+    let no_size = photo.width == 0 || photo.height == 0;
+    if no_size && matches!(photo.source, lightcraft_catalog::Source::File { .. }) {
+        app.ui.sized_on_open = Some((id, pass));
+        let _ = app.run("photo.reload", serde_json::json!({"ids": [id]}));
+    }
+}
+
 /// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"
@@ -165,6 +188,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    read_if_unsized(app, &photo, ui.ctx().cumulative_pass_nr());
     brief_info(app, ui.ctx(), id);
     let d = (*photo.develop).clone();
     // the full-screen preview shows the photo only: no tool overlays
@@ -1408,6 +1432,31 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// A photo with no size is read when it is opened (#4857): once per opening, while the loupe is
+    /// drawn pass after pass, and again at a new opening, including the same photo reopened from the
+    /// grid (the loupe wasn't drawn in between).
+    #[test]
+    fn a_photo_without_a_size_is_read_at_each_opening_and_not_at_each_pass() {
+        use std::time::Duration;
+        let files = crate::tests_fixtures::SyntheticLibrary::new("read-if-unsized");
+        let mut app = files.app();
+        let ctx = egui::Context::default();
+        let id = app.session.visible_cloned()[0];
+        let mut photo = (**app.session.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (0, 0);
+        let opened = |app: &mut crate::LightcraftApp, pass: u64| {
+            super::read_if_unsized(app, &photo, pass);
+            let started = app.tasks.is_running(crate::reload::LABEL);
+            assert!(crate::tasks::wait(app, &ctx, Duration::from_secs(10)), "the reload ends");
+            started
+        };
+        assert!(opened(&mut app, 10), "the first opening reads the photo");
+        assert!(!opened(&mut app, 11), "not again in the next pass of the same opening");
+        assert!(!opened(&mut app, 12), "nor the one after");
+        // the grid was shown for a while (no loupe pass), then the same photo opened again
+        assert!(opened(&mut app, 40), "reopened from the grid: read again");
+    }
+
     /// The camera JPEG goes only where the window render will: a window of the left half of the
     /// frame covers the left half of the drawn photo, not the strips beside it.
     #[test]

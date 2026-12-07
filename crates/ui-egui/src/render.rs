@@ -845,7 +845,9 @@ impl Renderer {
         );
         let key = job.key;
         let display = self.display.clone();
-        let background = matches!(slot, Slot::QuickAhead(_));
+        // a grid or filmstrip thumbnail is background work, as `request` makes it: it never reads
+        // (downloads) an online-only file of a cloud folder (#4857)
+        let background = matches!(slot, Slot::QuickAhead(_) | Slot::ThumbQuick(_));
         self.pool.submit(
             slot,
             key,
