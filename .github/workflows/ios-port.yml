@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-port-${{ github.ref }}
@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Check out PhotoLight
         uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
       - name: Install Rust and Apple targets
         uses: dtolnay/rust-toolchain@stable
@@ -40,6 +42,17 @@ jobs:
           xcodebuild -version
           rustc --version
           cargo --version
+
+      - name: Resolve workspace and refresh Cargo.lock
+        run: cargo metadata --format-version 1 > /dev/null
+
+      - name: Commit refreshed Cargo.lock
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "build(ios): refresh Cargo.lock [skip ci]"
+          file_pattern: Cargo.lock
+          commit_user_name: github-actions[bot]
+          commit_user_email: 41898282+github-actions[bot]@users.noreply.github.com
 
       - name: Compile iOS Rust library
         run: cargo build --locked --release -p lightcraft-ios --target aarch64-apple-ios
