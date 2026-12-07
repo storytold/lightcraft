@@ -227,7 +227,7 @@ impl Backend for Live {
                         )
                     } else {
                         format!(
-                            "`{method}` needs the {app} window, and agents can't use it now: turn {app} on in ArtCraft Launcher › Settings › AI agents and open {app}."
+                            "`{method}` needs the {app} window, and agents can't use it now: turn {app} on in ArtCraft Launcher › Settings › AI agents, open {app}, and then restart the MCP server: a session that started without a window keeps working without one."
                         )
                     });
                 }
