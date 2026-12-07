@@ -48,9 +48,28 @@ optional; blank lines are skipped). Anything else — text that isn't JSON, a JS
 it on that connection runs. This keeps an HTTP request (for example a web page's cross-origin `fetch` to
 `127.0.0.1:<port>`) from smuggling a command in its body: its request line is rejected first. Junk never reaches the
 UI thread, and at most 16 connections are served at once (further ones get an error line and are closed). Clients
-that hit an error reply should reconnect. The port has no authentication, so only enable it when you need it. The MCP server's connect
+that hit an error reply should reconnect. The `--control` port has no authentication, so only enable it when you need it; the agents' server
+above has. The MCP server's connect
 mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
+
+## Agents in the open window
+
+Besides `--control`, the app serves the same methods to AI agents while it accepts agents in its window
+(Settings › AI Agents shows whether it does). That server is the framework's (`craft_automation::server`, run by
+`craft_automation::agents::AgentLink`; LightCraft's side is `crates/ui-egui/src/agents.rs`), not this one:
+
+- it listens on `127.0.0.1` on Settings › AI Agents › Control Port (0: any free port) and publishes the port, its
+  process id and the token file in `agent-connection.json` in the settings folder;
+- every connection signs in first, with the token in `agent-control.token` (owner-only) or, as `lightcraft-cli mcp`
+  does, with the challenge handshake (`auth.challenge`, then `auth {proof}`), in which the token never crosses
+  the wire; a connection that doesn't sign in gets nothing run;
+- request lines are capped at 1 MiB and reply lines at 8 MiB;
+- it stops, and the file goes, when the app stops accepting agents.
+
+Requests then run through the methods below, the same as on `--control`. With `--control` the app runs no
+agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags`, `error`, `mcpFlag` and
+`allowed` (the window accepts agents now). See [mcp.md](mcp.md#agents-in-the-open-window).
 
 ## Isolated automation profiles
 
