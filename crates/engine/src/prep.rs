@@ -512,6 +512,11 @@ impl Session {
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
+            // the library's denoised pictures not indexed yet (it was just opened): every key would
+            // be worked out without them, so a prepared view would look changed and be built again
+            // for nothing; looked at again once the denoise pump has indexed them (a flag: nothing
+            // is gone over meanwhile)
+            || self.denoise_index_pending()
         {
             return;
         }

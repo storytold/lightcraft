@@ -40,9 +40,20 @@ fn library(tag: &str, n: usize) -> (Session, PathBuf, Vec<PhotoId>) {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     s.execute("library.import", &json!({"paths": paths})).unwrap();
+    // (as the app's first frames do: the library's denoised pictures indexed)
+    s.denoise_pump(crate::denoise::Pace::Pause);
     let mut ids: Vec<(String, PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
     ids.sort();
     (s, root, ids.into_iter().map(|(_, id)| id).collect())
+}
+
+/// The library of [`library`] opened again in a new session, as the app opens it: its denoised
+/// pictures indexed by the first frames' pump.
+fn reopen(root: &Path) -> Session {
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    s.denoise_pump(crate::denoise::Pace::Pause);
+    s
 }
 
 fn ids_json(ids: &[PhotoId]) -> Vec<u64> {
@@ -317,8 +328,7 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     drop(s);
 
     // opened again: nothing starts, and only a spread of the photos is looked at
-    let mut s = Session::new().with_fs();
-    s.open_library(root.join("lib"), false).unwrap();
+    let mut s = reopen(&root);
     crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
     for id in &ids[..3] {
         s.prep_tick(mode, Some(*id), false);
@@ -347,8 +357,7 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     drop(s);
 
     // opened again on other photos: still sampled, so still nothing starts
-    let mut s = Session::new().with_fs();
-    s.open_library(root.join("lib"), false).unwrap();
+    let mut s = reopen(&root);
     for id in &ids[..3] {
         s.prep_tick(mode, Some(*id), false);
     }
@@ -365,7 +374,7 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
 
 /// Steps through the first photos of `ids` until the background build starts, and ticks until it
 /// is over and seen to be: the build.
-fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<crate::cmd::previews::PreviewBuild> {
+pub(super) fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<crate::cmd::previews::PreviewBuild> {
     let mode = crate::prep::Mode::Library;
     for id in &ids[..3] {
         s.prep_tick(mode, Some(*id), false);
@@ -394,8 +403,7 @@ fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
     drop(s);
 
     // opened again: nothing to make, and the photos the spot check looks at are known
-    let mut s = Session::new().with_fs();
-    s.open_library(root.join("lib"), false).unwrap();
+    let mut s = reopen(&root);
     crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
     for id in &ids[..3] {
         s.prep_tick(mode, Some(*id), false);
@@ -413,8 +421,7 @@ fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
     drop(s);
 
     // opened again: the view is prepared again, and the edited look is made
-    let mut s = Session::new().with_fs();
-    s.open_library(root.join("lib"), false).unwrap();
+    let mut s = reopen(&root);
     let b = prepare_view(&mut s, &ids);
     assert_eq!(b.failed.load(Ordering::Relaxed), 0);
     assert!(s.media.rendered.disk().and_then(|d| d.dims(key)).is_some(), "the edited photo's preview was made");
