@@ -54,6 +54,7 @@ mod import_move;
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;
+pub mod library_sync;
 mod lightroom_archive;
 pub mod lightroom_backup;
 pub mod lightroom_catalog;
@@ -70,6 +71,8 @@ mod model_download;
 pub mod open_path;
 pub mod originals;
 mod pdf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod peer_sync;
 pub mod prep;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -370,6 +373,9 @@ pub struct Session {
     /// The loaded recognition model and the face embeddings made with it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) faces: faces_index::FacesState,
+    /// Local-network sync: this computer's key, the paired computers, listening and conversations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub peers: peer_sync::Service,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -399,6 +405,11 @@ pub struct Session {
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
+    /// The wall clock in milliseconds since the Unix epoch, for library sync's clock readings; injectable
+    /// for tests.
+    pub sync_clock: Box<dyn Fn() -> u64 + Send>,
+    /// This computer's sync id (see [`Session::with_default_sync_device`]); empty: none chosen.
+    pub sync_device: String,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -605,6 +616,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             faces: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            peers: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             clipboard: None,
             meta_clipboard: None,
@@ -619,6 +632,8 @@ impl Session {
             pending_log: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
+            sync_clock: Box::new(library_sync::system_ms),
+            sync_device: String::new(),
             depth: 0,
             starting_waiting: false,
             active_mask: None,
@@ -883,11 +898,13 @@ impl Session {
                 _ => {}
             }
         }
+        let synced = self.sync_before(&op);
         // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
         }
+        self.sync_after(synced);
         for id in denoise_changed {
             self.denoise_photo_changed(id);
         }
@@ -932,10 +949,12 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
+        let synced = self.sync_before(&op);
         let applied = self.catalog.apply(op);
         if applied.is_ok() || matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             // (a batch only partly taken back changed the catalog all the same: the journal has to say so)
             self.pending_log.push(fwd);
+            self.sync_after(synced);
         }
         applied?;
         Ok(())

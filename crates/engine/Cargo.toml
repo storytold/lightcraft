@@ -56,6 +56,8 @@ chrono = { workspace = true }
 # The agent settings (Settings › AI Agents) the app and `lightcraft-cli mcp` share.
 craft-control = { workspace = true }
 lightcraft-fetch = { workspace = true }
+# local-network sync: device keys, the encrypted channel, pairing, discovery
+lightcraft-peer = { workspace = true }
 jiff = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }

@@ -8,6 +8,7 @@ mod activity;
 mod aidefringe;
 mod before;
 pub(crate) mod browse;
+mod changes;
 mod color;
 pub(crate) mod convert;
 mod cull;
@@ -15,6 +16,8 @@ pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
+#[cfg(not(target_arch = "wasm32"))]
+mod peers;
 pub(crate) use develop::{prepare_photo_for_wb_partial, wb_partial_names_one_field};
 mod edit;
 mod export;
@@ -189,6 +192,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lens_refresh::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
+        v.extend(changes::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(peers::specs());
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
