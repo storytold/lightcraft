@@ -784,30 +784,38 @@ mod in_the_loupe {
 
     #[test]
     fn a_large_fitted_hdr_comparison_requests_both_renditions_at_display_resolution() {
-        let (_fixture, mut h, _) = detail();
-        let work = Rc::new(RefCell::new(PinchWork::default()));
-        h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
-        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
-        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
-        h.app.ui.before_after = crate::state::BeforeAfter::Split;
-        h.app.ui.settings.preview_limit = 0;
-        h.size = egui::vec2(3900.0, 2680.0);
-        h.step();
-        let main = {
-            let mut w = work.borrow_mut();
-            assert!(!w.jobs.iter().any(|(s, _)| *s == Slot::Before), "Before waits for the original");
-            let i = w.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
-            w.jobs.remove(i).1
-        };
-        let dimensions = (main.request.max_w, main.request.max_h);
-        assert!(main.hdr_display && dimensions.0 > SourceLevel::Preview.max_edge());
-        work.borrow_mut().finished.push((Slot::Main, main.run(), 0.0));
-        h.step();
-        let w = work.borrow();
-        let before = &w.jobs.iter().find(|(s, _)| *s == Slot::Before).unwrap().1;
-        assert!(matches!(before.source, SourceRef::Loaded(_)) && !before.hdr_display);
-        assert_eq!((before.request.max_w, before.request.max_h), dimensions);
-        assert!(!w.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
+        for fullscreen in [false, true] {
+            let (_fixture, mut h, _) = detail();
+            if fullscreen {
+                h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+                h.step();
+                h.app.session.media.set_budget(16 << 20);
+                h.app.ui.fullscreen = true;
+            }
+            let work = Rc::new(RefCell::new(PinchWork::default()));
+            h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
+            h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+            h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+            h.app.ui.before_after = crate::state::BeforeAfter::Split;
+            h.app.ui.settings.preview_limit = 0;
+            h.size = egui::vec2(3900.0, 2680.0);
+            h.step();
+            let main = {
+                let mut w = work.borrow_mut();
+                assert!(!w.jobs.iter().any(|(s, _)| *s == Slot::Before), "Before waits for the original");
+                let i = w.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
+                w.jobs.remove(i).1
+            };
+            let dimensions = (main.request.max_w, main.request.max_h);
+            assert!(main.hdr_display && dimensions.0 > SourceLevel::Preview.max_edge());
+            work.borrow_mut().finished.push((Slot::Main, main.run(), 0.0));
+            h.step();
+            let w = work.borrow();
+            let before = &w.jobs.iter().find(|(s, _)| *s == Slot::Before).unwrap().1;
+            assert!(matches!(before.source, SourceRef::Loaded(_)) && !before.hdr_display);
+            assert_eq!((before.request.max_w, before.request.max_h), dimensions);
+            assert!(!w.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
+        }
     }
 
     #[test]
