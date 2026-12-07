@@ -876,7 +876,9 @@ fn click_press_origin(ui: &egui::Ui, id: egui::Id) -> Option<Pos2> {
             })
             .or_else(|| ui.input(|i| i.pointer.press_origin()));
         ui.data_mut(|d| match at {
-            Some(p) => d.insert_temp(key, p),
+            Some(p) => {
+                d.insert_temp(key, p);
+            }
             None => d.remove::<Pos2>(key),
         });
     }
@@ -1086,7 +1088,7 @@ mod press_clip_tests {
     fn a_click_keeps_the_press_position_not_the_release_position() {
         let ctx = egui::Context::default();
         let after = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 400.0));
-        let id = egui::Id::new("canvas");
+        let id = egui::Id::unique("canvas");
         let frame = |events: Vec<egui::Event>| {
             let mut seen = None;
             let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| seen = click_press_origin(ui, id));
