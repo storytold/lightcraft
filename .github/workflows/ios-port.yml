@@ -1,4 +1,4 @@
-name: iOS portability check
+name: iOS build
 
 on:
   push:
@@ -15,10 +15,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check-ios-targets:
-    name: Check iOS Rust targets
+  build-ios:
+    name: Build PhotoLight for iOS
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Check out PhotoLight
         uses: actions/checkout@v4
@@ -27,6 +27,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -38,8 +41,41 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check device build
-        run: cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui --target aarch64-apple-ios
+      - name: Compile iOS Rust library
+        run: cargo build --locked --release -p lightcraft-ios --target aarch64-apple-ios
 
-      - name: Check simulator build
-        run: cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui --target aarch64-apple-ios-sim
+      - name: Check simulator Rust target
+        run: cargo check --locked -p lightcraft-ios --target aarch64-apple-ios-sim
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      - name: Build unsigned iOS application
+        run: |
+          xcodebuild \
+            -project ios/PhotoLight.xcodeproj \
+            -scheme PhotoLight \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/PhotoLight.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          /usr/bin/zip -qry ../../PhotoLight-unsigned.ipa Payload
+          cd ../..
+          shasum -a 256 PhotoLight-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoLight-unsigned-ipa
+          path: PhotoLight-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
