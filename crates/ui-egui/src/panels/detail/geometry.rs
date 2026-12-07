@@ -569,4 +569,56 @@ mod mask_map_tests {
             }
         }
     }
+
+    /// A short run of the outline (two or three samples where the warp can be undone) is still cut
+    /// where the curve jumps between them, as a strong warp's inverse does when it lands on another
+    /// branch, while steps that only bend or speed up stay drawn. On a made-up warp: a circle placed
+    /// only around some samples, shifted far to the side past a chosen point.
+    #[test]
+    fn a_short_run_of_the_outline_is_cut_where_the_warp_jumps() {
+        use super::super::masks::{loop_runs, runs, split_jumps};
+        const STEPS: usize = 96;
+        let step = std::f64::consts::TAU / STEPS as f64;
+        let circle = |a: f64| pos2(300.0 + 100.0 * a.cos() as f32, 200.0 + 60.0 * a.sin() as f32);
+        // placed for samples `lo..=hi` only; past sample `jump` (between it and the next) shifted away
+        let warp = |lo: usize, hi: usize, jump: Option<usize>| {
+            move |a: f64| {
+                let i = a / step;
+                if i < lo as f64 - 0.5 || i > hi as f64 + 0.5 {
+                    return None;
+                }
+                Some(if jump.is_some_and(|j| i > j as f64 + 0.5) { circle(a) + vec2(1200.0, 300.0) } else { circle(a) })
+            }
+        };
+        let longest = |runs: &[Vec<Pos2>]| runs.iter().flat_map(|r| r.windows(2).map(|w| w[0].distance(w[1]))).fold(0.0_f32, f32::max);
+        let at = |i: usize| circle(i as f64 * step);
+        let same = |a: &[Vec<Pos2>], b: &[Vec<Pos2>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(r, s)| r.len() == s.len() && r.iter().zip(s).all(|(p, q)| p.distance(*q) < 1e-3))
+        };
+        for (lo, hi, jump) in [(10, 11, 10), (20, 22, 21), (30, 32, 30)] {
+            let f = warp(lo, hi, Some(jump));
+            // (joined sample to sample, as before, the run keeps the jump)
+            let old = split_jumps(runs((0..=STEPS).map(|i| f(i as f64 * step))));
+            assert!(longest(&old) > 500.0, "{lo}..={hi}: the old outline bridges the jump");
+            let new = loop_runs(STEPS, f);
+            assert!(longest(&new) < 50.0, "{lo}..={hi}: a stray line across the jump: {new:?}");
+            // the samples on either side that still form an edge are drawn: before the jump in
+            // place, after it shifted
+            let before = (lo..=jump).map(at).collect::<Vec<_>>();
+            let after = (jump + 1..=hi).map(|i| at(i) + vec2(1200.0, 300.0)).collect::<Vec<_>>();
+            let edges: Vec<Vec<Pos2>> = [before, after].into_iter().filter(|e| e.len() >= 2).collect();
+            assert!(same(&new, &edges), "{lo}..={hi}: the edges beside the jump stay: {new:?}");
+        }
+        // a two-sample edge without a jump stays whole
+        assert!(same(&loop_runs(STEPS, warp(40, 41, None)), &[vec![at(40), at(41)]]));
+        // a warp that bends the loop and speeds it up unevenly keeps it one closed run
+        let uneven = |a: f64| {
+            let (s, c) = a.sin_cos();
+            Some(pos2(300.0 + (120.0 * c * (1.0 + 0.6 * s)) as f32, 200.0 + (50.0 * s + 30.0 * (2.0 * a).sin()) as f32))
+        };
+        let whole = loop_runs(STEPS, uneven);
+        assert_eq!(whole.len(), 1, "one run: {}", whole.len());
+        assert_eq!(whole[0].len(), STEPS + 1);
+        assert!(whole[0].first().zip(whole[0].last()).is_some_and(|(a, b)| a.distance(*b) < 1e-3), "closed");
+    }
 }
