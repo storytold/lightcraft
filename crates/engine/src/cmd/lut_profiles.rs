@@ -102,7 +102,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
     }
     let (files, mut failed) = cube_files(&paths);
-    let mut imported = Vec::new();
+    let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
