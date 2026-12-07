@@ -59,3 +59,4 @@ targets:
         PRODUCT_NAME: PhotoLight
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_EMIT_LOC_STRINGS: YES
+        SWIFT_OBJC_BRIDGING_HEADER: "$(PROJECT_DIR)/PhotoLight/PhotoLight-Bridging-Header.h"
