@@ -156,7 +156,7 @@ impl GradingStage {
         let mut lum = [0.0f32; GRID];
         let mut out = Vec::new();
         for (w, wheel) in wheels.iter().enumerate() {
-            if wheel.sat > 0.0 && wheel.sat.is_finite() {
+            if wheel.sat > 0.0 && wheel.sat.is_finite() && wheel.hue.is_finite() {
                 out.push(WheelStage {
                     tint: tint(w, wheel.hue as f32, wheel.sat as f32),
                     profile: profile(w, blending, balance),
@@ -238,6 +238,20 @@ mod tests {
         assert!(GradingStage::new(&s).is_some());
         s.process = Process::V7.version();
         assert!(GradingStage::new(&s).is_none());
+    }
+
+    #[test]
+    fn a_wheel_with_a_non_finite_hue_tints_nothing() {
+        for hue in [f64::NAN, f64::INFINITY] {
+            let st = stage(|g| {
+                g.shadows.hue = hue;
+                g.shadows.sat = 60.0;
+                g.midtones.lum = 20.0;
+            });
+            let out = st.apply([0.3, 0.02, -0.01]);
+            assert!(out.iter().all(|v| v.is_finite()), "hue {hue}: {out:?}");
+            assert_eq!(&out[1..], &[0.02, -0.01], "hue {hue}: the wheel is left out, as with a non-finite saturation");
+        }
     }
 
     #[test]
