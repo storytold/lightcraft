@@ -1,6 +1,6 @@
 use super::batch::run_batch;
 use super::encoding::{encode_gain_map_jpeg, encode_rendered, export_metadata, removes_location};
-use super::options::ExportFormat;
+use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
 use super::{ExportOptions, Metadata, OutputDepth};
 
@@ -83,7 +83,8 @@ enum Work {
 }
 
 /// What the Export Subfolder template's `{album}` expands to: the name of the album the library
-/// is showing, or `None` when it isn't showing one.
+/// is showing, or `None` when it isn't showing one. [`super::place::expand_subfolder`] cleans it
+/// ([`super::place::clean_album_name`]) before use.
 fn export_album_name(session: &crate::Session) -> Option<String> {
     match session.source {
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
@@ -91,30 +92,57 @@ fn export_album_name(session: &crate::Session) -> Option<String> {
     }
 }
 
-/// The warning shown (and returned by `app.export`) when the Subfolder template is only `{album}` and the
-/// library isn't showing an album, so it expands to nothing. Also the UI's translation key.
-pub const SUBFOLDER_ALBUM_EMPTY: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
+/// The library isn't showing an album, and `{album}` is the whole subfolder, exported to a chosen folder.
+/// Each of these warnings is also the UI's translation key.
+pub const SUBFOLDER_NO_ALBUM_TO_FOLDER: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
+/// The library isn't showing an album, and `{album}` is the whole subfolder, exported next to each original.
+pub const SUBFOLDER_NO_ALBUM_TO_ORIGINALS: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Open the album, then export.";
+/// The library isn't showing an album, and the subfolder has other parts (`deliveries/{album}`).
+pub const SUBFOLDER_NO_ALBUM_PART: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and `{album}` is the whole subfolder, exported to a
+/// chosen folder.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the files go straight into the export folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and `{album}` is the whole subfolder, exported next
+/// to each original.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and the subfolder has other parts.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_PART: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Rename the album, then export.";
 
-/// The same warning for a template with other parts (`deliveries/{album}`): only `{album}` is left empty.
-/// Also the UI's translation key.
-pub const SUBFOLDER_ALBUM_PART_EMPTY: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
-
-/// [`SUBFOLDER_ALBUM_EMPTY`] when `o.subfolder` contains `{album}`, the library isn't showing an album and
-/// nothing else is left of the subfolder; [`SUBFOLDER_ALBUM_PART_EMPTY`] when other parts remain; else `None`.
+/// Why `{album}` in `o.subfolder` expands to nothing, and where the files go then; `None` when the template has no
+/// `{album}` or it expands to a name.
+///
+/// `{album}` is empty when the library isn't showing an album, or when the shown album's name is cleaned
+/// ([`super::place::clean_album_name`], as the export does) to nothing, such as a name of only dots. The warning
+/// says whether the whole subfolder is then empty, so the files go straight into the export folder (or, with
+/// [`DestinationMode::SameAsOriginal`], each into its original's folder), or other parts of it remain.
 ///
 /// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
 /// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
 pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
-    if !o.subfolder.contains("{album}") || export_album_name(session).is_some() {
+    if !o.subfolder.contains("{album}") {
+        return None;
+    }
+    let album = export_album_name(session);
+    // the same cleaning `expand_subfolder` gives the name
+    if album.as_deref().is_some_and(|a| !super::place::clean_album_name(a).is_empty()) {
         return None;
     }
     // the same condition under which `Placer::place` skips the subfolder
     if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
         return None;
     }
-    // the template as the export will expand it with no album: empty means the export folder itself
+    // the template as the export will expand it with `{album}` empty: empty means the destination folder itself
     let goes_to_root = super::place::expand_subfolder(&o.subfolder, None, None).is_empty();
-    Some(if goes_to_root { SUBFOLDER_ALBUM_EMPTY } else { SUBFOLDER_ALBUM_PART_EMPTY }.to_string())
+    let own_folders = o.destination_mode == DestinationMode::SameAsOriginal;
+    let w = match (album.is_some(), goes_to_root, own_folders) {
+        (false, true, false) => SUBFOLDER_NO_ALBUM_TO_FOLDER,
+        (false, true, true) => SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+        (false, false, _) => SUBFOLDER_NO_ALBUM_PART,
+        (true, true, false) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+        (true, true, true) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+        (true, false, _) => SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+    };
+    Some(w.to_string())
 }
 
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use

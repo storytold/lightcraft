@@ -1924,3 +1924,41 @@ fn album_warning_skipped_when_an_exact_path_overrides_the_subfolder() {
     assert!(subfolder_album_warning(&s, &o, Some(&exact), 2).is_some());
     assert!(subfolder_album_warning(&s, &o, Some(&folder), 1).is_some());
 }
+
+/// `{album}` is cleaned before it names a folder: an album whose name has nothing usable left (only dots) is
+/// dropped from the path just like no album at all, and the warning must say so then too, with its own reason.
+#[test]
+fn album_warning_follows_the_cleaned_album_name_the_export_uses() {
+    use crate::export::{prepare_batch, subfolder_album_warning};
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let o = ExportOptions { subfolder: "{album}".into(), ..Default::default() };
+    let outside = subfolder_album_warning(&s, &o, None, 1).expect("no album shown");
+    let album = s.execute("album.create", &json!({"name": " ... "})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [id.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    let subfolder = |s: &mut Session| prepare_batch(s, &[id], &o).unwrap()[0].subfolder.clone();
+    assert!(subfolder(&mut s).is_empty(), "a name of only dots names no folder");
+    let unusable = subfolder_album_warning(&s, &o, None, 1).expect("{album} is dropped, so the export warns");
+    assert_ne!(unusable, outside, "an album is shown: the reason differs");
+    s.execute("album.rename", &json!({"id": album, "name": "Trip"})).unwrap();
+    assert!(!subfolder(&mut s).is_empty());
+    assert_eq!(subfolder_album_warning(&s, &o, None, 1), None);
+}
+
+/// With Same folder as original photo an empty subfolder leaves each file in its original's folder, not in an
+/// export folder; a subfolder with other parts still applies in either mode.
+#[test]
+fn album_warning_names_the_destination_the_mode_writes_to() {
+    use crate::export::{DestinationMode, subfolder_album_warning};
+    let s = Session::with_demo();
+    let warn = |subfolder: &str, mode| {
+        let o = ExportOptions { subfolder: subfolder.into(), destination_mode: mode, ..Default::default() };
+        subfolder_album_warning(&s, &o, None, 2).unwrap()
+    };
+    let chosen = warn("{album}", DestinationMode::SpecificFolder);
+    let own = warn("{album}", DestinationMode::SameAsOriginal);
+    assert!(chosen.contains("export folder"), "{chosen}");
+    assert!(!own.contains("export folder") && own.contains("original"), "{own}");
+    assert_eq!(warn("deliveries/{album}", DestinationMode::SpecificFolder), warn("deliveries/{album}", DestinationMode::SameAsOriginal));
+}
