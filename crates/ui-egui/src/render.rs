@@ -166,6 +166,14 @@ struct Finished {
     look: Option<(u64, bool)>,
     result: RenderResult,
     color: Option<Arc<egui::ColorImage>>,
+    hdr: Option<Arc<crate::hdr_view::HdrPixels>>,
+}
+
+impl Finished {
+    fn from_result(mut result: RenderResult, look: Option<(u64, bool)>, color: Option<Arc<egui::ColorImage>>) -> Self {
+        let hdr = result.rendered.as_mut().ok().and_then(|r| r.deep.take()).and_then(|d| crate::hdr_view::HdrPixels::of(result.key, d)).map(Arc::new);
+        Self { look, result, color, hdr }
+    }
 }
 
 /// Immutable identity captured when a request is submitted, not when its result is collected.
@@ -716,7 +724,7 @@ impl Renderer {
             lightcraft_engine::display::present(&mut r, d);
         }
         let color = r.rendered.as_ref().ok().map(|x| Arc::new(color_image(&x.image)));
-        Finished { look: None, result: r, color }
+        Finished::from_result(r, None, color)
     }
 
     fn request_needed(&self, slot: Slot, key: u64, priority: u32) -> bool {
@@ -1010,7 +1018,7 @@ impl Renderer {
             slot,
             key,
             priority,
-            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None }),
+            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None, hdr: None }),
         );
     }
 
@@ -1340,16 +1348,15 @@ impl Renderer {
     }
 
     /// The jobs the pool and the offload finished: (slot, result, texture pixels, look, ms).
-    #[allow(clippy::type_complexity)]
-    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, RenderResult, Option<Arc<egui::ColorImage>>, Option<(u64, bool)>, f64)> {
+    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, Finished, f64)> {
         let mut finished = Vec::new();
         while let Some(done) = self.pool.try_recv() {
-            finished.push((done.slot, done.result.result, done.result.color, done.result.look, if done.ms > 0.0 { done.ms } else { inline_ms }));
+            finished.push((done.slot, done.result, if done.ms > 0.0 { done.ms } else { inline_ms }));
         }
         if let Some(off) = self.offload.as_mut() {
             finished.extend(off.finished().into_iter().map(|(slot, r, ms)| {
                 let look = self.offload_looks.remove(&r.request_id);
-                (slot, r, None, look, ms)
+                (slot, Finished::from_result(r, look, None), ms)
             }));
         }
         finished
@@ -1471,7 +1478,7 @@ impl Renderer {
         let finished = self.take_finished(inline_ms);
         self.dispatch();
         let mut changed = false;
-        for (mut slot, mut r, mut color, completed_look, ms) in finished {
+        for (mut slot, Finished { result: mut r, mut color, look: completed_look, hdr }, ms) in finished {
             self.completed += 1;
             // made for another display profile than the one in use: obsolete
             if r.display.is_some_and(|id| Some(id) != self.display_id()) {
@@ -1521,7 +1528,7 @@ impl Renderer {
                 changed |= self.show_frame(ctx, slot, &r, look, ms);
                 continue;
             }
-            let mut rendered = match r.rendered {
+            let rendered = match r.rendered {
                 Ok(x) => {
                     self.failed.remove(&slot);
                     // (a stand-in that comes back after the thumbnail itself is thrown away below)
@@ -1578,7 +1585,6 @@ impl Renderer {
             let img = &rendered.image;
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             let pixels = self.keep_pixels.then(|| color.clone());
-            let hdr = rendered.deep.take().and_then(|d| crate::hdr_view::HdrPixels::of(r.key, d)).map(std::sync::Arc::new);
             let name = format!("{slot:?}");
             // pixels again: the slot's GPU-resident texture is let go
             self.free_native(slot);

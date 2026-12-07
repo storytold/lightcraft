@@ -170,7 +170,6 @@ impl Resources {
         if w == 0 || h == 0 || w > self.max_side || h > self.max_side {
             return;
         }
-        let Some(data) = rgba_f16_bytes(px) else { return };
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr_display"),
@@ -184,7 +183,7 @@ impl Resources {
         });
         queue.write_texture(
             texture.as_image_copy(),
-            &data,
+            px.rgba_f16(),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) },
             size,
         );
@@ -200,50 +199,6 @@ impl Resources {
         });
         self.current = Some((px.key, bind));
     }
-}
-
-/// `px` as RGBA half floats (alpha 1), little-endian bytes. `None` if the buffer is short.
-fn rgba_f16_bytes(px: &HdrPixels) -> Option<Vec<u8>> {
-    let n = px.width.checked_mul(px.height)?;
-    let rgb = px.rgb.get(..n.checked_mul(3)?)?;
-    let one = f16_bits(1.0).to_le_bytes();
-    let mut out = Vec::with_capacity(n.checked_mul(8)?);
-    for c in rgb.as_chunks::<3>().0 {
-        for v in c {
-            out.extend_from_slice(&f16_bits(*v).to_le_bytes());
-        }
-        out.extend_from_slice(&one);
-    }
-    Some(out)
-}
-
-/// An `f32` as an IEEE half float (round to nearest even; NaN and negatives become 0, values
-/// beyond the half range its largest finite value: HDR pixels are finite and non-negative).
-fn f16_bits(v: f32) -> u16 {
-    if v.is_nan() || v <= 0.0 {
-        return 0;
-    }
-    if v >= 65504.0 {
-        return 0x7bff;
-    }
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = bits & 0x7f_ffff;
-    if exp <= 0 {
-        // subnormal half (or zero)
-        if exp < -10 {
-            return 0;
-        }
-        let m = (mant | 0x80_0000) >> (1 - exp);
-        let half = m >> 13;
-        let rest = m & 0x1fff;
-        let round = u32::from(rest > 0x1000 || (rest == 0x1000 && half & 1 == 1));
-        return (half + round) as u16;
-    }
-    let half = ((exp as u32) << 10) | (mant >> 13);
-    let rest = mant & 0x1fff;
-    let round = u32::from(rest > 0x1000 || (rest == 0x1000 && half & 1 == 1));
-    (half + round).min(0x7bff) as u16
 }
 
 struct Callback {
@@ -319,40 +274,6 @@ mod tests {
     fn the_shader_is_valid_wgsl() {
         let module = naga::front::wgsl::parse_str(SHADER).unwrap();
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
-    }
-
-    #[test]
-    fn half_floats_round_trip_and_saturate() {
-        let back = |h: u16| {
-            let e = i32::from((h >> 10) & 0x1f);
-            let m = f32::from(h & 0x3ff);
-            if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
-        };
-        assert_eq!(f16_bits(1.0), 0x3c00);
-        assert_eq!(f16_bits(16.0), 0x4c00);
-        assert_eq!(f16_bits(0.5), 0x3800);
-        for v in [1e-6f32, 0.001, 0.18, 0.7, 1.0, 2.5, 15.9, 1000.0] {
-            // (half subnormals, below 6.1e-5, have a fixed step of 2^-24)
-            let tol = (v * 1e-3).max(2f32.powi(-25));
-            assert!((back(f16_bits(v)) - v).abs() <= tol, "{v} -> {}", back(f16_bits(v)));
-        }
-        assert_eq!(f16_bits(f32::NAN), 0);
-        assert_eq!(f16_bits(-3.0), 0);
-        assert_eq!(f16_bits(1e9), 0x7bff);
-        assert_eq!(f16_bits(f32::INFINITY), 0x7bff);
-        assert_eq!(f16_bits(1e-12), 0);
-    }
-
-    #[test]
-    fn pixels_become_rgba_half_floats() {
-        let px = HdrPixels { key: 1, width: 2, height: 1, rgb: vec![1.0, 2.0, 0.5, 16.0, 0.0, 1.0] };
-        let b = rgba_f16_bytes(&px).unwrap();
-        assert_eq!(b.len(), 2 * 8);
-        let h = |i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
-        assert_eq!([h(0), h(1), h(2), h(3)], [0x3c00, 0x4000, 0x3800, 0x3c00]);
-        assert_eq!([h(4), h(7)], [0x4c00, 0x3c00]);
-        assert!(rgba_f16_bytes(&HdrPixels { key: 1, width: 4, height: 4, rgb: vec![1.0; 3] }).is_none());
-        assert!(rgba_f16_bytes(&HdrPixels { key: 1, width: usize::MAX, height: 2, rgb: vec![] }).is_none());
     }
 
     #[test]
