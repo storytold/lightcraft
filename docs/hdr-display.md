@@ -46,7 +46,9 @@ The test chart contains eight original neutral patches. LightCraft’s encoder w
 as 10-bit PQ AVIF with BT.2020 primaries. The input levels are 0.5, 0.75, 1, 1.25, 1.5, 2, 3
 and 4 times reference white, from left to right. Patch 3 is the reference in the file.
 
-1. Open the [numbered highlight chart](images/HDR-Patches.avif) in Develop. Select HDR in the Edit panel.
+1. Open the [numbered highlight chart](images/HDR-Patches.avif) with the launcher in the tester package.
+   For a source build, run `cargo run --locked -p lightcraft -- docs/images/HDR-Patches.avif` from the checkout.
+   In Develop, select Fit and enable HDR in the Edit panel.
 2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
@@ -59,8 +61,13 @@ A screenshot clips highlights to SDR white. Check above-white output on the phys
 Use `0`, `off`, `false`, or `no` to disable it. The app ignores case and surrounding whitespace.
 Other values use the saved setting.
 
-Run `cargo test --locked -p egui-wgpu --lib -- --nocapture` in the LightCraft checkout to test
-the vendored renderer with the application's lockfile. The GPU tests also run on an SDR display.
+Run the following command in the LightCraft checkout to test the vendored renderer and presenter
+with the application’s lockfile. The GPU tests also run on an SDR display.
+
+```sh
+cargo test --locked -p lightcraft-hdr-display -p egui-wgpu --features egui-wgpu/capture --lib -- --nocapture
+```
+
 The test reads pixels from the GPU after the final output transform. It checks SDR white
 and a brighter highlight in both scRGB and PQ. The output names the adapter if the test
 uses a GPU.
