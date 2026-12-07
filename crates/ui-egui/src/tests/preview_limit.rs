@@ -687,19 +687,19 @@ mod in_the_loupe {
         fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
     }
 
-    // Given an HDR edit on an HDR display (LR-VIEW-HDR-DISPLAY, review on #1221) at 1:1: the plain
-    // view paints the whole-frame HDR rendition, so it has no 8-bit window over it; but a soft
-    // proof, a mask overlay or the Before view alone paint only the 8-bit image, so they keep
-    // their sharp window instead of a capped whole-frame texture
+    // A fitted HDR edit returns to sharp SDR tiles at high zoom, including both sides of a comparison.
     #[test]
-    fn an_hdr_edit_on_an_hdr_display_windows_only_its_sdr_views() {
+    fn an_hdr_edit_keeps_sharp_sdr_tiles_at_high_zoom() {
         let (_fx, mut h, _) = detail();
         h.app.hdr_presenter = Some(Box::new(HdrDisplay));
         let r = h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
         assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.loupe_hdr_drawn, "the fitted photo uses HDR");
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
-        assert_eq!((h.app.region_view, h.app.region_before_view), (None, None), "the HDR view has no 8-bit window");
+        assert!(tile(&h, Slot::Region).is_some() && h.app.region_before_view.is_none(), "the zoomed After has a sharp tile");
+        assert!(!h.app.loupe_hdr_drawn && h.app.renderer.textures[&Slot::Main].hdr.is_none(), "no full-frame HDR render at high zoom");
 
         let r = h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": true}}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -707,7 +707,7 @@ mod in_the_loupe {
         assert!(h.app.region_view.is_some(), "a soft proof of an HDR edit is a window");
         h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": false}}), T);
         h.settle(SETTLE);
-        assert_eq!(h.app.region_view, None, "back to the HDR view");
+        assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "the unproofed zoom also uses the sharp tile");
 
         for (command, params) in [("panel.masking", json!({})), ("mask.add", json!({"kind": "radial", "center": [0.4, 0.5], "rx": 0.2, "ry": 0.2}))] {
             let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
@@ -734,7 +734,7 @@ mod in_the_loupe {
             h.app.ui.before_after = mode;
             h.settle(SETTLE);
             assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "sharp Before in {mode:?}");
-            assert!(h.app.region_view.is_none() && tile(&h, Slot::Region).is_none(), "whole-frame HDR After in {mode:?}");
+            assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "sharp SDR After in {mode:?}");
         }
 
         h.app.hdr_presenter = None;
@@ -746,12 +746,16 @@ mod in_the_loupe {
         h.app.hdr_presenter = Some(Box::new(HdrDisplay));
         h.step();
         assert!(h.app.size_hold.holding(h.view.ctx.input(|i| i.time)), "the SDR plan is still held");
-        assert!(h.app.region_view.is_none() && tile(&h, Slot::Region).is_none(), "the held After tile must not cover HDR");
+        assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "the held After stays sharp");
         assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "the held Before stays sharp");
+
+        h.app.ui.before_after = BeforeAfter::Off;
+        h.request("engine.execute", json!({"command": "view.zoomFit"}), T);
+        assert!(h.step_until(SETTLE, |h| h.app.loupe_hdr_drawn && h.app.region_view.is_none()), "Fit restores HDR");
     }
 
     #[test]
-    fn hdr_before_tile_shares_only_a_matching_main_decode() {
+    fn zoomed_before_starts_its_original_while_the_hdr_edits_main_preview_is_pending() {
         for different_outliers in [false, true] {
             let (_fx, mut h, _) = detail();
             let id = h.app.session.active().unwrap();
@@ -770,34 +774,24 @@ mod in_the_loupe {
                 let pos = w.jobs.iter().position(|(s, _)| *s == slot)?;
                 Some(w.jobs.remove(pos).1)
             };
-            let main = take(Slot::Main).expect("zoomed HDR Main");
-            assert_eq!(main.level, SourceLevel::Full);
-            assert!(matches!(main.source, SourceRef::File { outliers, .. } if outliers == different_outliers));
-            if different_outliers {
-                let before = take(Slot::RegionBefore).expect("Before starts its different decode immediately");
-                assert!(matches!(before.source, SourceRef::File { outliers: false, .. }));
-            } else {
-                assert!(take(Slot::RegionBefore).is_none(), "Before must not start a second full decode");
-                let result = main.run();
-                assert!(result.loaded.is_some() && result.rendered.is_ok());
-                work.borrow_mut().finished.push((Slot::Main, result, 0.0));
-                h.step();
-                let before = take(Slot::RegionBefore).expect("Before starts when Main returns its source");
-                assert!(matches!(before.source, SourceRef::Loaded(_)));
-
-                work.borrow_mut().finished.push((Slot::RegionBefore, before.run(), 0.0));
-                h.step();
-                let old_tile = h.app.region_before_view.expect("Before has a zoom tile");
-                h.app.session.media.forget(id);
-                h.app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
-                h.step();
-                assert!(h.app.renderer.is_pending(Slot::Main));
-                assert_eq!(h.app.region_before_view, Some(old_tile), "the unchanged Before stays sharp");
-                h.app.session.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
-                h.step();
-                assert!(h.app.region_before_view.is_none() && tile(&h, Slot::RegionBefore).is_none(), "the previous Before edit must not be drawn");
-                assert!(take(Slot::RegionBefore).is_none(), "the new Before still waits for Main's decode");
-            }
+            let main = take(Slot::Main).expect("the canvas-sized whole frame");
+            assert!(!main.hdr_display);
+            assert_eq!(main.level, SourceLevel::Preview);
+            assert!(main.request.max_w.max(main.request.max_h) <= SourceLevel::Preview.max_edge());
+            let before = take(Slot::RegionBefore).expect("Before starts before Main returns");
+            assert_eq!(before.level, SourceLevel::Full);
+            assert!(matches!(before.source, SourceRef::File { outliers: false, .. }));
+            work.borrow_mut().finished.push((Slot::RegionBefore, before.run(), 0.0));
+            h.step();
+            let old_tile = h.app.region_before_view.expect("Before has a zoom tile");
+            assert!(tile(&h, Slot::RegionBefore).is_some() && h.app.renderer.is_pending(Slot::Main));
+            h.app.session.media.forget(id);
+            h.app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+            h.step();
+            assert_eq!(h.app.region_before_view, Some(old_tile), "the unchanged Before stays sharp");
+            h.app.session.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+            h.step();
+            assert!(h.app.region_before_view.is_none_or(|v| v.key != old_tile.key), "the previous Before edit must not be drawn");
         }
     }
 

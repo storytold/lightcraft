@@ -181,8 +181,6 @@ struct Requested {
     look: Option<(u64, bool)>,
     id: u64,
     source: Option<lightcraft_catalog::Source>,
-    /// Full original that the HDR Main job can return to the session.
-    full_decode: Option<u64>,
 }
 
 struct Queued {
@@ -788,12 +786,7 @@ impl Renderer {
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
-            Requested {
-                look: Some((geometry_look(&job.settings), job.request.apply_crop)),
-                id: job.request_id,
-                source: Some(job.origin.clone()),
-                full_decode: if slot == Slot::Main && job.hdr_display { full_file_decode_key(&job) } else { None },
-            },
+            Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
         // (an offload keeps its own per-view stage caches; the flag tells it to)
         let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
@@ -886,12 +879,7 @@ impl Renderer {
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
-            Requested {
-                look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)),
-                id: job.request_id,
-                source,
-                full_decode: None,
-            },
+            Requested { look: job.small.as_ref().map(|j| (geometry_look(&j.settings), j.request.apply_crop)), id: job.request_id, source },
         );
         let key = job.key;
         let display = self.display.clone();
@@ -989,7 +977,7 @@ impl Renderer {
         self.note_request(slot, key, priority, "title screen requested", || format!("render {slot:?}"));
         self.pending.insert(slot, (key, priority));
         let request_id = lightcraft_preview::next_tick();
-        self.requests.insert(slot, Requested { look: None, id: request_id, source: None, full_decode: None });
+        self.requests.insert(slot, Requested { look: None, id: request_id, source: None });
         let display = self.display.clone();
         self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(|| compose.result(request_id), &display)));
     }
@@ -1006,12 +994,7 @@ impl Renderer {
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
-            Requested {
-                look: Some((geometry_look(&job.settings), job.request.apply_crop)),
-                id: job.request_id,
-                source: Some(job.origin.clone()),
-                full_decode: None,
-            },
+            Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
         let key = job.key;
         self.pool.submit(
@@ -1094,10 +1077,6 @@ impl Renderer {
     /// Changes when [`Self::forget_all`] drops every texture and request: what was asked for before is gone.
     pub fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    pub(crate) fn main_loads_original_for(&self, job: &RenderJob) -> bool {
-        self.requests.get(&Slot::Main).and_then(|r| r.full_decode).is_some_and(|key| full_file_decode_key(job) == Some(key))
     }
 
     pub fn is_pending(&self, slot: Slot) -> bool {
@@ -2111,21 +2090,6 @@ mod color_image_tests {
         let img = lightcraft_raster::Rgba8::new(0, 0);
         assert!(color_image(&img).pixels.is_empty());
     }
-}
-
-/// Identify a full file decode by its source inputs. Render settings such as exposure do not affect reuse.
-fn full_file_decode_key(job: &RenderJob) -> Option<u64> {
-    use lightcraft_engine::media::SourceRef;
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    if job.level != lightcraft_engine::SourceLevel::Full {
-        return None;
-    }
-    let SourceRef::File { path, max_edge, fallback, loader, denoise, camera_profile, outliers, reduced: None } = &job.source else { return None };
-    let profile = camera_profile.as_ref().map(|(tag, _)| tag);
-    let product = denoise.as_ref().map(|(spec, pair)| (&spec.key, &spec.product, Arc::as_ptr(pair)));
-    let mut hash = DefaultHasher::new();
-    (job.photo, job.source_key?, path, max_edge, fallback, loader.as_ref().map(Arc::as_ptr), profile, product, outliers).hash(&mut hash);
-    Some(hash.finish())
 }
 
 /// Which library `session` has open, for [`Renderer::thumbs_made`]: a hash of its folder (the same

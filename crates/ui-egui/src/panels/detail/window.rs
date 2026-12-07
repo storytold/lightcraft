@@ -71,8 +71,9 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     // a window waits for the original another window job is decoding (see `defer_window`)
     let original_held = app.session.media.has_source(c.id, lightcraft_engine::SourceLevel::for_size(fw.max(fh)));
     let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
-    if crate::region::defer_window(window_pending, original_held) {
-        return if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == c.id);
+    let deferred = crate::region::defer_window(window_pending, original_held);
+    if deferred && !v.before {
+        return app.region_view.filter(|w| w.photo == c.id);
     }
     let job = if v.before {
         app.session.region_job_before(c.id, fw, fh, win, !c.crop_tool)
@@ -101,9 +102,9 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
     let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
     let view = crate::region::RegionView { photo: c.id, before: v.before, key: job.key, full: (fw, fh), window: win, settings: look };
-    if v.before && app.renderer.main_loads_original_for(&job) {
-        // Keep the tile during the decode only if its pixels match this Before request.
-        return app.renderer.textures.get(&v.slot).filter(|t| t.photo == c.id && t.key == view.key).map(|_| view);
+    if deferred {
+        // Keep an in-flight or displayed Before only while it still matches the requested view.
+        return app.region_before_view.filter(|w| w.photo == c.id && w.key == view.key);
     }
     // windows of other photos, looks and zooms of this side can't be drawn any more
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(c.id, (fw, fh), look, c.interacting));
