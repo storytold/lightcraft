@@ -363,6 +363,83 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Steps through the first photos of `ids` until the background build starts, and ticks until it
+/// is over and seen to be: the build.
+fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<crate::cmd::previews::PreviewBuild> {
+    let mode = crate::prep::Mode::Library;
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("culling: the view is prepared");
+    for _ in 0..600 {
+        s.prep_tick(mode, Some(ids[2]), false);
+        if !b.running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!b.running(), "built");
+    s.prep_tick(mode, Some(ids[2]), false);
+    b
+}
+
+/// A photo edited after its view was prepared, where the spot check on reopen doesn't look, is
+/// prepared again: the view's previews are made from what the photos are now, not taken as made.
+#[test]
+fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
+    let (mut s, root, ids) = library("prep-edited", 12);
+    let mode = crate::prep::Mode::Library;
+    prepare_view(&mut s, &ids);
+    assert!(s.prep.prepared.is_some(), "remembered");
+    drop(s);
+
+    // opened again: nothing to make, and the photos the spot check looks at are known
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids[..3] {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "unchanged: nothing starts");
+    let checked = crate::prep::SPOT_CHECKED.with(|c| c.borrow().clone());
+    let edited = ids.iter().copied().rev().find(|id| !checked.contains(&id.0) && !ids[..3].contains(id)).expect("a photo outside the spot check");
+    // edited where the spot check doesn't look
+    s.execute("library.select", &json!({"ids": [edited.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let p = s.catalog.photo(edited).unwrap().clone();
+    let key = s.view_key(&p, true);
+    assert!(s.media.rendered.disk().and_then(|d| d.dims(key)).is_none(), "the edited look has no preview yet");
+    s.close_library().unwrap();
+    drop(s);
+
+    // opened again: the view is prepared again, and the edited look is made
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    assert!(s.media.rendered.disk().and_then(|d| d.dims(key)).is_some(), "the edited photo's preview was made");
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A prepared view whose prefs.json write fails is not remembered, and leaves nothing unsaved: the
+/// library closes, where a preference the user changed would hold it open.
+#[test]
+fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
+    let (mut s, root, ids) = library("prep-marker-unsaved", 4);
+    // prefs.json can't be written: a folder stands in its place
+    let prefs = root.join("lib").join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let b = prepare_view(&mut s, &ids);
+    assert!(b.finished.load(Ordering::Relaxed) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
+    assert!(s.prep.prepared.is_none(), "not saved, so not remembered");
+    assert_eq!(s.unsaved(), None, "nothing the user changed is waiting to be saved");
+    assert!(s.close_library().is_ok(), "the library closes");
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// While editing, the whole view's build follows the Library row (its switch and "which photos");
 /// the Editing row's scope is only for the photos kept ready ahead.
 #[test]
