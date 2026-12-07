@@ -516,6 +516,10 @@ fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &Album, frac: f3
     if parent.is_some_and(|p| is_within(app, p, dragged)) {
         return None;
     }
+    // placed in another folder, a smart album that moves would include itself there: as for `into`
+    if parent != d.parent && parent.is_some_and(|p| cat.album_move_would_loop(dragged, p).is_some()) {
+        return None;
+    }
     let sibs = cat.album_children(parent);
     let at = sibs.iter().position(|a| a.id == target.id)?;
     let was = sibs.iter().position(|a| a.id == dragged);

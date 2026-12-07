@@ -1000,10 +1000,19 @@ fn section_chevrons_line_up_with_row_triangles() {
     }
 }
 
-/// A folder of albums is a source (a collection set in Lightroom Classic): given a folder whose
-/// albums share a photo, when its row is clicked, then the grid shows their photos once each
-/// under the folder's name, and the row stays open; only the triangle folds it. A folder with
-/// nothing in it can be shown too, and shows nothing.
+/// Feature: A folder of albums is a source
+///   Scenario: Clicking a folder's row shows the photos of its albums
+///     Given a folder "Trips" holding albums "Rome" and "Paris" that share a photo
+///     When the folder's triangle is clicked
+///     Then the folder folds and opens and the grid still shows All Photos
+///     When the folder's row is clicked
+///     Then the grid shows the three photos of Rome and Paris once each, titled "Trips"
+///     And the folder stays open, and folding it with the triangle keeps it shown
+///     And an album inside it is still a source of its own
+///   Scenario: An empty folder is a source too
+///     Given a folder "Empty" with nothing in it
+///     When its row is clicked
+///     Then the grid shows no photos
 #[test]
 fn clicking_an_album_folder_shows_the_photos_of_its_albums() {
     use lightcraft_catalog::AlbumId;
@@ -1279,9 +1288,14 @@ impl AlbumTree {
     }
 }
 
-/// Given a smart album that shows a folder (its view, saved), when it is dragged onto that folder
-/// or one inside it, then nothing happens (it would include itself, so the folder is no place to
-/// drop it: no outline, no refusal to read); another folder takes it.
+/// Feature: A smart album can't go into the folder it shows
+///   Scenario: Dragging the view of a folder into it, or beside an album inside it
+///     Given a smart album "Trips view" saved from the view of folder "Trips"
+///     When it is dragged onto "Trips" or onto "Sub" inside it
+///     Or dropped on the top or bottom half of the album "Best" inside "Trips"
+///     Then nothing is outlined or lined up, it stays at the top level and no refusal is shown
+///     And the drag ends with nothing added to undo
+///     But dropped onto the folder "Archive" it moves there
 #[test]
 fn a_smart_album_cant_be_dropped_on_the_folder_it_shows() {
     let mut t = album_tree();
@@ -1293,6 +1307,13 @@ fn a_smart_album_cant_be_dropped_on_the_folder_it_shows() {
     for folder in [t.trips, t.sub] {
         t.drag_row(view, folder);
         assert_eq!(t.parent(view), None);
+        assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
+        assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
+    }
+    // beside an album inside the folder (above it, below it) would put it in the folder too
+    for frac in [0.2, 0.8] {
+        t.drag_to(view, t.best, frac);
+        assert_eq!(t.parent(view), None, "dropped at {frac} of Best");
         assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
         assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
     }
