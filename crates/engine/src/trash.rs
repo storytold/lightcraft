@@ -768,7 +768,7 @@ mod tests {
     ///   Scenario: a file left in the Trash without its note is never replaced
     ///     Given the Trash's files folder holds "a.jpg" with no note about it
     ///     When a photo "a.jpg" is moved to the Trash
-    ///     Then it goes in as "a.jpg.1"
+    ///     Then it goes into the Trash's files folder under another name
     ///     And the "a.jpg" that was there keeps its contents
     #[test]
     fn a_file_left_in_the_trash_without_its_note_is_never_replaced() {
