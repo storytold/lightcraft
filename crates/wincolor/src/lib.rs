@@ -21,6 +21,8 @@
 //! failure answers [`MonitorColor::Unknown`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(all(target_os = "linux", feature = "vulkan-hdr"))]
+pub mod vulkan;
 #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
 pub mod wayland;
 

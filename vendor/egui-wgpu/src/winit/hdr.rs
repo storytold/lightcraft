@@ -1,7 +1,7 @@
 //! Luminance of the output showing one native viewport.
 
 use super::RenderState;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 pub(crate) const PQ_REFERENCE_WHITE: f32 = 203.0;
 
@@ -13,7 +13,7 @@ pub(super) struct WindowHdr {
     /// SDR white in scRGB units, or in nits for a PQ surface.
     pub(super) white: f32,
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-    wayland: Option<crate::wayland_hdr::OutputQuery>,
+    wayland: Option<lightcraft_wincolor::wayland::OutputQuery>,
 }
 
 impl Default for WindowHdr {
@@ -32,39 +32,41 @@ impl WindowHdr {
     pub(super) fn refresh(
         &mut self,
         _window: &std::sync::Arc<winit::window::Window>,
-        surface: &wgpu::Surface<'_>,
-        render: &RenderState,
+        _surface: &wgpu::Surface<'_>,
+        _render: &RenderState,
         space: wgpu::SurfaceColorSpace,
-    ) {
+    ) -> bool {
         if self
             .last_read
             .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
         {
-            return;
+            return false;
         }
         self.last_read = Some(Instant::now());
         #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
-        let (headroom, white_nits) = {
-            let info = surface.display_hdr_info(&render.adapter);
+        let (headroom, white_nits, changed) = {
+            let info = _surface.display_hdr_info(&_render.adapter);
             (
                 info.tone_map_headroom(),
                 info.luminance.and_then(|l| l.sdr_white_nits),
+                false,
             )
         };
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-        let (headroom, white_nits) = {
+        let (headroom, white_nits, changed) = {
             use winit::platform::wayland::MonitorHandleExtWayland as _;
             let previous = self.wayland.as_ref().and_then(|query| query.levels());
             if self.wayland.is_none() {
-                self.wayland = crate::wayland_hdr::OutputQuery::new(_window.clone());
+                self.wayland = lightcraft_wincolor::wayland::OutputQuery::new(_window.clone());
             }
-            let levels = self.wayland.as_mut().and_then(|query| query.read(_window.current_monitor().map(|m| m.native_id())));
-            if levels != previous {
-                self.set_metadata(&render.device, surface, space);
-            }
+            let levels = self
+                .wayland
+                .as_mut()
+                .and_then(|query| query.read(_window.current_monitor().map(|m| m.native_id())));
             (
                 levels.and_then(|l| l.headroom()),
                 levels.map(|l| l.white as f32),
+                levels != previous,
             )
         };
         self.headroom = headroom;
@@ -76,15 +78,11 @@ impl WindowHdr {
         } else {
             1.0
         };
+        changed
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-    pub(super) fn set_metadata(
-        &self,
-        device: &wgpu::Device,
-        surface: &wgpu::Surface<'_>,
-        space: wgpu::SurfaceColorSpace,
-    ) {
-        crate::wayland_hdr::set_metadata(device, surface, self.wayland.as_ref().and_then(|query| query.levels()), space);
+    pub(super) fn levels(&self) -> Option<lightcraft_wincolor::wayland::Luminance> {
+        self.wayland.as_ref().and_then(|query| query.levels())
     }
 }

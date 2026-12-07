@@ -15,7 +15,7 @@ struct SurfaceState {
     hdr: hdr::WindowHdr,
     output: Option<SurfaceOutput>,
     capture: Option<CaptureState>,
-    checked_output: Option<std::time::Instant>,
+    checked_output: Option<web_time::Instant>,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -28,7 +28,7 @@ struct SurfaceState {
     render_scale: f32,
     resizing: bool,
     needs_reconfigure: bool,
-    needs_recreate: bool,
+    recreate_after: Option<web_time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -230,10 +230,34 @@ impl Painter {
     }
 
     fn configure_surface(
+        viewport: ViewportId,
+        state: &mut SurfaceState,
+        render: &RenderState,
+        config: &SurfaceConfig,
+    ) -> Result<(), crate::WgpuError> {
+        let result = Self::configure_output(state, render, config);
+        let next = result.as_ref().ok().copied().flatten();
+        if state.output != next {
+            state.hdr = Default::default();
+            state.capture = None;
+        }
+        state.output = next;
+        state.needs_reconfigure = false;
+        if viewport == ViewportId::ROOT {
+            *render.display_headroom.write() = state.hdr.headroom;
+        }
+        state.recreate_after = result.as_ref().err().map(|err| {
+            log::warn!("Cannot configure {viewport:?}: {err}");
+            web_time::Instant::now() + hdr::REFRESH_INTERVAL
+        });
+        result.map(|_| ())
+    }
+
+    fn configure_output(
         surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
-    ) {
+    ) -> Result<Option<SurfaceOutput>, crate::WgpuError> {
         profiling::function_scope!();
 
         let SurfaceConfig {
@@ -254,27 +278,18 @@ impl Painter {
         let height = surface_state.height;
 
         if width == 0 || height == 0 {
-            surface_state.output = None;
-            return;
+            return Ok(None);
         }
-        surface_state.checked_output = Some(std::time::Instant::now());
+        surface_state.checked_output = Some(web_time::Instant::now());
         let caps = surface_state
             .surface
             .get_capabilities(&render_state.adapter);
-        let previous = surface_state.output;
-        surface_state.output = SurfaceOutput::select(
+        let output = SurfaceOutput::select(
             &caps,
             render_state.target_format,
             render_state.hdr_color_space,
-        );
-        if previous != surface_state.output {
-            surface_state.hdr = Default::default();
-            surface_state.capture = None;
-        }
-        let Some(output) = surface_state.output else {
-            log::warn!("The window has no compatible presentation format");
-            return;
-        };
+        )
+        .ok_or(crate::WgpuError::NoSurfaceFormatsAvailable)?;
         let surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: output.format,
@@ -291,43 +306,35 @@ impl Painter {
             desired_maximum_frame_latency: desired_maximum_frame_latency.unwrap_or(2),
         };
 
+        #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+        {
+            let levels = (surface_state.output == Some(output))
+                .then(|| surface_state.hdr.levels())
+                .flatten();
+            pollster::block_on(lightcraft_wincolor::vulkan::configure(
+                &mut surface_state.surface,
+                &render_state.device,
+                &surf_config,
+                levels,
+                hdr::PQ_REFERENCE_WHITE,
+            ))
+            .map_err(crate::WgpuError::ConfigureSurface)?;
+        }
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(all(target_os = "linux", feature = "wayland-hdr"))
+        ))]
+        pollster::block_on(catch_errors(&render_state.device, || {
+            surface_state
+                .surface
+                .configure(&render_state.device, &surf_config);
+        }))
+        .map_err(crate::WgpuError::ConfigureSurface)?;
+        #[cfg(target_arch = "wasm32")]
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
-        #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-        if let Some(space) = output.space {
-            surface_state
-                .hdr
-                .set_metadata(&render_state.device, &surface_state.surface, space);
-        }
-    }
-
-    /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
-    /// given window via [`wgpu::Instance::create_surface`], then configure it.
-    ///
-    /// Used to recover from [`wgpu::CurrentSurfaceTexture::Lost`], where reconfiguring the
-    /// existing surface object cannot recover.
-    fn recreate_surface(
-        &mut self,
-        viewport_id: ViewportId,
-        window: &Arc<winit::window::Window>,
-    ) -> Result<(), crate::WgpuError> {
-        profiling::function_scope!();
-
-        let Some(old_state) = self.surfaces.get(&viewport_id) else {
-            return Ok(());
-        };
-
-        let surface = self.instance.create_surface(Arc::clone(window))?;
-        let (width, height, resizing) = (
-            old_state.window_width,
-            old_state.window_height,
-            old_state.resizing,
-        );
-        // Release the lost swapchain before configuring its replacement.
-        self.surfaces.remove(&viewport_id);
-        self.install_surface(surface, viewport_id, width, height, resizing);
-        Ok(())
+        Ok(Some(output))
     }
 
     /// Updates (or clears) the [`winit::window::Window`] associated with the [`Painter`]
@@ -422,24 +429,11 @@ impl Painter {
         // Nothing is kept for the window. A window whose size is zero here is first configured
         // later, on resize, outside this.
         let installed = catch_errors(&device, || {
-            self.install_surface(surface, viewport_id, size.width, size.height, false);
+            self.install_surface(surface, viewport_id, size.width, size.height, false)
         })
-        .await;
-        let installed = installed
-            .map_err(crate::WgpuError::ConfigureSurface)
-            .and_then(|()| {
-                if size.width > 0
-                    && size.height > 0
-                    && self
-                        .surfaces
-                        .get(&viewport_id)
-                        .is_none_or(|s| s.output.is_none())
-                {
-                    Err(crate::WgpuError::NoSurfaceFormatsAvailable)
-                } else {
-                    Ok(())
-                }
-            });
+        .await
+        .map_err(crate::WgpuError::ConfigureSurface)
+        .and_then(|result| result);
         if let Err(error) = installed {
             self.surfaces.remove(&viewport_id);
             self.depth_texture_view.remove(&viewport_id);
@@ -460,7 +454,7 @@ impl Painter {
         width: u32,
         height: u32,
         resizing: bool,
-    ) {
+    ) -> Result<(), crate::WgpuError> {
         let alpha_mode = {
             // Panic: We use the same failure mode as `resize_and_generate_depth_texture_view_and_msaa_view`
             let render_state = self
@@ -505,18 +499,18 @@ impl Painter {
                 alpha_mode,
                 resizing,
                 needs_reconfigure: false,
-                needs_recreate: false,
+                recreate_after: None,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
             log::debug!("The window width was zero; skipping generate textures");
-            return;
+            return Ok(());
         };
         let Some(height) = NonZeroU32::new(height) else {
             log::debug!("The window height was zero; skipping generate textures");
-            return;
+            return Ok(());
         };
-        self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height);
+        self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height)
     }
 
     /// Returns the maximum texture dimension supported if known
@@ -543,7 +537,7 @@ impl Painter {
         viewport_id: ViewportId,
         width_in_pixels: NonZeroU32,
         height_in_pixels: NonZeroU32,
-    ) {
+    ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
         // Configure the surface, and size the depth and MSAA textures,
@@ -566,8 +560,6 @@ impl Painter {
         surface_state.window_width = window_width;
         surface_state.window_height = window_height;
         surface_state.render_scale = render_scale;
-
-        Self::configure_surface(surface_state, render_state, &self.config.surface);
 
         if let Some(depth_format) = self.options.depth_stencil_format {
             self.depth_texture_view.insert(
@@ -619,6 +611,12 @@ impl Painter {
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
         }
+        Self::configure_surface(
+            viewport_id,
+            surface_state,
+            render_state,
+            &self.config.surface,
+        )
     }
 
     /// Handles changes of the resizing state.
@@ -667,7 +665,13 @@ impl Painter {
                         .lock()
                         .setPresentsWithTransaction(resizing);
 
-                    Self::configure_surface(state, render_state, &self.config.surface);
+                    drop(hal_surface);
+                    let _ = Self::configure_surface(
+                        viewport_id,
+                        state,
+                        render_state,
+                        &self.config.surface,
+                    );
                 }
             }
         }
@@ -682,7 +686,7 @@ impl Painter {
         profiling::function_scope!();
 
         if self.surfaces.contains_key(&viewport_id) {
-            self.resize_and_generate_depth_texture_view_and_msaa_view(
+            let _ = self.resize_and_generate_depth_texture_view_and_msaa_view(
                 viewport_id,
                 width_in_pixels,
                 height_in_pixels,
@@ -738,21 +742,6 @@ impl Painter {
         let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
 
-        // If the previous frame produced `CurrentSurfaceTexture::Lost`, the action match
-        // below set `needs_recreate`. Recreate the surface now, before re-borrowing
-        // `self.render_state` / `self.surfaces` for the rest of the paint.
-        if self
-            .surfaces
-            .get(&viewport_id)
-            .is_some_and(|s| s.needs_recreate)
-            && let Err(err) = self.recreate_surface(viewport_id, window)
-        {
-            log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
-            self.context
-                .request_repaint_after_for(std::time::Duration::from_secs(1), viewport_id);
-            return vsync_sec;
-        }
-
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
@@ -765,6 +754,28 @@ impl Painter {
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
+
+        // Keep the window dimensions and textures until the new swapchain is ready.
+        if surface_state
+            .recreate_after
+            .is_some_and(|at| web_time::Instant::now() >= at)
+        {
+            match self.instance.create_surface(Arc::clone(window)) {
+                Ok(surface) => {
+                    surface_state.surface = surface;
+                    surface_state.output = None;
+                    surface_state.hdr = Default::default();
+                    surface_state.capture = None;
+                    surface_state.needs_reconfigure = true;
+                    surface_state.recreate_after = None;
+                }
+                Err(err) => {
+                    log::warn!("Cannot recreate {viewport_id:?}: {err}");
+                    surface_state.recreate_after =
+                        Some(web_time::Instant::now() + hdr::REFRESH_INTERVAL);
+                }
+            }
+        }
 
         let mut encoder =
             render_state
@@ -797,13 +808,14 @@ impl Painter {
 
         if surface_state.width > 0
             && surface_state.height > 0
+            && surface_state.recreate_after.is_none()
             && !surface_state.needs_reconfigure
             && render_state.hdr_color_space.is_some()
             && surface_state
                 .checked_output
                 .is_none_or(|last| last.elapsed() >= hdr::REFRESH_INTERVAL)
         {
-            surface_state.checked_output = Some(std::time::Instant::now());
+            surface_state.checked_output = Some(web_time::Instant::now());
             let caps = surface_state
                 .surface
                 .get_capabilities(&render_state.adapter);
@@ -813,9 +825,13 @@ impl Painter {
                 render_state.hdr_color_space,
             ) != surface_state.output;
         }
-        if surface_state.needs_reconfigure {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
-            surface_state.needs_reconfigure = false;
+        if surface_state.needs_reconfigure && surface_state.recreate_after.is_none() {
+            let _ = Self::configure_surface(
+                viewport_id,
+                surface_state,
+                render_state,
+                &self.config.surface,
+            );
         }
 
         let Some(output) = surface_state.output else {
@@ -834,10 +850,14 @@ impl Painter {
             }
             return vsync_sec;
         };
-        if let Some(space) = output.space {
-            surface_state
+        if let Some(space) = output.space
+            && surface_state
                 .hdr
-                .refresh(window, &surface_state.surface, render_state, space);
+                .refresh(window, &surface_state.surface, render_state, space)
+        {
+            // New Wayland luminance must reach this swapchain. Configure before the next acquisition.
+            surface_state.needs_reconfigure = true;
+            self.context.request_repaint_of(viewport_id);
         }
         if render_state.hdr_color_space.is_some() {
             if viewport_id == ViewportId::ROOT {
@@ -883,16 +903,21 @@ impl Painter {
             other => {
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
-                        Self::configure_surface(surface_state, render_state, &self.config.surface);
+                        // Finish an offscreen capture with this frame's format. Choose the new
+                        // output and invalidate its capture pipeline together on the next paint.
+                        surface_state.needs_reconfigure = true;
+                        surface_state.hdr = Default::default();
+                        if viewport_id == ViewportId::ROOT {
+                            *render_state.display_headroom.write() = None;
+                        }
                         self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::RecreateSurface => {
-                        // Because of ownership, I could not find an easy way to do a full recovery here,
-                        // as that would involve dropping the old surface and creating a new one.
-                        // For now, we defer the recreation to the beginning of the next frame (which
-                        // we ensure to arrive via `request_repaint_of`). A cleaner solution would be
-                        // to untangle the ownership of `RenderState`.
-                        surface_state.needs_recreate = true;
+                        surface_state.output = None;
+                        surface_state.recreate_after = Some(web_time::Instant::now());
+                        if viewport_id == ViewportId::ROOT {
+                            *render_state.display_headroom.write() = None;
+                        }
                         self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::SkipFrame => {}

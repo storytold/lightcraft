@@ -37,9 +37,6 @@ pub mod capture;
 #[cfg(feature = "winit")]
 pub mod winit;
 
-#[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-mod wayland_hdr;
-
 use std::sync::Arc;
 
 use epaint::mutex::RwLock;
@@ -269,7 +266,7 @@ impl RenderState {
                     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
                     let with_metadata = config
                         .prefer_hdr
-                        .then(|| wayland_hdr::open_device(&adapter, &desc))
+                        .then(|| lightcraft_wincolor::vulkan::open_device(&adapter, &desc))
                         .flatten();
                     #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
                     let with_metadata = None;

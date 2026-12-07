@@ -19,9 +19,13 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
+vulkan-hdr = ["wayland-hdr", "dep:ash", "dep:wgpu", "dep:wgpu-hal"]
 wayland-hdr = ["dep:raw-window-handle", "dep:wayland-client", "dep:wayland-protocols"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", optional = true, default-features = false }
+wgpu = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
+wgpu-hal = { version = "30", optional = true, default-features = false, features = ["vulkan"] }
 raw-window-handle = { version = "0.6", optional = true }
 wayland-client = { version = "0.31", features = ["system"], optional = true }
 wayland-protocols = { version = "0.32.12", features = ["client", "staging"], optional = true }

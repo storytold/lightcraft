@@ -3259,20 +3259,19 @@ name = "egui-wgpu"
 version = "0.37.0"
 dependencies = [
  "ahash",
- "ash",
  "bytemuck",
  "document-features",
  "egui",
  "epaint",
  "lightcraft-wincolor",
  "log",
+ "pollster 1.0.1",
  "profiling",
  "thiserror 2.0.21",
  "type-map",
  "web-sys",
  "web-time",
  "wgpu",
- "wgpu-hal",
  "winit",
 ]
 
@@ -6226,10 +6225,13 @@ dependencies = [
 name = "lightcraft-wincolor"
 version = "0.22.0"
 dependencies = [
+ "ash",
  "lightcraft-testkit",
  "raw-window-handle",
  "wayland-client",
  "wayland-protocols",
+ "wgpu",
+ "wgpu-hal",
  "windows-sys 0.61.2",
 ]
 
