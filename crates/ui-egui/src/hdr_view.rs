@@ -75,6 +75,11 @@ fn f16_bits(v: f32) -> u16 {
 
 /// Paints HDR pixels into an HDR window (implemented by the host's renderer).
 pub trait HdrPresenter {
+    /// Whether the configured surface uses a system-managed HDR color space, even at SDR brightness.
+    fn has_hdr_surface(&self) -> bool {
+        true // Presenters tied to a fixed HDR surface need no update.
+    }
+
     /// Current peak relative to SDR white on the screen showing the preview.
     fn headroom(&self) -> Option<f32>;
 

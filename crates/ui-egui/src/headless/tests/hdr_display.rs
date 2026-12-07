@@ -87,10 +87,15 @@ fn saved_settings_without_hdr_display_use_the_platform_default() {
 /// while the window is HDR (review on #1221).
 #[test]
 fn an_hdr_window_sets_the_monitor_profile_aside() {
-    struct Nothing;
-    impl crate::hdr_view::HdrPresenter for Nothing {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Window(Rc<Cell<bool>>);
+    impl crate::hdr_view::HdrPresenter for Window {
+        fn has_hdr_surface(&self) -> bool {
+            self.0.get()
+        }
         fn headroom(&self) -> Option<f32> {
-            Some(4.0)
+            None
         }
         fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
             true
@@ -109,7 +114,8 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     assert_eq!(selected["path"], p3.to_string_lossy().as_ref());
     let p3_id = h.app.renderer.display_id();
     assert!(p3_id.is_some());
-    h.app.hdr_presenter = Some(Box::new(Nothing));
+    let hdr = Rc::new(Cell::new(true));
+    h.app.hdr_presenter = Some(Box::new(Window(hdr.clone())));
     h.step();
     assert!(h.app.renderer.scrgb_window());
     assert_eq!(h.app.renderer.display_id(), None, "an HDR window shows sRGB primaries, not the monitor's");
@@ -124,7 +130,7 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     let query = json!({"command": "app.displayProfile", "params": {}});
     assert_eq!(h.request("engine.execute", query.clone(), t)["result"], set_aside);
     // an SDR window again: the profile is back
-    h.app.hdr_presenter = None;
+    hdr.set(false);
     h.step();
     assert_eq!(h.app.renderer.display_id(), p3_id);
     assert_eq!(h.request("engine.execute", query, t)["result"], selected);

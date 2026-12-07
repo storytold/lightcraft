@@ -111,6 +111,15 @@ impl SurfaceConfig {
     };
 }
 
+/// The configured HDR color space and current headroom of the root viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DisplayOutput {
+    /// Absent for SDR or while the surface is unavailable.
+    pub color_space: Option<wgpu::SurfaceColorSpace>,
+    /// Peak relative to SDR white, if the display reports it.
+    pub headroom: Option<f32>,
+}
+
 /// Access to the render state for egui.
 #[derive(Clone)]
 pub struct RenderState {
@@ -139,9 +148,8 @@ pub struct RenderState {
     /// Color space of the HDR window, when the application requested one.
     pub hdr_color_space: Option<wgpu::SurfaceColorSpace>,
 
-    /// Current peak luminance relative to SDR white for the root viewport.
-    /// The native painter refreshes this while the HDR window is visible.
-    pub display_headroom: Arc<RwLock<Option<f32>>>,
+    /// The native painter publishes output changes after surface configuration.
+    pub display_output: Arc<RwLock<DisplayOutput>>,
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
@@ -334,7 +342,7 @@ impl RenderState {
             queue,
             target_format,
             hdr_color_space,
-            display_headroom: Arc::new(RwLock::new(headroom)),
+            display_output: Default::default(),
             renderer: Arc::new(RwLock::new(renderer)),
         })
     }

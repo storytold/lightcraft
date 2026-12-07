@@ -32,6 +32,15 @@ struct SurfaceState {
     recreate_after: Option<web_time::Instant>,
 }
 
+impl SurfaceState {
+    fn display_output(&self) -> crate::DisplayOutput {
+        crate::DisplayOutput {
+            color_space: self.output.and_then(|output| output.space),
+            headroom: self.hdr.headroom,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SurfaceOutput {
     format: wgpu::TextureFormat,
@@ -245,7 +254,7 @@ impl Painter {
         state.output = next;
         state.needs_reconfigure = false;
         if viewport == ViewportId::ROOT {
-            *render.display_headroom.write() = state.hdr.headroom;
+            *render.display_output.write() = state.display_output();
         }
         state.recreate_after = result.as_ref().err().map(|err| {
             log::warn!("Cannot configure {viewport:?}: {err}");
@@ -375,6 +384,7 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.clear_root_output();
         }
         Ok(())
     }
@@ -404,6 +414,7 @@ impl Painter {
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            self.clear_root_output();
         }
         Ok(())
     }
@@ -437,6 +448,9 @@ impl Painter {
         .and_then(|result| result);
         if let Err(error) = installed {
             self.surfaces.remove(&viewport_id);
+            if viewport_id == ViewportId::ROOT {
+                self.clear_root_output();
+            }
             self.depth_texture_view.remove(&viewport_id);
             self.msaa_texture_view.remove(&viewport_id);
             return Err(error);
@@ -838,7 +852,7 @@ impl Painter {
         surface_state.pending_captures.extend(capture_data);
         let Some(output) = surface_state.output else {
             if viewport_id == ViewportId::ROOT {
-                *render_state.display_headroom.write() = None;
+                *render_state.display_output.write() = Default::default();
             }
             render_state.queue.submit([]);
             render_queue_guard.commands_submitted = true;
@@ -865,9 +879,10 @@ impl Painter {
         }
         if render_state.hdr_color_space.is_some() {
             if viewport_id == ViewportId::ROOT {
-                let mut headroom = render_state.display_headroom.write();
-                if *headroom != surface_state.hdr.headroom {
-                    *headroom = surface_state.hdr.headroom;
+                let current = surface_state.display_output();
+                let mut published = render_state.display_output.write();
+                if *published != current {
+                    *published = current;
                     self.context.request_repaint_of(viewport_id);
                 }
             }
@@ -912,7 +927,7 @@ impl Painter {
                         surface_state.needs_reconfigure = true;
                         surface_state.hdr = Default::default();
                         if viewport_id == ViewportId::ROOT {
-                            *render_state.display_headroom.write() = None;
+                            *render_state.display_output.write() = Default::default();
                         }
                         self.context.request_repaint_of(viewport_id);
                     }
@@ -920,7 +935,7 @@ impl Painter {
                         surface_state.output = None;
                         surface_state.recreate_after = Some(web_time::Instant::now());
                         if viewport_id == ViewportId::ROOT {
-                            *render_state.display_headroom.write() = None;
+                            *render_state.display_output.write() = Default::default();
                         }
                         self.context.request_repaint_of(viewport_id);
                     }
@@ -1097,7 +1112,16 @@ impl Painter {
         vsync_sec
     }
 
+    fn clear_root_output(&self) {
+        if let Some(render) = &self.render_state {
+            *render.display_output.write() = Default::default();
+        }
+    }
+
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        if !active_viewports.contains(&ViewportId::ROOT) {
+            self.clear_root_output();
+        }
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));

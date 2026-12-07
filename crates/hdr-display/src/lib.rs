@@ -243,8 +243,7 @@ impl CallbackTrait for Callback {
 /// The window's HDR presenter (an [`HdrPresenter`] for ui-egui).
 pub struct HdrDisplay {
     max_side: u32,
-    /// The display's headroom (highest value it can show, SDR white = 1), when known.
-    headroom: Arc<egui::mutex::RwLock<Option<f32>>>,
+    output: Arc<egui::mutex::RwLock<egui_wgpu::DisplayOutput>>,
 }
 
 impl HdrDisplay {
@@ -262,13 +261,17 @@ impl HdrDisplay {
             return None;
         }
         rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, rs.target_format));
-        Some(HdrDisplay { max_side: rs.device.limits().max_texture_dimension_2d, headroom: rs.display_headroom.clone() })
+        Some(HdrDisplay { max_side: rs.device.limits().max_texture_dimension_2d, output: rs.display_output.clone() })
     }
 }
 
 impl HdrPresenter for HdrDisplay {
+    fn has_hdr_surface(&self) -> bool {
+        self.output.read().color_space.is_some()
+    }
+
     fn headroom(&self) -> Option<f32> {
-        (*self.headroom.read()).filter(|h| h.is_finite() && *h >= 1.0)
+        self.output.read().headroom.filter(|h| h.is_finite() && *h >= 1.0)
     }
 
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
