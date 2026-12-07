@@ -1345,14 +1345,11 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // the folder an album made from a folder view carries is not in the editor, but it counts
-    let folder = id
-        .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
-        .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
     // problems and albums: cached until the catalog or the rules change (not per frame); the count is made on a
     // worker and the last one stays shown while the catalog changes
     let now = (app.session.clock)();
-    let (view, count) = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now, ui.ctx());
+    let library = app.session.library_generation();
+    let (view, count) = app.caches.rules_view(&app.session.catalog, library, rules, *id, &now, ui.ctx());
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1440,7 +1437,7 @@ fn new_smart_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
     // counted on a worker, for these rules and (for "in the last…" rules) this minute; not for every change the
     // library makes meanwhile
     let now = (app.session.clock)();
-    let count = app.caches.smart_album_count(&app.session.catalog, &rules, &now, ui.ctx());
+    let count = app.caches.smart_album_count(&app.session.catalog, app.session.library_generation(), &rules, &now, ui.ctx());
     ui.label(
         egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog))).color(t.text_label),
     );

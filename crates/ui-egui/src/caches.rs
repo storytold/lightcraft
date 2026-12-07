@@ -86,9 +86,9 @@ struct Stamp {
 /// A count of the photos a filter matches, made on a worker thread: counting every photo takes seconds in a large
 /// library, and an import changes the catalog on every frame, so a count per catalog revision would hold the UI
 /// thread (or the worker) for the whole import. The count is of what is counted (`what`: the filter and the folder
-/// it carries), not of the catalog revision or the minute: while either changes the last count stays shown, marked
-/// as updating, and the next one starts when the worker is free (and has rested, for a library so large that
-/// counting it takes long). Where no thread can be had (wasm32) the count is made on the spot.
+/// it carries, in one library), not of the catalog revision or the minute: while either changes the last count stays
+/// shown, marked as updating, and the next one starts when the worker is free (and has rested, for a library so
+/// large that counting it takes long). Where no thread can be had (wasm32) the count is made on the spot.
 #[derive(Default)]
 pub struct LiveCount {
     /// The last count to finish, with what it counted and when.
@@ -659,21 +659,24 @@ impl Caches {
     /// all bump its revision) and — only while some smart album has an "in the last…" rule —
     /// when `now` (the session clock, ISO) enters a new minute, so such counts follow the clock
     /// within a minute without rescanning every frame.
-    /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within
-    /// `folder` when it was made from a folder view: worked out again only when the catalog, the
-    /// rules, the language or (for "in the last…" rules) the minute changes, not every frame. How many photos the
-    /// rules match is counted on a worker thread ([`LiveCount`]): the [`Count`] is the last one made while the
-    /// catalog changes under it (an import commits a batch per frame), and none while a rule edit's count is
-    /// still running.
+    /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within the folder that album
+    /// was made from when it was made from a folder view: worked out again only when the catalog, the rules, the
+    /// language or (for "in the last…" rules) the minute changes, not every frame. How many photos the rules match in
+    /// the library `library` ([`lightcraft_engine::Session::library_generation`]) is counted on a worker thread
+    /// ([`LiveCount`]): the [`Count`] is the last one made while the catalog changes under it (an import commits a
+    /// batch per frame), and none while a rule edit's count is still running.
     pub fn rules_view(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
+        library: u64,
         rules: &lightcraft_catalog::RuleSet,
         editing: Option<u64>,
-        folder: Option<String>,
         now: &str,
         ctx: &egui::Context,
     ) -> (std::sync::Arc<RulesView>, Count) {
+        // the folder an album made from a folder view carries is not in the editor, but it counts
+        let folder =
+            editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
         let relative = rules.depends_on_now();
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
         let written = serde_json::to_string(rules).unwrap_or_default();
@@ -691,23 +694,25 @@ impl Caches {
         if !view.problems.is_empty() {
             return (view, Count::default());
         }
-        let what = key_of((&written, &folder));
+        // (each library's catalog starts again at revision 0: the library tells their counts apart)
+        let what = key_of((library, &written, &folder));
         let filter = || lightcraft_catalog::Filter { rule_set: Some(rules.clone()), library_folder: folder.clone(), ..Default::default() };
         let count = self.rules_count.of(cat, what, minute, filter, now, ctx);
         (view, count)
     }
 
-    /// How many photos `filter` matches, for Create Smart Album's live count: counted on a worker thread like
-    /// [`Caches::rules_view`]'s.
+    /// How many photos `filter` matches in the library `library`, for Create Smart Album's live count: counted on a
+    /// worker thread like [`Caches::rules_view`]'s.
     pub(crate) fn smart_album_count(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
+        library: u64,
         filter: &lightcraft_catalog::Filter,
         now: &str,
         ctx: &egui::Context,
     ) -> Count {
         let minute = if filter.depends_on_now() { now.get(..16).unwrap_or(now) } else { "" };
-        let what = key_of(format!("{filter:?}"));
+        let what = key_of((library, format!("{filter:?}")));
         self.new_smart_album_count.of(cat, what, minute, || filter.clone(), now, ctx)
     }
 
@@ -951,7 +956,7 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let t0 = std::time::Instant::now();
         loop {
-            let shown = c.rules_view(cat, rules, None, None, now, &ctx);
+            let shown = c.rules_view(cat, 0, rules, None, now, &ctx);
             if !shown.1.updating {
                 return shown;
             }
@@ -1014,7 +1019,7 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let now = "2026-09-30T12:00:00";
         let rules = rule_set(3);
-        let first = c.rules_view(&cat, &rules, None, None, now, &ctx).1;
+        let first = c.rules_view(&cat, 0, &rules, None, now, &ctx).1;
         assert_eq!(first, super::Count { n: None, updating: true }, "a count that takes a while has none to show yet");
         assert_eq!((c.rules_count.jobs, c.rules_count.ui_thread_scans), (1, 0));
         assert_eq!(rules_counted(&mut c, &cat, &rules, now).1, super::Count { n: Some(1), updating: false });
@@ -1023,7 +1028,7 @@ mod cache_tests {
         let mut marked = 0;
         for i in 0..40u64 {
             cat.apply(Op::SetRating { id: PhotoId(1 + i % 3), rating: if i % 2 == 0 { 5 } else { 4 } }).unwrap();
-            let count = c.rules_view(&cat, &rules, None, None, now, &ctx).1;
+            let count = c.rules_view(&cat, 0, &rules, None, now, &ctx).1;
             assert!(count.n.is_some(), "the count made before is shown while the next is made");
             marked += usize::from(count.updating);
             std::thread::sleep(SLOW / 10);
@@ -1047,18 +1052,18 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let now = "2026-09-30T12:00:00";
         assert_eq!(rules_counted(&mut c, &cat, &rule_set(3), now).1.n, Some(1));
-        let edited = c.rules_view(&cat, &rule_set(1), None, None, now, &ctx).1;
+        let edited = c.rules_view(&cat, 0, &rule_set(1), None, now, &ctx).1;
         assert_eq!(edited, super::Count { n: None, updating: true }, "not the 1 of the rules before");
         // back to the first rules while the edit is being counted: their count is as it was, and stays so when the
         // edit's count ends
-        let back = c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1;
+        let back = c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1;
         assert_eq!(back, super::Count { n: Some(1), updating: false });
         std::thread::sleep(SLOW * 3);
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: Some(1), updating: false });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count { n: Some(1), updating: false });
         assert_eq!(c.rules_count.jobs, 2, "no count of them again");
         // edits typed faster than counts end: the last rules' count is the one that shows
         for v in [2, 3, 4, 5, 1] {
-            c.rules_view(&cat, &rule_set(v), None, None, now, &ctx);
+            c.rules_view(&cat, 0, &rule_set(v), None, now, &ctx);
         }
         assert_eq!(rules_counted(&mut c, &cat, &rule_set(1), now).1, super::Count { n: Some(3), updating: false });
         assert_eq!(c.rules_count.ui_thread_scans, 0);
@@ -1080,14 +1085,14 @@ mod cache_tests {
                 .unwrap();
         // (the session's clock, not the machine's, which is long past these photos)
         let t0 = std::time::Instant::now();
-        let mut shown = c.rules_view(&cat, &last_hour, None, None, "2026-09-30T12:00:00", &ctx).1;
+        let mut shown = c.rules_view(&cat, 0, &last_hour, None, "2026-09-30T12:00:00", &ctx).1;
         while shown.updating {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the count is done");
             std::thread::sleep(std::time::Duration::from_millis(1));
-            shown = c.rules_view(&cat, &last_hour, None, None, "2026-09-30T12:00:00", &ctx).1;
+            shown = c.rules_view(&cat, 0, &last_hour, None, "2026-09-30T12:00:00", &ctx).1;
         }
         assert_eq!(shown.n, Some(3), "counted back from the session clock");
-        let later = c.rules_view(&cat, &last_hour, None, None, "2026-09-30T12:40:00", &ctx).1;
+        let later = c.rules_view(&cat, 0, &last_hour, None, "2026-09-30T12:40:00", &ctx).1;
         assert_eq!(later, super::Count { n: Some(3), updating: true }, "the minute changed: the count before, marked");
         assert_eq!(rules_counted(&mut c, &cat, &last_hour, "2026-09-30T12:40:00").1.n, Some(0), "an hour and ten minutes on");
         lightcraft_catalog::rules::set_now(None);
@@ -1107,13 +1112,13 @@ mod cache_tests {
         let jobs = c.rules_count.jobs;
         // (the count took SLOW: the next waits as long)
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
-        assert_eq!(c.rules_view(&cat, &rules, None, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rules, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
         assert_eq!(c.rules_count.jobs, jobs, "resting");
         let t0 = std::time::Instant::now();
         while c.rules_count.jobs == jobs {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the rest ends");
             std::thread::sleep(std::time::Duration::from_millis(5));
-            assert_eq!(c.rules_view(&cat, &rules, None, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
+            assert_eq!(c.rules_view(&cat, 0, &rules, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
         }
         assert_eq!(c.rules_count.jobs, jobs + 1, "rested, counting");
         assert_eq!(rules_counted(&mut c, &cat, &rules, now).1.n, Some(2));
@@ -1134,17 +1139,17 @@ mod cache_tests {
         let ctx = egui::Context::default();
         let now = "2026-09-30T12:00:00";
         let rules = rule_set(3);
-        let mut shown = c.rules_view(&cat, &rules, None, None, now, &ctx).1;
+        let mut shown = c.rules_view(&cat, 0, &rules, None, now, &ctx).1;
         let t0 = std::time::Instant::now();
         while shown.updating {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the count is done");
             std::thread::sleep(std::time::Duration::from_millis(1));
-            shown = c.rules_view(&cat, &rules, None, None, now, &ctx).1;
+            shown = c.rules_view(&cat, 0, &rules, None, now, &ctx).1;
         }
         assert!(!c.count_running(&ctx), "a current count is nothing to wait for");
         let jobs = c.rules_count.jobs;
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
-        assert_eq!(c.rules_view(&cat, &rules, None, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rules, None, now, &ctx).1, super::Count { n: Some(1), updating: true });
         assert_eq!(c.rules_count.jobs, jobs, "resting: no worker runs");
         assert!(c.count_running(&ctx), "the recount is still to come");
         // the dialog is closed (nothing asks for the count any more): nothing is waited for
@@ -1152,7 +1157,7 @@ mod cache_tests {
         pass_without_the_dialog(&ctx);
         assert!(!c.count_running(&ctx), "a count nobody shows is not waited for");
         // open again: the recount is waited for, until it is made and shown
-        c.rules_view(&cat, &rules, None, None, now, &ctx);
+        c.rules_view(&cat, 0, &rules, None, now, &ctx);
         assert!(c.count_running(&ctx));
         assert_eq!(rules_counted_in(&mut c, &cat, &rules, now, &ctx).1.n, Some(2));
         assert!(!c.count_running(&ctx), "current again");
@@ -1162,7 +1167,7 @@ mod cache_tests {
     fn rules_counted_in(c: &mut super::Caches, cat: &Catalog, rules: &RuleSet, now: &str, ctx: &egui::Context) -> Shown {
         let t0 = std::time::Instant::now();
         loop {
-            let shown = c.rules_view(cat, rules, None, None, now, ctx);
+            let shown = c.rules_view(cat, 0, rules, None, now, ctx);
             if !shown.1.updating {
                 return shown;
             }
@@ -1195,13 +1200,13 @@ mod cache_tests {
         });
         let now = "2026-09-30T12:00:00";
         for v in [3, 1] {
-            assert_eq!(c.rules_view(&cat, &rule_set(v), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+            assert_eq!(c.rules_view(&cat, 0, &rule_set(v), None, now, &ctx).1, super::Count { n: None, updating: true });
         }
         assert_eq!(c.rules_count.jobs, 2, "both counts run (the second's rules have since changed)");
         started(&said, 2);
         delays.lock().unwrap().clear();
         // the third rules: the gate holds (both before are still counting), and it will not open by itself
-        assert_eq!(c.rules_view(&cat, &rule_set(2), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(2), None, now, &ctx).1, super::Count { n: None, updating: true });
         assert_eq!(c.rules_count.jobs, 2, "held back");
         assert!(delays.lock().unwrap().iter().any(|d| !d.is_zero()), "a later try is asked for: {:?}", delays.lock().unwrap());
         assert!(c.count_running(&ctx), "headless settling waits for it");
@@ -1220,7 +1225,7 @@ mod cache_tests {
         c.rules_count.hold = Some(hold.clone());
         let ctx = egui::Context::default();
         let now = "2026-09-30T12:00:00";
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count { n: None, updating: true });
         started(&said, 1);
         assert!(c.count_running(&ctx), "the open dialog's count is waited for");
         pass_without_the_dialog(&ctx);
@@ -1228,7 +1233,7 @@ mod cache_tests {
         assert!(c.rules_count.job.as_ref().is_some_and(|job| !job.worker.is_finished()), "its worker still counts");
         assert!(!c.count_running(&ctx), "a count nobody shows is not waited for");
         // open again: waited for until it is shown
-        c.rules_view(&cat, &rule_set(3), None, None, now, &ctx);
+        c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx);
         assert!(c.count_running(&ctx));
         hold.release();
         assert_eq!(rules_counted_in(&mut c, &cat, &rule_set(3), now, &ctx).1.n, Some(1));
@@ -1246,7 +1251,7 @@ mod cache_tests {
         assert_eq!(rules_counted(&mut c, &cat, &rule_set(3), now).1.n, Some(1));
         let (hold, said) = super::Hold::new();
         c.rules_count.hold = Some(hold.clone());
-        assert_eq!(c.rules_view(&cat, &rule_set(1), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(1), None, now, &ctx).1, super::Count { n: None, updating: true });
         started(&said, 1);
         let jobs = c.rules_count.jobs;
         // the edit's count ends before any frame takes it
@@ -1256,7 +1261,7 @@ mod cache_tests {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the edit's count ends");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: Some(1), updating: false });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count { n: Some(1), updating: false });
         assert_eq!(c.rules_count.jobs, jobs, "the rules gone back to are not counted again");
     }
 
@@ -1273,20 +1278,20 @@ mod cache_tests {
         let now = "2026-09-30T12:00:00";
         let rules = rule_set(3);
         let t0 = std::time::Instant::now();
-        while c.rules_view(&cat, &rules, None, None, now, &ctx).1.updating {
+        while c.rules_view(&cat, 0, &rules, None, now, &ctx).1.updating {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the failure is taken");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(c.rules_count.jobs, 1);
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
-        assert_eq!(c.rules_view(&cat, &rules, None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rules, None, now, &ctx).1, super::Count { n: None, updating: true });
         assert_eq!(c.rules_count.jobs, 1, "resting");
         assert!(c.count_running(&ctx), "the count to come is waited for");
         let t0 = std::time::Instant::now();
         while c.rules_count.jobs == 1 {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the rest ends");
             std::thread::sleep(std::time::Duration::from_millis(5));
-            c.rules_view(&cat, &rules, None, None, now, &ctx);
+            c.rules_view(&cat, 0, &rules, None, now, &ctx);
         }
         assert_eq!(c.rules_count.jobs, 2, "rested, tried again for the changed catalog");
     }
@@ -1302,14 +1307,14 @@ mod cache_tests {
         // no thread: counted here, and it fails
         let mut c = super::Caches::default();
         (c.rules_count.no_thread, c.rules_count.fails) = (true, true);
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count::default());
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count::default());
         assert_eq!(c.rules_count.ui_thread_scans, 1);
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count::default(), "and stays so");
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count::default(), "and stays so");
         assert_eq!(c.rules_count.ui_thread_scans, 1, "not tried again for this catalog");
         // a worker that fails within the wait (a few photos, no delay: it ends in microseconds)
         let mut c = super::Caches::default();
         c.rules_count.fails = true;
-        let first = c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1;
+        let first = c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1;
         if c.rules_count.failed.is_some() {
             assert_eq!(first, super::Count::default());
         } else {
@@ -1318,7 +1323,7 @@ mod cache_tests {
         }
         assert_eq!(c.rules_count.jobs, 1);
         let t0 = std::time::Instant::now();
-        while c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1.updating {
+        while c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1.updating {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the failure is taken");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1326,7 +1331,7 @@ mod cache_tests {
         // a count that is only slow is still pending on the first frame
         let mut c = super::Caches::default();
         c.rules_count.slow = Some(SLOW);
-        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        assert_eq!(c.rules_view(&cat, 0, &rule_set(3), None, now, &ctx).1, super::Count { n: None, updating: true });
     }
 
     /// Create Smart Album's count is made the same way.
@@ -1339,17 +1344,17 @@ mod cache_tests {
         let now = "2026-09-30T12:00:00";
         let filter = Filter { rule_set: Some(rule_set(3)), ..Default::default() };
         let t0 = std::time::Instant::now();
-        let mut count = c.smart_album_count(&cat, &filter, now, &ctx);
+        let mut count = c.smart_album_count(&cat, 0, &filter, now, &ctx);
         assert_eq!(count.n, None);
         while count.updating {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the count is done");
             std::thread::sleep(std::time::Duration::from_millis(1));
-            count = c.smart_album_count(&cat, &filter, now, &ctx);
+            count = c.smart_album_count(&cat, 0, &filter, now, &ctx);
         }
         assert_eq!(count.n, Some(1));
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
         std::thread::sleep(SLOW * 2);
-        assert_eq!(c.smart_album_count(&cat, &filter, now, &ctx), super::Count { n: Some(1), updating: true }, "the count before, marked");
+        assert_eq!(c.smart_album_count(&cat, 0, &filter, now, &ctx), super::Count { n: Some(1), updating: true }, "the count before, marked");
         assert_eq!(c.new_smart_album_count.ui_thread_scans, 0);
     }
 
@@ -1424,5 +1429,41 @@ mod cache_tests {
         assert_eq!(c.album_counts(&first, 1, now, &ctx)[&AlbumId(10)], 1);
         assert!(c.album_recount.is_some(), "the first library is being counted");
         assert_eq!(counted_in(&mut c, &second, 2, now)[&AlbumId(10)], 2, "the second library's own count");
+    }
+
+    /// A library's catalog starts again at revision 0 when it is opened: the count a dialog made in one library never
+    /// answers for the same rules in another, though the revision and the minute are the same. (Rule dialog and
+    /// Create Smart Album both.)
+    #[test]
+    fn a_dialog_count_of_one_library_never_answers_for_another() {
+        let library = |rated: &[u8]| {
+            let mut cat = Catalog::default();
+            for (i, r) in rated.iter().enumerate() {
+                cat.apply(photo(i as u64 + 1, "2026-09-30T11:00:00", *r)).unwrap();
+            }
+            cat
+        };
+        let (first, second) = (library(&[5, 1, 1]), library(&[5, 5, 1]));
+        assert_eq!(first.revision, second.revision, "(as with two libraries just opened)");
+        let (mut c, ctx, now) = (super::Caches::default(), egui::Context::default(), "2026-09-30T12:00:00");
+        let rules = rule_set(3);
+        let filter = Filter { rule_set: Some(rules.clone()), ..Default::default() };
+        for (cat, generation, right) in [(&first, 1, 1), (&second, 2, 2)] {
+            let t0 = std::time::Instant::now();
+            loop {
+                let in_dialog = c.rules_view(cat, generation, &rules, None, now, &ctx).1;
+                let in_create = c.smart_album_count(cat, generation, &filter, now, &ctx);
+                if generation == 2 {
+                    assert_ne!(in_dialog.n, Some(1), "the first library's count, in the rule dialog");
+                    assert_ne!(in_create.n, Some(1), "the first library's count, in Create Smart Album");
+                }
+                if !in_dialog.updating && !in_create.updating {
+                    assert_eq!((in_dialog.n, in_create.n), (Some(right), Some(right)));
+                    break;
+                }
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the count is done");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
