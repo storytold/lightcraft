@@ -65,6 +65,14 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+## 2026-12-01
+
+### A new preset no longer takes another preset's place
+- Create Preset could give a new preset the id of one already in the list once a preset had been deleted. The two
+  then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
+  of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
+  second under a new id (#4903).
+
 ## 2026-10-31
 
 ### Filter for unrated photos
@@ -158,6 +166,14 @@
   is offline keep theirs until Build Smart Previews runs with it online. Exports and 1:1 views of photos you have already
   edited change along such edges and in fine detail. Even areas change by about 0.5 ΔE on average (their noise grain is
   rendered slightly differently), with no shift in colour.
+
+### Synchronize Folder finds new photos in folders beside the catalog
+- When a library was made inside a folder of photos (the catalog files next to folders such as `misc/` or `2026/`),
+  Synchronize Folder on one of those folders said the library was up to date however many photos had been added: the
+  scan never looked inside the library's folder, only at the photos already imported from it. It now walks those
+  folders like any other, and so do importing a folder and browsing it in Local. LightCraft's own folders there
+  (`thumbs/`, `Originals/`, `Smart Previews/`, `Profiles/`, `Interop/`, `denoise/`) are still never read as photos,
+  nor is the library reached through a link to it.
 
 ### Flatpak updates
 - Help ▸ Check for Updates can now reach the release service and update standalone Flatpak bundles.

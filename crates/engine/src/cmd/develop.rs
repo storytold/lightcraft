@@ -1359,7 +1359,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let group = str_param(p, "group").unwrap_or("User Presets");
             let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
             let d = s.develop_of(id).unwrap_or_default();
-            let pid = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            // the list's length repeats once a preset is deleted, so the id is checked against the presets there
+            // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
+            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
             s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
             Ok(json!({"id": pid}))
         }),
