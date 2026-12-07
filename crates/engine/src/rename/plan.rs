@@ -257,7 +257,7 @@ impl Session {
 
     /// Keep `shares` with the undo step committed since `steps` commits, if one was, so its undo
     /// and redo move each stem sidecar as these moves did: the library at the destination can
-    /// rank the stem differently (a raw of the new name), and must not decide it again.
+    /// rank the stem differently (another file there ranks first), and must not decide it again.
     fn keep_stem_shares(&mut self, steps: u64, shares: StemShares) {
         if self.commits() != steps
             && let Some(entry) = self.undo.last_mut()
@@ -348,9 +348,10 @@ impl Session {
             }
         }
         // In a library that names stem sidecars after the stem, a file that owns one or has no catalogued file of
-        // its stem, and moves to a name whose stem another catalogued file will own (a raw of the new name), takes
-        // its packet under its own file's name instead: the stem sidecar there is that file's (the library as it
-        // is now stands for the library after the move, but for the files that move).
+        // its stem, and moves to a name whose stem another catalogued file will own (one that ranks first there: a
+        // raw, or a file whose name sorts first), takes its packet under its own file's name instead: the stem
+        // sidecar there is that file's (the library as it is now stands for the library after the move, but for
+        // the files that move).
         let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)

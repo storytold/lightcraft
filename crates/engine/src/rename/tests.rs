@@ -1119,6 +1119,229 @@ fn a_move_into_another_moves_source_keeps_its_own_stem_share() {
     );
 }
 
+/// The disk, except that renames from the paths in `renames` and removals of the paths in `removes` fail.
+struct Refuse {
+    renames: Vec<PathBuf>,
+    removes: Vec<PathBuf>,
+}
+
+impl MoveFs for Refuse {
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        RealFs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        RealFs.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if self.renames.iter().any(|p| p == a) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure"));
+        }
+        RealFs.rename_no_replace(a, b)
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        if self.removes.iter().any(|r| r == p) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure"));
+        }
+        RealFs.remove_file(p)
+    }
+    fn stem_sibling(&self, p: &Path) -> Option<String> {
+        RealFs.stem_sibling(p)
+    }
+}
+
+/// A library of generated files in a new temporary folder: each `(name, contents, catalogued as)` is written, and those
+/// with a kind are added to the library in order (ids from 1).
+fn generated_library(tag: &str, files: &[(&str, &str, Option<lightcraft_catalog::MediaKind>)]) -> (PathBuf, Session) {
+    let root = crate::tests_xmp::temp_dir(tag);
+    let mut s = Session::new();
+    let mut id = 0;
+    for (name, bytes, kind) in files {
+        std::fs::write(root.join(name), bytes).unwrap();
+        if let Some(kind) = kind {
+            id += 1;
+            let mut p = file_photo(id, &root.join(name).to_string_lossy());
+            p.kind = *kind;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+    }
+    (root, s)
+}
+
+fn rename_one(s: &mut Session, id: u64, template: &str) {
+    s.execute("library.select", &serde_json::json!({"ids": [id], "active": id})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [id], "template": template})).unwrap();
+}
+
+/// `a.jpg` beside the raw `a.dng`, which owns `a.xmp`, renamed to `b` (it leaves the raw's packet), given a packet of its
+/// own at `b.xmp` there, then renamed to `c` beside the raw `c.dng` (the packet goes under the JPEG's own name).
+fn sibling_then_demoting_renames(tag: &str) -> (PathBuf, Session) {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        tag,
+        &[("a.jpg", "jpeg", Some(Image)), ("a.dng", "raw a", Some(Raw)), ("a.xmp", "raw a edits", None), ("c.dng", "raw c", Some(Raw))],
+    );
+    rename_one(&mut s, 1, "b");
+    std::fs::write(root.join("b.xmp"), "jpeg edits").unwrap();
+    rename_one(&mut s, 1, "c");
+    let after = files_under(&root);
+    assert!(after.contains(&("c.jpg.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    (root, s)
+}
+
+/// Issue #4713: a Sibling rename followed by a demoting one can't be undone by one move (the JPEG's packet went back to
+/// `b.xmp`, which one move from `c.jpg` to `a.jpg` can't reach, and `a.xmp` is the raw's). Merging the two undo steps
+/// keeps them apart, and undoing them ends where undoing them one by one does: the raw keeps its packet.
+#[test]
+fn a_merged_sibling_then_demoting_rename_undoes_as_the_separate_steps_do() {
+    let (separate_root, mut separate) = sibling_then_demoting_renames("stem-merge-sibling-demoted-separate");
+    for _ in 0..2 {
+        separate.execute("edit.undo", &serde_json::json!({})).unwrap();
+    }
+    let expected = files_under(&separate_root);
+    assert!(expected.contains(&("a.xmp".to_string(), "raw a edits".to_string())), "{expected:?}");
+    assert!(expected.contains(&("b.xmp".to_string(), "jpeg edits".to_string())), "{expected:?}");
+
+    let (root, mut s) = sibling_then_demoting_renames("stem-merge-sibling-demoted-merged");
+    let steps = s.undo.len();
+    s.merge_undo(2, "Rename Photo");
+    assert_eq!(s.undo.len(), steps, "one move can't stand for the two steps");
+    while !s.undo.is_empty() {
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    }
+    assert_eq!(files_under(&root), expected);
+    std::fs::remove_dir_all(&separate_root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4713: renaming the owner of a pair's stem sidecar and then the other photo, merged into one undo step, moves
+/// each photo's packet with that photo only: undo and redo end where the steps one by one do.
+#[test]
+fn a_merged_undo_step_of_a_pair_moves_each_packet_with_its_own_photo() {
+    use lightcraft_catalog::MediaKind::Image;
+    let files = [("a.jpg", "jpeg", Some(Image)), ("a.tif", "tiff", Some(Image)), ("a.xmp", "jpeg edits", None), ("a.tif.xmp", "tiff edits", None)];
+    let (root, mut s) = generated_library("stem-merge-mixed-owners", &files);
+    let before = files_under(&root);
+    rename_one(&mut s, 1, "b");
+    rename_one(&mut s, 2, "b");
+    let after = files_under(&root);
+    assert!(after.contains(&("b.xmp".to_string(), "jpeg edits".to_string())), "{after:?}");
+    assert!(after.contains(&("b.tif.xmp".to_string(), "tiff edits".to_string())), "{after:?}");
+    s.merge_undo(2, "Rename Photos");
+    assert_eq!(s.undo.len(), 1);
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), after);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Undoing a rename that copied the stem sidecar, when the copy can't be removed, fails as a whole: the photo, its copy
+/// and the stem sidecar stay where the rename left them, the step stays to undo, and undoing it again works.
+#[test]
+fn an_undo_whose_stem_copy_cannot_be_removed_is_taken_back_whole() {
+    let (root, mut s) = lone_photo_renamed_beside_a_raw("stem-share-uncopy-refused");
+    let renamed = files_under(&root);
+    assert!(renamed.contains(&("b.jpg.xmp".to_string(), "shared edits".to_string())), "{renamed:?}");
+    let refuse = Refuse { renames: Vec::new(), removes: vec![root.join("b.jpg.xmp")] };
+    let error = s.undo_step_with(&refuse).unwrap_err().to_string();
+    assert!(error.contains("could not be removed"), "{error}");
+    assert_eq!(files_under(&root), renamed);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: root.join("b.jpg").to_string_lossy().into_owned() });
+    assert_eq!((s.undo.len(), s.redo.len()), (1, 0), "the step is still there to undo");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.jpg").is_file() && !root.join("b.jpg.xmp").exists());
+    assert_eq!(std::fs::read_to_string(root.join("a.xmp")).unwrap(), "shared edits");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The move back of a copied stem sidecar (`b.jpg` → `a.jpg`, `b.jpg.xmp` the copy of `a.xmp`) whose other sidecar fails:
+/// taken back whole, the copy stays with the file; when the file can't go back either, it stays at the new name beside
+/// the stem sidecar, and the copy it no longer needs goes, while the sidecar that failed is left to a retry.
+#[test]
+fn a_failed_move_back_of_a_copied_stem_sidecar_keeps_the_copy_only_with_its_file() {
+    let files = [("/p/b.jpg", "Jpeg"), ("/p/b.jpg.xmp", "shared"), ("/p/b.jpg.XMP", "own"), ("/p/a.xmp", "shared"), ("/p/a.tif", "Tiff")];
+    let fs = FakeFs::new(false, &files);
+    let before = fs.listing();
+    fs.fail.borrow_mut().push("/p/b.jpg.XMP".into());
+    let error = move_file_shared(&fs, "/p/b.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap_err();
+    assert!(!error.moved && error.pending_sidecars.is_empty(), "{error:?}");
+    assert_eq!(fs.listing(), before);
+
+    let fs = FakeFs::new(false, &files);
+    fs.fail.borrow_mut().extend(["/p/b.jpg.XMP".into(), "/p/a.jpg".into()]);
+    let error = move_file_shared(&fs, "/p/b.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap_err();
+    assert!(error.moved, "{error:?}");
+    assert_eq!(error.pending_sidecars.len(), 1, "{error:?}");
+    let after = fs.listing();
+    assert!(after.contains(&("/p/a.jpg".into(), "Jpeg".into())) && after.contains(&("/p/a.xmp".into(), "shared".into())), "{after:?}");
+    assert!(!after.iter().any(|(path, _)| path == "/p/b.jpg.xmp"), "the copy is gone: {after:?}");
+}
+
+/// `a.jpg`, owner of `a.xmp` beside `a.tif`, renamed to `b.jpg` beside the raw `b.dng`: the packet goes to `b.jpg.xmp`, and
+/// undo takes it back to `a.xmp` only by the rename's own decision (the library now has the JPEG beside the raw).
+fn demoting_pair(tag: &str) -> (PathBuf, Session) {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    generated_library(
+        tag,
+        &[
+            ("a.jpg", "jpeg", Some(Image)),
+            ("a.tif", "tiff", Some(Image)),
+            ("a.xmp", "jpeg edits", None),
+            ("a.tif.xmp", "tiff edits", None),
+            ("b.dng", "raw", Some(Raw)),
+            ("x.jpg", "x", Some(Image)),
+        ],
+    )
+}
+
+/// Issue #4713: a rename batch whose second move fails and whose first can't be moved back leaves an undo step for what
+/// stayed; that step keeps the batch's decisions, so its undo takes the demoted packet back to the stem sidecar.
+#[test]
+fn the_undo_step_of_a_partly_applied_rename_keeps_its_stem_decisions() {
+    let (root, mut s) = demoting_pair("stem-share-partly-applied");
+    let before = files_under(&root);
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let refuse = Refuse { renames: vec![root.join("x.jpg"), root.join("b.jpg")], removes: Vec::new() };
+    assert!(s.apply_rename_with(&refuse, &[plan(1, "a.jpg", "b.jpg"), plan(4, "x.jpg", "y.jpg")]).is_err());
+    let partly = files_under(&root);
+    assert!(partly.contains(&("b.jpg.xmp".to_string(), "jpeg edits".to_string())), "{partly:?}");
+    assert_eq!(s.undo.len(), 1, "the library follows the file that stayed");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4713: when an undo or redo fails part-way in the catalog, what is left of it (the step that finishes the
+/// rollback) keeps the step's decisions, so the file it moves back takes the demoted packet back to the stem sidecar
+/// although the library now has the JPEG beside the raw. (A real catalog failure that leaves a file to move is one that
+/// can't be finished either, so the failure is made here.)
+#[test]
+fn what_is_left_of_a_partial_step_keeps_its_stem_decisions() {
+    let (root, mut s) = demoting_pair("stem-share-partial-step");
+    let before = files_under(&root);
+    rename_one(&mut s, 1, "b");
+    let mut step = s.undo.pop().unwrap();
+    assert!(!step.stem_shares.is_empty());
+    let error = EngineError::Catalog(CatalogError::PartlyApplied {
+        cause: Box::new(CatalogError::Invalid("injected failure".into())),
+        remaining: Box::new(step.op.clone()),
+    });
+    let rest = s.rest_of_partial_step(&mut step, &error).unwrap();
+    assert_eq!(rest.stem_shares, step.stem_shares);
+    s.undo.push(rest);
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Issue #95 on the real disk, whichever kind of volume the temp folder is on.
 #[test]
 fn case_only_rename_on_disk() {
