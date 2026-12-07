@@ -192,9 +192,16 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         // move, not a copy, a large import's warnings are big - and the toast keeps its text; the
         // report's close clears it (#3050). Any other press clears a toast that carries no details.
         if app.ui.dialog.is_none()
-            && let Some(warnings) = app.ui.toast.as_mut().and_then(|t| t.3.take())
+            && let Some(toast) = app.ui.toast.as_mut()
+            && let Some(warnings) = toast.3.take()
         {
-            app.ui.dialog = Some(crate::state::Dialog::ImportWarnings { warnings });
+            // the report remembers which toast it emptied, so closing clears that toast and no
+            // other that arrived while the report was open; its groups are built once (#4429)
+            let own = (toast.0.clone(), toast.1);
+            app.ui.dialog = Some(crate::state::Dialog::ImportWarnings {
+                groups: std::sync::Arc::new(crate::import::task::report_groups(&warnings)),
+                toast: Some(own),
+            });
         } else if app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
             app.ui.toast = None;
         }
@@ -208,6 +215,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn toast_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, toast_id())
 }
+
 
 fn toast_surface_id() -> egui::Id {
     egui::Id::unique("toast-surface")
@@ -257,6 +265,7 @@ fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Re
 fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     if craft::ui::runtime::measure::active(ctx) {
         return false;
+=======
     }
     let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
     let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
