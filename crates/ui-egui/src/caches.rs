@@ -105,9 +105,12 @@ pub struct LiveCount {
     /// No count of the same rules starts before this: the last one's own duration after it ended.
     #[cfg(not(target_arch = "wasm32"))]
     rest_until: Option<std::time::Instant>,
-    /// The pass (of the `egui::Context`) of the last call that answered "updating" with no count running: a count is
-    /// still to start (resting, or waiting for the gate). Headless settling waits for it while a dialog asks.
-    waiting: Option<u64>,
+    /// The pass (of the `egui::Context`) of the last call: a dialog that asked for the count in the last pass is
+    /// still open. Headless settling waits for a count only while one is.
+    asked: Option<u64>,
+    /// The last call answered "updating" with no count running: a count is still to start (resting, or waiting for
+    /// the gate).
+    waiting: bool,
     /// How many counts ran on the worker, and how many on the UI thread (no thread to spare, or wasm).
     pub jobs: usize,
     pub ui_thread_scans: usize,
@@ -183,15 +186,18 @@ impl LiveCount {
         self.done.map(|(_, stamp, n)| (n, stamp.revision))
     }
 
-    /// Whether a count is running on the worker (it has not finished, taken or not), or one is still to start for a
-    /// dialog that was drawn in the last pass: a recount that rests or waits for the worker gate. Not while no
-    /// dialog asks for it any more.
+    /// Whether a dialog drawn in the last pass still waits for its count: one running on the worker (it has not
+    /// finished, taken or not), or one still to start (a recount that rests or waits for the worker gate). Not while
+    /// no dialog asks for it any more, though its worker may still be counting.
     pub(crate) fn running(&self, ctx: &egui::Context) -> bool {
+        if !self.asked.is_some_and(|pass| pass.saturating_add(1) >= ctx.cumulative_pass_nr()) {
+            return false;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.job.as_ref().is_some_and(|job| !job.worker.is_finished()) {
             return true;
         }
-        self.waiting.is_some_and(|pass| pass.saturating_add(1) >= ctx.cumulative_pass_nr())
+        self.waiting
     }
 
     /// The count of `what` (the filter `filter` makes) in `cat`: the one made, or the one before while a new one
@@ -208,7 +214,8 @@ impl LiveCount {
     ) -> Count {
         #[cfg(not(target_arch = "wasm32"))]
         self.collect(what);
-        self.waiting = None;
+        self.asked = Some(ctx.cumulative_pass_nr());
+        self.waiting = false;
         let stamp = Stamp { revision: cat.revision, minute: key_of(minute) };
         let shown = self.done.filter(|(of, _, _)| *of == what);
         if let Some((_, at, n)) = shown
@@ -251,7 +258,7 @@ impl LiveCount {
             ctx.request_repaint_after(GATE_RETRY);
         }
         if self.job.is_none() {
-            self.waiting = Some(ctx.cumulative_pass_nr());
+            self.waiting = true;
         }
         Count { n: before, updating: true }
     }
@@ -1198,6 +1205,31 @@ mod cache_tests {
         // (once they end the held count is made)
         hold.release();
         assert_eq!(rules_counted_in(&mut c, &cat, &rule_set(2), now, &ctx).1.n, Some(1));
+    }
+
+    /// Headless settling waits for a count only while a dialog still asks for it: once the dialog is closed, a count
+    /// still running on the worker is not waited for (it still holds its place at the worker gate).
+    #[test]
+    fn a_running_count_whose_dialog_closed_is_not_waited_for() {
+        let cat = rated_library();
+        let mut c = super::Caches::default();
+        let (hold, said) = super::Hold::new();
+        c.rules_count.hold = Some(hold.clone());
+        let ctx = egui::Context::default();
+        let now = "2026-09-30T12:00:00";
+        assert_eq!(c.rules_view(&cat, &rule_set(3), None, None, now, &ctx).1, super::Count { n: None, updating: true });
+        started(&said, 1);
+        assert!(c.count_running(&ctx), "the open dialog's count is waited for");
+        pass_without_the_dialog(&ctx);
+        pass_without_the_dialog(&ctx);
+        assert!(c.rules_count.job.as_ref().is_some_and(|job| !job.worker.is_finished()), "its worker still counts");
+        assert!(!c.count_running(&ctx), "a count nobody shows is not waited for");
+        // open again: waited for until it is shown
+        c.rules_view(&cat, &rule_set(3), None, None, now, &ctx);
+        assert!(c.count_running(&ctx));
+        hold.release();
+        assert_eq!(rules_counted_in(&mut c, &cat, &rule_set(3), now, &ctx).1.n, Some(1));
+        assert!(!c.count_running(&ctx), "current");
     }
 
     /// A count that fails at once is the failed state on the first frame, not "counting…" until some other repaint:
