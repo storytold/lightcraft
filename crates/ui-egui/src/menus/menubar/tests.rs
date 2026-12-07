@@ -489,11 +489,16 @@ fn show_in_finder_reveals_the_selection() {
     let reveal_thread = std::sync::Arc::new(std::sync::Mutex::new(None::<std::thread::ThreadId>));
     #[cfg(not(target_arch = "wasm32"))]
     let reveal_thread_slot = reveal_thread.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
     photos.services.reveal_many = Some(std::sync::Arc::new(move |paths: &[String]| {
         #[cfg(not(target_arch = "wasm32"))]
         {
             *reveal_thread_slot.lock().unwrap() = Some(std::thread::current().id());
         }
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
         captured.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
@@ -503,12 +508,16 @@ fn show_in_finder_reveals_the_selection() {
     let command_thread = std::thread::current().id();
     let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
     assert_eq!(r["background"], true, "the reveal runs off the UI thread");
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the reveal callback started");
+    assert!(photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the reveal shows an activity row while it runs");
+    release_tx.send(()).unwrap();
     assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let worker = reveal_thread.lock().unwrap().expect("the reveal callback ran");
         assert_ne!(worker, command_thread, "the reveal must not run on the command's thread");
     }
+    assert!(!photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the row ends with the task");
     let mut got = shown.lock().unwrap().clone();
     got.sort();
     let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];
