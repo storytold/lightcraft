@@ -1812,6 +1812,23 @@ fn creator_override_keeps_its_dots_in_the_file_name() {
     assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
 }
 
+/// A name made only of dots (a creator of `.` or `..` under `{creator}`) never becomes a hidden file: the original stem is used.
+#[test]
+fn a_dots_only_creator_does_not_make_a_hidden_file_name() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for dots in [".", "..", " . "] {
+            let o = ExportOptions {
+                format,
+                naming: "{creator}".into(),
+                rights: Some(Box::new(RightsOverride { creator: Some(dots.into()), ..Default::default() })),
+                ..Default::default()
+            };
+            let name = o.file_name_for(&named("IMG_1.cr2"), 1);
+            assert!(name.starts_with("IMG_1"), "{dots:?} gave {name}");
+        }
+    }
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {

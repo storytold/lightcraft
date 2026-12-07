@@ -686,8 +686,9 @@ impl ExportOptions {
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         let ext = clean(ext);
         let ext = ext.as_str();
-        if name.trim().is_empty() {
-            // every token came out empty (no title, no capture time…): keep the original name
+        if name.trim().trim_matches('.').is_empty() {
+            // every token came out empty (no title, no capture time…) or only dots (a creator of
+            // `.`), which would write a hidden file: keep the original name
             name = clean(stem);
         }
         if self.format == ExportFormat::Original {
