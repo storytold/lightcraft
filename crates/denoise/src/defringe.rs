@@ -17,6 +17,7 @@ use crate::cpu::NetRunner;
 use crate::net::{Net, NetError};
 use crate::run::{Error, TileRunner};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Side of a tile, in pixels (the network takes half of it).
@@ -80,6 +81,18 @@ impl Model {
         progress: &(dyn Fn(usize, usize) + Sync),
         cancel: &AtomicBool,
     ) -> Result<Vec<(u32, [f32; 3])>, Error> {
+        Self::correct_with_runner(&self.runner, rgb, clip, w, h, progress, cancel)
+    }
+
+    fn correct_with_runner(
+        runner: &impl TileRunner,
+        rgb: &[[f32; 3]],
+        clip: &[bool],
+        w: usize,
+        h: usize,
+        progress: &(dyn Fn(usize, usize) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(u32, [f32; 3])>, Error> {
         let n = w.checked_mul(h).filter(|&n| n > 0 && u32::try_from(n).is_ok());
         if n.is_none_or(|n| rgb.len() != n || clip.len() != n) {
             return Err(Error::Input("the picture and its clip mask don't match its size".into()));
@@ -94,32 +107,34 @@ impl Model {
         let xs = grid(pic.w);
         let tiles: Vec<(usize, usize)> = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (y, x))).collect();
         let wanted: Vec<bool> = tiles.par_iter().map(|&(y, x)| pic.has_edge(y, x)).collect();
-        let bands: Vec<(usize, usize, usize, usize)> = (0..h)
-            .step_by(BAND)
-            .map(|r0| {
-                let r1 = (r0 + BAND).min(h);
-                (r0, r1, r0.saturating_sub(HALO), (r1 + HALO).min(h))
-            })
-            .collect();
-        let runs = |e0: usize, e1: usize| -> Vec<(usize, usize)> {
-            tiles.iter().zip(&wanted).filter(|(t, on)| **on && t.0 < e1 && t.0 + TILE > e0).map(|(t, _)| *t).collect()
-        };
-        let total: usize = bands.iter().map(|b| runs(b.2, b.3).len()).sum::<usize>().max(1);
+        let tiles: Vec<_> = tiles.into_iter().zip(wanted).filter_map(|(tile, on)| on.then_some(tile)).collect();
+        let total = tiles.len().max(1);
         let mut done = 0;
         progress(0, total);
         let ramp = ramp();
         let mut changed = Vec::new();
-        for &(r0, r1, e0, e1) in &bands {
+        let mut retained = HashMap::new();
+        for r0 in (0..h).step_by(BAND) {
             stop()?;
+            let r1 = (r0 + BAND).min(h);
+            let e0 = r0.saturating_sub(HALO);
+            let e1 = (r1 + HALO).min(h);
+            let next_band_start = r1.saturating_sub(HALO);
             let rows = e1 - e0;
             let mut acc = vec![[0f32; 3]; rows * w];
             let mut wsum = vec![0f32; rows * w];
-            for batch in runs(e0, e1).chunks(BATCH) {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Error::Cancelled);
-                }
-                let outs: Vec<Vec<f32>> = batch.par_iter().map(|&(y, x)| self.runner.run(&pic.tile_input(y, x))).collect::<Result<_, _>>()?;
-                for (&(ty, tx), out) in batch.iter().zip(&outs) {
+            // The tiles are in grid order, so each band reads a contiguous slice and blends them in that order.
+            let first = tiles.partition_point(|&(y, _)| y + TILE <= e0);
+            let last = tiles.partition_point(|&(y, _)| y < e1);
+            for batch in tiles[first..last].chunks(BATCH) {
+                stop()?;
+                let inputs: Vec<_> = batch.iter().map(|&tile| (tile, retained.remove(&tile))).collect();
+                let fresh = inputs.iter().filter(|(_, out)| out.is_none()).count();
+                let outs: Vec<Vec<f32>> = inputs
+                    .into_par_iter()
+                    .map(|((y, x), out)| out.map_or_else(|| runner.run(&pic.tile_input(y, x)), Ok))
+                    .collect::<Result<_, _>>()?;
+                for (&(ty, tx), out) in batch.iter().zip(outs) {
                     if out.len() != 3 * TILE * TILE {
                         return Err(Error::Model("planes of the wrong size".into()));
                     }
@@ -135,8 +150,12 @@ impl Model {
                             wsum[i] += wt;
                         }
                     }
+                    // Keep the output only if another band's halo reads it.
+                    if r1 < h && ty + TILE > next_band_start {
+                        retained.insert((ty, tx), out);
+                    }
                 }
-                done += batch.len();
+                done += fresh;
                 progress(done, total);
             }
             let raw: Vec<[f32; 3]> =

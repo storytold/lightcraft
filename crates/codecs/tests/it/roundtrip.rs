@@ -827,7 +827,7 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
         })
         .collect();
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#;
-    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }).unwrap();
+    let bytes = encode_png_pq(w, h, &rgb, &EncodeMeta { xmp: Some(xmp), ppi: Some(240), ..Default::default() }, PngCompression::Fast).unwrap();
     let decoded = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &bytes).unwrap();
     let cicp_at = bytes.windows(4).position(|w| w == b"cICP").expect("cICP");
     assert_eq!((bytes[cicp_at + 4], bytes[cicp_at + 5]), (9, 16), "BT.2020, PQ");
@@ -862,11 +862,11 @@ fn pq_png_is_16_bit_rec2020_pq_with_cicp_and_content_light() {
 
 #[test]
 fn pq_png_rejects_short_buffers_and_survives_hostile_samples() {
-    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default()).is_err());
-    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default()).is_err());
+    assert!(encode_png_pq(4, 4, &[1.0; 3], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(0, 4, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
+    assert!(encode_png_pq(u32::MAX, u32::MAX, &[], &EncodeMeta::default(), PngCompression::Fast).is_err());
     let hostile = [f32::NAN, f32::INFINITY, -5.0, 1e30, 0.5, 2.0];
-    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default()).is_ok());
+    assert!(encode_png_pq(2, 1, &hostile, &EncodeMeta::default(), PngCompression::Fast).is_ok());
 }
 
 /// Largest per-channel difference between two linear images.
