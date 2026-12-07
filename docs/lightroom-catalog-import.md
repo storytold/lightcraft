@@ -170,6 +170,22 @@ photo and its virtual copies out of the library. To import originals on a share,
 from that share. A path that is not a path on this computer (a Windows drive path read on macOS or
 Linux) is not looked at either and stays catalogued as missing.
 
+## Online-only originals
+
+Originals in a cloud-synced folder (Dropbox, iCloud Drive, OneDrive, Google Drive) are often
+online-only: a placeholder that the sync client downloads when it is read. The import asks only the
+file's metadata whether it is one (`crates/engine/src/cloud_files.rs`: `SF_DATALESS` on macOS, the
+Cloud Files recall attributes on Windows; nothing, and no system call, on other systems), and does not
+read it: the photo is added from the catalog's record, like a missing original, but is not reported
+missing (the report counts these as `cloudOnly`). The bulk "Preparing photos in the background" preview build skips them too,
+and so do grid and filmstrip thumbnails: a thumbnail job for an online-only original (told on the
+worker, and only when no thumbnail is kept) only takes a thumbnail already in the cache
+(`RenderJob::cache_only`; a larger kept size, as Build Previews writes, is shrunk to the size asked for), and
+without one the cell shows a cloud ("Online only · no preview kept"). Preparing the neighbours of the photo
+open in the loupe (`prefetch_neighbours`) is not covered: it can still download an online-only neighbour.
+A photo's original is downloaded when it is opened, or when a preview build is asked for; the cells
+that showed the cloud are asked again when a build of previews ends, and a photo's own cell when it opens.
+
 ## Catalog backups
 
 Lightroom Classic backs a catalog up as `<catalog folder>/Backups/YYYY-MM-DD HHMM/<name>.zip`: one `.lrcat` (plus,
