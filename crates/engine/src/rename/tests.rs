@@ -637,6 +637,28 @@ fn undo_moves_the_stem_sidecar_as_the_rename_did() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Issue #4713 and #92: a photo alone with its stem in the library, renamed beside a raw of the new name while an
+/// uncatalogued file on disk (`a.tif`) still reads the stem sidecar, copies the packet under its own name instead
+/// of taking `a.xmp` away from that file.
+#[test]
+fn a_lone_photo_renamed_beside_a_raw_leaves_the_stem_sidecar_to_an_uncatalogued_file() {
+    let root = crate::tests_xmp::temp_dir("stem-share-lone-disk-sibling");
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.xmp", "shared edits"), ("b.dng", "raw")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &root.join("a.jpg").to_string_lossy())) }).unwrap();
+    let mut raw = file_photo(2, &root.join("b.dng").to_string_lossy());
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
+    let after = files_under(&root);
+    assert!(after.contains(&("b.jpg.xmp".to_string(), "shared edits".to_string())), "{after:?}");
+    assert!(after.contains(&("a.xmp".to_string(), "shared edits".to_string())), "a.tif keeps its sidecar: {after:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Issue #4713: a packet that went under its photo's own name when the photo was renamed beside a raw stays with
 /// the photo when it is renamed again (`a.jpg` → `b.jpg` beside `b.dng` → `c.jpg`), and undo takes it back step by step.
 #[test]
