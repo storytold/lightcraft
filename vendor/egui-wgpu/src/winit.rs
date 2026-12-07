@@ -38,6 +38,7 @@ struct SurfaceState {
 impl SurfaceState {
     fn select_output(
         &mut self,
+        viewport: ViewportId,
         render: &RenderState,
         caps: &wgpu::SurfaceCapabilities,
     ) -> Option<SurfaceOutput> {
@@ -56,7 +57,7 @@ impl SurfaceState {
             .update_windows(&self.surface.display_hdr_info(&render.adapter));
         #[cfg(not(windows))]
         let allow_hdr = true;
-        SurfaceOutput::for_hdr_scene(caps, allow_hdr)
+        SurfaceOutput::for_hdr_scene(caps, viewport, allow_hdr)
     }
 
     fn display_output(&self) -> crate::DisplayOutput {
@@ -85,9 +86,13 @@ struct SurfaceOutput {
 }
 
 impl SurfaceOutput {
-    fn for_hdr_scene(caps: &wgpu::SurfaceCapabilities, allow_hdr: bool) -> Option<Self> {
+    fn for_hdr_scene(
+        caps: &wgpu::SurfaceCapabilities,
+        viewport: ViewportId,
+        allow_hdr: bool,
+    ) -> Option<Self> {
         use wgpu::{SurfaceColorSpace as S, SurfaceColorSpaces as Cs, TextureFormat as F};
-        if allow_hdr {
+        if allow_hdr && viewport == ViewportId::ROOT {
             if let Some(format) = crate::preferred_hdr_framebuffer_format(caps) {
                 return Some(Self {
                     format,
@@ -295,7 +300,7 @@ impl Painter {
         if state.recreate_after.is_some() {
             return Ok(());
         }
-        let result = Self::configure_output(state, render, config);
+        let result = Self::configure_output(viewport, state, render, config);
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
             // Windows measurements and Wayland surface feedback survive swapchain changes.
@@ -318,6 +323,7 @@ impl Painter {
     }
 
     fn configure_output(
+        viewport: ViewportId,
         surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
@@ -349,7 +355,7 @@ impl Painter {
             .surface
             .get_capabilities(&render_state.adapter);
         let output = surface_state
-            .select_output(render_state, &caps)
+            .select_output(viewport, render_state, &caps)
             .ok_or(crate::WgpuError::NoSurfaceFormatsAvailable)?;
         let surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -822,6 +828,8 @@ impl Painter {
             return vsync_sec;
         };
 
+        let tracks_hdr = render_state.hdr_scene && viewport_id == ViewportId::ROOT;
+
         // Keep the window dimensions and textures until the new swapchain is ready.
         if surface_state
             .recreate_after
@@ -831,7 +839,11 @@ impl Painter {
                 Ok(surface) => {
                     surface_state.surface = surface;
                     surface_state.output = None;
-                    surface_state.hdr = Default::default();
+                    // The Wayland feedback object still belongs to this native window.
+                    #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
+                    {
+                        surface_state.hdr = Default::default();
+                    }
                     surface_state.capture = None;
                     surface_state.needs_reconfigure = true;
                     surface_state.recreate_after = None;
@@ -874,7 +886,7 @@ impl Painter {
         }
 
         #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
-        if render_state.hdr_scene {
+        if tracks_hdr {
             let monitor = window.current_monitor();
             if surface_state.monitor != monitor {
                 surface_state.monitor = monitor;
@@ -890,7 +902,7 @@ impl Painter {
             && surface_state.height > 0
             && surface_state.recreate_after.is_none()
             && !surface_state.needs_reconfigure
-            && render_state.hdr_scene
+            && tracks_hdr
             && surface_state
                 .checked_output
                 .is_none_or(|last| last.elapsed() >= hdr::REFRESH_INTERVAL)
@@ -900,7 +912,8 @@ impl Painter {
                 .surface
                 .get_capabilities(&render_state.adapter);
             surface_state.needs_reconfigure =
-                surface_state.select_output(render_state, &caps) != surface_state.output;
+                surface_state.select_output(viewport_id, render_state, &caps)
+                    != surface_state.output;
         }
         if surface_state.needs_reconfigure && surface_state.recreate_after.is_none() {
             let _ = Self::configure_surface(
@@ -915,7 +928,7 @@ impl Painter {
         #[cfg(windows)]
         let new_levels = false;
         #[cfg(not(windows))]
-        let new_levels = render_state.hdr_scene
+        let new_levels = tracks_hdr
             && surface_state.output.is_some_and(|output| {
                 surface_state.hdr.refresh(
                     window,
@@ -927,7 +940,7 @@ impl Painter {
         if new_levels {
             // Keep the last frame visible until the next paint installs the matching metadata.
             surface_state.needs_reconfigure = true;
-        } else if render_state.hdr_scene && viewport_id == ViewportId::ROOT {
+        } else if tracks_hdr {
             surface_state.publish_output(render_state);
         }
         let fresh_ui = std::mem::take(&mut surface_state.fresh_ui_needed);
@@ -949,7 +962,7 @@ impl Painter {
         };
         let capture_data = std::mem::take(&mut surface_state.pending_captures);
         let capture = !capture_data.is_empty();
-        if render_state.hdr_scene {
+        if tracks_hdr {
             self.context
                 .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
         }
@@ -994,7 +1007,10 @@ impl Painter {
                         // Finish an offscreen capture with this frame's format. Choose the new
                         // output and invalidate its capture pipeline together on the next paint.
                         surface_state.needs_reconfigure = true;
-                        surface_state.hdr = Default::default();
+                        #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
+                        {
+                            surface_state.hdr = Default::default();
+                        }
                         if viewport_id == ViewportId::ROOT {
                             *render_state.display_output.write() = Default::default();
                         }
@@ -1210,7 +1226,7 @@ mod tests {
 
     #[test]
     fn a_float_scene_follows_the_formats_of_each_monitor() {
-        use super::SurfaceOutput;
+        use super::{SurfaceOutput, ViewportId};
         use wgpu::{SurfaceColorSpace as S, SurfaceColorSpaces as Cs, TextureFormat as F};
         let mut caps = wgpu::SurfaceCapabilities {
             formats: vec![F::Bgra8Unorm],
@@ -1220,7 +1236,10 @@ mod tests {
             format: F::Bgra8Unorm,
             space: None,
         });
-        assert_eq!(SurfaceOutput::for_hdr_scene(&caps, true), sdr);
+        assert_eq!(
+            SurfaceOutput::for_hdr_scene(&caps, ViewportId::ROOT, true),
+            sdr
+        );
         for format in [F::Rgb10a2Unorm, F::Rgba16Float] {
             caps.format_capabilities = vec![wgpu::SurfaceFormatCapabilities {
                 format,
@@ -1234,7 +1253,10 @@ mod tests {
             } else {
                 sdr
             };
-            assert_eq!(SurfaceOutput::for_hdr_scene(&caps, true), expected);
+            assert_eq!(
+                SurfaceOutput::for_hdr_scene(&caps, ViewportId::ROOT, true),
+                expected
+            );
         }
         caps.format_capabilities
             .push(wgpu::SurfaceFormatCapabilities {
@@ -1242,22 +1264,31 @@ mod tests {
                 color_spaces: Cs::EXTENDED_SRGB_LINEAR,
             });
         assert_eq!(
-            SurfaceOutput::for_hdr_scene(&caps, true),
+            SurfaceOutput::for_hdr_scene(&caps, ViewportId::ROOT, true),
             Some(SurfaceOutput {
                 format: F::Rgba16Float,
                 space: Some(S::ExtendedSrgbLinear)
             })
         );
-        assert_eq!(SurfaceOutput::for_hdr_scene(&caps, false), sdr);
+        assert_eq!(
+            SurfaceOutput::for_hdr_scene(&caps, ViewportId::ROOT, false),
+            sdr
+        );
+        assert_eq!(
+            SurfaceOutput::for_hdr_scene(&caps, ViewportId::from_hash_of("secondary"), true),
+            sdr
+        );
         caps.formats = vec![F::Rgb10a2Unorm];
         assert_eq!(
-            SurfaceOutput::for_hdr_scene(&caps, false),
+            SurfaceOutput::for_hdr_scene(&caps, ViewportId::ROOT, false),
             Some(SurfaceOutput {
                 format: F::Rgb10a2Unorm,
                 space: None
             })
         );
-        assert!(SurfaceOutput::for_hdr_scene(&Default::default(), true).is_none());
+        assert!(
+            SurfaceOutput::for_hdr_scene(&Default::default(), ViewportId::ROOT, true).is_none()
+        );
     }
 
     #[test]
