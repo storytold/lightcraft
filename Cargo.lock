@@ -3269,6 +3269,7 @@ dependencies = [
  "profiling",
  "thiserror 2.0.21",
  "type-map",
+ "web-sys",
  "web-time",
  "wgpu",
  "wgpu-hal",

@@ -127,6 +127,10 @@ version = "0.30.13"
 optional = true
 default-features = false
 
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.web-sys]
+version = "0.3"
+features = ["Window"]
+
 [dev-dependencies.pollster]
 version = "1.0"
 
