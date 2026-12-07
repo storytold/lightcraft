@@ -945,7 +945,18 @@ impl Painter {
         }
         let fresh_ui = std::mem::take(&mut surface_state.fresh_ui_needed);
         if new_levels || fresh_ui {
-            self.context.request_repaint_of(viewport_id);
+            if !surface_state.pending_captures.is_empty()
+                && surface_state.width > 0
+                && surface_state.height > 0
+            {
+                // eframe already consumed the one-shot screenshot command for this paint.
+                self.context.send_viewport_cmd_to(
+                    viewport_id,
+                    egui::ViewportCommand::RequestPaintWhileHidden,
+                );
+            } else {
+                self.context.request_repaint_of(viewport_id);
+            }
         }
         let Some(output) = surface_state.output.filter(|_| !new_levels && !fresh_ui) else {
             render_state.queue.submit([]);
