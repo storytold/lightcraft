@@ -344,11 +344,14 @@ impl ExportOptions {
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
             }
         }
-        // rights are written with the metadata: under `none` they would silently do nothing
-        if obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::None)
+        // a rendered file takes its rights with the metadata: under `none` it embeds nothing, so they
+        // would silently do nothing. Original and DNG exports write the XMP packet whatever `metadata`
+        // says, so `rights` takes effect there; a format not known yet is judged when it exports.
+        if format.is_some_and(ExportFormat::is_rendered)
+            && obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::None)
             && obj.get("rights").and_then(Value::as_object).is_some_and(|r| r.values().any(|v| !v.is_null()))
         {
-            return Err(bad("`rights` has no effect with `metadata` none".into()));
+            return Err(bad("`rights` has no effect with `metadata` none: a rendered export then embeds no metadata (choose another `metadata` policy, or leave `rights` out; original and dng exports write `rights` to their XMP)".into()));
         }
         // issue #1952: a depth the format doesn't have would be written at the format's own depth
         if let (Some(format), Some(depth)) = (format, obj.get("bitDepth").and_then(whole)) {
