@@ -709,7 +709,52 @@ impl Ages {
 /// Held while one proxy is checked and (re)written, so Build Smart Previews and the opening look
 /// refresh ([`refresh_stale_smart_previews`]), on their own threads, never write the same file at once.
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SMART_WRITE: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, SmartWrite>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Weak registrations live only as long as a pending build. Discard cancels every writer of
+/// the same destination, including virtual copies, without holding the lock during decoding.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct SmartWrite {
+    cancelled: Vec<std::sync::Weak<AtomicBool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SmartWrite {
+    fn cancel(self) {
+        for cancelled in self.cancelled.into_iter().filter_map(|cancelled| cancelled.upgrade()) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_cancellations(jobs: &[SmartJob], action: SmartAction) -> Vec<Arc<AtomicBool>> {
+    // Include queued copies: a later job in this batch must not undo a discard either.
+    let cancellations: Vec<_> = jobs.iter().map(|_| Arc::new(AtomicBool::new(false))).collect();
+    if action != SmartAction::Discard {
+        let mut writers = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        writers.retain(|_, writer| {
+            writer.cancelled.retain(|cancelled| cancelled.strong_count() != 0);
+            !writer.cancelled.is_empty()
+        });
+        for ((_, path, _, _), cancelled) in jobs.iter().zip(&cancellations) {
+            writers.entry(path.clone()).or_default().cancelled.push(Arc::downgrade(cancelled));
+        }
+    }
+    cancellations
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn discard_smart_preview(dir: &std::path::Path, path: std::path::PathBuf) -> bool {
+    let mut writers = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(writer) = writers.remove(&path) {
+        writer.cancel();
+    }
+    let path = crate::smart::existing_file_path(dir, path);
+    std::fs::remove_file(path).is_ok()
+}
 
 /// What Build / Discard Smart Previews did.
 #[cfg(not(target_arch = "wasm32"))]
@@ -780,18 +825,20 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    for (id, path, source, ages) in jobs {
+    let cancellations = smart_cancellations(&jobs, action);
+    for ((id, path, source, ages), cancelled) in jobs.into_iter().zip(cancellations) {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
         // Read either the new shard or a pre-upgrade flat file.
         if action == SmartAction::Discard {
-            let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = crate::smart::existing_file_path(dir, path);
-            if std::fs::remove_file(&path).is_ok() {
+            if discard_smart_preview(dir, path) {
                 n.removed += 1;
             }
         } else {
+            if cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
             let existing = crate::smart::existing_file_path(dir, path.clone());
             let was_stale = if action == SmartAction::Refresh {
                 match crate::smart::checked_file_path(dir, path.clone()).and_then(|path| ages.stale_status(&path)) {
@@ -837,6 +884,9 @@ fn smart_run(
 
             if let Some(encoded) = encoded {
                 let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
                     break;
                 }
@@ -1339,12 +1389,70 @@ mod smart_provenance_tests {
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use lightcraft_preview::PreviewCache;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn temp(tag: &str) -> std::io::Result<std::path::PathBuf> {
         let dir = std::env::temp_dir().join(format!("lc-smart-provenance-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn discard_during_build_decode_prevents_recreation_but_allows_later_builds() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(temp("discard-during-build").unwrap());
+        for (name, present, discard) in [("damaged", true, true), ("missing-discarded", false, true), ("missing", false, false)] {
+            let path = dir.0.join(format!("{name}.lcsp"));
+            if present {
+                std::fs::write(&path, b"broken").unwrap();
+            }
+            let target = path.clone();
+            let folder = dir.0.clone();
+            let mut session = crate::Session::new();
+            let first = AtomicBool::new(true);
+            session.media.file_loader = Some(Arc::new(move |_, _, _| {
+                if discard && first.swap(false, Ordering::Relaxed) {
+                    // Decode runs outside SMART_WRITE: synchronously discard before it returns.
+                    let removed = smart_run(
+                        &folder,
+                        false,
+                        SmartAction::Discard,
+                        &PreviewCache::memory(1 << 20),
+                        &Default::default(),
+                        vec![(PhotoId(2), target.clone(), None, Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })],
+                        None,
+                    )?;
+                    assert_eq!(removed.removed, usize::from(present));
+                    assert!(!target.exists());
+                }
+                Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))
+            }));
+            let origin = Source::File { path: dir.0.join("original.arw").to_string_lossy().into_owned() };
+            let build = |session: &mut crate::Session| {
+                let jobs = [PhotoId(1), PhotoId(3)]
+                    .into_iter()
+                    .map(|id| {
+                        let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
+                        (id, path.clone(), Some(source), Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })
+                    })
+                    .collect();
+                smart_run(&dir.0, false, SmartAction::Build, &PreviewCache::memory(1 << 20), &Default::default(), jobs, None).unwrap()
+            };
+            let counts = build(&mut session);
+            assert!(counts.failed.is_empty());
+            assert_eq!(path.exists(), !discard, "discard must survive completion of an older build");
+            assert_eq!(counts.built, if discard { 0 } else { 2 });
+            // Cancellation belongs to the in-flight write, not to future builds of this path.
+            session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))));
+            assert_eq!(build(&mut session).built, 2);
+            assert!(crate::smart::is_valid(&path));
+        }
     }
 
     #[test]
