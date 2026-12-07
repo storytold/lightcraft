@@ -107,7 +107,8 @@ fn log_still_on(still_on: &[&str]) {
     }
 }
 
-/// The notice for the keys [`install`] could not switch off, in the user's language: the rows of
+/// The notice for the keys [`install`] could not switch off, or that [`held_on_outside`] finds held
+/// on in a `--memory` session, in the user's language: the rows of
 /// LightCraft's menu bar that AppKit's own row now sits beside. None when every row is off.
 pub fn still_on_notice(still_on: &[&str]) -> Option<String> {
     use lightcraft_ui_egui::i18n::tr;
