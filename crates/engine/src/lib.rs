@@ -16,12 +16,15 @@
 extern crate lightcraft_denoise_core as lightcraft_denoise;
 
 pub mod activity;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent_settings;
 pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
 pub mod availability;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
+pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;

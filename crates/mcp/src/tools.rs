@@ -84,7 +84,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_list",
             "List commands",
-            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id is also callable as tool `cmd_<id with . replaced by _>` or via command_run.",
+            "Every command (engine + UI when connected) with id, label, menu, shortcut, parameter doc and whether it is enabled now. Each id runs through command_run, and is also a tool `cmd_<id with . replaced by _>` when the server lists command tools.",
             json!({
                 "filter": {"type": "string", "description": "Only commands whose id or label contains this text (case-insensitive)"},
                 "enabled_only": {"type": "boolean", "description": "Only commands that are enabled now"}
@@ -190,7 +190,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "apply_preset",
             "Apply preset",
-            "Apply a develop preset (ids from cmd_presets_list) to the selection or `ids`, at `amount` percent (0..200, default 100).",
+            "Apply a develop preset (ids from the presets.list command) to the selection or `ids`, at `amount` percent (0..200, default 100).",
             json!({"preset": {"type": "string", "description": "Preset id"}, "amount": {"type": "number"}, "ids": ids_schema("Photo ids (default: selection)")}),
             &["preset"],
         ),
@@ -323,6 +323,9 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             ),
         ]);
     }
+    // where the agent opens and saves files (the same tool in every Craft app)
+    #[cfg(not(target_arch = "wasm32"))]
+    v.push(tool(craft_control::agents::FOLDERS_TOOL, "Agent folders", craft_control::agents::FOLDERS_TOOL_DESCRIPTION, json!({}), &[]));
     for t in &mut v {
         if let Some(schema) = t["name"].as_str().and_then(output_schema) {
             t["outputSchema"] = schema;
@@ -699,18 +702,26 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     }
 }
 
-/// A user-given `path` to save to must not be a photo's original (or its sidecar).
-fn check_save_path(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
-    match args.get("path").and_then(Value::as_str) {
-        Some(p) => exec(b, "export.checkTarget", json!({"path": p})).map(|_| ()),
-        None => Ok(()),
-    }
+/// A user-given `path` to save to must not be a photo's original (or its sidecar). The path is made
+/// absolute here, against this process's working directory (where the save happens), and that same
+/// path is what the desktop checks and what is written: a relative one would otherwise be checked
+/// against the desktop's folder and written against ours.
+fn check_save_path(b: &mut dyn Backend, args: &Value) -> Result<Option<String>, String> {
+    let Some(p) = args.get("path").and_then(Value::as_str) else { return Ok(None) };
+    let abs = std::path::absolute(p)
+        .map_err(|e| format!("{p}: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "cannot save relative to a non-UTF-8 working directory; pass an absolute path".to_string())?;
+    exec(b, "export.checkTarget", json!({"path": abs}))?;
+    Ok(Some(abs))
 }
 
 fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
-    if let Err(e) = check_save_path(b, args) {
-        return ToolResult::error(e);
-    }
+    let save_to = match check_save_path(b, args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(e),
+    };
     let size = args.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(16, 4096);
     let id = match args.get("id").and_then(Value::as_u64) {
         Some(id) => Some(id),
@@ -731,13 +742,14 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
     };
     let mut meta = meta;
     meta["id"] = json!(id);
-    image_result(&tmp.file, None, args.get("format").and_then(Value::as_str).unwrap_or("png"), args.get("path").and_then(Value::as_str), meta)
+    image_result(&tmp.file, None, args.get("format").and_then(Value::as_str).unwrap_or("png"), save_to.as_deref(), meta)
 }
 
 fn screenshot(b: &mut dyn Backend, args: &Value) -> ToolResult {
-    if let Err(e) = check_save_path(b, args) {
-        return ToolResult::error(e);
-    }
+    let save_to = match check_save_path(b, args) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::error(e),
+    };
     let tmp = match TempPng::new("screenshot") {
         Ok(t) => t,
         Err(e) => return ToolResult::error(e),
@@ -748,7 +760,7 @@ fn screenshot(b: &mut dyn Backend, args: &Value) -> ToolResult {
             &tmp.file,
             Some(args.get("maxSize").and_then(Value::as_u64).unwrap_or(1600).clamp(64, 8192) as u32),
             args.get("format").and_then(Value::as_str).unwrap_or("png"),
-            args.get("path").and_then(Value::as_str),
+            save_to.as_deref(),
             meta,
         ),
         Err(e) => ToolResult::error(e),
@@ -817,6 +829,8 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult 
         return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
     }
     match name {
+        #[cfg(not(target_arch = "wasm32"))]
+        craft_control::agents::FOLDERS_TOOL => ToolResult::json(b.agent_folders()),
         "command_list" => {
             let filter = s("filter").unwrap_or("").to_lowercase();
             let enabled_only = args.get("enabled_only").and_then(Value::as_bool).unwrap_or(false);

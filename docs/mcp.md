@@ -6,12 +6,15 @@ stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are
 server lives in `crates/mcp` (`lightcraft-mcp`, layer L5) and is hand-written: no async runtime,
 no C dependencies.
 
-It runs in one of two modes:
+It runs in one of these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Headless** (default) | `lightcraft-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Open window** | `lightcraft-cli mcp [--when-closed launch\|headless\|error]` | While the open LightCraft window accepts agents (Settings › AI Agents shows whether it does), each tool call goes to it, found by itself: no port, token or flag in the client's configuration. Otherwise a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
+| **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
+| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
+
+The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -20,10 +23,13 @@ is open in one program at a time (`catalog.lock` in the library folder): while t
 it open, `--library` on the same folder fails with "This library is already open in LightCraft
 (process N …)" — use connect mode to work with the running app instead;
 `--demo` starts the headless session with the procedurally generated demo library;
-`--compact` lists only the helper tools (see below). In connect mode the server starts even when
+`--command-tools` also lists one tool per command (see below; by default only the helper tools are
+listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
-Until it first reaches the app, the command tools are missing from `tools/list`; the server
-announces them with `notifications/tools/list_changed` once it does.
+With `--command-tools`, an initial `tools/list` while the app is offline contains only helper tools.
+The server does not poll while idle. After the app starts, request `tools/list` again to get the full list,
+or allow the next `tools/call` or `resources/read` request to trigger the connection check. A successful check after an incomplete list
+can send `notifications/tools/list_changed`, telling the client to refresh its list.
 A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
 idle-close notice came back in its place (the app closed the idle connection without reading it; see
 [control-protocol.md](control-protocol.md)). If the connection drops after a request
@@ -37,6 +43,41 @@ as a pre-dispatch refusal (for example, too many control connections); the next 
 
 Logs go to stderr; stdout carries only protocol messages.
 
+## Agents in the open window
+
+While the desktop app accepts agents in its window (Settings › AI Agents shows whether it does and on which
+port), it:
+
+- serves its control channel for agents on `127.0.0.1` (Settings › AI Agents › Control Port; 0, the default,
+  picks a free port), with a token kept in its settings folder (`agent-control.token`, readable by its owner only);
+- publishes where in `agent-connection.json` beside it, which `lightcraft-cli mcp` reads on every tool call, so
+  the app may start, quit or change port while the MCP client stays connected;
+- stops the server and removes the file as soon as it stops accepting agents, without a restart. A file a crashed
+  launch left behind is removed at the next start.
+
+The CLI signs in with a challenge handshake: the app first proves it holds the token, and the token itself
+never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
+requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
+replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+
+While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
+(`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
+error that tells the agent to ask you to open it. A session that went headless stays headless, so the library
+doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
+
+`lightcraft --control PORT` keeps its own server for the whole run, which connect mode reaches; Settings › AI
+Agents then says the launch options manage the connection. LightCraft Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
+connection for them.
+
+Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input
+(an agent's click or typing) is not saved. The folders there are what the `agent_folders` tool tells the
+agent (empty: `Documents/ArtCraft/Agents/LightCraft`). LightCraft doesn't hold an agent to them yet, on any
+path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
+type the path.
+
+LightCraft writes no MCP client configuration itself: add `lightcraft-cli mcp` to your client as below. To drive
+a window that doesn't accept agents, start it with `lightcraft --control 7980` and use connect mode.
+
 ## Wiring it into a client
 
 Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/lightcraft-cli`).
@@ -47,7 +88,10 @@ Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/l
 # headless, with a folder of photos imported at start
 claude mcp add lightcraft -- /path/to/lightcraft/target/release/lightcraft-cli mcp ~/Pictures/shoot
 
-# or: drive the running desktop app (start it with `lightcraft --control 7980`)
+# or: the open desktop app, while it accepts agents
+claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp
+
+# or: a desktop app started with `lightcraft --control 7980`
 claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp --connect 127.0.0.1:7980
 ```
 
@@ -58,7 +102,7 @@ Or check a project-scoped `.mcp.json` into your repo:
   "mcpServers": {
     "lightcraft": {
       "command": "/path/to/lightcraft/target/release/lightcraft-cli",
-      "args": ["mcp", "--connect", "127.0.0.1:7980"]
+      "args": ["mcp"]
     }
   }
 }
@@ -76,14 +120,17 @@ Register the CLI's stdio server with Codex using its **absolute** installed path
 # Headless: a persistent library whose edits survive MCP restarts.
 codex mcp add lightcraft -- "/absolute/path/lightcraft-cli" mcp --library "/absolute/path/library"
 
-# Live desktop: start the app on the matching loopback port first.
+# Live desktop: the open window, while it accepts agents.
+codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
+
+# Live desktop on a loopback port: start the app first, on the matching port.
 "/absolute/path/LightCraft.app/Contents/MacOS/LightCraft" --library "/absolute/path/library" --control 7980
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
 Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and reconnects after the
-app restarts. An external library path keeps the catalog on that drive. Copy/move imports
+the desktop app. The open-window and connect modes edit the window's actual library and find
+the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
 default to the library's `Originals/` folder; add-mode imports keep the originals at their
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
@@ -102,7 +149,7 @@ The release packages ship `lightcraft-cli` alongside the desktop app, so no buil
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightCraft\lightcraft-cli.exe` by default (`C:\Program Files\ArtCraft\LightCraft\lightcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightcraft-cli` |
-| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app, so ArtCraft Launcher finds it), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
+| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
@@ -133,7 +180,8 @@ During development you can also point the client at `cargo run --release -p ligh
 ## Shared core tools
 
 These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
-They are listed in both full and compact mode; existing documented helpers remain listed too.
+They are listed with or without `--command-tools`; existing documented helpers remain listed too.
+The older `list_commands` and `run_command` names remain callable but are not advertised.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -166,6 +214,8 @@ Generated `cmd_*` tools and nested command params remain free-form: the registry
 parameter docs, not machine-readable schemas. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
+`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
+Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
 
 `import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
@@ -192,10 +242,11 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
-| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
+| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
 | `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -203,7 +254,7 @@ replace the selection with that one photo and make it active. Without `id`,
 `get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
 selected photo, and `export` uses the selection for batch export, as above.
 
-### Connect mode only
+### Open-window and connect modes only
 
 | Tool | Does |
 |---|---|
@@ -219,13 +270,13 @@ In headless mode these return a tool error explaining how to start the app.
 
 ### One tool per command
 
-Everything is a command in LightCraft, so `tools/list` also contains one tool per entry of the
-command registry (engine commands, plus the app's UI commands such as `view.detail` when
+Everything is a command in LightCraft. With `--command-tools`, `tools/list` also contains one tool per
+entry of the command registry (engine commands, plus the app's UI commands such as `view.detail` when
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `command_list`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `command_run`
-still reaches every command.
+JSON params (documented in each tool's description and by `command_list`). Per-command tools are
+not advertised by default, but `command_run` still reaches every command. When both flags are
+passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
 zoom to fill, stroke border, cast shadow, backdrop colour, colour wash, background image; saved with
@@ -254,7 +305,7 @@ A raw LightCraft couldn't decode when it was imported is shown from its embedded
 (`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
-`cmd_library_recheckPreviewOnly` (`{all: true}` ignores the version stamps, e.g. to test a decoder
+`command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
 
@@ -366,7 +417,7 @@ can add what](apple-photos.md#how-it-works).
 ## Export progress and cancellation
 
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
-calls report photo-count progress when `params._meta.progressToken` is a string or number.
+(listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
 means no notifications. `ping` is answered at photo boundaries; other requests wait in order
 until the export ends. EOF lets a pending export finish and preserves queued requests.

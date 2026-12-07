@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### AI agents in the open window
+- While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
+  port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
+  and `lightcraft-cli mcp --connect PORT` reaches it as before. LightCraft Nightly takes no agents in its window
+  this way. The new Settings ▸ AI Agents page shows the connection and sets the port, the folders the agent is told
+  to use and what happens while LightCraft is closed (issue #5139).
+
 ### Local folders forget untouched raws again
 - Raws you only browsed under Local with LightCraft 0.2.0 or older, and never changed, are forgotten again once their
   folder hasn't been browsed for the days set in Settings ▸ Performance ▸ Forget unchanged photos (issue #4255):

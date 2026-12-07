@@ -5690,6 +5690,7 @@ name = "lightcraft"
 version = "0.22.0"
 dependencies = [
  "chrono",
+ "craft",
  "craft-nightly",
  "craft-update 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "eframe",
@@ -5847,6 +5848,7 @@ version = "0.22.0"
 dependencies = [
  "ab_glyph",
  "chrono",
+ "craft-control",
  "craft-docpath 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)",
  "craft-heif",
  "craft-jxl",
@@ -5988,6 +5990,8 @@ dependencies = [
 name = "lightcraft-mcp"
 version = "0.22.0"
 dependencies = [
+ "craft-automation",
+ "craft-control",
  "craft-mime",
  "lightcraft-codecs",
  "lightcraft-engine",
