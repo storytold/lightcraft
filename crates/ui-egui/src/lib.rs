@@ -168,6 +168,8 @@ pub struct LightcraftApp {
     /// Set by the host when the window is HDR (and HDR display is on): HDR edits' loupe renders
     /// carry their HDR rendition and are painted through it ([`hdr_view`]).
     pub hdr_presenter: Option<Box<dyn hdr_view::HdrPresenter>>,
+    /// Effective startup override from the desktop host, when set.
+    pub hdr_display_override: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
     /// Shortcuts the native menu bar currently handles (`Cmd+Z`, `G`…): the egui shortcut handler

@@ -14,7 +14,11 @@ pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: 
         (false, true) => "This window isn't HDR (no HDR display or system support, or turned on since the start: restart).",
         (false, false) => "Applies after a restart.",
     };
-    hint(ui, t, hdr_status);
+    if app.hdr_display_override.is_some_and(|value| value != app.ui.settings.hdr_display) {
+        hint(ui, t, "Remove LIGHTCRAFT_HDR_DISPLAY and restart to apply this setting.");
+    } else {
+        hint(ui, t, hdr_status);
+    }
     #[cfg(target_os = "linux")]
     hint(ui, t, "Off by default on Linux: HDR display needs a native Wayland window, which can't take files dragged in from the file manager.");
 }

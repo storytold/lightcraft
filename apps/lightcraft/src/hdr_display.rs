@@ -26,14 +26,12 @@ fn output_status(wanted: bool, output: Option<(TextureFormat, Option<SurfaceColo
     }
 }
 
-/// Whether to ask for an HDR (scRGB) window surface (LR-VIEW-HDR-DISPLAY, taken when offered; see
-/// lightcraft-hdr-display): `LIGHTCRAFT_HDR_DISPLAY` `0` / `1` (`env`) wins over the preference
-/// (`setting`; off on Linux until turned on).
-pub fn surface_wanted(env: Option<&str>, setting: bool) -> bool {
+/// Read the optional HDR window preference from LIGHTCRAFT_HDR_DISPLAY.
+pub fn surface_override(env: Option<&str>) -> Option<bool> {
     match env.map(str::trim) {
-        Some(s) if ["0", "off", "false", "no"].iter().any(|v| s.eq_ignore_ascii_case(v)) => false,
-        Some(s) if ["1", "on", "true", "yes"].iter().any(|v| s.eq_ignore_ascii_case(v)) => true,
-        _ => setting,
+        Some(s) if ["0", "off", "false", "no"].iter().any(|v| s.eq_ignore_ascii_case(v)) => Some(false),
+        Some(s) if ["1", "on", "true", "yes"].iter().any(|v| s.eq_ignore_ascii_case(v)) => Some(true),
+        _ => None,
     }
 }
 
@@ -97,16 +95,14 @@ mod tests {
     }
 
     #[test]
-    fn the_hdr_surface_follows_the_variable_then_the_setting() {
+    fn the_environment_overrides_only_recognized_values() {
         for off in ["0 ", "off", "FALSE", " No"] {
-            assert!(!surface_wanted(Some(off), true), "{off}");
+            assert_eq!(surface_override(Some(off)), Some(false), "{off}");
         }
         for on in ["1 ", "ON", "true", " yes"] {
-            assert!(surface_wanted(Some(on), false), "{on}");
+            assert_eq!(surface_override(Some(on)), Some(true), "{on}");
         }
-        for setting in [true, false] {
-            assert_eq!(surface_wanted(None, setting), setting);
-            assert_eq!(surface_wanted(Some("x"), setting), setting);
-        }
+        assert_eq!(surface_override(None), None);
+        assert_eq!(surface_override(Some("x")), None);
     }
 }

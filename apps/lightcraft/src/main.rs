@@ -578,10 +578,9 @@ fn main() -> eframe::Result {
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
         window_gpu::choose(&win_files, compose_window);
     // HDR display (LR-VIEW-HDR-DISPLAY): ask for an HDR (scRGB) surface, taken when offered
-    let hdr_display = hdr_display::surface_wanted(
-        std::env::var("LIGHTCRAFT_HDR_DISPLAY").ok().as_deref(),
-        prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display),
-    );
+    let hdr_override = hdr_display::surface_override(std::env::var("LIGHTCRAFT_HDR_DISPLAY").ok().as_deref());
+    let hdr_display =
+        hdr_override.unwrap_or_else(|| prefs.as_ref().map_or(lightcraft_ui_egui::state::HDR_DISPLAY_DEFAULT, |u| u.settings.hdr_display));
     wgpu_options.prefer_hdr = hdr_display;
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
@@ -666,6 +665,7 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
+                app.hdr_display_override = hdr_override;
                 app.hdr_presenter = hdr_presenter.map(|h| Box::new(h) as Box<dyn lightcraft_ui_egui::hdr_view::HdrPresenter>);
                 app.notices.extend(prefs_warning);
                 app.notices.extend(launch_notices);

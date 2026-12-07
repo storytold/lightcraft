@@ -72,6 +72,7 @@ impl LightcraftApp {
             integrated_titlebar: false,
             window_movable: None,
             hdr_presenter: None,
+            hdr_display_override: None,
             native_menu: false,
             native_shortcuts: Default::default(),
             recording_shortcut: None,
