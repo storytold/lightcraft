@@ -14,6 +14,11 @@ craft-cms-profile = { package = "craft-cms", git = "https://github.com/storytold
 craft-plist = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 craft-pdf-print = { package = "craft-pdf", git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39", default-features = false, features = ["write-raster"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4", default-features = false, features = ["ui", "window", "keymap"] }
+# Agents in the open window: the agent settings, the ArtCraft Launcher's switch, the connection file
+# and the CLI's live client, shared by every Craft app. At `craft`'s rev, so they are its crates.
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4", features = ["agents"] }
+# The challenge sign-in to the window's agent server (`craft_automation::security`; no egui without `ui`).
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4" }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 # Canon CRW decoder shared with the other Craft apps
 craft-crw = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }

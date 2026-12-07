@@ -105,6 +105,15 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "preset".into() } else { out }
 }
 
+/// `base` if `taken` doesn't hold it, else the first free of `base-2`, `base-3`…: a preset id no
+/// other preset has (#4903).
+pub fn free_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2u64..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap_or_else(|| base.to_string())
+}
+
 /// Serialise presets as a `.lcpreset` file (favourite/built-in flags are not exported).
 pub fn to_lcpreset(presets: &[Preset]) -> String {
     let presets = presets.iter().map(|p| Preset { favorite: false, builtin: false, ..p.clone() }).collect();
