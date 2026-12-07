@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Filter, Photo, PhotoId, Source};
+use crate::{Filter, Photo, PhotoId, Source, Stack};
 
 /// A camera preset's keyword list written as one `dc:subject` item, a keyword a line, is one
 /// keyword a line; names stay one line wherever they are drawn.
@@ -316,6 +316,57 @@ fn purging_takes_unused_keywords_off_the_list() {
     c.apply(op).unwrap();
     assert_eq!(listed(&c).iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["travel", "travel|italy"]);
     assert_eq!(tree_paths(&c.keyword_tree()), [("travel".to_string(), 1), ("travel|italy".to_string(), 1)]);
+}
+
+/// `is_under` answers as the folding comparison does, whether both paths are ASCII (compared
+/// byte by byte) or not (a letter's case can change its length, and the Kelvin sign folds to `k`).
+#[test]
+fn is_under_matches_the_folding_comparison() {
+    fn reference(k: &str, parent: &str) -> bool {
+        let (k, p) = (k.to_lowercase(), parent.to_lowercase());
+        k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
+    }
+    let pairs = [
+        ("Travel", "travel"),
+        ("TRAVEL|Italy", "travel"),
+        ("travelling", "travel"),
+        ("trav", "travel"),
+        ("travel", ""),
+        ("|x", ""),
+        ("", ""),
+        ("k|x", "\u{212A}"),
+        ("\u{212A}|x", "K"),
+        ("STRAẞE|nord", "straße"),
+        ("ßa", "ẞA"),
+        ("a|b|c", "a|b"),
+        ("a|bc", "a|b"),
+    ];
+    for (k, p) in pairs {
+        assert_eq!(is_under(k, p), reference(k, p), "{k:?} under {p:?}");
+    }
+    assert!(is_under("TRAVEL|Italy", "travel"));
+    assert!(is_under("k|x", "\u{212A}"));
+    assert!(is_under("\u{212A}|x", "K"));
+    assert!(!is_under("travelling", "travel"));
+    assert!(!is_under("trav", "travel"));
+}
+
+/// Purging matches keywords whatever their case and keeps the upper levels of a keyword a photo
+/// carries, also where a letter's case changes its length.
+#[test]
+fn purging_keeps_the_levels_of_used_keywords_whatever_the_case() {
+    let deep = format!("Deep|{}", (0..200).map(|i| format!("l{i}")).collect::<Vec<_>>().join("|"));
+    let (mut c, _) = lib(&[&["Travel|ITALY"], &["straße|nord"], &[deep.as_str()]]);
+    for path in ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "travel|spain", "Straße|süd", "deep", "DEEP|L0|L1", "deep|other"] {
+        c.apply(Op::SetKeyword { path: path.into(), info: Some(KeywordInfo::default()) }).unwrap();
+    }
+    let op = c.purge_unused_keywords_ops();
+    c.apply(op).unwrap();
+    let mut left: Vec<String> = listed(&c).into_iter().map(|(p, _)| p).collect();
+    left.sort();
+    let mut want: Vec<String> = ["travel", "travel|italy", "STRAẞE", "STRAẞE|nord", "deep", "DEEP|L0|L1"].map(String::from).to_vec();
+    want.sort();
+    assert_eq!(left, want);
 }
 
 /// Renaming matches names whatever their case, also where a letter's case changes its length
@@ -861,4 +912,107 @@ fn many_synonyms_are_gathered_once_each_in_order() {
     let file = c.keyword_list_text();
     assert_eq!(file.text.lines().count(), N + 2);
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+}
+
+#[test]
+fn suggestions_read_the_library_as_it_is_now() {
+    // suggestions work off the keyword index: an applied change is what the next
+    // ask sees, whatever was asked before it
+    let (mut c, ids) = lib(&[&["sunset"], &["sunset", "beach"]]);
+    assert_eq!(c.keyword_suggestions(&kws(&c, ids[0]), "", 5), ["beach"]);
+    let add = |c: &mut Catalog| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a.jpg", "JPEG", 3, 2, "2026-01-01");
+        p.meta.keywords = vec!["mountain".into()];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let added = [add(&mut c), add(&mut c), add(&mut c)];
+    let s = c.keyword_suggestions(&["sunset".into()], "", 5);
+    assert_eq!(s.first().map(String::as_str), Some("beach"), "{s:?}: what appears with sunset stays first");
+    assert!(s.contains(&"mountain".to_string()), "{s:?}: a new photo's keyword counts");
+    for id in added {
+        c.apply(Op::RemovePhoto { id }).unwrap();
+    }
+    let s = c.keyword_suggestions(&["sunset".into()], "", 5);
+    assert!(!s.contains(&"mountain".to_string()), "{s:?}: a removed photo's keyword is gone");
+    // keyword edits are what the next ask sees too: a rename is a batch of SetMeta ops, a created
+    // keyword an Op::SetKeyword
+    let op = c.rename_keyword_ops("sunset", "Dusk").unwrap();
+    c.apply(op).unwrap();
+    let s = c.keyword_suggestions(&["Dusk".into()], "", 5);
+    assert_eq!(s, ["beach"], "{s:?}: a rename is what the next ask sees");
+    c.apply(Op::SetKeyword { path: "harbor".into(), info: Some(KeywordInfo::default()) }).unwrap();
+    let s = c.keyword_suggestions(&["sunset".into()], "har", 5);
+    assert_eq!(s, ["harbor"], "{s:?}: a created keyword is what the next ask sees");
+    // a batch that fails part way and cannot be rolled back whole leaves the library partly as
+    // the batch made it: the photo the rollback put back is counted, and finishing the rollback
+    // is what the next ask sees
+    let stack = c.alloc_stack_id();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[0], ids[1]], collapsed: false } }).unwrap();
+    let torn =
+        Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+    let Err(CatalogError::PartlyApplied { remaining, .. }) = c.apply(torn) else { panic!("expected a partly applied batch") };
+    assert_eq!(c.keywords(), vec![("Dusk".to_string(), 2), ("beach".to_string(), 1)], "the photo the rollback put back is counted");
+    c.apply(*remaining).unwrap();
+    let s = c.keyword_suggestions(&["Dusk".into()], "", 5);
+    assert_eq!(s.first().map(String::as_str), Some("beach"), "{s:?}: finishing the rollback is what the next ask sees");
+}
+
+#[test]
+fn keyword_counts_stay_per_application_and_sorted() {
+    // keywords() is the index's count table: every application counts, spellings apart, by name
+    let (c, _) = lib(&[&["beach", "Sunset"], &["sunset", "beach", "beach"]]);
+    assert_eq!(c.keywords(), vec![("Sunset".to_string(), 1), ("beach".to_string(), 3), ("sunset".to_string(), 1)]);
+}
+
+/// A letter `is_uppercase` misses but `to_lowercase` changes (titlecase ǅ) still counts: its
+/// co-occurrence lands on its row, ahead of a keyword one more photo has.
+#[test]
+fn a_titlecase_letter_still_co_occurs() {
+    let (c, _) = lib(&[&["solo"], &["solo", "ǅarbour"], &["solo", "beach"], &["sand", "sand"]]);
+    let s = c.keyword_suggestions(&["solo".into()], "", 3);
+    assert_eq!(s, ["beach", "ǅarbour", "sand"], "{s:?}");
+}
+
+/// Spellings that differ only in case are one suggestion, offered as the library writes it
+/// most, carrying the count of them all.
+#[test]
+fn spellings_that_differ_only_in_case_are_one_suggestion() {
+    let (c, _) = lib(&[&["solo"], &["solo", "sunset"], &["solo", "sunset"], &["solo", "Sunset"]]);
+    let s = c.keyword_suggestions(&["solo".into()], "", 5);
+    assert_eq!(s.iter().filter(|k| k.eq_ignore_ascii_case("sunset")).count(), 1, "{s:?}: one offer for the keyword");
+    assert!(s.contains(&"sunset".to_string()), "{s:?}: offered as the library writes it most");
+}
+
+/// A keyword the library spells several ways ranks by the photos of all its spellings
+/// together: against an equally co-occurring keyword on fewer photos, it offers first.
+#[test]
+fn a_keyword_ranks_by_every_spelling_together() {
+    let (c, _) = lib(&[
+        &["solo"],
+        &["solo", "sunset"],
+        &["solo", "Sunset"],
+        &["solo", "beach"],
+        &["solo", "beach"],
+        &["beach"],
+        &["sunset"],
+        &["Sunset"],
+        &["sail"],
+        &["sail"],
+        &["sail"],
+    ]);
+    let s = c.keyword_suggestions(&["solo".into()], "", 2);
+    assert!(s.first().is_some_and(|k| k.eq_ignore_ascii_case("sunset")), "{s:?}: four photos carry it, three carry beach");
+    let s = c.keyword_suggestions(&["solo".into()], "s", 1);
+    assert!(s.first().is_some_and(|k| k.eq_ignore_ascii_case("sunset")), "{s:?}: the prefix ranks by every spelling too");
+}
+
+/// A photo counts a group once, however many keywords it carries of it and in whatever
+/// spellings: a keyword one photo carries in two spellings ranks with one two photos carry.
+#[test]
+fn suggestions_count_a_photo_once_in_whatever_spellings() {
+    let (c, _) = lib(&[&["solo"], &["solo", "sunset", "Sunset"], &["solo", "beach"], &["beach"]]);
+    let s = c.keyword_suggestions(&["solo".into()], "", 2);
+    assert_eq!(s.first().map(String::as_str), Some("beach"), "{s:?}: one photo carrying two spellings counts its group once");
 }

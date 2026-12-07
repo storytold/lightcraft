@@ -108,7 +108,10 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
     let full = p.width.max(p.height) as usize;
     let e = edge.unwrap_or(full).min(full.max(1)).max(1);
     let thumb = THUMB_SIZES[THUMB_SIZES.len() - 1];
-    let (view, grid) = (s.loupe_job(id, e, e, true), s.thumb_job(id, thumb));
+    // (a build renders an online-only original too: it was asked for, or the background preparation, which leaves
+    // those photos alone, decided so; the grid's own thumbnail jobs only read the cache)
+    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: None, ..j });
+    let view = s.loupe_job(id, e, e, true);
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
     if e >= thumb { view.into_iter().chain(grid).collect() } else { grid.into_iter().chain(view).collect() }
@@ -479,6 +482,16 @@ pub(crate) mod test_gate {
 /// One photo's work in a build: its id and its render jobs ([`jobs_for`]).
 type PhotoJobs = (u64, Vec<RenderJob>);
 
+/// The photo's original is an online-only placeholder of a cloud folder ([`crate::cloud_files`]):
+/// the background preparation leaves it alone, since reading it downloads it. It is rendered when
+/// it is shown, or by a build asked for.
+fn online_only(jobs: &[RenderJob]) -> bool {
+    jobs.first().is_some_and(|j| match &j.origin {
+        lightcraft_catalog::Source::File { path } => crate::cloud_files::path_is_placeholder(std::path::Path::new(path)),
+        _ => false,
+    })
+}
+
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
 /// Getting photos ready).
@@ -504,7 +517,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if !force && already_built(&photo_jobs) {
+            if (!force && already_built(&photo_jobs)) || (state.background && online_only(&photo_jobs)) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
             } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not
@@ -1121,12 +1134,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Background Preparation",
             [],
             None,
-            "{settings?: partial {culling?, library?, develop?}, library?: bool (this library's own settings; else the app-wide ones), reset?: bool (this library goes back to the app-wide settings)} → as prefs.backgroundPrep",
+            "{settings?: partial {culling?, library?, develop?} (unknown fields rejected), library?: bool (this library's own settings; else the app-wide ones), reset?: bool (requires an open library and cannot be combined with settings)} → as prefs.backgroundPrep",
             always,
             |s, p| {
                 const C: &str = "prefs.setBackgroundPrep";
-                let library = p.get("library").and_then(Value::as_bool).unwrap_or(false);
-                if p.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                let library = match p.get("library") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(bad(C, "library must be a boolean")),
+                    None => false,
+                };
+                let reset = match p.get("reset") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(bad(C, "reset must be a boolean")),
+                    None => false,
+                };
+                if reset {
+                    if p.get("settings").is_some() {
+                        return Err(bad(C, "settings cannot be combined with reset"));
+                    }
+                    if s.library.is_none() {
+                        return Err(bad(C, "no library is open"));
+                    }
                     s.clear_library_prep()?;
                     return Ok(s.prep_json());
                 }
