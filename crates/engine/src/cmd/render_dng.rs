@@ -45,6 +45,8 @@ pub struct Plan {
     opts: ExportOptions,
     /// The photo each of `items` renders, in order.
     photos: Vec<PhotoId>,
+    /// The file name of each of `photos`, for a failure reported without a render.
+    names: Vec<String>,
     /// Photos refused before anything was rendered: `{photo, file, error}`.
     refused: Vec<Value>,
 }
@@ -73,13 +75,13 @@ impl Plan {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, &str),
     ) -> Rendered {
-        let Plan { items, opts, photos, refused } = self;
+        let Plan { items, opts, photos, names, refused } = self;
         let exists = |path: &str| std::path::Path::new(path).exists();
         let files = crate::export::run_batch(items, &opts, &Destination::default(), write, &exists, false, &mut |done, name| {
             progress(done, name);
             !cancel.load(Ordering::Relaxed)
         });
-        let files = files.unwrap_or_else(|e| photos.iter().map(|id| json!({"photo": id.0, "error": e})).collect());
+        let files = files.unwrap_or_else(|e| photos.iter().zip(&names).map(|(id, file)| json!({"photo": id.0, "file": file, "error": e})).collect());
         Rendered { cancelled: cancel.load(Ordering::Relaxed) && files.len() < photos.len(), photos, refused, files }
     }
 }
@@ -94,17 +96,28 @@ pub struct Rendered {
     pub cancelled: bool,
 }
 
+impl Rendered {
+    /// How many DNGs were written.
+    pub fn written(&self) -> usize {
+        self.files.iter().filter(|f| f.get("path").is_some()).count()
+    }
+}
+
 /// The photos `p` targets (`ids`, else the selection) set up for rendering. A demo photo (no folder
-/// of its own) or a video is refused here and reported by [`apply`]. No file-system calls.
+/// of its own), a video or a photo that isn't in the library is refused here and reported by
+/// [`apply`]. No file-system calls.
 pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     if ids.is_empty() {
         return Err(bad(C, "no photos selected"));
     }
-    let (mut photos, mut refused) = (Vec::new(), Vec::new());
+    let (mut photos, mut names, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for id in ids {
-        let Some(ph) = s.catalog.photo(id) else { continue };
+        let Some(ph) = s.catalog.photo(id) else {
+            refused.push(json!({"photo": id.0, "file": Value::Null, "error": "the photo is not in the library"}));
+            continue;
+        };
         let why = match (&ph.source, ph.kind) {
             (Source::Demo { .. }, _) => Some("a generated demo photo has no folder to write its DNG next to"),
             (_, MediaKind::Video) => Some("a video can't be rendered to DNG"),
@@ -112,12 +125,15 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
         };
         match why {
             Some(why) => refused.push(json!({"photo": id.0, "file": ph.file_name, "error": why})),
-            None => photos.push(id),
+            None => {
+                photos.push(id);
+                names.push(ph.file_name.clone());
+            }
         }
     }
     let opts = options();
     let items = crate::export::prepare_batch(s, &photos, &opts).map_err(|e| bad(C, e))?;
-    Ok(Plan { items, opts, photos, refused })
+    Ok(Plan { items, opts, photos, names, refused })
 }
 
 /// Add what [`Plan::render`] wrote to the library: each DNG is imported, stacked on top of its
@@ -148,7 +164,7 @@ pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
 /// Import the DNG at `path` rendered from `orig` and stack it on top of it.
 fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value, String> {
     let report = crate::import::import(s, &[path.to_string()], crate::import::ImportMode::Add).map_err(|e| e.to_string())?;
-    let mut warning = None;
+    let mut warnings = Vec::new();
     let (id, path, reused) = if let Some(id) = report.imported.first() {
         (*id, path.to_string(), false)
     } else if let Some((existing, "path")) = report.duplicates.first().and_then(|d| Some((d.existing?, d.reason))) {
@@ -159,7 +175,7 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
         // the same bytes in another file: this one was written moments ago by this render, so it is ours to remove;
         // one that stays is said
         if let Err(e) = std::fs::remove_file(path) {
-            warning = Some(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
+            warnings.push(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
         }
         let at = match s.catalog.photo(PhotoId(existing)).map(|p| &p.source) {
             Some(Source::File { path }) => path.clone(),
@@ -170,14 +186,22 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
         let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_else(|| "it could not be added to the library".into());
         return Err(format!("the DNG was written but not added to the library: {why}"));
     };
-    // as Group into Stack does, without its command's selection check: the app finishes a render
-    // whatever is selected by then, and `ids` may name photos that aren't selected
-    if !reused && let Some(op) = s.catalog.group_ops(PhotoId(id), &[PhotoId(id), orig], false) {
-        s.commit("Group into Stack", op).map_err(|e| e.to_string())?;
+    // a photo already in the library that is stacked stays where it is (on its original, or in a
+    // stack someone put it in, which is said); an unstacked one is stacked like a new render
+    let stack = if reused { s.catalog.stack_of(PhotoId(id)).map(|st| st.photos.contains(&orig)) } else { None };
+    match stack {
+        Some(true) => {}
+        Some(false) => warnings.push(format!("{path} is the same render as a photo already in another stack, so it was left there")),
+        // as Group into Stack does, without its command's selection check: the app finishes a
+        // render whatever is selected by then, and `ids` may name photos that aren't selected
+        None => match s.catalog.group_ops(PhotoId(id), &[PhotoId(id), orig], false) {
+            Some(op) => s.commit("Group into Stack", op).map_err(|e| e.to_string())?,
+            None => warnings.push(format!("{path} was added to the library but not stacked: its original is no longer in the library")),
+        },
     }
     let mut v = json!({"id": id, "path": path, "original": orig.0, "reused": reused});
-    if let Some(w) = warning {
-        v["warning"] = json!(w);
+    if !warnings.is_empty() {
+        v["warning"] = json!(warnings.join("; "));
     }
     Ok(v)
 }
@@ -198,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Render to DNG",
             ["Photo"],
             None,
-            "{ids?, wait?} — render each photo with its edit as a linear DNG (16-bit float, the edit baked in) next to its original as <name>-Rendered.dng, add it to the library and stack it on top of the original; the app renders in the background unless wait is true → {rendered: [{id, path, original, reused, warning?}], failed: [{photo, file, error}], cancelled}",
+            "{ids?, wait?} — render each photo with its edit as a linear DNG (16-bit float, the edit baked in) next to its original as <name>-Rendered.dng, add it to the library and stack it on top of the original; the app renders in the background unless wait is true → {rendered: [{id, path, original, reused, warning?}], failed: [{photo, file, error}] (file is null for a photo not in the library), cancelled}",
             has_selection,
             run
         )

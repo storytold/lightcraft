@@ -157,3 +157,68 @@ fn a_dng_imported_while_it_rendered_is_kept_and_stacked() {
     let st = s.catalog.stack_of(PhotoId(early)).expect("stacked");
     assert_eq!((st.top(), st.photos.contains(&originals[0])), (PhotoId(early), true));
 }
+
+/// A targeted photo that isn't in the library is reported in `failed`, not dropped: also when it is
+/// the only one, which would otherwise answer with nothing rendered and nothing failed (eliets2 on
+/// #4896).
+#[test]
+fn a_photo_not_in_the_library_is_reported() {
+    let dir = temp_dir("missing");
+    let (mut s, originals) = library_with(&dir.0, &["reef.png"]);
+    let gone = 999_999;
+    let r = s.execute("photo.renderDng", &json!({"ids": [originals[0].0, gone]})).unwrap();
+    assert_eq!(r["rendered"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["failed"][0]["photo"].as_u64(), Some(gone), "{r}");
+    let only = s.execute("photo.renderDng", &json!({"ids": [gone]})).unwrap();
+    assert_eq!(only["failed"][0]["photo"].as_u64(), Some(gone), "{only}");
+    assert!(only["failed"][0]["error"].as_str().unwrap().contains("not in the library"), "{only}");
+}
+
+/// The same edit rendered again reuses the photo already in the library; one that was unstacked
+/// since is stacked on its original again (eliets2 on #4896).
+#[test]
+fn a_reused_render_that_was_unstacked_is_stacked_again() {
+    let dir = temp_dir("restack");
+    let (mut s, originals) = library_with(&dir.0, &["cove.png"]);
+    let first = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    let dng = PhotoId(first["rendered"][0]["id"].as_u64().unwrap_or_else(|| panic!("{first}")));
+    s.execute("stack.ungroup", &json!({"ids": [dng.0]})).unwrap();
+    assert!(s.catalog.stack_of(dng).is_none(), "precondition: unstacked");
+    let again = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    assert_eq!((again["rendered"][0]["id"].as_u64(), again["rendered"][0]["reused"].as_bool()), (Some(dng.0), Some(true)), "{again}");
+    let st = s.catalog.stack_of(dng).expect("stacked again");
+    assert_eq!((st.top(), st.photos.contains(&originals[0])), (dng, true));
+}
+
+/// A reused render that someone put in another stack is left there, and the result says it isn't
+/// on its original.
+#[test]
+fn a_reused_render_in_another_stack_is_left_there_and_said() {
+    let dir = temp_dir("other-stack");
+    let (mut s, originals) = library_with(&dir.0, &["kelp.png", "tide.png"]);
+    let first = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    let dng = PhotoId(first["rendered"][0]["id"].as_u64().unwrap_or_else(|| panic!("{first}")));
+    s.execute("stack.ungroup", &json!({"ids": [dng.0]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [originals[1].0, dng.0], "top": originals[1].0})).unwrap();
+    let again = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    assert_eq!(again["rendered"][0]["reused"], true, "{again}");
+    assert!(again["rendered"][0]["warning"].as_str().is_some_and(|w| w.contains("another stack")), "{again}");
+    let st = s.catalog.stack_of(dng).expect("still stacked");
+    assert_eq!((st.photos.contains(&originals[1]), st.photos.contains(&originals[0])), (true, false), "left where it was put");
+}
+
+/// A DNG whose original was removed from the library while it rendered is added, and the result
+/// says it couldn't be stacked instead of reporting it as stacked (eliets2 on #4896).
+#[test]
+fn a_dng_whose_original_went_while_it_rendered_says_it_is_not_stacked() {
+    let dir = temp_dir("orphan");
+    let (mut s, originals) = library_with(&dir.0, &["shoal.png"]);
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file_durable(path, bytes);
+    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    s.execute("photo.deletePermanently", &json!({"ids": [originals[0].0]})).unwrap();
+    let r = render_dng::apply(&mut s, rendered).unwrap();
+    let new = PhotoId(r["rendered"][0]["id"].as_u64().unwrap_or_else(|| panic!("{r}")));
+    assert!(s.catalog.stack_of(new).is_none());
+    assert!(r["rendered"][0]["warning"].as_str().is_some_and(|w| w.contains("not stacked")), "{r}");
+}

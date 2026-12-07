@@ -44,7 +44,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, rendered: render_dng::Rendered| {
         if app.session.library_generation() != library {
-            return app.toast(ctx, crate::i18n::tr("Render to DNG: the files were written, but another library is open now, so they weren't added"));
+            return app.toast(ctx, other_library(&rendered));
         }
         match app.session.execute_fn("photo.renderDng", |s| render_dng::apply(s, rendered)) {
             Ok(r) => app.toast(ctx, summary(&r, asked)),
@@ -57,8 +57,18 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     Some(Ok(json!({"background": true, "count": count})))
 }
 
+/// What a Render to DNG says when another library was opened while it rendered: its DNGs aren't
+/// added to that one.
+pub(crate) fn other_library(r: &render_dng::Rendered) -> &'static str {
+    match r.written() {
+        0 => crate::i18n::tr("Render to DNG: no files were written"),
+        _ => crate::i18n::tr("Render to DNG: the files were written, but another library is open now, so they weren't added"),
+    }
+}
+
 /// What a finished Render to DNG says: how many of the `count` photos asked were rendered, the first
-/// failure, the first warning (a duplicate render left on disk) and whether it was stopped.
+/// failure, the first warning (a duplicate render left on disk, or a DNG that isn't on its original)
+/// and whether it was stopped.
 pub(crate) fn summary(r: &Value, count: usize) -> String {
     let n = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let (ok, failed) = (n("rendered"), n("failed"));

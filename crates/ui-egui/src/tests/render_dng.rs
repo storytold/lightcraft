@@ -60,3 +60,18 @@ fn the_toast_says_when_a_duplicate_render_stays_on_disk() {
     let m = crate::render_dng::summary(&r, 1);
     assert!(m.starts_with("Rendered 1 of 1 to DNG") && m.contains(w), "{m}");
 }
+
+/// When another library was opened while it rendered, the toast says files were written only when
+/// some were: a render stopped before it started wrote none (eliets2 on #4896).
+#[test]
+fn the_other_library_toast_says_when_nothing_was_written() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    // a demo photo is refused at plan time; an empty plan still yields a render that wrote nothing
+    let id = session.active().unwrap();
+    let plan = lightcraft_engine::cmd::render_dng::plan(&mut session, &json!({"ids": [id.0]})).unwrap();
+    let mut write = |_: &str, _: &[u8]| Ok(());
+    let rendered = plan.render(&mut write, &std::sync::atomic::AtomicBool::new(true), &mut |_, _| {});
+    assert_eq!(rendered.written(), 0);
+    let m = crate::render_dng::other_library(&rendered);
+    assert!(m.contains("no files were written"), "{m}");
+}
