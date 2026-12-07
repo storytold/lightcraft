@@ -5979,6 +5979,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-ios"
+version = "0.22.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "lightcraft-engine",
+ "lightcraft-ui-egui",
+ "log",
+]
+
+[[package]]
 name = "lightcraft-lensdb"
 version = "0.22.0"
 dependencies = [
