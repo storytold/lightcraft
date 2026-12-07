@@ -98,9 +98,8 @@ struct Resources {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
-    /// The uploaded render's key, and its bind group.
-    current: Option<(u64, wgpu::BindGroup)>,
+    current: Option<(u64, wgpu::TextureView)>,
+    prepared: Option<(Vec<u8>, wgpu::BindGroup)>,
 }
 
 impl Resources {
@@ -150,13 +149,7 @@ impl Resources {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hdr_display"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self { pipeline, layout, sampler, params, current: None }
+        Self { pipeline, layout, sampler, current: None, prepared: None }
     }
 
     /// Upload the validated photo unless it is already on the GPU.
@@ -181,20 +174,39 @@ impl Resources {
             size,
         );
         let view = texture.create_view(&Default::default());
+        self.current = Some((px.key, view));
+        self.prepared = None;
+    }
+
+    fn binding(&mut self, device: &wgpu::Device, bytes: Vec<u8>) -> Option<wgpu::BindGroup> {
+        use wgpu::util::DeviceExt as _;
+        if let Some((old, bind)) = &self.prepared
+            && bytes == *old
+        {
+            return Some(bind.clone());
+        }
+        let (_, view) = self.current.as_ref()?;
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hdr_display"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hdr_display"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
             ],
         });
-        self.current = Some((px.key, bind));
+        self.prepared = Some((bytes, bind.clone()));
+        Some(bind)
     }
 }
 
 struct Callback {
+    binding: egui::mutex::Mutex<Option<wgpu::BindGroup>>,
     size: wgpu::Extent3d,
     pixels: Arc<HdrPixels>,
     headroom: f32,
@@ -213,17 +225,15 @@ impl CallbackTrait for Callback {
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(r) = resources.get_mut::<Resources>() {
             r.upload(device, queue, &self.pixels, self.size);
-            queue.write_buffer(&r.params, 0, &params_bytes(self.headroom, self.rect, screen.pixels_per_point));
+            *self.binding.lock() = r.binding(device, params_bytes(self.headroom, self.rect, screen.pixels_per_point));
         }
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &CallbackResources) {
         let Some(r) = resources.get::<Resources>() else { return };
-        let Some((key, bind)) = &r.current else { return };
-        if *key != self.pixels.key {
-            return; // (couldn't upload this one)
-        }
+        let binding = self.binding.lock();
+        let Some(bind) = binding.as_ref() else { return };
         pass.set_pipeline(&r.pipeline);
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..6, 0..1);
@@ -269,7 +279,10 @@ impl HdrPresenter for HdrDisplay {
         }
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let headroom = self.headroom().unwrap_or(0.0);
-        painter.add(egui_wgpu::Callback::new_paint_callback(rect, Callback { size, pixels: pixels.clone(), headroom, rect }));
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            Callback { binding: Default::default(), size, pixels: pixels.clone(), headroom, rect },
+        ));
         true
     }
 }
