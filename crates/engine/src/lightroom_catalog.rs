@@ -1259,9 +1259,10 @@ struct XmpShape {
 fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
     let XmpShape { orientation, stored_aspect, offline } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
-    // regions read as drawn on the stored photo turn by the orientation the catalog gives it when the
-    // packet states none (merge_into turns them only with an orientation)
-    if sc.stored_regions && sc.orientation.is_none() {
+    // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
+    // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
+    // turns them only with an orientation)
+    if sc.stored_regions {
         sc.orientation = Some(orientation);
     }
     // merge_into takes the photo's size as the upright one, and an offline record has the file's, as stored: give it

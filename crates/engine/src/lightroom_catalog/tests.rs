@@ -1237,6 +1237,44 @@ fn stored_frame_regions_turn_by_the_catalog_orientation_when_the_packet_has_none
     assert!(close(stored, [0.7, 0.525, 0.8, 0.675]), "turned a half turn: {stored:?}");
 }
 
+/// Under the stored frame the catalog's orientation turns the boxes even when the packet states another one in
+/// `tiff:Orientation`: a half turn in the catalog (`CD`) with a packet saying normal turns them, and a normal photo
+/// (`AB`) with a packet saying a half turn leaves them as written, as a file import ignores an orientation only the XMP
+/// states.
+#[test]
+fn stored_frame_regions_turn_by_the_catalog_orientation_not_the_packets() {
+    let packet = |tiff_orientation: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="{tiff_orientation}" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#">
+<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource" mwg-rs:Name="Hannah" mwg-rs:Type="Face">
+<mwg-rs:Area rdf:parseType="Resource" stArea:x="0.25" stArea:y="0.4" stArea:w="0.1" stArea:h="0.15" stArea:unit="normalized"/>
+</rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let rect_after = |catalog: &str, tiff_orientation: u8| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!(catalog));
+        data.photos[0].xmp = packet(tiff_orientation);
+        let mut s = crate::Session::new();
+        s.xmp.region_frame = lightcraft_meta::RegionFrame::Stored;
+        apply(&mut s, data, false).unwrap();
+        let regions = &s.catalog.photos().next().unwrap().meta.regions;
+        assert_eq!(regions.len(), 1);
+        regions[0].rect
+    };
+    let written = lightcraft_meta::Rect { x0: 0.2, y0: 0.325, x1: 0.3, y1: 0.475 };
+    let near =
+        |a: lightcraft_meta::Rect, b: lightcraft_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9);
+    let half_turned = rect_after("CD", 1);
+    assert!(near(half_turned, Orientation::Rotate180.map_norm_rect(written)), "the catalog's half turn: {half_turned:?}");
+    let upright = rect_after("AB", 3);
+    assert!(near(upright, written), "the catalog's normal photo, the packet's half turn ignored: {upright:?}");
+}
+
 /// A photo the catalog gives only a size for (its file is offline) is read as drawn on the stored photo exactly as the
 /// same photo already in the library, at its shown (upright) size, is: its `fileWidth` × `fileHeight` are the stored
 /// shape, not the upright one, so a quarter-turned photo's boxes turn in both cases (issue #4935).

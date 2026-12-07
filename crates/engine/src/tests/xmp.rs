@@ -134,7 +134,7 @@ fn auto_write_and_naming_preference() {
     assert!(!src.join("a.xmp").exists(), "auto-write is off by default");
 
     let v = s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
-    assert_eq!((&v["autoWrite"], &v["naming"]), (&json!(true), &json!("full")), "{v}");
+    assert_eq!(v, json!({"autoWrite": true, "naming": "full", "regionFrame": "detect"}));
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let sidecar = src.join("a.png.xmp");
     assert!(sidecar.is_file());
@@ -716,6 +716,67 @@ fn stored_frame_regions_ignore_a_half_turn_only_the_xmp_states() {
     let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
     assert_eq!(read["failed"], json!([]), "{read}");
     assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Under "as stored", a half turn that only the XMP packet in the Exif's tag 700 states (the Exif's own orientation tag
+/// is absent) doesn't turn a sidecar's boxes, on import, on Read Metadata from File and on Synchronize Folder alike. The
+/// JPEG is over a MiB, so reading it again goes through the partial read of its first MiB, not the whole-file one.
+#[test]
+fn stored_frame_regions_ignore_a_half_turn_only_the_exifs_xmp_states_on_every_path() {
+    let src = temp_dir("regions-frame-exif-xmp-half-turn");
+    let file = src.join("p.jpg");
+    let sidecar = src.join("p.xmp");
+    // the Exif: no orientation tag of its own, and a tag 700 packet that says a half turn
+    let half_turn = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="3"/></rdf:RDF></x:xmpmeta>"#;
+    let mut ifd0 = craft_tiff::IfdBuilder::new();
+    ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(half_turn.as_bytes().to_vec()));
+    let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+    assert_eq!(lightcraft_meta::read_exif(&exif).orientation, Some(lightcraft_meta::Orientation::Rotate180), "the Exif's packet says it");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let jpeg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    // more than a MiB of comment segments right after the Exif segment
+    let mut at = 2;
+    while jpeg[at + 1] != 0xe1 {
+        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    }
+    at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+    let mut padded = jpeg[..at].to_vec();
+    for _ in 0..17 {
+        padded.extend_from_slice(&[0xff, 0xfe, 0xff, 0xff]);
+        padded.resize(padded.len() + 0xfffd, b' ');
+    }
+    padded.extend_from_slice(&jpeg[at..]);
+    assert!(padded.len() > 1 << 20);
+    std::fs::write(&file, padded).unwrap();
+    std::fs::write(&sidecar, STORED_FRAME_REGIONS).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false, "regionFrame": "stored"})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let id = only(&s);
+    let boxes = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.regions.len(), 1);
+        let r = p.meta.regions[0].rect;
+        [r.x0, r.y0, r.x1, r.y1]
+    };
+    let want = [0.2, 0.325, 0.3, 0.475];
+    let close = |got: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(boxes(&s)), "imported: {:?}", boxes(&s));
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{read}");
+    assert!(close(boxes(&s)), "read again: {:?}", boxes(&s));
+    // the sidecar changes elsewhere (a rating), so the sync reads it
+    let rated = STORED_FRAME_REGIONS.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3""#);
+    std::fs::write(&sidecar, rated).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    let synced = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "readMetadata": true})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "the sidecar was read: {synced}");
+    assert!(close(boxes(&s)), "synchronized: {:?}", boxes(&s));
     let _ = std::fs::remove_dir_all(&src);
 }
 

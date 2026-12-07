@@ -61,8 +61,20 @@ pub struct XmpPrefs {
     pub naming: SidecarNaming,
     /// Which frame face regions in files that don't say how the photo was turned (no `mwg-rs:Rotation`) are drawn on
     /// ([`lightcraft_meta::RegionFrame`]). Read when a photo is imported or its metadata is read from the file; never
-    /// written.
+    /// written. A value `prefs.json` holds that isn't one of the frames reads as the default, so the library's other
+    /// preferences still load.
+    #[serde(deserialize_with = "lenient_region_frame")]
     pub region_frame: lightcraft_meta::RegionFrame,
+}
+
+/// [`XmpPrefs::region_frame`] as `prefs.json` holds it, or the default ([`lightcraft_meta::RegionFrame::Detect`]) with
+/// a log line when it isn't one of the frames (written by a newer build, or edited by hand).
+fn lenient_region_frame<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<lightcraft_meta::RegionFrame, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|e| {
+        log::warn!("prefs.json xmp.regionFrame: {e}; detecting the frame from the region size");
+        lightcraft_meta::RegionFrame::default()
+    }))
 }
 
 /// The sidecar path for an original, by naming convention.
@@ -457,11 +469,15 @@ impl SidecarData {
         }
         if other.regions.is_some() {
             self.regions = other.regions;
-            // what describes the regions goes with them: a replacement that states no size or orientation must not
-            // be turned by the earlier packet's
-            self.stored_regions = other.stored_regions;
-            self.regions_drawn_on = other.regions_drawn_on;
-            self.orientation = other.orientation;
+            // Read as drawn on the photo as stored (either packet), what describes the regions goes with them: a
+            // replacement with a `mwg-rs:Rotation` or no `AppliedToDimensions` must not be turned by the earlier
+            // packet's size or orientation. Under `Detect` (neither packet is read as stored) the earlier packet's
+            // size and orientation stay, as they always have; that is left as it is here, not changed in passing.
+            if self.stored_regions || other.stored_regions {
+                self.stored_regions = other.stored_regions;
+                self.regions_drawn_on = other.regions_drawn_on;
+                self.orientation = other.orientation;
+            }
         }
         if other.captured.is_some() {
             self.captured = other.captured;
@@ -534,15 +550,20 @@ fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orienta
     if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         return png_orientation(&mut file, xmp);
     }
-    if let Some(o) = exif_orientation(&head) {
+    if let Some(o) = exif_orientation(&head, xmp) {
         return Some(o);
     }
     late_orientation(&mut file, &head, xmp).or_else(|| xmp.then(|| lightcraft_meta::extract(&head).orientation).flatten())
 }
 
-/// The orientation the Exif in `bytes` (a file, or the start of one) states, leaving out a separate XMP packet (the
-/// one the Exif holds in tag 700 counts, as in [`lightcraft_meta::read_exif`]).
-fn exif_orientation(bytes: &[u8]) -> Option<lightcraft_meta::Orientation> {
+/// The orientation the Exif in `bytes` (a file, or the start of one) states, leaving out a separate XMP packet. With
+/// `xmp_counts`, the one the Exif holds in tag 700 counts, as in [`lightcraft_meta::read_exif`]; without, only the
+/// first IFD's own tag does, as [`lightcraft_meta::exif_orientation`] reads it (what the import's
+/// [`crate::media::ProbeInfo::stated_orientation`] is).
+fn exif_orientation(bytes: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
+    if !xmp_counts {
+        return lightcraft_meta::exif_orientation(bytes);
+    }
     lightcraft_meta::embedded(bytes).exif.as_deref().map(lightcraft_meta::read_exif).and_then(|m| m.orientation)
 }
 
@@ -558,12 +579,11 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool
             let (mut exif_seen, mut xmp) = (false, None);
             let exif = read_jpeg_app1(file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS, |segment| {
                 let embedded = lightcraft_meta::embedded(segment);
-                if let Some(exif) = embedded.exif
-                    && !exif_seen
-                {
-                    // the first Exif segment ends the walk if it states one; later ones don't count
+                if embedded.exif.is_some() && !exif_seen {
+                    // the first Exif segment ends the walk if it states one; later ones don't count (the packet in its
+                    // tag 700 only with `xmp_counts`, as [`exif_orientation`] reads it)
                     exif_seen = true;
-                    return lightcraft_meta::read_exif(&exif).orientation;
+                    return exif_orientation(segment, xmp_counts);
                 }
                 if xmp_counts && xmp.is_none() {
                     xmp = embedded.xmp.map(|x| lightcraft_meta::parse_xmp(&x).ok().and_then(|x| x.metadata.orientation));
@@ -1459,17 +1479,19 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    /// Replacing the regions replaces what describes them too: a packet with no size or orientation of its own
-    /// (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
+    /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or
+    /// orientation of its own (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
     #[test]
     fn replacing_regions_drops_the_earlier_packets_size_and_orientation() {
         let mut base = super::SidecarData {
             regions: Some(Vec::new()),
             regions_drawn_on: Some((32.0, 24.0)),
+            stored_regions: true,
             orientation: Some(lightcraft_meta::Orientation::Rotate90),
             ..Default::default()
         };
         base.override_with(super::SidecarData { regions: Some(Vec::new()), ..Default::default() });
+        assert!(!base.stored_regions);
         assert!(base.regions_drawn_on.is_none());
         assert!(base.orientation.is_none());
     }
