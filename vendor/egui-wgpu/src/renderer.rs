@@ -880,7 +880,7 @@ impl Renderer {
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
         let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
-        let custom = needs_hardware_sampling(&sampler_descriptor);
+        let custom = needs_hardware_sampling(texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -945,7 +945,7 @@ impl Renderer {
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
         let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
-        let custom = needs_hardware_sampling(&sampler_descriptor);
+        let custom = needs_hardware_sampling(texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -1178,8 +1178,10 @@ fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
     }
 }
 
-fn needs_hardware_sampling(sampler: &wgpu::SamplerDescriptor<'_>) -> bool {
-    sampler.min_filter != sampler.mag_filter
+fn needs_hardware_sampling(texture: &wgpu::TextureView, sampler: &wgpu::SamplerDescriptor<'_>) -> bool {
+    // The sampler clamps the mip level to the range of the bound view.
+    texture.texture().mip_level_count() > 1
+        || sampler.min_filter != sampler.mag_filter
         || sampler.address_mode_u != sampler.address_mode_v
         || sampler.address_mode_u == wgpu::AddressMode::ClampToBorder
         || sampler.anisotropy_clamp > 1
