@@ -35,6 +35,7 @@ pub(crate) fn fit_preview(
         fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
     };
     let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
+    let look = with_smooth_tone(look);
     // the camera's own curve past what this photo's JPEG showed
     let look = with_pooled_tone(look, profile_matrix, pooled);
     let look = if dro { with_dro_off_tone(look) } else { look };
@@ -191,28 +192,218 @@ pub(super) fn with_dro_off_tone(look: CameraLook) -> CameraLook {
 
 /// The curve of [`with_dro_off_tone`]: `own` lowered to Sony's without DRO wherever that is darker,
 /// or `own` unchanged when it can't be.
+///
+/// The lower of the two curves is taken all along the fitted curve's range, not only at its knots,
+/// with a smooth bend where they cross ([`TONE_SMOOTHING`]). Lowered only at the knots, a curve
+/// whose last segment spans three stops jumped from Sony's curve to the fitted one at the
+/// second-last knot, right at skin luminance in an ILCE-7CM2 portrait (issue #1369).
+///
+/// Past its last knot a curve goes on as a shoulder whose rate comes from its last two knots
+/// (`CameraTone::apply`): lowering the second-last knot more than the last steepens it, and the
+/// extended highlights would end up above the fitted curve, so [`ease_shoulder`] raises it (never
+/// above the fitted curve) until the rate is at most the fitted curve's. Process V5's shoulder
+/// (`CameraTone::apply_rolloff`) is not part of this bound or of `at_most`: V1 to V4 read the
+/// same curve, and a V5 bound here would change their renders. It stays below the fitted
+/// curve's too when the last segment's slope over the squared gap to white is at most the fitted
+/// curve's; a lowered curve with a nearly flat last segment can end up above it far past the last
+/// knot under V5 (issue #1632).
 pub(super) fn dro_off(own_tone: &CameraTone) -> CameraTone {
     let Some(dro_off) = sony_dro_off_tone() else { return *own_tone };
     let own = own_tone.knots();
-    let mut knots = own.map(|[x, y]| [x, y.min(dro_off.apply(x))]);
-    // Past its last knot a curve goes on as a shoulder whose rate comes from its last two knots
-    // (`CameraTone::apply`): lowering the second-last knot more than the last steepens it, and the
-    // extended highlights would end up above the fitted curve. Raise the second-last knot (never
-    // above the fitted curve) until the rate is at most the fitted curve's. Process V5's shoulder
-    // (`CameraTone::apply_rolloff`) is not part of this bound or of `at_most`: V1 to V4 read the
-    // same curve, and a V5 bound here would change their renders. It stays below the fitted
-    // curve's too when the last segment's slope over the squared gap to white is at most the fitted
-    // curve's; a lowered curve with a nearly flat last segment can end up above it far past the last
-    // knot under V5 (issue #1632).
-    let ([a, b], last) = ([own[30], own[31]], knots[31]);
-    let rate = ((b[1] - a[1]) / (b[0] - a[0])).clamp(0.1, 16.0) / (1.0 - b[1]).max(0.01);
-    let floor = last[1] - rate * (1.0 - last[1]).max(0.01) * (b[0] - a[0]);
-    knots[30][1] = knots[30][1].max(floor).min(last[1]);
+    let Some(grid) = LogGrid::over(own) else { return *own_tone };
+    if grid.xs.iter().all(|&x| dro_off.apply(x) >= own_tone.apply(x)) {
+        return *own_tone;
+    }
+    // How far the fitted curve lies below Sony's (log display luminance; 0 where it doesn't),
+    // blurred so the lower curve bends smoothly where the two cross.
+    let sony: Vec<f64> = grid.xs.iter().map(|&x| log_level(dro_off.apply(x))).collect();
+    let below: Vec<f64> = grid.xs.iter().zip(&sony).map(|(&x, s)| (log_level(own_tone.apply(x)) - s).min(0.0)).collect();
+    let curve: Vec<f64> = sony.iter().zip(blur_mirrored(&below, TONE_SMOOTHING / grid.step)).map(|(s, b)| s + b).collect();
+    // never above the fitted curve
+    let [.., [own_x, own_end]] = *own;
+    let mut knots = grid.knots(&curve, own_end.min(dro_off.apply(own_x)), |x| own_tone.apply(x));
+    ease_shoulder(&mut knots, own, |x| own_tone.apply(x));
     let Some(tone) = CameraTone::new(knots).and_then(|tone| tone.with_chroma(*own_tone.chroma())) else { return *own_tone };
     if !at_most(&tone, own_tone) {
         return *own_tone;
     }
     tone
+}
+
+/// `look` with its fitted tone curve smoothed: its log-log slope blurred over [`TONE_SMOOTHING`]
+/// along log scene luminance, put back on knots spaced evenly in log scene luminance, both ends and
+/// the shoulder past the last knot kept ([`ease_shoulder`]). Its colour stays as fitted.
+///
+/// The fitted knots follow the photo's pixels: a dark scene in front of a clipped screen puts most
+/// of them in the shadows and leaves a few segments over the brighter stops, and quantile matching
+/// against a JPEG the camera tone-mapped locally (Sony's DRO) bends the curve where no global
+/// curve bends. A segment much flatter or steeper than its neighbours squeezes or stretches every
+/// gradient across its range: skin and satin in ILCE-7CM2 portraits rendered as flat patches with
+/// hard edges, as if posterized, where the camera JPEG is smooth (issue #1369). Steps between pixel
+/// populations are bounded before this, in the fit ([`super::tone::limit_elasticity`]); averaging
+/// slopes never makes a segment steeper than the steepest it averages.
+pub(super) fn with_smooth_tone(look: CameraLook) -> CameraLook {
+    let own = *look.tone.knots();
+    let Some(grid) = LogGrid::over(&own) else { return look };
+    let values: Vec<f64> = grid.xs.iter().map(|&x| log_level(look.tone.apply(x))).collect();
+    let (Some(&first), Some(&last)) = (values.first(), values.last()) else { return look };
+    let slope: Vec<f64> = values.windows(2).map(|w| (w[1] - w[0]) / grid.step).collect();
+    let smooth = blur_mirrored(&slope, TONE_SMOOTHING / grid.step);
+    // Integrated back, scaled so that both ends stay where the fitted curve has them.
+    let total = smooth.iter().sum::<f64>() * grid.step;
+    if !(total.is_finite() && total > 0.0 && last > first) {
+        return look;
+    }
+    let mut curve = Vec::with_capacity(TONE_GRID);
+    let mut y = first;
+    curve.push(y);
+    for s in &smooth {
+        y += s * grid.step * (last - first) / total;
+        curve.push(y);
+    }
+    let [.., [_, own_end]] = own;
+    let mut knots = grid.knots(&curve, own_end, |_| 1.0);
+    ease_shoulder(&mut knots, &own, |_| 1.0);
+    match CameraTone::new(knots).and_then(|tone| tone.with_chroma(*look.tone.chroma())) {
+        Some(tone) => CameraLook { tone, ..look },
+        None => look,
+    }
+}
+
+/// Natural log of a display level, floored so black stays finite.
+fn log_level(y: f32) -> f64 {
+    f64::from(y).max(1e-6).ln()
+}
+
+/// Points a fitted tone curve is evaluated at to smooth or lower it, evenly spaced in log scene
+/// luminance: 33 between neighbouring knots of the result.
+const TONE_GRID: usize = 31 * 33 + 1;
+
+/// Width (standard deviation in natural log of scene luminance; 0.5 ≈ ⅔ stop) of the Gaussian a
+/// fitted tone curve's log-log slope is blurred with ([`with_smooth_tone`]), and how far the fitted
+/// curve lies below Sony's DRO-off one ([`dro_off`]). ⅔ stop made skin and satin in the
+/// ILCE-7CM2 portraits as smooth as in their camera JPEGs.
+const TONE_SMOOTHING: f64 = 0.5;
+
+/// Width (standard deviation in natural log of scene luminance; 0.7 ≈ 1 stop) of the ramp that
+/// eases a raise of the second-last knot ([`ease_shoulder`]) into the knots below it.
+const SHOULDER_RAMP: f64 = 0.7;
+
+/// [`TONE_GRID`] scene luminances from a curve's first knot to its last.
+struct LogGrid {
+    xs: Vec<f32>,
+    /// Natural log of the ratio between neighbouring points.
+    step: f64,
+    ends: [f32; 2],
+}
+
+impl LogGrid {
+    fn over(knots: &[[f32; 2]; 32]) -> Option<LogGrid> {
+        let [[first, _], .., [last, _]] = *knots;
+        let ends = [first, last];
+        let (l0, l1) = (f64::from(first).ln(), f64::from(last).ln());
+        let step = (l1 - l0) / (TONE_GRID - 1) as f64;
+        if !(step.is_finite() && step > 0.0) {
+            return None;
+        }
+        // the ends exactly at the knots: rounded through `exp`, the first point can land past the
+        // first knot, on a segment that rises from black
+        let xs = (0..TONE_GRID)
+            .map(|i| match i {
+                0 => first,
+                i if i == TONE_GRID - 1 => last,
+                i => (l0 + i as f64 * step).exp() as f32,
+            })
+            .collect();
+        Some(LogGrid { xs, step, ends })
+    }
+
+    /// Knots on `curve` (log display luminance at each grid point), each at most `cap(x)`, the last
+    /// at `end`; increasing, below white, both ends exactly at the grid's.
+    fn knots(&self, curve: &[f64], end: f32, cap: impl Fn(f32) -> f32) -> [[f32; 2]; 32] {
+        let mut knots = [[0.0_f32; 2]; 32];
+        let mut previous = 0.0_f32;
+        for (k, knot) in knots.iter_mut().enumerate() {
+            let i = k * (TONE_GRID - 1) / 31;
+            let x = self.xs.get(i).copied().unwrap_or(self.ends[1]);
+            let y = if k == 31 { end } else { (curve.get(i).copied().unwrap_or(0.0).exp() as f32).min(cap(x)) };
+            *knot = [x, y.max(previous).min(0.9999_f32.max(previous))];
+            previous = knot[1];
+        }
+        let [[first, _], .., [last, _]] = &mut knots;
+        (*first, *last) = (self.ends[0], self.ends[1]);
+        knots
+    }
+}
+
+/// Past its last knot a curve goes on as a shoulder whose rate comes from its last two knots
+/// (`CameraTone::apply`): moving the second-last knot down steepens it, and the extended highlights
+/// would end up brighter than `own`'s. Raises `knots`' second-last knot until the rate is at most
+/// `own`'s, easing the raise into the knots below with a bell-shaped ramp ([`SHOULDER_RAMP`], about
+/// a stop wide) so it doesn't bend the curve sharply either; no knot above `cap(x)`.
+///
+/// The bound is the one V1 to V4 read. With the last knot at or below `own`'s, it also keeps the
+/// last segment's slope over its squared gap to white at most `own`'s, the bound under which V5's
+/// shoulder (`CameraTone::apply_rolloff`) stays below `own`'s (issue #1632), except where `own`'s
+/// last segment is flatter than the 0.1 the V1 to V4 shoulder floors its rate at.
+fn ease_shoulder(knots: &mut [[f32; 2]; 32], own: &[[f32; 2]; 32], cap: impl Fn(f32) -> f32) {
+    let [.., a, b] = *own;
+    let [.., second_last, end] = *knots;
+    let rate = ((b[1] - a[1]) / (b[0] - a[0])).clamp(0.1, 16.0) / (1.0 - b[1]).max(0.01);
+    let floor = end[1] - rate * (1.0 - end[1]).max(0.01) * (end[0] - second_last[0]);
+    let raised = second_last[1].max(floor).min(end[1]);
+    let raise = f64::from(raised / second_last[1].max(1e-6)).ln();
+    if raise.is_finite() && raise > 0.0 {
+        let top = f64::from(second_last[0]).ln();
+        // between the ends: the first knot stays where the curve starts
+        for knot in knots.iter_mut().take(30).skip(1) {
+            let d = (top - f64::from(knot[0]).ln()) / SHOULDER_RAMP;
+            let lifted = knot[1] * (raise * (-0.5 * d * d).exp()).exp() as f32;
+            knot[1] = lifted.min(cap(knot[0])).max(knot[1]);
+        }
+    }
+    let [.., [_, second_last_y], _] = knots;
+    *second_last_y = raised;
+    let mut previous = 0.0_f32;
+    for knot in knots.iter_mut() {
+        knot[1] = knot[1].max(previous);
+        previous = knot[1];
+    }
+}
+
+/// `values` blurred with a Gaussian of standard deviation `sigma` (in samples), mirrored at both
+/// ends so that a value running into an end stays as it is there.
+fn blur_mirrored(values: &[f64], sigma: f64) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 || !(sigma.is_finite() && sigma > 0.0) {
+        return values.to_vec();
+    }
+    let radius = ((3.0 * sigma).ceil() as usize).min(n.saturating_sub(1));
+    let kernel: Vec<f64> = (0..=radius).map(|k| (-0.5 * (k as f64 / sigma).powi(2)).exp()).collect();
+    let at = |i: isize| {
+        let n = n as isize;
+        let j = if i < 0 {
+            -i - 1
+        } else if i >= n {
+            2 * n - i - 1
+        } else {
+            i
+        };
+        values.get(j.clamp(0, n - 1) as usize).copied().unwrap_or(0.0)
+    };
+    (0..n as isize)
+        .map(|i| {
+            // the centre weight: `kernel` holds 0..=radius, so it is never empty
+            let centre = kernel.first().copied().unwrap_or(1.0);
+            let (mut sum, mut weight) = (centre * at(i), centre);
+            for (k, w) in kernel.iter().enumerate().skip(1) {
+                let k = k as isize;
+                sum += w * (at(i - k) + at(i + k));
+                weight += 2.0 * w;
+            }
+            sum / weight
+        })
+        .collect()
 }
 
 /// Whether curve `a` is nowhere brighter than `b` over the scene luminances the finish stage's tone

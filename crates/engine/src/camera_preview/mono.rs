@@ -1,6 +1,6 @@
 use super::colour::file_local_look;
 use super::hue_sat::HueSat;
-use super::look_fit::{look_proxies, with_dro_off_tone, without_clipped};
+use super::look_fit::{look_proxies, with_dro_off_tone, with_smooth_tone, without_clipped};
 use super::pairs::{
     EDGE_CONTRAST, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_tone_with_shadows, local_contrast, luma,
     rank_correlation_ties,
@@ -52,7 +52,7 @@ pub(super) fn monochrome_look(
     let dro = lightcraft_raw::embedded_preview_dynamic_range_optimized(bytes) == Some(true);
     let unclipped = without_clipped(&sensor, &clipped);
     let bright = HighlightCheck { pairs: highlights(&sensor, &reference), dro, grey: true };
-    let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright)?;
+    let look = with_smooth_tone(fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright)?);
     let look = if dro { with_dro_off_tone(look) } else { look };
     if lightcraft_pipeline::profiling() {
         eprintln!(

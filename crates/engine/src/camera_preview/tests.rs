@@ -2387,20 +2387,31 @@ fn dro_test_look(xs: &[f32; 32], f: &dyn Fn(f32) -> f32) -> CameraLook {
     }
 }
 
-/// `fixed` (from `fitted`) is `min(fitted, Sony's DRO-off curve)` at every knot but the
-/// second-last, which may stay higher (at most the fitted curve) to keep the shoulder past the
-/// last knot below the fitted one; nowhere brighter than `fitted`, colour unchanged.
+/// `fixed` (from `fitted`) follows `min(fitted, Sony's DRO-off curve)` over the fitted curve's
+/// range, smoothed: close to it everywhere, with no sharp bend between knots spaced evenly in
+/// log scene luminance (but at the second-last, which may stay higher to keep the shoulder past
+/// the last knot below the fitted one); nowhere brighter than `fitted`, colour unchanged.
 fn assert_lowered(fitted: &CameraLook, fixed: &CameraLook, what: &str) {
     let dro_off = sony_dro_off_tone().unwrap();
     assert_eq!((fixed.matrix, &fixed.hue_sat, fixed.tone.chroma()), (fitted.matrix, &fitted.hue_sat, fitted.tone.chroma()), "{what}");
-    for (i, (k, own)) in fixed.tone.knots().iter().zip(fitted.tone.knots()).enumerate() {
-        let lowered = own[1].min(dro_off.apply(own[0]));
-        assert_eq!(k[0], own[0], "{what}: knot {i}");
-        if i == 30 {
-            assert!(k[1] >= lowered && k[1] <= own[1], "{what}: knot {i} {} not in {lowered}..={}", k[1], own[1]);
-        } else {
-            assert!((k[1] - lowered).abs() < 1e-6, "{what}: knot {i} {} vs {lowered}", k[1]);
-        }
+    let (k, own) = (fixed.tone.knots(), fitted.tone.knots());
+    assert_eq!((k[0][0], k[31][0]), (own[0][0], own[31][0]), "{what}: the fitted curve's range");
+    assert_eq!(k[31][1], own[31][1].min(dro_off.apply(own[31][0])), "{what}: last knot");
+    // never more than 20 % darker than the lower curve: the smooth bend where the curves cross
+    // runs below both, by up to 3 % on real camera curves but up to 19 % on the sharpest random
+    // crossings below; easing in the shoulder may raise it toward the fitted one
+    for i in 0..=400 {
+        let x = own[0][0] * (own[31][0] / own[0][0]).powf(i as f32 / 400.0);
+        let lowered = fitted.tone.apply(x).min(dro_off.apply(x));
+        assert!(fixed.tone.apply(x) >= 0.8 * lowered, "{what} at {x}: {} vs {lowered}", fixed.tone.apply(x));
+    }
+    // no sharp bends: neighbouring segments' log-log slopes within ×1.6 of each other (knot 30
+    // excepted), unless the lower curve itself bends more sharply (or goes flat) there
+    let lower = k.map(|[x, _]| [x, fitted.tone.apply(x).min(dro_off.apply(x))]);
+    for (i, (bend, own)) in bends(k).iter().zip(bends(&lower)).enumerate().take(29) {
+        // next to where it touches the fitted curve, that curve's own shape is what it has
+        let touches = k[i..i + 3].iter().any(|k| k[1] >= 0.999 * fitted.tone.apply(k[0]));
+        assert!(touches || !own.is_finite() || *bend <= own.max(1.6) * 1.15, "{what}: bend ×{bend} at knot {} (lower curve ×{own})", i + 1);
     }
     assert!(at_most(&fixed.tone, &fitted.tone), "{what}: brighter than the fitted curve somewhere");
     // the same check spelled out, from deep shadows to far past the last knot (the shoulder)
@@ -2424,6 +2435,17 @@ fn v5_bounded(a: &CameraTone, b: &CameraTone) -> bool {
         ((k[31][1] - k[30][1]) / (k[31][0] - k[30][0])).max(0.0) / (1.0 - k[31][1]).powi(2)
     };
     rate(a) <= rate(b)
+}
+
+/// Log-log slope of each segment of a curve.
+fn log_slopes(k: &[[f32; 2]; 32]) -> Vec<f32> {
+    k.windows(2).map(|w| (w[1][1] / w[0][1]).ln() / (w[1][0] / w[0][0]).ln()).collect()
+}
+
+/// How sharply a curve bends at each inner knot: the ratio of its neighbouring segments' log-log
+/// slopes, the larger over the smaller.
+fn bends(k: &[[f32; 2]; 32]) -> Vec<f32> {
+    log_slopes(k).windows(2).map(|w| w[0].max(w[1]) / w[0].min(w[1])).collect()
 }
 
 /// Whether `a`'s V5 curve is nowhere brighter than `b`'s, from deep shadows to far past the last knot.
@@ -2530,6 +2552,146 @@ fn the_lowered_curve_stays_below_the_fitted_one_past_its_last_knot() {
         let fitted = CameraLook { tone, ..dro_test_look(&std::array::from_fn(|i| 0.01 + i as f32 * 0.01), &|x| x) };
         assert_lowered(&fitted, &with_dro_off_tone(fitted.clone()), &format!("case {case}"));
     }
+}
+
+/// A fitted curve with most knots in the shadows (a dark scene in front of a clipped screen)
+/// and a flat segment between two highlight knots far apart, as on an ILCE-7CM2 portrait whose
+/// skin rendered as flat patches with hard edges (issue #1369): smoothed, no segment is much flatter
+/// or steeper than its neighbours, the curve stays near the one without the dent, both ends where
+/// they were, the shoulder past the last knot is no brighter (V1 to V4, and V5 within its bound,
+/// issue #1632), and the colour is kept.
+#[test]
+fn a_fitted_curve_is_smoothed_without_flat_segments() {
+    let mut xs = [0.0_f32; 32];
+    for (i, x) in xs.iter_mut().enumerate().take(26) {
+        *x = 0.002 * 1.12f32.powi(i as i32);
+    }
+    xs[26..].copy_from_slice(&[0.08, 0.096, 0.249, 0.374, 0.434, 0.524]);
+    let f = |x: f32| 0.75 * x.powf(0.4);
+    let mut fitted = dro_test_look(&xs, &f);
+    let mut knots = *fitted.tone.knots();
+    knots[28][1] = knots[27][1] * 1.03; // nearly flat from 0.096 to 0.249, then steep
+    fitted.tone = CameraTone::new(knots).unwrap().with_chroma(*fitted.tone.chroma()).unwrap();
+    let smooth = with_smooth_tone(fitted.clone());
+    assert_eq!((smooth.matrix, &smooth.hue_sat, smooth.tone.chroma()), (fitted.matrix, &fitted.hue_sat, fitted.tone.chroma()));
+    let k = smooth.tone.knots();
+    assert_eq!([k[0], k[31]], [knots[0], knots[31]]);
+    // (knot 30 excepted: it keeps the shoulder's rate, `ease_shoulder`)
+    assert!(bends(k).iter().take(28).all(|b| *b <= 1.3), "slopes {:?}", log_slopes(k));
+    for i in 0..=200 {
+        let x = xs[0] * (xs[31] / xs[0]).powf(i as f32 / 200.0);
+        // near the curve without the dent
+        assert!((smooth.tone.apply(x) / f(x)).ln().abs() < 0.2, "at {x}: {} vs {}", smooth.tone.apply(x), f(x));
+    }
+    for x in [0.6, 0.8, 1.2, 2.0, 4.0] {
+        assert!(smooth.tone.apply(x) <= fitted.tone.apply(x) + 1e-5, "shoulder at {x}: {} > {}", smooth.tone.apply(x), fitted.tone.apply(x));
+    }
+    // V5's shoulder too (issue #1632): the smoothed last segment is within the bound under which it
+    // stays below the fitted one past the last knot
+    assert!(v5_bounded(&smooth.tone, &fitted.tone), "V5's shoulder bound");
+    for x in [0.6, 0.8, 1.2, 2.0, 4.0, 16.0] {
+        assert!(smooth.tone.apply_rolloff(x) <= fitted.tone.apply_rolloff(x) + 1e-5, "V5 shoulder at {x}");
+    }
+}
+
+/// The tone curve fitted to an ILCE-7CM2 portrait shot with DRO Auto (32 knots, no pixels): its
+/// log-log slope runs 1.49, 0.59, 1.31 and 0.66, 0.97, 2.49 over neighbouring segments at skin
+/// luminance, which rendered skin as flat patches with hard edges (issue #1369). Smoothed, no
+/// segment is more than 1.3 times as steep as its neighbour (but at the shoulder knot), and lowered
+/// to Sony's DRO-off curve it stays smooth and below the fitted one.
+#[test]
+fn the_ilce7cm2_portrait_curve_is_smoothed_and_lowered_without_kinks() {
+    let fitted: [[f32; 2]; 32] = [
+        [0.0012956966, 0.00221796],
+        [0.0014438259, 0.002638999],
+        [0.0015556675, 0.0030083896],
+        [0.0016744382, 0.0034342238],
+        [0.0018214826, 0.0040767905],
+        [0.0019348101, 0.0045912904],
+        [0.0020698514, 0.005166734],
+        [0.0021889831, 0.005623345],
+        [0.0023529145, 0.0064242673],
+        [0.002629961, 0.008057135],
+        [0.0029332505, 0.009846472],
+        [0.0032898046, 0.011459229],
+        [0.0037383824, 0.013825513],
+        [0.004293154, 0.016470132],
+        [0.0048303693, 0.019744683],
+        [0.005949445, 0.024445456],
+        [0.008061339, 0.034742408],
+        [0.01000938, 0.047377687],
+        [0.01279278, 0.06405208],
+        [0.015697476, 0.08684758],
+        [0.02045475, 0.10148945],
+        [0.023688722, 0.12301771],
+        [0.026074195, 0.13528101],
+        [0.028168831, 0.14293653],
+        [0.029799942, 0.14777178],
+        [0.030998932, 0.15089494],
+        [0.03197965, 0.1540239],
+        [0.033079498, 0.15916447],
+        [0.033962604, 0.1699701],
+        [0.035201307, 0.18556753],
+        [0.038164012, 0.2243801],
+        [0.29724288, 0.5854368],
+    ];
+    let kink = |k: &[[f32; 2]; 32]| bends(k).iter().take(28).fold(0.0_f32, |a, b| a.max(*b));
+    assert!(kink(&fitted) > 2.0, "the fitted curve has the kinks");
+    let mut look = dro_test_look(&fitted.map(|k| k[0]), &|x| x);
+    look.tone = CameraTone::new(fitted).unwrap().with_chroma(*look.tone.chroma()).unwrap();
+    let smooth = with_smooth_tone(look);
+    let k = smooth.tone.knots();
+    assert_eq!([k[0], k[31]], [fitted[0], fitted[31]]);
+    assert!(kink(k) <= 1.3, "slopes {:?}", log_slopes(k));
+    let lowered = with_dro_off_tone(smooth.clone());
+    assert_lowered(&smooth, &lowered, "ILCE-7CM2 portrait");
+    // on this real curve the bend where it crosses Sony's runs at most 4 % below the lower one
+    let dro_off = sony_dro_off_tone().unwrap();
+    for i in 0..=400 {
+        let x = fitted[0][0] * (fitted[31][0] / fitted[0][0]).powf(i as f32 / 400.0);
+        let lower = smooth.tone.apply(x).min(dro_off.apply(x));
+        assert!(lowered.tone.apply(x) >= 0.96 * lower, "at {x}: {} vs {lower}", lowered.tone.apply(x));
+    }
+}
+
+/// Smoothing runs on curves the fit has already repaired (issue #1904): two pixel populations the
+/// camera renders at different brightness for the same scene luminance joined by a near-vertical
+/// step, which the fit spreads over a straight log-log window with a kink at each end. Smoothed,
+/// the curve keeps the repair's bound on elasticity and loses the window's kinks, with its ends kept.
+#[test]
+fn smoothing_a_repaired_step_keeps_the_elasticity_bound_and_removes_its_kinks() {
+    let mut pairs = Vec::new();
+    for i in 0..620 {
+        let x = 0.040 + 0.012 * f64::from(i) / 620.0;
+        pairs.push((x, 1.7 * x));
+    }
+    for i in 0..380 {
+        let x = 0.02 * (10.0f64).powf(f64::from(i) / 380.0);
+        pairs.push((x, 2.64 * x));
+    }
+    let elasticity = |k: &[[f32; 2]; 32]| {
+        k.windows(2)
+            .map(|w| {
+                ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln()
+                    / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
+            })
+            .fold(0.0, f64::max)
+    };
+    let repaired = fit_tone(pairs).unwrap();
+    assert!(elasticity(repaired.knots()) <= MAX_TONE_ELASTICITY + 1e-3, "the fit repairs the step");
+    let kink = |k: &[[f32; 2]; 32]| bends(k).iter().take(28).fold(0.0_f32, |a, b| a.max(*b));
+    let mut look = dro_test_look(&repaired.knots().map(|k| k[0]), &|x| x);
+    look.tone = repaired.with_chroma(*look.tone.chroma()).unwrap();
+    let smooth = with_smooth_tone(look);
+    let k = smooth.tone.knots();
+    assert_eq!([k[0], k[31]], [repaired.knots()[0], repaired.knots()[31]], "both ends kept");
+    assert!(elasticity(k) <= MAX_TONE_ELASTICITY + 1e-3, "the repair's bound holds after smoothing: {}", elasticity(k));
+    assert!(kink(repaired.knots()) > 1.6, "the repaired window has kinks: {:?}", log_slopes(repaired.knots()));
+    assert!(kink(k) < kink(repaired.knots()) && kink(k) <= 1.3, "smoothed, the kinks are gone: {:?}", log_slopes(k));
+    // and lowering it for DRO keeps both
+    let lowered = with_dro_off_tone(smooth.clone());
+    assert!(elasticity(lowered.tone.knots()) <= MAX_TONE_ELASTICITY + 1e-3, "{}", elasticity(lowered.tone.knots()));
+    assert_lowered(&smooth, &lowered, "repaired step");
 }
 
 /// Issue #244 (skipped without the corpus): the public ILCE-7RM2 sample (Standard creative
