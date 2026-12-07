@@ -17,6 +17,9 @@ struct SurfaceState {
     capture: Option<CaptureState>,
     pending_captures: Vec<egui::ScreenshotCallback>,
     checked_output: Option<web_time::Instant>,
+    #[cfg(windows)]
+    monitor: Option<winit::monitor::MonitorHandle>,
+    fresh_ui_needed: bool,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -34,7 +37,7 @@ struct SurfaceState {
 
 impl SurfaceState {
     fn select_output(
-        &self,
+        &mut self,
         render: &RenderState,
         caps: &wgpu::SurfaceCapabilities,
     ) -> Option<SurfaceOutput> {
@@ -47,22 +50,31 @@ impl SurfaceState {
                     space: None,
                 });
         }
-        // DWM can change SDR colors if it receives an FP16 swapchain on an SDR monitor.
-        let allow_hdr = !cfg!(windows)
-            || self
-                .surface
-                .display_hdr_info(&render.adapter)
-                .tone_map_headroom()
-                .is_some_and(|h| h > 1.0);
+        #[cfg(windows)]
+        let allow_hdr = self
+            .hdr
+            .update_windows(&self.surface.display_hdr_info(&render.adapter));
+        #[cfg(not(windows))]
+        let allow_hdr = true;
         SurfaceOutput::for_hdr_scene(caps, allow_hdr)
     }
 
     fn display_output(&self) -> crate::DisplayOutput {
+        let color_space = self.output.and_then(|output| output.space);
         crate::DisplayOutput {
             format: self.output.map(|output| output.format),
-            color_space: self.output.and_then(|output| output.space),
-            headroom: self.hdr.headroom,
+            color_space,
+            headroom: color_space.and(self.hdr.headroom),
         }
+    }
+
+    fn publish_output(&mut self, render: &RenderState) {
+        let current = self.display_output();
+        let mut previous = render.display_output.write();
+        // eframe may already have built the photo callback with the previous rendition or peak.
+        self.fresh_ui_needed |= previous.color_space != current.color_space
+            || previous.headroom.filter(|h| *h > 1.0) != current.headroom.filter(|h| *h > 1.0);
+        *previous = current;
     }
 }
 
@@ -286,13 +298,17 @@ impl Painter {
         let result = Self::configure_output(state, render, config);
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
-            state.hdr = Default::default();
+            // Windows sampled this monitor while selecting the new format.
+            #[cfg(not(windows))]
+            {
+                state.hdr = Default::default();
+            }
             state.capture = None;
         }
         state.output = next;
         state.needs_reconfigure = false;
         if viewport == ViewportId::ROOT {
-            *render.display_output.write() = state.display_output();
+            state.publish_output(render);
         }
         state.recreate_after = result.as_ref().err().map(|err| {
             log::warn!("Cannot configure {viewport:?}: {err}");
@@ -541,6 +557,9 @@ impl Painter {
                 capture: None,
                 pending_captures: Vec::new(),
                 checked_output: None,
+                #[cfg(windows)]
+                monitor: None,
+                fresh_ui_needed: false,
                 surface,
                 width: fit_width,
                 height: fit_height,
@@ -856,6 +875,15 @@ impl Painter {
             }
         }
 
+        #[cfg(windows)]
+        if render_state.hdr_scene {
+            let monitor = window.current_monitor();
+            if surface_state.monitor != monitor {
+                surface_state.monitor = monitor;
+                surface_state.checked_output = None;
+            }
+        }
+
         if surface_state.width > 0
             && surface_state.height > 0
             && surface_state.recreate_after.is_none()
@@ -882,6 +910,9 @@ impl Painter {
         }
 
         surface_state.pending_captures.extend(capture_data);
+        #[cfg(windows)]
+        let new_levels = false;
+        #[cfg(not(windows))]
         let new_levels = surface_state
             .output
             .and_then(|o| o.space)
@@ -893,12 +924,14 @@ impl Painter {
         if new_levels {
             // Keep the last frame visible until the next paint installs the matching metadata.
             surface_state.needs_reconfigure = true;
+        } else if render_state.hdr_scene && viewport_id == ViewportId::ROOT {
+            surface_state.publish_output(render_state);
+        }
+        let fresh_ui = std::mem::take(&mut surface_state.fresh_ui_needed);
+        if new_levels || fresh_ui {
             self.context.request_repaint_of(viewport_id);
         }
-        let Some(output) = surface_state.output.filter(|_| !new_levels) else {
-            if viewport_id == ViewportId::ROOT && surface_state.output.is_none() {
-                *render_state.display_output.write() = Default::default();
-            }
+        let Some(output) = surface_state.output.filter(|_| !new_levels && !fresh_ui) else {
             render_state.queue.submit([]);
             render_queue_guard.commands_submitted = true;
             let mut renderer = render_state.renderer.write();
@@ -914,19 +947,15 @@ impl Painter {
         let capture_data = std::mem::take(&mut surface_state.pending_captures);
         let capture = !capture_data.is_empty();
         if render_state.hdr_scene {
-            if viewport_id == ViewportId::ROOT {
-                let current = surface_state.display_output();
-                let mut published = render_state.display_output.write();
-                if *published != current {
-                    *published = current;
-                    self.context.request_repaint_of(viewport_id);
-                }
-            }
             self.context
                 .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
         }
         let pq = output.space == Some(wgpu::SurfaceColorSpace::Bt2100Pq);
-        let white = surface_state.hdr.white;
+        let white = if output.space.is_some() {
+            surface_state.hdr.white
+        } else {
+            1.0
+        };
         let transform_output = pq || white != 1.0 || output.format != render_state.target_format;
 
         let user_cmd_bufs = render_state.renderer.write().update_buffers(

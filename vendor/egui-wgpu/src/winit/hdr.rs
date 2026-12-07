@@ -1,13 +1,18 @@
 //! Luminance of the output showing one native viewport.
 
+#[cfg(not(windows))]
 use super::RenderState;
-use web_time::{Duration, Instant};
+use web_time::Duration;
+#[cfg(not(windows))]
+use web_time::Instant;
 
+#[cfg(not(windows))]
 pub(crate) const PQ_REFERENCE_WHITE: u16 = 203;
 
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct WindowHdr {
+    #[cfg(not(windows))]
     last_read: Option<Instant>,
     pub(super) headroom: Option<f32>,
     /// SDR white in scRGB units, or in nits for a PQ surface.
@@ -19,6 +24,7 @@ pub(super) struct WindowHdr {
 impl Default for WindowHdr {
     fn default() -> Self {
         Self {
+            #[cfg(not(windows))]
             last_read: None,
             headroom: None,
             white: 1.0,
@@ -29,6 +35,24 @@ impl Default for WindowHdr {
 }
 
 impl WindowHdr {
+    /// DWM surface selection and scRGB white must use the same DXGI observation.
+    #[cfg(any(windows, test))]
+    pub(super) fn update_windows(&mut self, info: &wgpu::DisplayHdrInfo) -> bool {
+        self.headroom = info.tone_map_headroom();
+        let hdr = self.headroom.is_some_and(|h| h > 1.0);
+        self.white = if hdr {
+            info.luminance
+                .and_then(|l| l.sdr_white_nits)
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or(80.0)
+                / 80.0
+        } else {
+            1.0
+        };
+        hdr
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn refresh(
         &mut self,
         _window: &std::sync::Arc<winit::window::Window>,
@@ -73,8 +97,6 @@ impl WindowHdr {
         let white_nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
         self.white = if space == wgpu::SurfaceColorSpace::Bt2100Pq {
             white_nits.unwrap_or(f32::from(PQ_REFERENCE_WHITE))
-        } else if cfg!(windows) && self.headroom.is_some_and(|h| h > 1.0) {
-            white_nits.unwrap_or(80.0) / 80.0
         } else {
             1.0
         };
@@ -84,5 +106,35 @@ impl WindowHdr {
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
     pub(super) fn levels(&self) -> Option<lightcraft_wincolor::wayland::Luminance> {
         self.wayland.as_ref().and_then(|query| query.levels())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowHdr;
+    #[test]
+    fn windows_uses_one_observation_for_hdr_and_reference_white() {
+        let mut output = WindowHdr::default();
+        let hdr = wgpu::DisplayHdrInfo {
+            luminance: Some(wgpu::DisplayLuminance {
+                max_nits: Some(1000.0),
+                sdr_white_nits: Some(200.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(output.update_windows(&hdr));
+        assert_eq!((output.headroom, output.white), (Some(5.0), 2.5));
+        let sdr = wgpu::DisplayHdrInfo {
+            coarse: Some(wgpu::DisplayCoarseRange {
+                high_dynamic_range: Some(false),
+                ..Default::default()
+            }),
+            ..hdr
+        };
+        assert!(!output.update_windows(&sdr));
+        assert_eq!((output.headroom, output.white), (Some(1.0), 1.0));
+        assert!(!output.update_windows(&Default::default()));
+        assert_eq!((output.headroom, output.white), (None, 1.0));
     }
 }
