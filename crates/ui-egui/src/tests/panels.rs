@@ -1293,7 +1293,7 @@ impl AlbumTree {
 ///     Given a smart album "Trips view" saved from the view of folder "Trips"
 ///     When it is dragged onto "Trips" or onto "Sub" inside it
 ///     Or dropped on the top or bottom half of the album "Best" inside "Trips"
-///     Then nothing is outlined or lined up, it stays at the top level and no refusal is shown
+///     Then it isn't dropped: it stays at the top level and no refusal is shown
 ///     And the drag ends with nothing added to undo
 ///     But dropped onto the folder "Archive" it moves there
 #[test]
