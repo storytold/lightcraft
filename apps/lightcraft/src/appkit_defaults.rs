@@ -25,6 +25,11 @@
 //! (`-NSFullScreenMenuItemEverywhere YES`) or a profile an administrator installed. So each key is
 //! read back after the write, and one that still reads as on is reported: logged, and a notice
 //! ([`still_on_notice`]) names the row that can show twice.
+//!
+//! A `--memory` session writes nothing, so it cannot read a key back. It asks the domains above the
+//! app's own instead ([`held_on_outside`]): a key a profile forces, or one the launch arguments set,
+//! is reported when it reads as on. A key neither holds is not reported, even when it reads as on:
+//! an unwritten key reads AppKit's own default, which is no setting outside LightCraft.
 
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSUserDefaults};
@@ -54,13 +59,52 @@ fn switch_off(defaults: &NSUserDefaults) -> Vec<&'static str> {
 #[cfg(target_os = "macos")]
 pub fn install() -> Vec<&'static str> {
     let still_on = switch_off(&NSUserDefaults::standardUserDefaults());
-    if !still_on.is_empty() {
-        log::warn!(
-            "AppKit menu rows: {} still on after writing false (a launch argument or an installed profile sets it); AppKit adds its own rows",
-            still_on.join(", ")
-        );
-    }
+    log_still_on(&still_on);
     still_on
+}
+
+/// What the defaults say about one key of [`OFF`]: whether a domain above the app's own holds it (a
+/// profile an administrator installed, or a launch argument), and whether it reads as on.
+struct Reading {
+    above_app: bool,
+    on: bool,
+}
+
+/// The keys of [`OFF`] that a domain above the app's own holds on. A key no such domain holds is
+/// left out even when it reads as on: that is AppKit's own default, not a setting outside LightCraft.
+fn held_on_above(read: impl Fn(&str) -> Reading) -> Vec<&'static str> {
+    OFF.iter()
+        .map(|(key, _)| *key)
+        .filter(|key| {
+            let reading = read(key);
+            reading.above_app && reading.on
+        })
+        .collect()
+}
+
+/// For a `--memory` session, which writes nothing (issue #164): the keys of [`OFF`] that a domain
+/// above the app's own holds on, read without writing (logged here; [`still_on_notice`] tells the
+/// user).
+#[cfg(target_os = "macos")]
+pub fn held_on_outside() -> Vec<&'static str> {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    // the launch arguments' domain, by its name (the binding's `NSArgumentDomain` static takes `unsafe`)
+    let arguments = defaults.volatileDomainForName(&NSString::from_str("NSArgumentDomain"));
+    let held = held_on_above(|key| {
+        let name = NSString::from_str(key);
+        // A forced key (a profile) ranks first and the argument domain next, so when either holds
+        // the key, the value read is that domain's.
+        Reading { above_app: defaults.objectIsForcedForKey(&name) || arguments.objectForKey(&name).is_some(), on: defaults.boolForKey(&name) }
+    });
+    log_still_on(&held);
+    held
+}
+
+#[cfg(target_os = "macos")]
+fn log_still_on(still_on: &[&str]) {
+    if !still_on.is_empty() {
+        log::warn!("AppKit menu rows: {} kept on by a launch argument or an installed profile; AppKit adds its own rows", still_on.join(", "));
+    }
 }
 
 /// The notice for the keys [`install`] could not switch off, in the user's language: the rows of
@@ -96,6 +140,25 @@ mod tests {
     #[test]
     fn rows_that_were_switched_off_raise_no_notice() {
         assert_eq!(still_on_notice(&[]), None);
+    }
+
+    /// Given a `--memory` session (nothing written) with a launch argument that keeps AppKit's
+    /// full-screen row on, and a feedback key no domain above the app's holds (it still reads as on:
+    /// AppKit registers `true`), When LightCraft checks the domains above its own, Then only the
+    /// full-screen row is reported: AppKit's own default is not an outside setting.
+    #[test]
+    fn a_memory_session_reports_only_keys_a_higher_domain_holds_on() {
+        let held = held_on_above(|key| match key {
+            "NSFullScreenMenuItemEverywhere" => Reading { above_app: true, on: true },
+            _ => Reading { above_app: false, on: true },
+        });
+        assert_eq!(held, vec!["NSFullScreenMenuItemEverywhere"]);
+    }
+
+    /// Given a profile that holds a key off, Then nothing is reported for it.
+    #[test]
+    fn a_key_a_higher_domain_holds_off_is_not_reported() {
+        assert_eq!(held_on_above(|_| Reading { above_app: true, on: false }), Vec::<&str>::new());
     }
 
     #[cfg(target_os = "macos")]
