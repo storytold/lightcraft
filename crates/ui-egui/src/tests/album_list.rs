@@ -59,8 +59,18 @@ fn count_of(app: &LightcraftApp, id: u64) -> u64 {
     app.session.catalog.album_count(AlbumId(id)) as u64
 }
 
-/// The first answer lists every album without counting the smart albums' photos (they are pending, and counted on a
-/// worker); an album of chosen photos is exact at once; the next answers are current, and no photo is counted again.
+/// Feature: albums.list answers at once from the counts the sidebar keeps
+///
+/// Scenario: The first answer lists the smart albums pending until they are counted
+///   Given a library of 3000 photos with two smart albums and an album of three chosen photos
+///   And nothing has counted the albums yet
+///   When a client asks `albums.list` through the control channel
+///   Then each smart album has `countPending: true` and `count` 0
+///   And the album of chosen photos has `count` 3 and no `countPending`
+///   And every photo is being counted once, on the worker
+///   When the client asks again until the first smart album is no longer pending
+///   Then both smart albums have their right counts and `countPending: false`
+///   And no photo was counted again for those answers
 #[test]
 fn the_albums_are_listed_at_once_with_the_smart_albums_counts_pending_until_counted() {
     let mut app = app(3000);
@@ -88,8 +98,18 @@ fn the_albums_are_listed_at_once_with_the_smart_albums_counts_pending_until_coun
     assert_eq!(app.caches.album_count_scans, 1, "the answers since counted nothing");
 }
 
-/// An edit to a photo is followed from the counts kept, so the answer is current at once; new rules count every photo
-/// again on the worker, and until that is done the answer lists the count it had, pending.
+/// Feature: albums.list answers at once from the counts the sidebar keeps
+///
+/// Scenario: An edit to a photo is followed at once and new rules leave the old count pending
+///   Given a smart album "Four stars or more" whose count is settled
+///   When a photo is rated five stars
+///   And a client asks `albums.list`
+///   Then the album is not pending and its count is one more
+///   And every photo was not counted again
+///   When the album's rules change to five stars
+///   And a client asks `albums.list`
+///   Then the album is pending with the count of the rules before
+///   And once it settles its count is the right one, after one more count of every photo
 #[test]
 fn an_edit_to_a_photo_is_followed_and_new_rules_leave_the_old_count_pending() {
     let mut app = app(3000);
@@ -117,8 +137,15 @@ fn an_edit_to_a_photo_is_followed_and_new_rules_leave_the_old_count_pending() {
     assert_eq!(app.caches.album_count_scans, 2, "every photo was counted again, for the new rules only");
 }
 
-/// A new minute puts only the albums whose rules ask about "the last N days" behind (the catalog didn't change, so the
-/// other counts are exact), and they are counted again on the worker like any other count behind.
+/// Feature: albums.list answers at once from the counts the sidebar keeps
+///
+/// Scenario: A new minute leaves only the albums asking about the last hour pending
+///   Given a smart album on rating and a smart album on "captured in the last hour", both settled at 12:00
+///   When the clock moves to 12:01
+///   And a client asks `albums.list`
+///   Then the album on rating is not pending
+///   And the album on the last hour is pending
+///   And once it settles its count is the right one, after one more count of every photo
 #[test]
 fn a_new_minute_leaves_only_the_albums_asking_about_the_last_hour_pending() {
     let mut app = app(300);
@@ -143,9 +170,16 @@ fn a_new_minute_leaves_only_the_albums_asking_about_the_last_hour_pending() {
     lightcraft_catalog::rules::set_now(None);
 }
 
-/// A count of every photo that fails is not tried again until the library changes, so the albums it would have
-/// brought up to date are listed as failed (`countFailed`, with the count before), not pending: a client that asks
-/// again until nothing is pending stops. The next change to the library counts every photo again.
+/// Feature: albums.list says when a count failed
+///
+/// Scenario: Failed recount in the app window
+///   Given the app has listed a smart album and its count is settled
+///   And the album's rules change, so the window counts every photo again on its worker
+///   When that count fails
+///   And a client asks `albums.list` again (three times in the test)
+///   Then the album has `countPending: false` and `countFailed: true`, with the count it had before
+///   And no new count of every photo starts for the same library, catalog revision and minute
+///   And when the library changes again, the album is pending again (`countFailed: false`), then settles to the right count.
 #[test]
 fn a_failed_count_is_listed_as_failed_and_not_pending_for_good() {
     let mut app = app(3000);
@@ -177,8 +211,13 @@ fn a_failed_count_is_listed_as_failed_and_not_pending_for_good() {
     assert_eq!(app.caches.album_count_scans, 3);
 }
 
-/// In a large library with many smart albums the answer comes in a fraction of the time it takes to count the albums
-/// once (what it did, on the UI thread, before).
+/// Feature: albums.list answers at once from the counts the sidebar keeps
+///
+/// Scenario: Listing the albums of a large library takes a fraction of counting them
+///   Given a library of 60,000 photos with 12 smart albums
+///   When a client asks `albums.list` before anything has counted them
+///   Then every smart album is pending
+///   And the answer takes less than half the time one count of every album takes
 #[test]
 fn listing_the_albums_of_a_large_library_takes_a_fraction_of_counting_them() {
     let mut app = app(60_000);

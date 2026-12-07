@@ -33,7 +33,19 @@ fn smart(s: &mut Session, name: &str, rules: Value) -> u64 {
     s.execute("album.createSmart", &json!({"name": name, "rules": rules})).unwrap()["id"].as_u64().unwrap()
 }
 
-/// Without a window the command counts every photo once, keeps the counts, and follows an edit to a photo from them.
+/// Feature: albums.list without a window counts once and keeps the counts
+///
+/// Scenario: Without a window the albums are counted once and edits to a photo are followed
+///   Given a session with no window, four photos, a smart album "Good" and an album of two chosen photos
+///   When `albums.list` runs
+///   Then "Good" has its count and `countPending: false`, and the chosen album has 2
+///   And every photo was counted once
+///   When `albums.list` runs again
+///   Then nothing is counted again
+///   When a photo is rated five stars and `albums.list` runs
+///   Then the edit is in the count, followed from the photo it touched
+///   When the album's rules change and `albums.list` runs
+///   Then the count is right for the new rules and is not pending, after a second count of every photo
 #[test]
 fn without_a_window_the_albums_are_counted_once_and_edits_to_a_photo_are_followed() {
     let mut s = library(&[5, 1, 1, 4]);
@@ -62,8 +74,20 @@ fn without_a_window_the_albums_are_counted_once_and_edits_to_a_photo_are_followe
     assert_eq!(a["count"].as_u64().unwrap(), s.catalog.album_count(AlbumId(good)) as u64);
 }
 
-/// The counts a window offers are used as they are, once, with nothing counted here; a smart album is pending when the
-/// window says they aren't of the catalog as it is now, or (for an album asking about "the last N days") of this minute.
+/// Feature: albums.list answers from the counts a window offers
+///
+/// Scenario: Counts a window offers are listed with nothing counted here
+///   Given a session with a smart album on rating and a smart album on "captured in the last hour"
+///   When a window offers counts behind the catalog and `albums.list` runs
+///   Then both albums show the offered counts with `countPending: true`
+///   When the window offers current counts
+///   Then both are not pending
+///   When the window offers counts behind only the clock
+///   Then only the album on the last hour is pending
+///   And nothing was counted in the session for any offer
+///   When `albums.list` runs again with no offer
+///   Then the session counts its own, current counts
+///   And an offer taken back before the command runs is not used
 #[test]
 fn counts_a_window_offers_are_listed_with_nothing_counted_here() {
     let mut s = library(&[5, 1, 1, 4]);
@@ -100,8 +124,13 @@ fn counts_a_window_offers_are_listed_with_nothing_counted_here() {
     assert_eq!(counts_and_flags(&mut s), [(2, false), (4, false)]);
 }
 
-/// Counts a window offers after its count of every photo failed won't catch up (the count isn't tried again until the
-/// library changes): the albums they are behind for are listed as failed with the count before, and none as pending.
+/// Feature: albums.list says when a count failed
+///
+/// Scenario: Failed recount, engine side
+///   Given a window offers counts whose recount failed (`Session::offer_failed_album_counts`)
+///   When the counts are behind the catalog, then every smart album has `countFailed: true` and `countPending: false`
+///   When they are behind only the clock, then only the album whose rules ask about "the last N days" is failed
+///   When they are current, then nothing is failed or pending.
 #[test]
 fn counts_whose_recount_failed_are_listed_as_failed_not_pending() {
     let mut s = library(&[5, 1, 1, 4]);
@@ -129,8 +158,14 @@ fn counts_whose_recount_failed_are_listed_as_failed_not_pending() {
     assert_eq!(s.album_counts.scans, 0, "nothing is counted for an offer");
 }
 
-/// "In the last hour" counts back from the session clock: the counts kept are of its minute, so an hour later they
-/// are counted again though the catalog didn't change.
+/// Feature: albums.list without a window counts once and keeps the counts
+///
+/// Scenario: Counts of albums asking about the last hour follow the session clock
+///   Given a session with no window whose clock is 12:00 and a smart album on "captured in the last hour"
+///   When `albums.list` runs twice in the same minute
+///   Then the photo is in the album and every photo was counted once
+///   When the session clock moves to 13:00 and `albums.list` runs
+///   Then the photo is out of the album, after a second count of every photo
 #[test]
 fn counts_of_albums_asking_about_the_last_hour_follow_the_session_clock() {
     let mut s = library(&[1]);
@@ -148,8 +183,13 @@ fn counts_of_albums_asking_about_the_last_hour_follow_the_session_clock() {
     lightcraft_catalog::rules::set_now(None);
 }
 
-/// Listing the albums without a window counts "in the last hour" back from the session clock, but leaves the clock
-/// other rules on this thread count back from as it was.
+/// Feature: albums.list without a window counts once and keeps the counts
+///
+/// Scenario: Rules clock in the headless path
+///   Given the thread's rules clock is set to one time and the session clock to another
+///   When `albums.list` runs without a window and counts an "in the last hour" album
+///   Then the album is counted back from the session clock
+///   And the thread's rules clock is what it was before the call.
 #[test]
 fn listing_the_albums_leaves_the_rules_clock_as_it_was() {
     let mut s = library(&[1]);
