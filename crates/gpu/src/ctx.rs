@@ -30,7 +30,7 @@ const MODULES: &[Module] = &[
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
-        entries: &["box_h", "box_v", "minmax", "median_h", "median_v"],
+        entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
     },
     Module {
         src: include_str!("wgsl/gauss.wgsl"),
@@ -51,6 +51,7 @@ const MODULES: &[Module] = &[
             "guided_pre",
             "guided_ab",
             "guided_apply",
+            "clamp_between_k",
             "wb_k",
             "nr_lum",
             "chroma_k",
@@ -197,7 +198,12 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
+            // workgroup memory, and they write every element they read before the barrier, so
+            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
+            // element, which made FXC take about 87 s over these kernels at every start of a
+            // release build.
+            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
         let kernel = Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf };
@@ -323,6 +329,19 @@ impl Drop for Tracked {
     }
 }
 
+/// Whether an uncaptured error on the renderer's device stops the GPU renderer. The renderer's own
+/// work runs inside error scopes, so on the window's device ([`Gpu::adopt`]) an uncaptured
+/// `Surface::configure` error is the window's swapchain. One of them passes: a resize or a desktop
+/// switch can time out waiting for the GPU to come idle (wgpu-core's `GpuWaitTimeout`) with the
+/// device fine, and eframe configures it again. That is logged, not a reason to render on the CPU for
+/// the rest of the session (#4029). Every other configure error (a format, usage or size the surface
+/// can't take) fails the same way again, so it stops the renderer as before; a device that is really
+/// gone is reported by the device-lost callback.
+pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
+    const GPU_WAIT_TIMEOUT: &str = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+    !(window && error.contains("Surface::configure") && error.contains(GPU_WAIT_TIMEOUT))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
@@ -382,6 +401,11 @@ pub struct Gpu {
     free: std::sync::Mutex<Vec<Tracked>>,
     /// Largest storage buffer the device accepts (bytes).
     pub max_buffer: u64,
+    /// The crystal grain tables of the last grain pattern, resident: a render (each Amount step
+    /// of a drag) copies them on the GPU instead of uploading their 12 MB again ([`Gpu::grain_tables`]).
+    /// Shared with each render that recorded a copy from them until it submits: replacing them
+    /// while another thread's copy is unsubmitted must not hand the buffer back to the pool.
+    grain: std::sync::Mutex<Option<(std::sync::Arc<lightcraft_pipeline::crystal::CrystalTile>, std::sync::Arc<Buf>)>>,
     /// The device is the window's (eframe's): renders can hand it textures to draw directly.
     pub window: bool,
 }
@@ -408,6 +432,8 @@ fn constants() -> String {
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
     s += &format!("const TONE_MIN_GAIN: f32 = {:?};\n", 2f32.powf(LUT_MIN_EV));
+    use lightcraft_pipeline::proraw::{LR_KNOT_STEP, LR_KNOT0, LR_KNOTS};
+    s += &format!("const LR_K0: f32 = {LR_KNOT0:?};\nconst LR_KSTEP: f32 = {LR_KNOT_STEP:?};\nconst LR_KN: u32 = {LR_KNOTS}u;\n");
     let b = lightcraft_pipeline::geometry::BLANK;
     s += &format!("const BLANK_R: f32 = {:?};\nconst BLANK_G: f32 = {:?};\nconst BLANK_B: f32 = {:?};\n", b[0], b[1], b[2]);
     s += &format!(
@@ -430,6 +456,11 @@ fn constants() -> String {
     for (i, h) in GRAIN_HASH.iter().enumerate() {
         s += &format!("const GRAIN_H{i}: u32 = {h}u;\n");
     }
+    use lightcraft_pipeline::crystal::{TILE_PER_LONG, TORI};
+    s += &format!(
+        "const CRYSTAL_T0: u32 = {}u;\nconst CRYSTAL_T1: u32 = {}u;\nconst CRYSTAL_TPL: f32 = {:?};\n",
+        TORI[0], TORI[1], TILE_PER_LONG as f32
+    );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
@@ -516,10 +547,16 @@ impl Gpu {
         // Only a device the renderer keeps gets these: a window's device declined above keeps the
         // window's own handler, so a later error of the window's can't stop the renderer's device
         // (review of PR #1065).
-        // Errors outside a render's error scopes (see `ErrorScopes`): log, and stop using the GPU.
-        device.on_uncaptured_error(std::sync::Arc::new(|e| {
-            log::error!("gpu: {e}");
-            crate::mark_broken(&format!("device error: {e}"));
+        // Errors outside a render's error scopes (see `ErrorScopes`): log, and stop using the GPU,
+        // unless it is the window's own surface failing on the window's device (#4029).
+        device.on_uncaptured_error(std::sync::Arc::new(move |e| {
+            let text = e.to_string();
+            if stops_renderer(window, &text) {
+                log::error!("gpu: {text}");
+                crate::mark_broken(&format!("device error: {text}"));
+            } else {
+                log::warn!("gpu: the window's surface: {text}");
+            }
         }));
         // wgpu reports a lost device (driver reset, GPU hang, watchdog) only here — never as an
         // error — so without this callback a lost device went unnoticed.
@@ -543,7 +580,7 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
-        Ok(Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window })
+        Ok(Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() })
     }
 
     /// A buffer of `len` 32-bit values with undefined contents (a recycled one when possible).
@@ -556,42 +593,43 @@ impl Gpu {
             self.over_limit(size);
             return Buf { buf: Some(Tracked::new(self.placeholder())), len };
         }
-        let recycled = {
-            let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
-            // the smallest pooled buffer that holds `size` with at most 25 % to spare: photos of
-            // slightly different sizes reuse each other's buffers instead of piling up new ones
-            let b = f
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.0.size() >= size && b.0.size() <= size + size / 4)
-                .min_by_key(|(_, b)| b.0.size())
-                .map(|(i, _)| i)
-                .map(|i| f.swap_remove(i));
-            if let Some(b) = &b {
-                POOLED.fetch_sub(b.0.size(), Ordering::Relaxed);
-            }
-            b
-        };
-        let buf = recycled.unwrap_or_else(|| {
-            Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        });
+        let buf =
+            self.take_pooled(size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST).unwrap_or_else(|| {
+                Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }))
+            });
         Buf { buf: Some(buf), len }
     }
 
+    /// Take the smallest pooled buffer of exactly `usage` that holds `size` with at most 25 % to
+    /// spare: photos of slightly different sizes reuse each other's buffers instead of piling up
+    /// new ones. Storage and readback (staging) buffers share the pool but never each other's use.
+    fn take_pooled(&self, size: u64, usage: wgpu::BufferUsages) -> Option<Tracked> {
+        let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let i = f
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.0.usage() == usage && b.0.size() >= size && b.0.size() <= size + size / 4)
+            .min_by_key(|(_, b)| b.0.size())
+            .map(|(i, _)| i)?;
+        let b = f.swap_remove(i);
+        POOLED.fetch_sub(b.0.size(), Ordering::Relaxed);
+        Some(b)
+    }
+
     /// Submit command buffers, then make the buffers this thread dropped before reusable.
-    /// Nothing is submitted once this render has failed: the render is discarded and recomputed
-    /// on the CPU, and the failure contract says no further GPU work runs after a fatal failure.
-    pub fn submit(&self, cmds: impl IntoIterator<Item = wgpu::CommandBuffer>) {
-        if !failed() {
-            self.queue.submit(cmds);
-        }
+    /// Nothing is submitted once this render has failed (the render is discarded and recomputed
+    /// on the CPU, and the failure contract says no further GPU work runs after a fatal failure):
+    /// the result is then `None`, otherwise the submission's index.
+    pub fn submit(&self, cmds: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
+        let index = if failed() { None } else { Some(self.queue.submit(cmds)) };
         let retired = take_retired();
         self.pool(retired);
+        index
     }
 
     /// Put reusable buffers into the free pool (trimmed to its limit).
@@ -718,6 +756,44 @@ impl Gpu {
         );
     }
 
+    /// Record into `enc` a copy of `tile`'s summed-area tables (both tori, back to back) into
+    /// `dst` at value offset `at`, uploading them first unless they are the resident ones.
+    /// Returns the buffer copied from, which the caller keeps until it has submitted `enc` (another
+    /// render may replace the resident tables meanwhile). None when `dst` can't hold them (an
+    /// over-limit placeholder: the render has failed already).
+    pub fn grain_tables(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        tile: &std::sync::Arc<lightcraft_pipeline::crystal::CrystalTile>,
+        dst: &Buf,
+        at: usize,
+    ) -> Option<std::sync::Arc<Buf>> {
+        let len: usize = tile.sats.iter().map(Vec::len).sum();
+        let (start, bytes) = ((at as u64) * 4, (len as u64) * 4);
+        if len == 0 || dst.raw().size() < start.saturating_add(bytes) {
+            return None;
+        }
+        let mut resident = self.grain.lock().unwrap_or_else(|e| e.into_inner());
+        if !resident.as_ref().is_some_and(|(t, b)| std::sync::Arc::ptr_eq(t, tile) && b.raw().size() >= bytes) {
+            // the old tables go back to the pool first (once no unsubmitted copy holds them): one
+            // pattern's tables are resident at a time
+            *resident = None;
+            let buf = self.buffer(len);
+            if buf.raw().size() < bytes {
+                return None;
+            }
+            let mut off = 0u64;
+            for sat in &tile.sats {
+                self.queue.write_buffer(buf.raw(), off, bytemuck::cast_slice(sat));
+                off += (sat.len() as u64) * 4;
+            }
+            *resident = Some((tile.clone(), std::sync::Arc::new(buf)));
+        }
+        let (_, src) = resident.as_ref()?;
+        enc.copy_buffer_to_buffer(src.raw(), 0, dst.raw(), start, bytes);
+        Some(src.clone())
+    }
+
     /// Stands in for a buffer that could not be created (the render has failed already).
     fn placeholder(&self) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -796,15 +872,22 @@ impl Gpu {
             return zeros();
         }
         let size = (len * 4) as u64;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: size.max(4),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // a pooled staging buffer when one fits: a fresh ~96 MB one per export costs more than the copy
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let staging = self.take_pooled(size.max(4), usage).unwrap_or_else(|| {
+            Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: size.max(4),
+                usage,
+                mapped_at_creation: false,
+            }))
         });
-        enc.copy_buffer_to_buffer(src.raw(), 0, &staging, 0, size);
-        self.submit([enc.finish()]);
-        let slice = staging.slice(..size);
+        enc.copy_buffer_to_buffer(src.raw(), 0, &staging.0, 0, size);
+        let Some(index) = self.submit([enc.finish()]) else {
+            // the render failed between the check above and the submit: nothing was submitted
+            return zeros();
+        };
+        let slice = staging.0.slice(..size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -815,8 +898,9 @@ impl Gpu {
         };
         // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
         // the map callback never run: checking both keeps this from blocking forever (or handing
-        // back an unwritten buffer as the image).
-        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(READBACK_TIMEOUT) }) {
+        // back an unwritten buffer as the image). The wait is for this submission only: the queue
+        // is ordered, so it also covers earlier ones, but not later ones from other threads.
+        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
             return failed(e);
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
@@ -841,7 +925,10 @@ impl Gpu {
             }
         });
         drop(data);
-        staging.unmap();
+        staging.0.unmap();
+        // only a buffer that mapped and read cleanly goes back: after any failure above its map
+        // state is unknown, so it is dropped instead
+        self.pool([staging]);
         out
     }
 }
@@ -870,8 +957,13 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&std::env::var("LIGHTCRAFT_GPU_LIMITS").ok()?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The largest buffer the shaders can index: wgpu's Metal backend hands each binding's size to the bounds checks as a u32, so bytes past 4 GiB read as out of bounds (#5086).
+const SHADER_BUFFER_CAP: u64 = (1 << 32) - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`SHADER_BUFFER_CAP`] (4 GiB, on every backend; a bigger buffer renders on the CPU) and to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(SHADER_BUFFER_CAP);
+    limits.max_buffer_size = limits.max_buffer_size.min(SHADER_BUFFER_CAP);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -1105,6 +1197,21 @@ pub fn groups1(n: usize) -> [u32; 3] {
 
 #[cfg(test)]
 mod tests {
+    /// #4029: on the window's device, the window's surface failing to configure is logged, not a reason to stop
+    /// the GPU renderer; any other uncaptured error still stops it, and on a device of the renderer's own every one does.
+    #[test]
+    fn only_the_window_surface_failing_leaves_the_renderer_on_the_gpu() {
+        let surface =
+            "Validation Error\n\nCaused by:\n  In Surface::configure\n    Failed to wait for GPU to come idle before reconfiguring the Surface";
+        assert!(!super::stops_renderer(true, surface), "the window's surface on the window's device");
+        assert!(super::stops_renderer(false, surface), "on a device of the renderer's own every error counts");
+        let other = "Validation Error\n\nCaused by:\n  In Queue::submit\n    Buffer is destroyed";
+        assert!(super::stops_renderer(true, other), "anything else on the window's device still stops it");
+        // a configure error that retrying the same configuration can't mend still stops it (review of #4032)
+        let format = "Validation Error\n\nCaused by:\n  In Surface::configure\n    Requested format Rgba16Float is not in list of supported formats: [Bgra8Unorm]";
+        assert!(super::stops_renderer(true, format), "an unsupported format is not passed over");
+    }
+
     /// Every kernel module, as it is handed to the device (the generated constants, the bindings, `common.wgsl`, the
     /// module), parses and validates without a GPU.
     #[test]
@@ -1153,6 +1260,19 @@ mod tests {
         assert!(g.window);
         assert_eq!(g.limit(), 8 << 20, "the cap applies to the adopted device");
         assert!(1024 * 1024 * 3 * 4 > g.limit(), "a 12 MiB buffer is over it");
+    }
+
+    /// #5086: on Metal a binding's size reaches the shaders as a u32, so no buffer past 4 GiB is allowed.
+    #[test]
+    fn no_buffer_is_allowed_past_what_the_shaders_can_index() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 16 << 30, max_buffer_size: 16 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size < 1 << 32 && c.max_buffer_size < 1 << 32);
+        let rgb_f32_700mp = 80890u64 * 8618 * 3 * 4;
+        assert!(rgb_f32_700mp > c.max_storage_buffer_binding_size.min(c.max_buffer_size));
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 31, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
     }
 
     /// A device as eframe makes the window's (the adapter's own limits).
@@ -1248,6 +1368,36 @@ mod tests {
         let back: Vec<[u32; 3]> = g.finish_and_read(g.encoder(), &b, data.len());
         assert!(back.len() == 1 << 20 && back.as_flattened() == data.as_slice());
     }
+    /// Readback staging buffers are pooled and reused, and never handed out as storage buffers.
+    #[test]
+    fn readback_staging_buffers_are_pooled_apart_from_storage() {
+        // (serialised with the tests that change the pool limit, which would trim the pool under it)
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(g) = crate::device() else {
+            lightcraft_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let len = 1_234_567usize;
+        let want = (len * 4) as u64;
+        let mapped = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        // only the staging buffers this readback could reuse (`take_pooled`'s size band), so another
+        // test's readback of a different size on the shared device doesn't change the count
+        let count = || {
+            let f = g.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f.iter().filter(|b| b.0.usage() == mapped && b.0.size() >= want && b.0.size() <= want + want / 4).count()
+        };
+        let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+        let b = g.upload(&data);
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        assert!(back == data);
+        assert!(count() >= 1, "the staging buffer went back to the pool");
+        let before = count();
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        assert!(back == data, "a reused staging buffer reads back exactly");
+        assert!(count() <= before, "the second readback reused a pooled buffer instead of adding one");
+        assert!(g.buffer(len).raw().usage().contains(wgpu::BufferUsages::STORAGE), "a storage request got a staging buffer");
+    }
+
     /// An upload after this render has failed keeps the failure contract (`Gpu::submit` skips the
     /// submission, so nothing further runs on the GPU): the caller gets the placeholder with the
     /// requested length instead of a staging buffer holding a copy of the data for a submission
@@ -1319,6 +1469,35 @@ mod tests {
         if run_child("really_lost_child").is_none() {
             lightcraft_testkit::skip!(Gpu, "no GPU device, or one that can't be lost on purpose here");
         }
+    }
+
+    /// Resident grain tables replaced by another pattern stay out of the pool while a render
+    /// that recorded a copy from them hasn't submitted it: reusing them then would hand that
+    /// render another tile's tables.
+    #[test]
+    fn replaced_grain_tables_stay_alive_until_their_copy_is_submitted() {
+        use lightcraft_pipeline::crystal::{CrystalLook, CrystalTile};
+        let Some(g) = crate::device() else {
+            lightcraft_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let look = CrystalLook::new(25.0, 50.0);
+        let (Some(a), Some(b)) = (CrystalTile::new(look, 0x7ab1_0001), CrystalTile::new(look, 0x7ab1_0002)) else { panic!("tiles") };
+        let (a, b) = (std::sync::Arc::new(a), std::sync::Arc::new(b));
+        let len: usize = a.sats.iter().map(Vec::len).sum();
+        let (dst_a, dst_b) = (g.buffer(len), g.buffer(len));
+        let mut first = g.encoder();
+        let held = g.grain_tables(&mut first, &a, &dst_a, 0).expect("tables copied");
+        // another render replaces the resident tables before `first` is submitted
+        let mut second = g.encoder();
+        assert!(g.grain_tables(&mut second, &b, &dst_b, 0).is_some());
+        let next = g.buffer(len);
+        assert!(next.raw() != held.raw(), "the replaced tables went back to the pool before their copy was submitted");
+        g.submit([first.finish()]);
+        // each render read its own tile's tables
+        let tables = |t: &lightcraft_pipeline::crystal::CrystalTile| t.sats.concat();
+        assert!(g.finish_and_read::<f32>(second, &dst_a, len) == tables(&a), "the first render copied other tables");
+        assert!(g.finish_and_read::<f32>(g.encoder(), &dst_b, len) == tables(&b), "the second render copied other tables");
     }
 
     /// A GPU retired by another failure (a validation error) keeps a live device: its buffers are

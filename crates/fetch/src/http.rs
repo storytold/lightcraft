@@ -26,6 +26,8 @@ pub enum HttpError {
     Connect(String),
     /// No data arrived for the stall timeout.
     Stalled,
+    /// The request went past its overall deadline ([`Limits::deadline`]), data arriving or not.
+    TooSlow,
     /// The cancel flag was raised.
     Cancelled,
     /// TLS failed (certificate, handshake).
@@ -42,6 +44,7 @@ impl std::fmt::Display for HttpError {
             HttpError::BadUrl(e) => write!(f, "unusable URL: {e}"),
             HttpError::Connect(e) => write!(f, "could not connect: {e}"),
             HttpError::Stalled => write!(f, "the server stopped sending data"),
+            HttpError::TooSlow => write!(f, "the server took too long to answer"),
             HttpError::Cancelled => write!(f, "cancelled"),
             HttpError::Tls(e) => write!(f, "secure connection failed: {e}"),
             HttpError::Protocol(e) => write!(f, "unexpected response: {e}"),
@@ -60,146 +63,31 @@ pub struct Url {
     pub path: String,
 }
 
-/// Remove `.` and `..` segments from the path part of `path` (RFC 3986 section 5.2.4); the query is kept as is.
-fn remove_dot_segments(path: &str) -> String {
-    let (p, query) = match path.find('?') {
-        Some(i) => (path.get(..i).unwrap_or_default(), path.get(i..).unwrap_or_default()),
-        None => (path, ""),
-    };
-    let mut out: Vec<&str> = Vec::new();
-    let mut segments = p.split('/').skip(1).peekable();
-    let mut trailing_slash = false;
-    while let Some(seg) = segments.next() {
-        let last = segments.peek().is_none();
-        match seg {
-            "." => trailing_slash = last,
-            ".." => {
-                out.pop();
-                trailing_slash = last;
-            }
-            _ => {
-                out.push(seg);
-                trailing_slash = false;
-            }
-        }
-    }
-    let mut result = format!("/{}", out.join("/"));
-    if trailing_slash && !result.ends_with('/') {
-        result.push('/');
-    }
-    result.push_str(query);
-    result
-}
-
-/// `s` without the leading `prefix`, matched ASCII case-insensitively (RFC 3986 §3.1).
-fn strip_scheme<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| s.get(prefix.len()..).unwrap_or_default())
-}
-
 impl Url {
-    pub fn parse(s: &str) -> Result<Url, HttpError> {
-        let bad = |why: &str| HttpError::BadUrl(why.to_string());
-        if s.len() > 16 * 1024 {
-            return Err(bad("URL exceeds 16 KiB"));
-        }
-        let s = s.trim();
-        if s.chars().any(|c| c.is_control() || c == ' ') {
-            return Err(bad("contains spaces or control characters"));
-        }
-        let (tls, rest) = if let Some(r) = strip_scheme(s, "https://") {
-            (true, r)
-        } else if let Some(r) = strip_scheme(s, "http://") {
-            (false, r)
-        } else {
-            return Err(bad("only http:// and https:// are supported"));
-        };
-        let rest = rest.split('#').next().unwrap_or_default();
-        let (authority, path) = match rest.find(['/', '?']) {
-            Some(i) => (rest.get(..i).unwrap_or_default(), rest.get(i..).unwrap_or_default()),
-            None => (rest, ""),
-        };
-        let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
-        let path = remove_dot_segments(&path);
-        if authority.contains('@') {
-            return Err(bad("user names and passwords in URLs are not supported"));
-        }
-        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-            let end = v6.find(']').ok_or_else(|| bad("unterminated IPv6 address"))?;
-            let host = v6.get(..end).unwrap_or_default();
-            let after = v6.get(end + 1..).unwrap_or_default();
-            if !after.is_empty() && !after.starts_with(':') {
-                return Err(bad("unexpected text after IPv6 address"));
-            }
-            (host.to_string(), after.strip_prefix(':'))
-        } else {
-            match authority.rsplit_once(':') {
-                Some((h, p)) => (h.to_string(), Some(p)),
-                None => (authority.to_string(), None),
-            }
-        };
-        let port = match port {
-            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| bad("bad port"))?,
-            Some(_) => return Err(bad("bad port")),
-            None if tls => 443,
-            None => 80,
-        };
-        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_')) {
-            return Err(bad("bad host name"));
-        }
-        Ok(Url { tls, host: host.to_ascii_lowercase(), port, path })
+    fn shared(&self) -> craft_http_url::Url {
+        craft_http_url::Url { tls: self.tls, host: self.host.clone(), port: self.port, path: self.path.clone() }
     }
 
-    /// `Location` of a redirect, resolved against this URL.
-    pub fn join(&self, location: &str) -> Result<Url, HttpError> {
-        let l = location.trim();
-        if strip_scheme(l, "http://").is_some() || strip_scheme(l, "https://").is_some() {
-            let url = Url::parse(l)?;
-            if self.tls && !url.tls {
-                return Err(HttpError::BadUrl("redirect from https to http refused".into()));
-            }
-            return Ok(url);
-        }
-        // another scheme (`ftp:`, `file:`, `data:`…)
-        if let Some((scheme, _)) = l.split_once(':')
-            && !scheme.is_empty()
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            return Err(HttpError::BadUrl(format!("redirect to an unsupported location `{scheme}:`")));
-        }
-        let scheme = if self.tls { "https" } else { "http" };
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        let base = format!("{scheme}://{host}:{}", self.port);
-        if let Some(rest) = l.strip_prefix("//") {
-            return Url::parse(&format!("{scheme}://{rest}"));
-        }
-        if l.starts_with('/') {
-            return Url::parse(&format!("{base}{l}"));
-        }
-        // empty or fragment-only: the same document
-        if l.is_empty() || l.starts_with('#') {
-            return Ok(self.clone());
-        }
-        // relative to the current directory
-        let dir = self.path.split('?').next().unwrap_or("/");
-        // a query-only reference keeps the whole path, file name included (RFC 3986 §5.2.2)
-        if l.starts_with('?') {
-            return Url::parse(&format!("{base}{dir}{l}"));
-        }
-        let dir = dir.rsplit_once('/').map_or("", |(d, _)| d);
-        Url::parse(&format!("{base}{dir}/{l}"))
+    fn from_shared(url: craft_http_url::Url) -> Self {
+        Self { tls: url.tls, host: url.host, port: url.port, path: url.path }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, HttpError> {
+        craft_http_url::Url::parse(s).map(Self::from_shared).map_err(|e| HttpError::BadUrl(e.0))
+    }
+
+    /// Resolve a redirect without weakening HTTPS or changing app-owned credential policy.
+    pub fn join(&self, location: &str) -> Result<Self, HttpError> {
+        self.shared().join(location).map(Self::from_shared).map_err(|e| HttpError::BadUrl(e.0))
     }
 
     fn host_header(&self) -> String {
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        let default = if self.tls { 443 } else { 80 };
-        if self.port == default { host } else { format!("{host}:{}", self.port) }
+        self.shared().host_header()
     }
 
-    /// The URL without its query (for messages: a query may hold a signed token).
+    /// The URL without its query (which may contain a signed token).
     pub fn display(&self) -> String {
-        let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}{}", self.host_header(), self.path.split('?').next().unwrap_or("/"))
+        self.shared().display()
     }
 }
 
@@ -208,6 +96,16 @@ pub struct Limits<'a> {
     pub connect: Duration,
     pub stall: Duration,
     pub cancel: &'a AtomicBool,
+    /// When the whole request must be done by (`None`: no limit). The stall timeout restarts with
+    /// every byte, so without this a server sending a byte now and then (in headers, chunk sizes,
+    /// trailers or the body) could hold one request for as long as it likes.
+    pub deadline: Option<Instant>,
+}
+
+impl Limits<'_> {
+    fn past_deadline(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
 }
 
 /// How often a blocked read wakes up to check the cancel flag.
@@ -292,10 +190,12 @@ fn connect_any(host: &str, addrs: &[SocketAddr], deadline: Instant, limits: &Lim
 impl Stream {
     fn connect(url: &Url, limits: &Limits) -> Result<Stream, HttpError> {
         // the lookup and the connection attempts share one connect timeout
-        let deadline = Instant::now() + limits.connect;
+        // the connect timeout, or the request's overall deadline when that comes first
+        let deadline = limits.deadline.map_or(Instant::now() + limits.connect, |d| d.min(Instant::now() + limits.connect));
+        let too_slow = |e: HttpError| if limits.past_deadline() { HttpError::TooSlow } else { e };
         let (host, port) = (url.host.clone(), url.port);
-        let addrs = lookup(&url.host, move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect), deadline, limits)?;
-        let sock = connect_any(&url.host, &addrs, deadline, limits)?;
+        let addrs = lookup(&url.host, move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect), deadline, limits).map_err(too_slow)?;
+        let sock = connect_any(&url.host, &addrs, deadline, limits).map_err(too_slow)?;
         sock.set_read_timeout(Some(TICK)).map_err(|e| HttpError::Io(e.to_string()))?;
         sock.set_write_timeout(Some(TICK)).map_err(|e| HttpError::Io(e.to_string()))?;
         let _ = sock.set_nodelay(true);
@@ -316,6 +216,9 @@ impl Stream {
             if limits.cancel.load(Ordering::Relaxed) {
                 return Err(HttpError::Cancelled);
             }
+            if limits.past_deadline() {
+                return Err(HttpError::TooSlow);
+            }
             match f() {
                 Ok(v) => return Ok(v),
                 Err(e) if is_timeout(&e) => {
@@ -331,8 +234,21 @@ impl Stream {
 
     fn handshake(&mut self, limits: &Limits) -> Result<(), HttpError> {
         let Stream::Tls(conn, sock) = self else { return Ok(()) };
+        // one socket read or write at a time (not complete_io, which loops inside), so the
+        // deadline and cancel flag are checked between every step
         while conn.is_handshaking() {
-            Self::retry(limits, || conn.complete_io(sock))?;
+            while conn.wants_write() {
+                Self::retry(limits, || conn.write_tls(sock))?;
+            }
+            if conn.is_handshaking() && conn.wants_read() {
+                if Self::retry(limits, || conn.read_tls(sock))? == 0 {
+                    return Err(HttpError::Tls("connection closed during the handshake".into()));
+                }
+                conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
+            }
+        }
+        while conn.wants_write() {
+            Self::retry(limits, || conn.write_tls(sock))?;
         }
         Ok(())
     }
@@ -378,16 +294,20 @@ impl Stream {
                     if limits.cancel.load(Ordering::Relaxed) {
                         return Err(HttpError::Cancelled);
                     }
+                    if limits.past_deadline() {
+                        return Err(HttpError::TooSlow);
+                    }
                     match conn.reader().read(buf) {
                         Ok(n) => return Ok(n),
-                        // closed without close_notify: the caller checks the length it got
-                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(0),
+                        // closed without close_notify: an attacker on the path can cut a TLS stream at will, so this is
+                        // never a clean end (a body whose length is known is complete before any further read)
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                         Err(e) => return Err(HttpError::Tls(e.to_string())),
                     }
                     // no plaintext buffered: more TLS records from the socket
                     match conn.read_tls(sock) {
-                        Ok(0) => return Ok(0),
+                        Ok(0) => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Ok(_) => {
                             conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
                             while conn.wants_write() {
@@ -490,6 +410,12 @@ impl Response {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
+    /// Every header named `name` (case-insensitive), in the order received: a list header such as
+    /// `Cache-Control` may come in several lines.
+    pub fn header_all(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+    }
+
     /// The body's length when the server announced it.
     pub fn content_length(&self) -> Option<u64> {
         match self.body {
@@ -560,9 +486,13 @@ impl Response {
     }
 }
 
+const TRUNCATED: &str = "the connection closed without a TLS close_notify: the response may be truncated";
+
 /// Send one request with extra `headers` and an optional fixed-length `body`, then read the status
 /// line and headers. `method` must be a plain token, and a body is announced with
-/// `Content-Length`, so what the caller caps is what a server gets.
+/// `Content-Length`, so what the caller caps is what a server gets. A `User-Agent` among
+/// `headers` replaces the default `LightCraft/<version>` (it is sent once either way: the OSM tile
+/// policy asks for one distinct User-Agent).
 pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, HttpError> {
     if method.is_empty()
         || !method.bytes().all(|b| {
@@ -572,12 +502,16 @@ pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option
     {
         return Err(HttpError::BadUrl(format!("unusable method `{method}`")));
     }
-    let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LightCraft/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        url.path,
-        url.host_header(),
-        env!("CARGO_PKG_VERSION")
-    );
+    // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
+    let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
+        return Err(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into()));
+    }
+    let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req.push_str(&format!("User-Agent: LightCraft/{}\r\n", env!("CARGO_PKG_VERSION")));
+    }
+    req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
     for (k, v) in headers {
         if v.chars().any(|c| c == '\r' || c == '\n') || k.chars().any(|c| c == '\r' || c == '\n' || c == ':') {
             return Err(HttpError::BadUrl("header with a line break".into()));
@@ -664,7 +598,37 @@ mod tests_connect {
     use super::*;
 
     fn limits(cancel: &AtomicBool) -> Limits<'_> {
-        Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel }
+        Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel, deadline: None }
+    }
+
+    /// A server that trickles bytes (one per 100 ms, never stalling a full second) is stopped at the
+    /// request's deadline instead of holding it for as long as it likes.
+    #[test]
+    fn a_trickling_server_is_stopped_at_the_deadline() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK
+",
+            );
+            for _ in 0..100 {
+                if s.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { deadline: Some(Instant::now() + Duration::from_millis(500)), ..limits(&cancel) };
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+        let t = Instant::now();
+        let r = get(&url, &[], &limits);
+        assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
+        assert!(t.elapsed() < Duration::from_secs(3), "stopped near the deadline: {:?}", t.elapsed());
+        drop(server);
     }
 
     /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).
@@ -710,6 +674,16 @@ mod tests_connect {
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
     }
 
+    /// A `Url` built by hand cannot put a line break or space into the request line or the Host header.
+    #[test]
+    fn a_path_or_host_with_a_line_break_is_refused_before_connecting() {
+        let cancel = AtomicBool::new(false);
+        for (host, path) in [("example.com", "/a b"), ("example.com", "/a\r\nX: y"), ("example.com", "a"), ("ex\r\nample", "/")] {
+            let url = Url { tls: false, host: host.into(), port: 9, path: path.into() };
+            assert!(matches!(get(&url, &[], &limits(&cancel)), Err(HttpError::BadUrl(_))), "{host:?} {path:?}");
+        }
+    }
+
     /// Content-Length is `1*DIGIT`: a sign, hex prefix, trailing junk or empty value is refused, not read as a length.
     #[test]
     fn signed_or_malformed_content_length_is_refused() {
@@ -749,6 +723,8 @@ mod tests {
 
     #[test]
     fn rejects_oversized_and_control_character_urls() {
+        let base = Url::parse("https://example.com/path").unwrap();
+        assert!(base.join(&format!("#{}", "x".repeat(16 * 1024))).is_err());
         assert!(Url::parse(&format!("https://example.com/{}", "x".repeat(16 * 1024))).is_err());
         assert!(Url::parse("https://example.com/x?secret=abc\r\nInjected: 1").is_err());
     }

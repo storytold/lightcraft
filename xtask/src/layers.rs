@@ -37,7 +37,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("geom", Class::Layer(0)),
     ("color", Class::Layer(0)),
     ("raster", Class::Layer(0)),
-    ("tiff", Class::Layer(0)),
     ("sysmem", Class::Layer(0)),
     ("wincolor", Class::Layer(0)),
     ("fetch", Class::Layer(0)),
@@ -78,6 +77,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// L0: `raster` builds on `color` and `geom`; `color` uses `geom` for matrices;
 /// `immich` talks over `fetch`'s HTTP/TLS client.
 /// L1: `raw` and `codecs` read metadata through `meta`; `develop` uses `meta` for XMP.
+/// L3: `gpu` runs the SAM 3 backbone of `segment` (its `sam` feature).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
@@ -88,6 +88,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["meta", "develop"],
     &["develop", "scenes"],
     &["codecs", "raw"],
+    &["segment", "gpu"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {

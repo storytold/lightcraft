@@ -629,16 +629,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     let mut picked_server: Option<String> = None;
     field(ui, "Server", |ui| {
         let cur = if d.server.is_empty() { crate::i18n::tr("None").to_string() } else { d.server.clone() };
-        let combo = crate::widgets::combo_box("immich-server").selected_text(cur).show_ui(ui, |ui| {
+        crate::widgets::dropdown_menu(ui, "combo:immichServer", "Server", &cur, None, |ui| {
             for name in &servers {
-                let r = ui.selectable_label(&d.server == name, name);
-                register(ui, format!("button:immichServer-{name}"), r.rect);
-                if r.clicked() {
+                let id = format!("button:immichServer-{name}");
+                if crate::widgets::menu_row(ui, ("immich-server", name.as_str()), Some(&id), name, None, &d.server == name, true) {
                     picked_server = Some(name.clone());
                 }
             }
         });
-        register(ui, "combo:immichServer", combo.response.rect);
     });
     if let Some(name) = picked_server {
         d.server = name;
@@ -671,21 +669,19 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     let mut picked_album: Option<Option<(String, String)>> = None;
     field(ui, "Album", |ui| {
         let cur = if d.album_id.is_empty() { crate::i18n::tr("All").to_string() } else { d.album_name.clone() };
-        let combo = crate::widgets::combo_box("immich-album").selected_text(cur).height(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_label(d.album_id.is_empty(), crate::i18n::tr("All albums"));
-            register(ui, "button:immichAlbum-all", r.rect);
-            if r.clicked() {
+        crate::widgets::dropdown_menu(ui, "combo:immichAlbum", "Album", &cur, None, |ui| {
+            if crate::widgets::menu_row(ui, "immich-album-all", Some("button:immichAlbum-all"), crate::i18n::tr("All albums"), None, d.album_id.is_empty(), true)
+            {
                 picked_album = Some(None);
             }
             for (id, name, count) in &albums {
-                let r = ui.selectable_label(&d.album_id == id, format!("{name} ({count})"));
-                register(ui, format!("button:immichAlbum-{id}"), r.rect);
-                if r.clicked() {
+                let label = format!("{name} ({count})");
+                let widget = format!("button:immichAlbum-{id}");
+                if crate::widgets::menu_row(ui, ("immich-album", id.as_str()), Some(&widget), &label, None, &d.album_id == id, true) {
                     picked_album = Some(Some((id.clone(), name.clone())));
                 }
             }
         });
-        register(ui, "combo:immichAlbum", combo.response.rect);
     });
     match picked_album {
         Some(None) => {
@@ -705,12 +701,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
         register(ui, "check:immichFavorite", r.rect);
         let cur = if d.rating == 0 { crate::i18n::tr("Any rating").to_string() } else { "★".repeat(d.rating as usize) };
         let mut rate: Option<u32> = None;
-        crate::widgets::combo_box("immich-rating").selected_text(cur).show_ui(ui, |ui| {
-            if ui.selectable_label(d.rating == 0, crate::i18n::tr("Any rating")).clicked() {
+        crate::widgets::dropdown_menu(ui, "combo:immichRating", "Rating", &cur, None, |ui| {
+            if crate::widgets::menu_row(ui, "immich-rating-any", Some("button:immichRating-any"), crate::i18n::tr("Any rating"), None, d.rating == 0, true) {
                 rate = Some(0);
             }
             for n in 1..=5u32 {
-                if ui.selectable_label(d.rating == n, "★".repeat(n as usize)).clicked() {
+                let label = "★".repeat(n as usize);
+                let id = format!("button:immichRating-{n}");
+                if crate::widgets::menu_row(ui, ("immich-rating", n), Some(&id), &label, None, d.rating == n, true) {
                     rate = Some(n);
                 }
             }

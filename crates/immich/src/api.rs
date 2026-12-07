@@ -262,7 +262,7 @@ impl Client {
     }
 
     fn limits(&self) -> HttpLimits<'_> {
-        HttpLimits { connect: self.limits.connect, stall: self.limits.stall, cancel: &self.cancel }
+        HttpLimits { connect: self.limits.connect, stall: self.limits.stall, cancel: &self.cancel, deadline: None }
     }
 
     /// `<base>/api<path>`, honouring a reverse-proxied prefix and tolerating a base URL the user
