@@ -117,7 +117,7 @@ impl WgpuSetup {
                 log::debug!("Creating wgpu instance with backends {backends:?}");
                 let desc = &create_new.instance_descriptor;
                 let descriptor = wgpu::InstanceDescriptor {
-                    backends: desc.backends,
+                    backends,
                     flags: desc.flags,
                     backend_options: desc.backend_options.clone(),
                     memory_budget_thresholds: desc.memory_budget_thresholds,
