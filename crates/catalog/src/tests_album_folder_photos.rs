@@ -139,6 +139,24 @@ fn a_photo_is_in_albums_not_in_their_folders() {
     assert_eq!(c.albums_of(a), [rome]);
 }
 
+/// Feature: A folder of albums is a source
+///   Scenario: An album keeps its own order; the folder around it lists by id
+///     Given an album "Picks" listing photo b before photo a (b added to the library after a)
+///     And "Picks" inside a folder "Trips"
+///     When the photos of "Picks" and of "Trips" are asked
+///     Then "Picks" answers in its own order, b then a
+///     And "Trips" answers in id order, a then b
+#[test]
+fn an_album_keeps_its_own_order_and_its_folder_lists_by_id() {
+    let mut c = Catalog::new();
+    let [a, b] = ["a.jpg", "b.jpg"].map(|n| photo(&mut c, n));
+    let trips = folder(&mut c, "Trips", None);
+    let picks = album(&mut c, "Picks", Some(trips), &[b, a]);
+    assert_eq!(c.album_photos(picks), [b, a], "the album's own list, as it is ordered");
+    assert_eq!(c.album_photos(trips), [a, b]);
+    assert_eq!((c.album_count(picks), c.album_count(trips)), (2, 2));
+}
+
 /// A smart album inside a folder that is limited to that folder (by its album filter, or by an
 /// Album rule saved before the check refused it) would include itself: reported as a loop, and it
 /// holds nothing of its own, so the question still ends.
