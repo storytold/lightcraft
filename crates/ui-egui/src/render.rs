@@ -674,6 +674,11 @@ impl Renderer {
         self.display.as_ref()
     }
 
+    /// The selected profile, including one temporarily set aside for an HDR window.
+    pub(crate) fn selected_display(&self) -> Option<&Arc<lightcraft_engine::display::Display>> {
+        self.wanted_display.as_ref()
+    }
+
     /// Show previews through `display` from now on (`app.displayProfile`): when it changes, every
     /// texture is made again for the new one.
     /// On an HDR (scRGB) window the profile is kept but not used ([`Self::set_scrgb_window`]).

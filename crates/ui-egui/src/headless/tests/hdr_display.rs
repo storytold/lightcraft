@@ -100,6 +100,8 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     let t = Duration::from_secs(10);
     let r = h.request("engine.execute", json!({"command": "app.displayProfile", "params": {"path": p3.to_string_lossy()}}), t);
     assert_eq!(r["ok"], true, "{r}");
+    let selected = r["result"].clone();
+    assert_eq!(selected["path"], p3.to_string_lossy().as_ref());
     let p3_id = h.app.renderer.display_id();
     assert!(p3_id.is_some());
     h.app.hdr_presenter = Some(Box::new(Nothing));
@@ -111,9 +113,15 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     let r = h.request("engine.execute", json!({"command": "app.displayProfile", "params": {"path": p3.to_string_lossy()}}), t);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.renderer.display_id(), None);
+    let mut set_aside = selected.clone();
+    set_aside["setAside"] = json!(true);
+    assert_eq!(r["result"], set_aside);
+    let query = json!({"command": "app.displayProfile", "params": {}});
+    assert_eq!(h.request("engine.execute", query.clone(), t)["result"], set_aside);
     // an SDR window again: the profile is back
     h.app.hdr_presenter = None;
     h.step();
     assert_eq!(h.app.renderer.display_id(), p3_id);
+    assert_eq!(h.request("engine.execute", query, t)["result"], selected);
     let _ = std::fs::remove_dir_all(&dir);
 }
