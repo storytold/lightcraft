@@ -99,7 +99,6 @@ struct Resources {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
-    max_side: u32,
     /// The uploaded render's key, and its bind group.
     current: Option<(u64, wgpu::BindGroup)>,
 }
@@ -157,20 +156,14 @@ impl Resources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { pipeline, layout, sampler, params, max_side: device.limits().max_texture_dimension_2d, current: None }
+        Self { pipeline, layout, sampler, params, current: None }
     }
 
-    /// Upload `px` unless it is the current texture. Too large for the device: nothing (the
-    /// previous texture, or none, stays; `paint` then draws nothing for it).
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, px: &HdrPixels) {
+    /// Upload the validated photo unless it is already on the GPU.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, px: &HdrPixels, size: wgpu::Extent3d) {
         if self.current.as_ref().is_some_and(|(k, _)| *k == px.key) {
             return;
         }
-        let (Ok(w), Ok(h)) = (u32::try_from(px.width), u32::try_from(px.height)) else { return };
-        if w == 0 || h == 0 || w > self.max_side || h > self.max_side {
-            return;
-        }
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr_display"),
             size,
@@ -184,7 +177,7 @@ impl Resources {
         queue.write_texture(
             texture.as_image_copy(),
             px.rgba_f16(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 8), rows_per_image: Some(size.height) },
             size,
         );
         let view = texture.create_view(&Default::default());
@@ -202,6 +195,7 @@ impl Resources {
 }
 
 struct Callback {
+    size: wgpu::Extent3d,
     pixels: Arc<HdrPixels>,
     headroom: f32,
     /// The image's whole rectangle (points; it may reach past the window).
@@ -218,7 +212,7 @@ impl CallbackTrait for Callback {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(r) = resources.get_mut::<Resources>() {
-            r.upload(device, queue, &self.pixels);
+            r.upload(device, queue, &self.pixels, self.size);
             queue.write_buffer(&r.params, 0, &params_bytes(self.headroom, self.rect, screen.pixels_per_point));
         }
         Vec::new()
@@ -238,6 +232,7 @@ impl CallbackTrait for Callback {
 
 /// The window's HDR presenter (an [`HdrPresenter`] for ui-egui).
 pub struct HdrDisplay {
+    max_side: u32,
     /// The display's headroom (highest value it can show, SDR white = 1), when known.
     headroom: Arc<egui::mutex::RwLock<Option<f32>>>,
 }
@@ -257,7 +252,7 @@ impl HdrDisplay {
             return None;
         }
         rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, rs.target_format));
-        Some(HdrDisplay { headroom: rs.display_headroom.clone() })
+        Some(HdrDisplay { max_side: rs.device.limits().max_texture_dimension_2d, headroom: rs.display_headroom.clone() })
     }
 }
 
@@ -266,9 +261,16 @@ impl HdrPresenter for HdrDisplay {
         (*self.headroom.read()).filter(|h| h.is_finite() && *h >= 1.0)
     }
 
-    fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) {
+    fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
+        let (Ok(width), Ok(height)) = (u32::try_from(pixels.width), u32::try_from(pixels.height)) else { return false };
+        let supported = 1..=self.max_side;
+        if !supported.contains(&width) || !supported.contains(&height) {
+            return false;
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let headroom = self.headroom().unwrap_or(0.0);
-        painter.add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pixels: pixels.clone(), headroom, rect }));
+        painter.add(egui_wgpu::Callback::new_paint_callback(rect, Callback { size, pixels: pixels.clone(), headroom, rect }));
+        true
     }
 }
 
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn headroom_ignores_values_below_sdr_white_and_damaged_ones() {
-        let d = HdrDisplay { headroom: Default::default() };
+        let d = HdrDisplay { max_side: 4096, headroom: Default::default() };
         assert_eq!(d.headroom(), None);
         *d.headroom.write() = Some(3.5);
         assert_eq!(d.headroom(), Some(3.5));

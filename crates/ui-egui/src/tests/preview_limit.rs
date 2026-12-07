@@ -684,7 +684,9 @@ mod in_the_loupe {
         fn headroom(&self) -> Option<f32> {
             Some(4.0)
         }
-        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
+            true
+        }
     }
 
     #[test]

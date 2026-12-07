@@ -1041,16 +1041,16 @@ fn draw_slot(app: &mut LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, 
         return "none";
     };
     let image_rect = snap_fit_rect(fit_texture_rect(r, tex.size), tex.size, ppp);
-    match (&app.hdr_presenter, &tex.hdr) {
-        // HDR display: an HDR edit's HDR rendition (a headless screenshot draws on the CPU,
-        // which has no HDR callbacks: the SDR rendition)
-        (Some(hp), Some(px)) if hdr_after && slot == Slot::Main && !app.drawing_offscreen => {
-            hp.paint(&p.with_clip_rect(clip), image_rect, px);
-            app.loupe_hdr_drawn = true;
-        }
-        _ => {
-            p.with_clip_rect(clip).image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
+    let painter = p.with_clip_rect(clip);
+    if hdr_after
+        && slot == Slot::Main
+        && !app.drawing_offscreen
+        && let (Some(presenter), Some(pixels)) = (&app.hdr_presenter, &tex.hdr)
+        && presenter.paint(&painter, image_rect, pixels)
+    {
+        app.loupe_hdr_drawn = true;
+    } else {
+        painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     what
 }

@@ -9,24 +9,27 @@ use super::*;
 #[test]
 fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     struct Counting {
         paints: Arc<AtomicUsize>,
+        accepts: Arc<AtomicBool>,
         headroom: Arc<AtomicUsize>,
     }
     impl crate::hdr_view::HdrPresenter for Counting {
         fn headroom(&self) -> Option<f32> {
             Some(self.headroom.load(Ordering::SeqCst) as f32)
         }
-        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &Arc<crate::hdr_view::HdrPixels>) {
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &Arc<crate::hdr_view::HdrPixels>) -> bool {
             self.paints.fetch_add(1, Ordering::SeqCst);
+            self.accepts.load(Ordering::SeqCst)
         }
     }
     let mut h = demo([1000.0, 700.0]);
     let t = Duration::from_secs(10);
     let paints = Arc::new(AtomicUsize::new(0));
     let headroom = Arc::new(AtomicUsize::new(4));
-    h.app.hdr_presenter = Some(Box::new(Counting { paints: paints.clone(), headroom: headroom.clone() }));
+    let accepts = Arc::new(AtomicBool::new(true));
+    h.app.hdr_presenter = Some(Box::new(Counting { accepts: accepts.clone(), paints: paints.clone(), headroom: headroom.clone() }));
     h.request("ui.set", json!({"view": "detail"}), t);
     h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true, "maxEv": 3}}), t);
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.values().any(|x| x.hdr.is_some())), "no HDR rendition arrived");
@@ -52,6 +55,14 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
         }
     }
     assert!(colours.len() > 50, "the photo is missing from the headless screenshot ({} colours)", colours.len());
+    accepts.store(false, Ordering::SeqCst);
+    h.step();
+    assert!(!loupe_hdr(&h), "a rejected HDR texture reports SDR");
+    let photo = h.app.renderer.textures[&crate::render::Slot::Main].id();
+    let primitives = h.view.ctx.tessellate(h.view.shapes.clone(), h.view.ctx.pixels_per_point());
+    assert!(primitives.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == photo)), "the SDR photo is visible");
+    accepts.store(true, Ordering::SeqCst);
+    let before = paints.load(Ordering::SeqCst);
     h.app.ui.before_after = crate::state::BeforeAfter::Original;
     h.step();
     assert!(!loupe_hdr(&h), "the Original view paints SDR while the HDR edit stays cached");
@@ -89,7 +100,9 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
         fn headroom(&self) -> Option<f32> {
             Some(4.0)
         }
-        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
+            true
+        }
     }
     let dir = std::env::temp_dir().join(format!("lc-ui-hdr-profile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

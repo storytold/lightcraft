@@ -78,8 +78,8 @@ pub trait HdrPresenter {
     /// Current peak relative to SDR white on the screen showing the preview.
     fn headroom(&self) -> Option<f32>;
 
-    /// Draw `pixels` stretched over `rect` (points), clipped to the painter's clip rectangle.
-    fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>);
+    /// Queue the photo in `rect`. Return false if the photo cannot be drawn and needs the SDR fallback.
+    fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool;
 }
 
 impl crate::LightcraftApp {
