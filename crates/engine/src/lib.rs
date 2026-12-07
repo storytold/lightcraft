@@ -1044,13 +1044,10 @@ impl Session {
                 let Some(share) = steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) else { continue };
                 owned_at_start.get_or_insert(matches!(share, rename::StemShare::Owner | rename::StemShare::Demoted));
                 match share {
-                    rename::StemShare::Demoted | rename::StemShare::DemotedAlone | rename::StemShare::Promoted => {
+                    rename::StemShare::Demoted | rename::StemShare::DemotedAlone | rename::StemShare::Promoted | rename::StemShare::UncopiedAlone => {
                         // (a promotion and a demotion of either kind cancel)
-                        net = if net.is_some_and(|n| (n == rename::StemShare::Promoted) != (share == rename::StemShare::Promoted)) {
-                            None
-                        } else {
-                            net.or(Some(share))
-                        };
+                        let promotes = |s: rename::StemShare| matches!(s, rename::StemShare::Promoted | rename::StemShare::UncopiedAlone);
+                        net = if net.is_some_and(|n| promotes(n) != promotes(share)) { None } else { net.or(Some(share)) };
                     }
                     other => {
                         sibling |= other == rename::StemShare::Sibling;

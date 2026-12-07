@@ -659,6 +659,65 @@ fn a_lone_photo_renamed_beside_a_raw_leaves_the_stem_sidecar_to_an_uncatalogued_
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A catalogued `a.jpg` and `b.dng`, an uncatalogued `a.tif` and the stem sidecar `a.xmp` they share, renamed `a.jpg` → `b.jpg`.
+fn lone_photo_renamed_beside_a_raw(name: &str) -> (PathBuf, Session) {
+    let root = crate::tests_xmp::temp_dir(name);
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.xmp", "shared edits"), ("b.dng", "raw")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &root.join("a.jpg").to_string_lossy())) }).unwrap();
+    let mut raw = file_photo(2, &root.join("b.dng").to_string_lossy());
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+    s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap();
+    (root, s)
+}
+
+/// Undoing a rename that copied the stem sidecar takes the copy away again, leaves the stem sidecar to the file that
+/// still reads it, and a redo copies afresh.
+#[test]
+fn undoing_a_copied_stem_sidecar_removes_the_copy() {
+    let (root, mut s) = lone_photo_renamed_beside_a_raw("stem-share-lone-undo-copy");
+    assert!(root.join("b.jpg.xmp").is_file());
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.jpg").is_file() && !root.join("b.jpg").exists());
+    assert!(!root.join("b.jpg.xmp").exists(), "the copy is gone: {:?}", files_under(&root));
+    assert_eq!(std::fs::read_to_string(root.join("a.xmp")).unwrap(), "shared edits");
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.jpg.xmp").is_file() && root.join("a.xmp").is_file());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A copy that was written to after the rename holds the photo's own edits: undo keeps it, and the stem sidecar.
+#[test]
+fn undoing_a_copied_stem_sidecar_keeps_a_changed_copy() {
+    let (root, mut s) = lone_photo_renamed_beside_a_raw("stem-share-lone-undo-changed");
+    std::fs::write(root.join("b.jpg.xmp"), "newer edits").unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.jpg").is_file());
+    assert_eq!(std::fs::read_to_string(root.join("b.jpg.xmp")).unwrap(), "newer edits");
+    assert_eq!(std::fs::read_to_string(root.join("a.xmp")).unwrap(), "shared edits");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A batch that fails after the copy rolls it back too: no copy is left at the destination.
+#[test]
+fn a_failed_batch_rolls_back_a_copied_stem_sidecar() {
+    let root = crate::tests_xmp::temp_dir("stem-share-lone-rollback-copy");
+    for (name, bytes) in [("a.jpg", "jpeg"), ("a.tif", "tiff"), ("a.xmp", "shared edits"), ("b.dng", "raw"), ("x.jpg", "x"), ("c.jpg", "taken")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let path = |n: &str| root.join(n).to_string_lossy().into_owned();
+    let moves = [(path("a.jpg"), path("b.jpg")), (path("x.jpg"), path("c.jpg"))];
+    let shares = StemShares::from([(share_key(&moves[0].0, &moves[0].1), StemShare::DemotedAlone)]);
+    let before = files_under(&root);
+    assert!(move_all_shared(&RealFs, &moves, &shares).is_err());
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Issue #4713: a packet that went under its photo's own name when the photo was renamed beside a raw stays with
 /// the photo when it is renamed again (`a.jpg` → `b.jpg` beside `b.dng` → `c.jpg`), and undo takes it back step by step.
 #[test]

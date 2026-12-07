@@ -48,14 +48,21 @@ pub(crate) enum StemShare {
     /// at the old name is another file's and stays, and the file's own `<file>.xmp` becomes the stem
     /// sidecar again.
     Promoted,
+    /// The move back of a [`StemShare::DemotedAlone`] one, which may have copied the stem sidecar: a
+    /// [`StemShare::Promoted`] move, except that a `<file>.xmp` that still has the bytes of the stem sidecar
+    /// at the old name is that copy and is removed. One that differs (the photo's metadata was written to
+    /// it since) is kept, and so is the stem sidecar.
+    UncopiedAlone,
 }
 
 impl StemShare {
     /// The share of the move from `b` to `a`, given the share of the move from `a` to `b`.
     pub(crate) fn reversed(self) -> StemShare {
         match self {
-            StemShare::Demoted | StemShare::DemotedAlone => StemShare::Promoted,
+            StemShare::Demoted => StemShare::Promoted,
+            StemShare::DemotedAlone => StemShare::UncopiedAlone,
             StemShare::Promoted => StemShare::Demoted,
+            StemShare::UncopiedAlone => StemShare::DemotedAlone,
             other => other,
         }
     }
@@ -124,10 +131,33 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
     // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
     let all = sidecars(from);
-    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted);
+    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
-    let own: Vec<(PathBuf, SidecarNaming, bool)> =
+    let mut own: Vec<(PathBuf, SidecarNaming, bool)> =
         all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect();
+    // Undoing a copy: the file's own packet that is still the stem sidecar it was copied from is not moved over it
+    // (that would be skipped and leave the copy behind) but removed once the rest has moved.
+    let mut uncopy: Vec<PathBuf> = Vec::new();
+    if share == StemShare::UncopiedAlone {
+        own.retain(|sc| {
+            let (path, naming, upper) = sc;
+            let mut stem = crate::sidecar::sidecar_path(to, SidecarNaming::Stem);
+            if *upper {
+                stem = stem.with_extension("XMP");
+            }
+            let copy = *naming == SidecarNaming::Full
+                && fs.is_file(path)
+                && (!*upper || fs.listed(path))
+                && *path != stem
+                && !fs.same_file(path, &stem)
+                && fs.is_file(&stem)
+                && matches!((fs.packet_version(path), fs.packet_version(&stem)), (Ok(a), Ok(b)) if a == b);
+            if copy {
+                uncopy.push(path.clone());
+            }
+            !copy
+        });
+    }
     // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
     // stay behind unmoved, so refuse before anything moves.
     // (an extensionless file's two namings are one path: that is one packet, not two)
@@ -159,7 +189,7 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
         // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
         let dst_naming = match (share, naming) {
             (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
-            (StemShare::Promoted, SidecarNaming::Full) => SidecarNaming::Stem,
+            (StemShare::Promoted | StemShare::UncopiedAlone, SidecarNaming::Full) => SidecarNaming::Stem,
             _ => naming,
         };
         let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
@@ -230,6 +260,10 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
         }
         advance_packets(&mut packets, &aliases, &m.to, m.copied, fs);
         done.push(m);
+    }
+    for copy in uncopy {
+        // (the copy has the bytes of the stem sidecar, so a copy left behind by a failure here loses nothing)
+        let _ = fs.remove_file(&copy);
     }
     Ok(())
 }
