@@ -18,7 +18,6 @@ use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
 pub struct CaptureState {
     output_format: wgpu::TextureFormat,
     readback_blitter: Option<wgpu::util::TextureBlitter>,
-    padding: BufferPadding,
     output: wgpu::Buffer,
     pub texture: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
@@ -27,9 +26,13 @@ pub struct CaptureState {
 
 /// A copied frame and the layout in effect when it was copied.
 pub struct CapturedFrame {
-    buffer: wgpu::Buffer,
+    bands: Vec<ReadbackBand>,
     format: wgpu::TextureFormat,
     extent: wgpu::Extent3d,
+}
+
+struct ReadbackBand {
+    buffer: wgpu::Buffer,
     padding: BufferPadding,
 }
 
@@ -81,13 +84,12 @@ impl CaptureState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (texture, padding, bind_group) =
+        let (texture, bind_group) =
             Self::create_texture(device, size, format, &bind_group_layout, &output);
 
         Self {
             output_format,
             readback_blitter: None,
-            padding,
             output,
             texture,
             pipeline,
@@ -101,7 +103,7 @@ impl CaptureState {
         format: wgpu::TextureFormat,
         layout: &BindGroupLayout,
         output: &wgpu::Buffer,
-    ) -> (wgpu::Texture, BufferPadding, wgpu::BindGroup) {
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("egui_screen_capture_texture"),
             size,
@@ -114,8 +116,6 @@ impl CaptureState {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-
-        let padding = BufferPadding::new(size.width, format);
 
         let view = texture.create_view(&Default::default());
 
@@ -134,14 +134,14 @@ impl CaptureState {
             label: None,
         });
 
-        (texture, padding, bind_group)
+        (texture, bind_group)
     }
 
     /// Updates the [`CaptureState`] if the size of the surface has changed
     pub fn update(&mut self, device: &wgpu::Device, size: wgpu::Extent3d) {
         if self.texture.size() != size {
             let format = self.texture.format();
-            let (new_texture, padding, bind_group) = Self::create_texture(
+            let (new_texture, bind_group) = Self::create_texture(
                 device,
                 size,
                 format,
@@ -149,7 +149,6 @@ impl CaptureState {
                 &self.output,
             );
             self.texture = new_texture;
-            self.padding = padding;
             self.bind_group = bind_group;
         }
     }
@@ -168,17 +167,6 @@ impl CaptureState {
             "Texture sizes must match, `CaptureState::update` was probably not called"
         );
 
-        // It would be more efficient to reuse the Buffer, e.g. via some kind of ring buffer, but
-        // for most screenshot use cases this should be fine. When taking many screenshots (e.g. for a video)
-        // it might make sense to revisit this and implement a more efficient solution.
-        #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("egui_screen_capture_buffer"),
-            size: u64::from(self.padding.padded_bytes_per_row) * u64::from(self.texture.height()),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let padding = self.padding;
         use wgpu::TextureFormat as F;
         let source = &self.texture;
         let converted;
@@ -212,31 +200,11 @@ impl CaptureState {
                 &converted
             }
         };
-        let format = tex.format();
-        let tex_extent = tex.size();
-
-        encoder.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padding.padded_bytes_per_row),
-                    rows_per_image: None,
-                },
-            },
-            tex_extent,
-        );
-
+        let frame = CapturedFrame::copy(device, encoder, tex);
         if let Some(output) = output_frame {
             self.present(&output.texture, encoder);
         }
-        CapturedFrame {
-            buffer,
-            format,
-            extent: tex_extent,
-            padding,
-        }
+        frame
     }
 
     pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
@@ -287,33 +255,108 @@ impl CaptureState {
     /// Pass in the frame returned from [`CaptureState::copy_textures`].
     /// Make sure to call this after the encoder has been submitted.
     pub fn read_screen_rgba(&self, frame: CapturedFrame, callbacks: Vec<ScreenshotCallback>) {
-        let CapturedFrame {
-            buffer,
-            format,
-            extent: tex_extent,
-            padding,
-        } = frame;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let remaining = Arc::new(AtomicUsize::new(frame.bands.len()));
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
-        let buffer = Arc::new(buffer);
-        let buffer_clone = Arc::clone(&buffer);
-        let buffer_slice = buffer_clone.slice(..);
+        let frame = Arc::new(frame);
+        let callbacks: Arc<[ScreenshotCallback]> = callbacks.into();
+        for band in &frame.bands {
+            let frame = Arc::clone(&frame);
+            let remaining = Arc::clone(&remaining);
+            let callbacks = Arc::clone(&callbacks);
+            band.buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if let Err(err) = result {
+                        log::error!("Failed to map screenshot buffer: {err}");
+                        return;
+                    }
+                    if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                        && let Some(image) = frame.image()
+                    {
+                        let image = Arc::new(image);
+                        for callback in callbacks.iter() {
+                            callback.clone().complete(Arc::clone(&image));
+                        }
+                    }
+                });
+        }
+    }
+}
+
+impl CapturedFrame {
+    fn copy(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        tex: &wgpu::Texture,
+    ) -> Self {
+        let format = tex.format();
+        let extent = tex.size();
+        let limit = device.limits().max_buffer_size;
+        let row = BufferPadding::new(extent.width, format);
+        let pixel_bytes = row.unpadded_bytes_per_row / extent.width;
+        let cols = (limit / u64::from(pixel_bytes)).min(u64::from(extent.width)) as u32;
+        let rows =
+            (limit / u64::from(row.padded_bytes_per_row)).clamp(1, u64::from(extent.height)) as u32;
+        let mut bands = Vec::new();
+        // Copy full-width bands. If one row exceeds the limit, copy it in horizontal pieces.
+        for y in (0..extent.height).step_by(rows as usize) {
+            let height = rows.min(extent.height - y);
+            for x in (0..extent.width).step_by(cols as usize) {
+                let width = cols.min(extent.width - x);
+                let padding = BufferPadding::new(width, format);
+                let stride = padding.padded_bytes_per_row;
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("egui_screen_capture_buffer"),
+                    size: u64::from(height - 1) * u64::from(stride)
+                        + u64::from(padding.unpadded_bytes_per_row),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        ..tex.as_image_copy()
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(stride),
+                            rows_per_image: None,
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                bands.push(ReadbackBand { buffer, padding });
+            }
+        }
+        Self {
+            bands,
+            format,
+            extent,
+        }
+    }
+
+    fn image(&self) -> Option<ColorImage> {
+        let format = self.format;
+        let size = [self.extent.width as usize, self.extent.height as usize];
         let bgra = matches!(
             format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            if let Err(err) = result {
-                log::error!("Failed to map buffer for reading: {err}");
-                return;
-            }
+        let mut pixels = Vec::with_capacity(size[0] * size[1]);
+        for ReadbackBand { buffer, padding } in &self.bands {
             let buffer_slice = buffer.slice(..);
-
-            let mut pixels = Vec::with_capacity((tex_extent.width * tex_extent.height) as usize);
             let mapped_range = match buffer_slice.get_mapped_range() {
                 Ok(range) => range,
                 Err(err) => {
-                    log::error!("Failed to get mapped range for reading: {err}");
-                    return;
+                    log::error!("Failed to get mapped screenshot range: {err}");
+                    return None;
                 }
             };
             for padded_row in mapped_range.chunks(padding.padded_bytes_per_row as usize) {
@@ -345,15 +388,8 @@ impl CaptureState {
             }
             drop(mapped_range);
             buffer.unmap();
-
-            let image = Arc::new(ColorImage::new(
-                [tex_extent.width as usize, tex_extent.height as usize],
-                pixels,
-            ));
-            for callback in callbacks {
-                callback.complete(Arc::clone(&image));
-            }
-        });
+        }
+        Some(ColorImage::new(size, pixels))
     }
 }
 
@@ -465,13 +501,17 @@ mod tests {
             let readback = output.copy_textures(&device, None, &mut encoder);
             queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
-            readback
+            readback.bands[0]
                 .buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let data = readback.buffer.slice(..).get_mapped_range().unwrap();
+            let data = readback.bands[0]
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .unwrap();
             if readback.format == Rgba8Unorm {
                 if format == Rgb10a2Unorm && !pq {
                     // Quantizing sRGB(0.5) through ten and then eight bits yields 187 or 188
@@ -494,6 +534,67 @@ mod tests {
                     "{value} vs {expected} (PQ {pq})"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn screenshot_bands_reassemble_in_pixel_order() {
+        use wgpu::util::DeviceExt as _;
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("No GPU adapter available for screenshot readback");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_buffer_size: 8192,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+        for (width, height) in [(257, 11), (2051, 3)] {
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let target = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba8Unorm);
+            let pixels: Vec<_> = (0..height)
+                .flat_map(|y| {
+                    (0..width)
+                        .map(move |x| epaint::Color32::from_rgb((x % 251) as u8, y as u8, 127))
+                })
+                .collect();
+            let texture = device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                },
+                Default::default(),
+                &pixels.iter().flat_map(|p| p.to_array()).collect::<Vec<_>>(),
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let frame = CapturedFrame::copy(&device, &mut encoder, &texture);
+            assert!(frame.bands.len() > 1);
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            target.read_screen_rgba(
+                frame,
+                vec![ScreenshotCallback::new(move |im| tx.send(im).unwrap())],
+            );
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let image = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(image.size, [width as usize, height as usize]);
+            assert_eq!(image.pixels, pixels);
         }
     }
 
