@@ -15,6 +15,7 @@ struct SurfaceState {
     hdr: hdr::WindowHdr,
     output: Option<SurfaceOutput>,
     capture: Option<CaptureState>,
+    pending_captures: Vec<egui::ScreenshotCallback>,
     checked_output: Option<web_time::Instant>,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -489,6 +490,7 @@ impl Painter {
                 hdr: Default::default(),
                 output: None,
                 capture: None,
+                pending_captures: Vec::new(),
                 checked_output: None,
                 surface,
                 width: fit_width,
@@ -739,7 +741,6 @@ impl Painter {
             }
         }
 
-        let capture = !capture_data.is_empty();
         let mut vsync_sec = 0.0;
 
         let Some(render_state) = self.render_state.as_mut() else {
@@ -834,6 +835,7 @@ impl Painter {
             );
         }
 
+        surface_state.pending_captures.extend(capture_data);
         let Some(output) = surface_state.output else {
             if viewport_id == ViewportId::ROOT {
                 *render_state.display_headroom.write() = None;
@@ -850,6 +852,8 @@ impl Painter {
             }
             return vsync_sec;
         };
+        let capture_data = std::mem::take(&mut surface_state.pending_captures);
+        let capture = !capture_data.is_empty();
         if let Some(space) = output.space
             && surface_state
                 .hdr
