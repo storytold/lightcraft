@@ -243,11 +243,17 @@ pub struct HdrDisplay {
 }
 
 impl HdrDisplay {
+    /// The presenter draws into a linear float target. egui applies the negotiated output transform.
+    pub fn supports(format: wgpu::TextureFormat, color_space: Option<wgpu::SurfaceColorSpace>) -> bool {
+        format == wgpu::TextureFormat::Rgba16Float
+            && matches!(color_space, Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear | wgpu::SurfaceColorSpace::Bt2100Pq))
+    }
+
     /// The presenter for this window, if its surface is HDR (`Rgba16Float`, scRGB): sets up the
     /// pipeline in egui-wgpu's callback resources. `None` for SDR windows (and without wgpu).
     pub fn new(render_state: Option<&RenderState>) -> Option<HdrDisplay> {
         let rs = render_state?;
-        if rs.hdr_color_space.is_none() || rs.target_format != wgpu::TextureFormat::Rgba16Float {
+        if !Self::supports(rs.target_format, rs.hdr_color_space) {
             return None;
         }
         rs.renderer.write().callback_resources.insert(Resources::new(&rs.device, rs.target_format));

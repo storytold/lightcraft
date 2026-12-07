@@ -647,21 +647,9 @@ fn main() -> eframe::Result {
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
                 session = session.with_default_sam3_model();
-                // HDR display: the scRGB presenter when the window took an HDR surface
-                // (lightcraft-hdr-display); otherwise SDR unless the surface, platform and display
-                // all allow HDR
-                let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(cc.wgpu_render_state.as_ref()) } else { None };
-                if hdr_presenter.is_some() {
-                    log::info!(
-                        "HDR window: {:?}; display headroom determines the rendition",
-                        cc.wgpu_render_state.as_ref().and_then(|rs| rs.hdr_color_space)
-                    );
-                } else {
-                    if hdr_display {
-                        log::info!("HDR display: not offered by this window");
-                    }
-                    hdr_display::report(cc.wgpu_render_state.as_ref().map(|r| r.target_format));
-                }
+                let state = cc.wgpu_render_state.as_ref();
+                hdr_display::report(hdr_display, state);
+                let hdr_presenter = if hdr_display { lightcraft_hdr_display::HdrDisplay::new(state) } else { None };
                 let mut app = LightcraftApp::new(session, services(cc, app_log_file.as_deref()));
                 app.try_install_framework(&cc.egui_ctx)?;
                 if let Some(ui) = prefs {
