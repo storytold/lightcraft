@@ -49,7 +49,7 @@ The engine renders the HDR photo as floating-point RGB on the GPU when available
 the result into a half-float texture for upload. The presenter compresses highlights near the display’s peak. It keeps the SDR rendition for soft
 proofs, diagnostic overlays, and CPU screenshots. The system manages the color profile of an HDR
 window. Use Fit in Develop to see the whole photo in HDR. At high zoom, both Before and After show sharp SDR tiles.
-Select Fit again to see HDR. Compare and the secondary window also use SDR.
+Select Fit again to see After in HDR. Before stays in SDR at Fit. Compare and the secondary window also use SDR.
 
 ## Display Test
 
