@@ -716,8 +716,8 @@ impl Caches {
         self.new_smart_album_count.of(cat, what, minute, || filter.clone(), now, ctx)
     }
 
-    /// Whether a dialog's count is running on a worker (a frame may still have to take it), or a recount is still to
-    /// start for a dialog drawn in the last pass ([`LiveCount::running`]).
+    /// Whether a dialog drawn in the last pass still waits for its count: running on a worker (a frame may still
+    /// have to take it), or a recount still to start ([`LiveCount::running`]). A closed dialog's count is not waited for.
     pub fn count_running(&self, ctx: &egui::Context) -> bool {
         self.rules_count.running(ctx) || self.new_smart_album_count.running(ctx)
     }
