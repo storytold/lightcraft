@@ -6,7 +6,7 @@
 use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, RenderRequest};
 use lightcraft_raster::Rgb32f;
 
-use super::render::{RenderJob, develop};
+use super::render::{RenderJob, develop_reporting};
 use super::{Arc, DevelopSettings, SourceInfo, StageCache};
 
 impl RenderJob {
@@ -38,32 +38,31 @@ pub fn view_paints_hdr(settings: &DevelopSettings, overlay: lightcraft_pipeline:
     settings.hdr.enabled && overlay == lightcraft_pipeline::Overlay::None && proof.is_none()
 }
 
-/// The HDR rendition for [`RenderJob::with_hdr_display`] (CPU) of a job's `settings`, `request`,
-/// `stages` and [display fit](RenderJob::display_fit). Not for a drag's drafts: on the CPU it would
-/// make each one 3–5× slower than the GPU's SDR draft, so a drag shows the SDR rendition and the
-/// full render brings HDR back. With a display fit the rendition is shrunk the same way as the
-/// 8-bit image.
+/// Render the HDR edit with the same GPU policy as its SDR rendition. Each has its own
+/// exposure settings. Only the SDR pass needs the preview histogram.
 pub(super) fn rendition(
-    settings: &DevelopSettings,
-    request: &RenderRequest,
-    stages: Option<&StageCache>,
-    display_fit: Option<(usize, usize)>,
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
-) -> Option<DeepImage> {
-    let hreq = RenderRequest {
+    settings: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+    fit: Option<(usize, usize)>,
+    gpu: bool,
+) -> (Option<DeepImage>, Option<String>) {
+    let request = RenderRequest {
         depth: OutputDepth::F32Hdr,
         space: lightcraft_pipeline::OutputSpace::Srgb,
         overlay: lightcraft_pipeline::Overlay::None,
         proof: None,
         display: None,
-        ..*request
+        ..*req
     };
-    let deep = develop(src, info, settings, &hreq, stages, false).deep?;
-    Some(match display_fit {
+    let (rendered, fallback) = develop_reporting(src, info, settings, &request, stages, gpu);
+    let deep = rendered.deep.map(|deep| match fit {
         Some((fw, fh)) if deep.width > fw.max(1) || deep.height > fh.max(1) => fit_deep(deep, fw, fh),
         _ => deep,
-    })
+    });
+    (deep, fallback)
 }
 
 /// `deep` (float RGB) shrunk to fit `max_w × max_h` with the Lanczos filter the 8-bit image gets

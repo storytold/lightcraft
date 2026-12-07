@@ -440,7 +440,7 @@ impl RenderJob {
                 let pixels_needed = self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && full) || render_hdr;
                 let frame = (self.on_screen && !pixels_needed && gpu)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));
-                let (mut rendered, gpu_fallback) = match frame {
+                let (mut rendered, mut gpu_fallback) = match frame {
                     Some(OnScreen::Frame(frame, histogram)) => {
                         return RenderResult {
                             request_id: self.request_id,
@@ -466,8 +466,10 @@ impl RenderJob {
                 };
                 // HDR display: the HDR rendition too, for the window to show (see `hdr_display.rs`)
                 if render_hdr {
-                    rendered.deep =
-                        super::hdr_display::rendition(&self.settings, &self.request, self.stages.as_deref(), self.display_fit, src, &info);
+                    let (deep, fallback) =
+                        super::hdr_display::rendition(src, &info, &self.settings, &request, self.stages.as_deref(), self.display_fit, gpu);
+                    rendered.deep = deep;
+                    gpu_fallback = gpu_fallback.or(fallback);
                 }
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB
