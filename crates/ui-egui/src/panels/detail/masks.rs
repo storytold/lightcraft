@@ -428,7 +428,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         return;
     }
     if app.ui.tool == "object" {
-        object_tool(app, ui, resp, map, d, &grips);
+        object_tool(app, ui, resp, map, d, &grips, clip);
         return;
     }
     if app.ui.tool == "brush" {
@@ -659,12 +659,14 @@ fn object_tool(
     map: &CanvasMap,
     d: &DevelopSettings,
     grips: &[(u32, usize, u8, Pos2)],
+    clip: Rect,
 ) {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
+        && press_in_clip(clip, ui.input(|i| i.pointer.press_origin()).or(Some(q)))
     {
         if let Some(mid) = other_pin_at(grips, app.session.active_mask, q) {
             let _ = app.run("mask.select", json!({"id": mid}));
@@ -718,6 +720,12 @@ fn brush_tool(
     let r = (app.ui.brush_size as f64 * long) as f32;
     if let Some(h) = resp.hover_pos() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        // (the whole canvas, not the After pane: the cursor must stay visible over the Before pane)
+        let mut canvas = ui.painter_at(resp.rect);
+        if adjusting(app) {
+            canvas.set_invisible();
+        }
+        let p = &canvas;
         p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
         p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
     }
@@ -875,7 +883,7 @@ fn grip_gestures(
     };
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
-        && press_in_clip(clip, Some(q))
+        && press_in_clip(clip, ui.input(|i| i.pointer.press_origin()).or(Some(q)))
         && let Some((mid, ..)) = hit(q)
         && Some(mid) != active
     {
