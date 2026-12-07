@@ -114,6 +114,9 @@ pub struct LiveCount {
     /// Tests: how long each worker count waits before it counts (a large library's seconds, made small).
     #[cfg(test)]
     pub(crate) slow: Option<std::time::Duration>,
+    /// Tests: each worker says it has started, then waits to be let count.
+    #[cfg(test)]
+    pub(crate) hold: Option<Hold>,
     /// Tests: every count ends in an error.
     #[cfg(test)]
     pub(crate) fails: bool,
@@ -134,6 +137,43 @@ struct CountJob {
     /// The count, sent before the repaint is asked for, so the frame it wakes finds it.
     done: std::sync::mpsc::Receiver<Counted>,
     worker: std::thread::JoinHandle<()>,
+}
+
+/// Tests: a worker count that says it has started, and counts only once released, so a test sees it pending for as
+/// long as it needs to, whatever the machine's load.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Hold {
+    started: std::sync::mpsc::Sender<()>,
+    released: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+impl Hold {
+    /// A hold, and what each worker it holds says as it starts.
+    pub(crate) fn new() -> (Hold, std::sync::mpsc::Receiver<()>) {
+        let (started, said) = std::sync::mpsc::channel();
+        (Hold { started, released: std::sync::Arc::default() }, said)
+    }
+
+    /// Let every worker held, and every one to come, count.
+    pub(crate) fn release(&self) {
+        let (open, cv) = &*self.released;
+        if let Ok(mut open) = open.lock() {
+            *open = true;
+        }
+        cv.notify_all();
+    }
+
+    /// (on the worker) Say it has started, and wait until released.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait(&self) {
+        let _ = self.started.send(());
+        let (open, cv) = &*self.released;
+        if let Ok(open) = open.lock() {
+            drop(cv.wait_while(open, |open| !*open));
+        }
+    }
 }
 
 impl LiveCount {
@@ -252,7 +292,7 @@ impl LiveCount {
         // once per count, and counts of a catalog that keeps changing rest between them)
         let (copy, worker_ctx, worker_now) = (cat.clone(), ctx.clone(), now.to_string());
         #[cfg(test)]
-        let (slow, fails) = (self.slow, self.fails);
+        let (slow, fails, hold) = (self.slow, self.fails, self.hold.clone());
         let (tx, done) = std::sync::mpsc::channel();
         #[cfg(test)]
         let no_thread = self.no_thread;
@@ -265,6 +305,10 @@ impl LiveCount {
                 let filter = filter.clone();
                 move || {
                     let began = std::time::Instant::now();
+                    #[cfg(test)]
+                    if let Some(hold) = hold {
+                        hold.wait();
+                    }
                     #[cfg(test)]
                     if let Some(wait) = slow {
                         std::thread::sleep(wait);
@@ -1117,6 +1161,13 @@ mod cache_tests {
         }
     }
 
+    /// Wait (at most half a minute each) until `n` workers held by a [`super::Hold`] have started.
+    fn started(said: &std::sync::mpsc::Receiver<()>, n: usize) {
+        for _ in 0..n {
+            said.recv_timeout(std::time::Duration::from_secs(30)).expect("the held worker starts");
+        }
+    }
+
     /// Two counts of rules since changed fill the worker gate; a count of the latest rules that has to wait for
     /// them asks to be tried again soon, because the repaint a finishing worker asks for can come before its thread
     /// has ended (and nothing else need repaint).
@@ -1124,7 +1175,8 @@ mod cache_tests {
     fn a_count_held_back_by_the_workers_let_go_asks_to_be_tried_again() {
         let cat = rated_library();
         let mut c = super::Caches::default();
-        c.rules_count.slow = Some(std::time::Duration::from_millis(1500));
+        let (hold, said) = super::Hold::new();
+        c.rules_count.hold = Some(hold.clone());
         let ctx = egui::Context::default();
         let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         ctx.set_repaint_observer({
@@ -1136,6 +1188,7 @@ mod cache_tests {
             assert_eq!(c.rules_view(&cat, &rule_set(v), None, None, now, &ctx).1, super::Count { n: None, updating: true });
         }
         assert_eq!(c.rules_count.jobs, 2, "both counts run (the second's rules have since changed)");
+        started(&said, 2);
         delays.lock().unwrap().clear();
         // the third rules: the gate holds (both before are still counting), and it will not open by itself
         assert_eq!(c.rules_view(&cat, &rule_set(2), None, None, now, &ctx).1, super::Count { n: None, updating: true });
@@ -1143,6 +1196,7 @@ mod cache_tests {
         assert!(delays.lock().unwrap().iter().any(|d| !d.is_zero()), "a later try is asked for: {:?}", delays.lock().unwrap());
         assert!(c.count_running(&ctx), "headless settling waits for it");
         // (once they end the held count is made)
+        hold.release();
         assert_eq!(rules_counted_in(&mut c, &cat, &rule_set(2), now, &ctx).1.n, Some(1));
     }
 

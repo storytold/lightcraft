@@ -70,8 +70,9 @@ fn a_rule_edit_counts_for_its_own_rules() {
     assert!(h.step_until(T, |h| h.app.caches.rules_count.last().is_some()));
     let all = matching(&h);
     assert!(all > 0, "the demo library has photos");
-    // rules no photo meets, counted slowly enough that the frame after the edit has no count of them yet
-    h.app.caches.rules_count.slow = Some(Duration::from_millis(1500));
+    // rules no photo meets, their count held until the frame after the edit has been looked at
+    let (hold, _) = crate::caches::Hold::new();
+    h.app.caches.rules_count.hold = Some(hold.clone());
     let Some(crate::state::Dialog::SmartRules { rules, .. }) = &mut h.app.ui.dialog else { panic!("no rule editor") };
     rules.rules = vec![serde_json::from_value(json!({"field": "keywords", "op": "contains", "value": "no-such-keyword"})).unwrap()];
     h.step();
@@ -80,7 +81,7 @@ fn a_rule_edit_counts_for_its_own_rules() {
     assert!(!text.iter().any(|t| t.contains(&before)), "the count of the rules before isn't shown for these: {text:?}");
     assert!(text.iter().any(|t| t == "Counting…"), "the edit's count is pending: {text:?}");
     assert!(!has(&h, "label:countUpdating"));
-    h.app.caches.rules_count.slow = Some(Duration::from_millis(40));
+    hold.release();
     assert!(h.step_until(T, |h| h.app.caches.rules_count.last().map(|(n, _)| n) == Some(0)), "the edit's own count arrives");
     assert_eq!(matching(&h), 0);
     assert_eq!(h.app.caches.rules_count.ui_thread_scans, 0);
@@ -110,10 +111,12 @@ fn live_regions(h: &Headless) -> Vec<(egui::accesskit::NodeId, String)> {
 fn the_count_line_is_one_live_region_that_reads_counting_then_the_count() {
     let mut h = demo();
     h.view.ctx.enable_accesskit();
-    h.app.caches.rules_count.slow = Some(Duration::from_millis(1500));
+    let (hold, _) = crate::caches::Hold::new();
+    h.app.caches.rules_count.hold = Some(hold.clone());
     open_without_settling(&mut h);
     let counting = live_regions(&h);
     let Some((node, _)) = counting.iter().find(|(_, text)| text == "Counting…") else { panic!("no live \"Counting…\": {counting:?}") };
+    hold.release();
     assert!(h.step_until(T, |h| h.app.caches.rules_count.last().is_some()), "the count arrives");
     h.step();
     let all = matching(&h);
