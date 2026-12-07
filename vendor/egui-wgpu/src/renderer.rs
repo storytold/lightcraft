@@ -535,7 +535,7 @@ impl Renderer {
         for epaint::ClippedPrimitive {
             clip_rect,
             primitive,
-        } in paint_jobs
+        } in paint_jobs.iter().filter(|p| has_draw_data(p))
         {
             if needs_reset {
                 render_pass.set_viewport(
@@ -1000,10 +1000,11 @@ impl Renderer {
         }
 
         // Determine how many vertices & indices need to be rendered, and gather prepare callbacks
+        let drawable = paint_jobs.iter().filter(|p| has_draw_data(p));
         let mut callbacks = Vec::new();
         let (vertex_count, index_count) = {
             profiling::scope!("count_vertices_indices");
-            paint_jobs.iter().fold((0, 0), |acc, clipped_primitive| {
+            drawable.clone().fold((0, 0), |acc, clipped_primitive| {
                 match &clipped_primitive.primitive {
                     Primitive::Mesh(mesh) => {
                         (acc.0 + mesh.vertices.len(), acc.1 + mesh.indices.len())
@@ -1049,7 +1050,7 @@ impl Renderer {
             };
 
             let mut index_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+            for epaint::ClippedPrimitive { primitive, .. } in drawable.clone() {
                 match primitive {
                     Primitive::Mesh(mesh) => {
                         let size = mesh.indices.len() * core::mem::size_of::<u32>();
@@ -1095,7 +1096,7 @@ impl Renderer {
             };
 
             let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+            for epaint::ClippedPrimitive { primitive, .. } in drawable {
                 match primitive {
                     Primitive::Mesh(mesh) => {
                         let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
@@ -1154,6 +1155,13 @@ const WRAP_MODE_MIRRORED_REPEAT: u32 = 2;
 
 /// Number of distinct values [`texture_flags`] can return.
 const NUM_TEXTURE_FLAGS: usize = 6;
+
+fn has_draw_data(job: &epaint::ClippedPrimitive) -> bool {
+    match &job.primitive {
+        Primitive::Mesh(mesh) => !mesh.indices.is_empty() && !mesh.vertices.is_empty(),
+        Primitive::Callback(_) => true,
+    }
+}
 
 fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
     match wrap_mode {

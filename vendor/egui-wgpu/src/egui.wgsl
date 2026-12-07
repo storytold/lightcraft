@@ -183,8 +183,13 @@ fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
         let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
         out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
     }
-    let out_color_linear = linear_from_gamma_rgb(out_color_gamma.rgb);
-    return vec4<f32>(out_color_linear, out_color_gamma.a);
+    // egui supplies premultiplied sRGB. Decode straight RGB, then premultiply in linear light.
+    if out_color_gamma.a > 0.0 {
+        let straight = out_color_gamma.rgb / out_color_gamma.a;
+        return vec4<f32>(linear_from_gamma_rgb(straight) * out_color_gamma.a, out_color_gamma.a);
+    }
+    // Alpha zero with nonzero RGB denotes additive color in egui.
+    return vec4<f32>(linear_from_gamma_rgb(out_color_gamma.rgb), 0.0);
 }
 
 @fragment

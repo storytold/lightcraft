@@ -23,6 +23,14 @@ pub struct CaptureState {
     bind_group: wgpu::BindGroup,
 }
 
+/// A copied frame and the layout in effect when it was copied.
+pub struct CapturedFrame {
+    buffer: wgpu::Buffer,
+    format: wgpu::TextureFormat,
+    extent: wgpu::Extent3d,
+    padding: BufferPadding,
+}
+
 impl CaptureState {
     /// `size` and `format` are those of the surface we would otherwise render to.
     pub fn new(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> Self {
@@ -135,13 +143,13 @@ impl CaptureState {
 
     /// Handles copying from the [`CaptureState`] texture to the buffer, and to the surface
     /// texture when there is one to present to.
-    /// Pass the returned buffer to [`CaptureState::read_screen_rgba`] to read the data back to the cpu.
+    /// Pass the returned frame to [`CaptureState::read_screen_rgba`] to read the data back to the cpu.
     pub fn copy_textures(
         &mut self,
         device: &wgpu::Device,
         output_frame: Option<&wgpu::SurfaceTexture>,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> wgpu::Buffer {
+    ) -> CapturedFrame {
         debug_assert!(
             output_frame.is_none_or(|frame| frame.texture.size() == self.texture.size()),
             "Texture sizes must match, `CaptureState::update` was probably not called"
@@ -153,7 +161,7 @@ impl CaptureState {
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("egui_screen_capture_buffer"),
-            size: (self.padding.padded_bytes_per_row * self.texture.height()) as u64,
+            size: u64::from(self.padding.padded_bytes_per_row) * u64::from(self.texture.height()),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -178,7 +186,12 @@ impl CaptureState {
         if let Some(output) = output_frame {
             self.present(&output.texture, encoder);
         }
-        buffer
+        CapturedFrame {
+            buffer,
+            format: self.texture.format(),
+            extent: tex_extent,
+            padding,
+        }
     }
 
     pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
@@ -214,16 +227,19 @@ impl CaptureState {
 
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu
     /// This function is non-blocking and will send the data to the given sender when it's ready.
-    /// Pass in the buffer returned from [`CaptureState::copy_textures`].
+    /// Pass in the frame returned from [`CaptureState::copy_textures`].
     /// Make sure to call this after the encoder has been submitted.
-    pub fn read_screen_rgba(&self, buffer: wgpu::Buffer, callbacks: Vec<ScreenshotCallback>) {
+    pub fn read_screen_rgba(&self, frame: CapturedFrame, callbacks: Vec<ScreenshotCallback>) {
+        let CapturedFrame {
+            buffer,
+            format,
+            extent: tex_extent,
+            padding,
+        } = frame;
         #[allow(clippy::allow_attributes, clippy::arc_with_non_send_sync)] // For wasm
         let buffer = Arc::new(buffer);
         let buffer_clone = Arc::clone(&buffer);
         let buffer_slice = buffer_clone.slice(..);
-        let format = self.texture.format();
-        let tex_extent = self.texture.size();
-        let padding = self.padding;
         let to_rgba = match format {
             // (an scRGB HDR surface, `Rgba16Float`, is linear half floats: read back as sRGB below,
             // with HDR values clipped)
@@ -393,11 +409,12 @@ mod tests {
             queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             readback
+                .buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let data = readback.slice(..).get_mapped_range().unwrap();
+            let data = readback.buffer.slice(..).get_mapped_range().unwrap();
             for (bytes, expected) in data.chunks_exact(2).zip(expected) {
                 let value = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
                 assert!(
@@ -406,6 +423,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn translucent_and_additive_ui_survive_capture_and_resize() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("No GPU adapter available for the UI readback");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let size = wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let mut target = CaptureState::new(&device, size, format);
+        let mut renderer = crate::Renderer::new(&device, format, Default::default());
+        renderer.update_texture(
+            &device,
+            &queue,
+            epaint::TextureId::default(),
+            &epaint::ImageDelta::full(
+                epaint::ColorImage::filled([1, 1], epaint::Color32::WHITE),
+                Default::default(),
+            ),
+        );
+        let mut mesh = epaint::Mesh::default();
+        let rect = |x| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(1.0, 1.0));
+        mesh.add_colored_rect(rect(0.0), epaint::Color32::from_white_alpha(128));
+        mesh.add_colored_rect(rect(1.0), epaint::Color32::from_rgb_additive(128, 128, 128));
+        let jobs = [
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::NOTHING,
+                primitive: epaint::Primitive::Mesh(Default::default()),
+            },
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(Default::default()),
+            },
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(mesh),
+            },
+        ];
+        let screen = crate::ScreenDescriptor {
+            size_in_pixels: [2, 1],
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let commands = renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+        let view = target.texture.create_view(&Default::default());
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, &jobs, &screen);
+        drop(pass);
+        let frame = target.copy_textures(&device, None, &mut encoder);
+        queue.submit(commands.into_iter().chain([encoder.finish()]));
+
+        target.update(&device, wgpu::Extent3d { width: 128, ..size });
+        let (tx, rx) = std::sync::mpsc::channel();
+        target.read_screen_rgba(
+            frame,
+            vec![ScreenshotCallback::new(move |image| {
+                tx.send(image).unwrap()
+            })],
+        );
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let image = rx.recv().unwrap();
+        assert_eq!(image.size, [2, 1]);
+        assert_eq!(image.pixels[0], epaint::Color32::from_gray(188));
+        assert_eq!(image.pixels[1], epaint::Color32::from_gray(128));
     }
 
     #[test]
