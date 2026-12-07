@@ -233,7 +233,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // A fitted photo can fill a high-DPI screen. At higher zoom the normal regional render
     // keeps the visible pixels sharp without a second full-resolution render of the original.
     let fits = app.ui.zoom == crate::state::Zoom::Fit || (target_rect.width() <= main_area.width() && target_rect.height() <= main_area.height());
-    let hdr_after = fits && crate::hdr_view::loupe_paints_hdr(app, &d, overlay, show_before && !split);
+    let hdr_after = fits && crate::hdr_view::loupe_requests_hdr(app, &d, overlay);
     let plan = loupe_plan(app, id, look, crate::region::ViewSizes { windows: sizes.windows && !hdr_after, ..sizes });
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload

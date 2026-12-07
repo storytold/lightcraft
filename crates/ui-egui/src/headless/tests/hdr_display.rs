@@ -63,8 +63,10 @@ fn headless_screenshots_of_an_hdr_window_draw_the_sdr_photo() {
     assert!(primitives.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == photo)), "the SDR photo is visible");
     accepts.store(true, Ordering::SeqCst);
     let before = paints.load(Ordering::SeqCst);
+    let cached = h.app.renderer.textures[&crate::render::Slot::Main].hdr.clone().unwrap();
     h.app.ui.before_after = crate::state::BeforeAfter::Original;
-    h.step();
+    assert!(h.settle(SETTLE));
+    assert!(h.app.renderer.textures[&crate::render::Slot::Main].hdr.as_ref().is_some_and(|hdr| Arc::ptr_eq(hdr, &cached)));
     assert!(!loupe_hdr(&h), "the Original view paints SDR while the HDR edit stays cached");
     assert_eq!(paints.load(Ordering::SeqCst), before);
     h.app.ui.before_after = crate::state::BeforeAfter::Off;
