@@ -479,9 +479,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 app.renderer.forget_imports();
                 app.review_listed = None;
             }
-            // the report's own toast goes with it: the pair is one notification (#3050). A
-            // warning that arrived meanwhile holds its own details and stays (#4429 review).
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::ImportWarnings { .. })) && app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
+            // the report's own toast goes with it: the pair is one notification (#3050). It
+            // is identified by its text and expiry, so a toast that arrived while the report
+            // was open is not mistaken for it and stays (#4429).
+            if let Some(crate::state::Dialog::ImportWarnings { toast: Some(own), .. }) = &app.ui.dialog
+                && app.ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
+            {
                 app.ui.toast = None;
             }
             app.ui.dialog = None;

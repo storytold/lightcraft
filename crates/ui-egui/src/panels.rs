@@ -147,11 +147,17 @@ fn handle_toast_press(app: &mut LightcraftApp, ctx: &egui::Context, rect: Rect) 
         return;
     }
     // A warning toast opens its full report: the dialog takes the details out of the toast - a
-    // move, not a copy, a large import's warnings are big - and the toast keeps its text.
+    // move, not a copy, a large import's warnings are big - and the toast keeps its text. The
+    // report remembers which toast it emptied, so closing clears that toast and no other (#4429).
     if app.ui.dialog.is_none()
-        && let Some(warnings) = app.ui.toast.as_mut().and_then(|t| t.3.take())
+        && let Some(toast) = app.ui.toast.as_mut()
+        && let Some(warnings) = toast.3.take()
     {
-        app.ui.dialog = Some(crate::state::Dialog::ImportWarnings { warnings });
+        let own = (toast.0.clone(), toast.1);
+        app.ui.dialog = Some(crate::state::Dialog::ImportWarnings {
+            groups: std::sync::Arc::new(crate::import::task::report_groups(&warnings)),
+            toast: Some(own),
+        });
         return;
     }
     // Any other press clears a toast that carries no details (a save warning); a warning toast

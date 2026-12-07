@@ -403,9 +403,13 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
         app.renderer.forget_imports();
         app.review_listed = None;
     }
-    // the report's own toast goes with it: the pair is one notification (#3050). A warning
-    // that arrived meanwhile holds its own details and stays; only an emptied toast clears.
-    if close && matches!(dlg, Dialog::ImportWarnings { .. }) && app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
+    // the report's own toast goes with it: the pair is one notification (#3050). It is
+    // identified by its text and expiry, so a toast that arrived while the report was open -
+    // plain or with warnings - is not mistaken for it and stays (#4429).
+    if close
+        && let Dialog::ImportWarnings { toast: Some(own), .. } = &dlg
+        && app.ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
+    {
         app.ui.toast = None;
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
@@ -1042,20 +1046,18 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 }
 
 /// The body of the import-warnings dialog: the groups the toast shows, each openable to every
-/// photo's line with its path — what the toast's cap holds back (#3050).
-fn import_warnings_body(ui: &mut egui::Ui, t: &Tokens, warnings: &[lightcraft_engine::import::ImportWarning]) {
-    if warnings.is_empty() {
+/// photo's line with its path — what the toast's cap holds back (#3050). The groups arrive
+/// built: a repaint only lays them out (#4429).
+fn import_warnings_body(ui: &mut egui::Ui, t: &Tokens, groups: &[crate::state::WarningGroup]) {
+    if groups.is_empty() {
         ui.label(egui::RichText::new(crate::i18n::tr("No import warnings")).color(t.text_dim));
         return;
     }
-    let (order, by_key) = crate::import::task::group_warnings(warnings);
     egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
-        for key in &order {
-            let members = &by_key[key];
-            let header = crate::import::task::warning_line(members[0], members.len());
-            egui::CollapsingHeader::new(header).id_salt(key).default_open(true).show(ui, |ui| {
-                for w in members {
-                    ui.add(egui::Label::new(crate::import::task::xmp_warning_detail_text(w)).wrap());
+        for g in groups {
+            egui::CollapsingHeader::new(&g.header).id_salt(&g.key).default_open(true).show(ui, |ui| {
+                for d in &g.details {
+                    ui.add(egui::Label::new(d.as_str()).wrap());
                 }
             });
         }
@@ -2221,7 +2223,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::LightroomResult { .. } => lightroom_result_body(ui, dlg),
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
-        Dialog::ImportWarnings { warnings } => import_warnings_body(ui, t, warnings),
+        Dialog::ImportWarnings { groups, .. } => import_warnings_body(ui, t, groups),
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
         Dialog::CaptureTime { .. } => capture_time_body(app, ui, t, dlg),

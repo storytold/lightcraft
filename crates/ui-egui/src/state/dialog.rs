@@ -34,6 +34,16 @@ pub struct NameEdit {
     pub fresh: bool,
 }
 
+/// One group of the import-warnings report: the key its collapsing header keeps its open
+/// state under, the group's line, and every member's detail line — text built once when
+/// the report opens, not on every repaint (#4429).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WarningGroup {
+    pub key: String,
+    pub header: String,
+    pub details: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
@@ -45,9 +55,16 @@ pub enum Dialog {
         first: Option<u64>,
     },
     /// The full report behind an import's warning toast: the same groups, each openable to
-    /// every photo's line. Pressing the toast opens it; closing it clears the toast (#3050).
+    /// every photo's line. Pressing the toast opens it; closing it clears the toast it
+    /// emptied (#3050, #4429).
     ImportWarnings {
-        warnings: Vec<lightcraft_engine::import::ImportWarning>,
+        /// The groups as display lines, built once when the report opens: a repaint lays
+        /// them out and never regroups or reformats them (#4429).
+        groups: std::sync::Arc<Vec<WarningGroup>>,
+        /// The toast this report emptied, as its text and expiry: closing clears that
+        /// toast and no other that arrived while the report was open (#4429).
+        #[serde(default)]
+        toast: Option<(String, f64)>,
     },
     /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
     /// and the selected cell are [`UiState::print`].

@@ -539,6 +539,24 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
         .collect()
 }
 
+/// The report's groups as display text, built once when the report opens: each group's key
+/// (its collapsing header's id salt), the group's line, and every member's detail line — a
+/// repaint lays these out and never regroups or reformats them (#4429).
+pub(crate) fn report_groups(warnings: &[ImportWarning]) -> Vec<crate::state::WarningGroup> {
+    let (order, by_key) = group_warnings(warnings);
+    order
+        .into_iter()
+        .map(|key| {
+            let members = &by_key[&key];
+            crate::state::WarningGroup {
+                header: warning_line(members[0], members.len()),
+                details: members.iter().map(|w| xmp_warning_detail_text(w)).collect(),
+                key,
+            }
+        })
+        .collect()
+}
+
 /// The field names one line lists: in the grouping key's canonical order, capped at `cap` with
 /// "+N more" (#3050).
 fn field_list(fields: &[String], cap: usize) -> String {
