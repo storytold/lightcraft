@@ -89,6 +89,10 @@
 
 ## 0.22.0 (2026-11-28)
 
+### Brush Density
+- The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
+  many times you paint over it (issue #4005). Effect presets carry it with the other brush settings.
+
 ### Scripted imports say what they skipped
 - `library.import` now reports what its folder walk left out, `skipped: {unreadable, unsupported}`, as
   `library.importPreview` already did, so a script or MCP client can tell a skipped file from a missing one (#4319).
@@ -141,6 +145,14 @@
 
 ### Export subfolder variables
 - The Export dialog's Subfolder field now supports `{album}` (active album name sanitized for filesystem safety, empty outside an album view), `{date}` (batch export date in `YYYYMMDD`, local time), and `{hour}` (batch export time in `HHMM`, local time). An **Insert…** dropdown next to the field inserts tokens at the cursor. Tokens are stored in presets and expanded at export time, so the same preset produces dated subfolders on every use.
+
+### Edit in Other Editor works again on a photo whose copy was never changed
+- Running Edit in Other Editor a second time on a photo, with its first copy left as LightCraft rendered it (the editor
+  didn't open, or was closed without saving), failed with "invalid parameters for `photo.editExternal`", never opened
+  the editor, and left another full-size `-Edit-N.tif` on disk each time. The render is the same bytes as the existing
+  copy, so the library skipped it as a duplicate. The editor now opens that existing copy, and the file just written
+  is removed.
+
 ### Heal meets its surroundings (process 14)
 - A healed spot is now pinned to the photo around its edge: on a gradient (a sky, a shaded wall, a cheek) it no
   longer leaves a faint disc or ring, and a dark line a few pixels or more beyond the spot's edge no longer smudges
@@ -273,6 +285,13 @@
 - A raw that would have more than 0.2 % of its photosites replaced is left unchanged: such a photo doesn't look like
   hot pixels on a sensor. Stars and other points of light that are kept don't count, so a dense star field still
   loses its hot pixels. Settings ▸ Performance ▸ Hot pixel limit sets the share (0.05 % to 1 %).
+- Raws you haven't edited that were imported before the box existed no longer count as edited (issue #4255): they
+  lose the edited badge in the grid and filmstrip, the Edited filter and smart albums with a Has Edits rule leave
+  them out, leaving one no longer saves an automatic version, and lens data read later (Reload from Disk, a lens
+  database update) turns their lens correction on, as for other unedited raws. The box doesn't count either way:
+  switching only Remove Hot Pixels on or off isn't an edit, unless the raw has a recorded import look (a default
+  preset records one only when it changes the settings, so a raw imported with a preset that leaves the camera
+  defaults has none).
 
 ### Raising Exposure keeps raw highlights (process 5)
 - Raising Exposure on a raw no longer turns the brightest tones the sensor recorded white (issue #1632). The tone
@@ -283,6 +302,12 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### The targeted-adjustment button is a plain ring with a dot
+- The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance
+  tabs) drew a ring with a pair of arrows jammed against it, which looked like one blob and sat off-centre in its
+  button. It is now a ring with a dot, centred, as the tool looks in Lightroom Classic. The tooltip and the message
+  shown when the tool is on still say to drag up or down on the photo.
 
 ## 2026-11-04
 
@@ -302,6 +327,13 @@
   another window. It now takes LightCraft's colours as soon as the window has focus.
 
 ## 2026-11-01
+
+### Moving photos to a network share is about nine times faster
+- Moving photos to a folder on another disk or a network share (dropping them on a folder in Folders, Move to
+  Folder…) and importing with Copy or Move to another disk now write each file in 1 MiB pieces instead of 8 KiB ones.
+  On a network share every write waits for the server: a 24 MB raw took about 13 s to copy over gigabit Ethernet to an
+  SMB share, and now takes about 1.4 s (issue #3561). Each copy is still synced to disk and compared with the original,
+  and a move removes the original only after that.
 
 ### Korean and Vietnamese text in exports draws whole
 - macOS often stores Korean file names decomposed (NFD), each syllable as its jamo. Contact-sheet captions, export

@@ -36,8 +36,15 @@ pub fn same(a: &str, b: &str) -> bool {
     a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-/// `k` is `parent` or one of its descendants (`parent|…`), ignoring case.
+/// `k` is `parent` or one of its descendants (`parent|…`), ignoring case. ASCII paths compare
+/// without allocating, others are folded with `to_lowercase` (a letter's case can change its
+/// length, and a non-ASCII letter such as the Kelvin sign U+212A folds to ASCII `k`, so both
+/// sides must be ASCII for the byte comparison).
 pub fn is_under(k: &str, parent: &str) -> bool {
+    if k.is_ascii() && parent.is_ascii() {
+        let (kb, pb) = (k.as_bytes(), parent.as_bytes());
+        return kb.get(..pb.len()).is_some_and(|head| head.eq_ignore_ascii_case(pb)) && kb.get(pb.len()).is_none_or(|&b| b == SEP as u8);
+    }
     let (k, p) = (k.to_lowercase(), parent.to_lowercase());
     k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
 }
@@ -1010,8 +1017,20 @@ impl Catalog {
     /// Take off the keyword list the keywords no library photo has, nor any keyword below them — one
     /// batch.
     pub fn purge_unused_keywords_ops(&self) -> Op {
-        let used: Vec<&String> = self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()).collect();
-        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.iter().any(|k| is_under(k, &l.path)))) }
+        // the listed paths, folded; each used keyword marks those at or above it by looking up its own
+        // levels as slices (nothing stored per level), and only as deep as the deepest listed path
+        let listed: HashSet<String> = self.keyword_list.values().map(|l| l.path.to_lowercase()).collect();
+        let deepest = listed.iter().map(|p| p.matches(SEP).count() + 1).max().unwrap_or(0);
+        let mut used: HashSet<&str> = HashSet::new();
+        for k in self.photos().filter(|p| p.in_library()).flat_map(|p| p.meta.keywords.iter()) {
+            let folded = k.to_lowercase();
+            for level in upper_levels(&folded).take(deepest).chain(std::iter::once(folded.as_str())) {
+                if let Some(l) = listed.get(level) {
+                    used.insert(l.as_str());
+                }
+            }
+        }
+        Op::Batch { ops: self.list_ops(|list| list.retain(|_, l| used.contains(l.path.to_lowercase().as_str()))) }
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
