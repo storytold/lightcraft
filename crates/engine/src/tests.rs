@@ -2050,7 +2050,10 @@ fn hdr_display_jobs_add_the_hdr_rendition_for_hdr_edits_only() {
     }
     let off = s.loupe_job(id, 160, 160, true).unwrap();
     let k = off.key;
-    assert_eq!(off.with_hdr_display(false).key, k);
+    assert_eq!(off.clone().with_hdr_display(false).key, k);
+    let disabled = off.with_hdr_display(true).with_hdr_display(true).with_hdr_display(false);
+    assert_eq!(disabled.key, k);
+    assert!(disabled.run().rendered.unwrap().deep.is_none());
     // a drag's draft: the SDR rendition only (the CPU HDR render would slow every draft 3–5×),
     // whichever way round the job is built
     for draft in [
