@@ -9,7 +9,18 @@ native Wayland affects file drag and drop.
 
 Run `cargo build --locked -p lightcraft` in the LightCraft checkout. Cargo builds the HDR renderer
 from `vendor/egui-wgpu`. The other egui crates use LightCraft’s existing Storytold revision.
-Testers who use a prebuilt package only need the package for their operating system.
+
+## Tester Packages
+
+Download the archive for your operating system from the [community HDR tester release](https://github.com/AhmedKhan-GH/lightcraft/releases/tag/hdr-preview-test-20261206).
+These packages use commit `0ccbae35`. Build from source to test the latest review fixes.
+Extract the whole archive, then start the launcher below. It opens the numbered chart in a temporary library.
+
+| Operating System | Launcher |
+|---|---|
+| macOS on Apple silicon | Open `Run HDR Test.command`. |
+| Windows x64 | Open `Run HDR Test.cmd`. |
+| Linux x86-64 | Run `./Run-HDR-Test.sh` from the extracted directory. |
 
 ## Display Output
 
