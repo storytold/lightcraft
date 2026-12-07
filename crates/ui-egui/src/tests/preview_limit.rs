@@ -781,6 +781,26 @@ mod in_the_loupe {
     }
 
     #[test]
+    fn a_large_fitted_hdr_comparison_requests_both_renditions_at_display_resolution() {
+        let (_fixture, mut h, _) = detail();
+        let work = Rc::new(RefCell::new(PinchWork::default()));
+        h.app.renderer.set_offload(Box::new(PinchOffload(work.clone())));
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        h.app.ui.before_after = crate::state::BeforeAfter::Split;
+        h.app.ui.settings.preview_limit = 0;
+        h.size = egui::vec2(3900.0, 2680.0);
+        h.step();
+        let work = work.borrow();
+        let job = |slot| &work.jobs.iter().find(|(s, _)| *s == slot).unwrap().1;
+        let (after, before) = (job(Slot::Main), job(Slot::Before));
+        assert!(after.hdr_display && !before.hdr_display);
+        assert!(after.request.max_w > SourceLevel::Preview.max_edge(), "the fitted photo exceeds the stand-in size");
+        assert_eq!((before.request.max_w, before.request.max_h), (after.request.max_w, after.request.max_h));
+        assert!(!work.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
+    }
+
+    #[test]
     fn zoomed_before_starts_its_original_while_the_hdr_edits_main_preview_is_pending() {
         for different_outliers in [false, true] {
             let (_fx, mut h, _) = detail();

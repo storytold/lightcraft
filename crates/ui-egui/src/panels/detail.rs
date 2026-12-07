@@ -260,7 +260,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let short = |e: usize, a: f32| ((e as f32 / a).round() as usize).max(1);
     let (rw, rh) = if aspect >= 1.0 { (want, short(want, aspect)) } else { (short(want, 1.0 / aspect), want) };
     note_loupe_edge(app, sizes.canvas_long, !interacting && !split && !split_view);
-    // hover and before renders are stand-ins: the preview size is plenty and keeps them cheap
+    // Hover and zoom stand-ins only need the preview source.
     let se = app.ui.settings.stand_in_edge(want, texture_side);
     let (sw, sh) = if aspect >= 1.0 { (se, short(se, aspect)) } else { (short(se, 1.0 / aspect), se) };
     let ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay, hdr_after };
@@ -280,7 +280,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // (the Before render waits for a settled photo like the loupe's own)
     if !settling && (split || show_before || split_view) {
-        request_before(app, &ask, [sw, sh]);
+        // A fitted HDR comparison uses whole frames for both sides, with no sharp tile over Before.
+        let before_size = if hdr_after { [rw, rh] } else { [sw, sh] };
+        request_before(app, &ask, before_size);
     }
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
@@ -1016,7 +1018,7 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
     }
 }
 
-/// The Before render, at the stand-in size.
+/// The SDR Before render, fitted to the same rectangle as After.
 fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
     if let Some(job) = app.session.render_job(a.id, sw.max(8), sh.max(8), true, a.with_crop) {
         // (the same display fit as the After view, so both panes are the same texture size)
