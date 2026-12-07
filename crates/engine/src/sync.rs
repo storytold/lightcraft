@@ -97,8 +97,8 @@ pub struct SyncInput {
     /// The library as it is now (the one the scan looks files up in): for those photos, their
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
-    /// [`Session::detector_region_edits`] when the scan began.
-    detector_edits: u64,
+    /// [`Session::detector_region_edits`] of the folder's photos when the scan began.
+    detector_edits: HashMap<PhotoId, u64>,
 }
 
 /// What changed in a folder since it came into the library.
@@ -129,12 +129,12 @@ pub struct FolderChanges {
     ///
     /// Detector-made regions are left out of that comparison, so background detection keeps the scan current; but a
     /// change to them through an undo step (a user's resize or removal, Detect Faces, an undo or a redo) does not:
-    /// `detector_edits` is [`Session::detector_region_edits`] when the scan began, and the scan is current only
-    /// while it is still that.
+    /// `detector_edits` is [`Session::detector_region_edits`] of the scanned photos when the scan began, and the
+    /// scan is current only while they are still that (edits to other photos don't matter).
     #[serde(skip)]
     seen: Vec<Arc<Photo>>,
     #[serde(skip)]
-    detector_edits: u64,
+    detector_edits: HashMap<PhotoId, u64>,
 }
 
 /// A photo of the folder and its file.
@@ -206,7 +206,8 @@ impl SyncInput {
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
         let labels = scan.library();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels, detector_edits: s.detector_region_edits })
+        let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
+        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels, detector_edits })
     }
 }
 
@@ -606,7 +607,9 @@ impl Session {
         now.sort();
         then.sort();
         let unchanged = now == then
-            && c.detector_edits == self.detector_region_edits
+            && c.seen
+                .iter()
+                .all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == self.detector_region_edits.get(&p.id).copied().unwrap_or(0))
             && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
         unchanged.then_some(c)
     }

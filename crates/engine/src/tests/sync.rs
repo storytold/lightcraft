@@ -208,6 +208,27 @@ fn undoing_a_detected_region_edit_refreshes_the_saved_scan() {
     assert_saved_scan_agrees_with_a_fresh_one(&mut s, &folder, false);
 }
 
+#[test]
+fn detected_region_edits_only_invalidate_the_scanned_photos() {
+    let dir = Scratch::new("detector-scope");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    // a second folder, whose photo carries the same kind of boxes
+    let other = dir.path("others");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(dir.path("portraits/a.xmp"), format!("{other}/b.xmp")).unwrap();
+    write_png(&format!("{other}/b.png"), 2);
+    s.execute("library.import", &json!({"paths": [other]})).unwrap();
+    let other_id = s.active().unwrap();
+    assert_ne!(other_id, id);
+    assert!(s.catalog.photo(other_id).unwrap().meta.regions.iter().any(crate::cmd::face_detect::detector_made));
+    scan(&mut s, &folder);
+    s.execute("photo.removeRegion", &json!({"id": other_id.0, "index": 1})).unwrap();
+    assert!(s.take_folder_changes(&folder).is_some(), "an edit in an unrelated folder keeps the scan valid");
+    scan(&mut s, &folder);
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert!(s.take_folder_changes(&folder).is_none(), "an edit to a scanned photo invalidates the scan");
+}
+
 /// A library holding `trip/a.png` and `trip/day1/b.png`, the session clock at a fixed past time.
 fn library(dir: &Scratch) -> Session {
     write_png(&dir.path("trip/a.png"), 1);
