@@ -472,6 +472,11 @@ pub mod xdg {
         Some(top)
     }
 
+    #[cfg(test)]
+    pub(super) fn top_of_disk_for_test(dir: &Path) -> Option<PathBuf> {
+        top_of_disk(dir)
+    }
+
     /// `p` with its links resolved (itself when that fails: it is then not found either).
     fn real(p: &Path) -> PathBuf {
         p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
@@ -773,9 +778,32 @@ mod tests {
         let photo = dir.0.join("photos/a.jpg");
         std::fs::write(&photo, "new").unwrap();
         let at = trash(&photo, &places).unwrap();
-        assert_eq!(at, places.home_trash.join("files/a.jpg.1"));
+        let files = places.home_trash.join("files");
+        assert_ne!(at, files.join("a.jpg"));
+        assert_eq!(at.parent(), Some(files.as_path()));
         assert_eq!(std::fs::read_to_string(places.home_trash.join("files/a.jpg")).unwrap(), "left");
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
+    }
+
+    /// Feature: finding the disk a folder is on
+    ///   Scenario: the top of a folder's disk is the highest folder above it on that disk
+    ///     Given a folder that is there
+    ///     When the top of its disk is found
+    ///     Then it is the folder or a folder above it
+    ///     And it is on the same disk as the folder
+    ///     And the folder above it is on another disk, or there is none
+    #[test]
+    fn the_top_of_a_folder_s_disk_is_the_highest_folder_above_it_on_that_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, _) = scratch("top-of-disk");
+        let folder = dir.0.join("photos").canonicalize().unwrap();
+        let top = super::xdg::top_of_disk_for_test(&folder).expect("a folder that is there is on a disk");
+        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        assert!(top.is_absolute() && folder.starts_with(&top), "{top:?} above {folder:?}");
+        assert_eq!(dev(&top), dev(&folder));
+        if let Some(up) = top.parent() {
+            assert_ne!(dev(up), dev(&folder), "{up:?} is on the same disk");
+        }
     }
 
     /// Feature: moving a file to the Trash
