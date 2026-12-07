@@ -309,13 +309,21 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         s.skip_auto_write = true;
     }
 
+    // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
+    let before = s.before_step();
     let undo0 = s.undo.len();
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
-    let before = s.before_step();
-    let files = crate::import::commit_prepared(s, &options, &now, prepared.normal)?;
-    let file_step = s.committed_step(before);
+    // A file step that fails may have committed a partly applied step: the history then stays as the command left it.
+    let files = match crate::import::commit_prepared(s, &options, &now, prepared.normal) {
+        Ok(files) => files,
+        Err(e) => {
+            s.step_kept(before);
+            return Err(e);
+        }
+    };
+    let file_step = s.committed_step(&before);
     let applied = match lightroom_catalog::apply_prepared(
         s,
         prepared.data,
@@ -328,14 +336,21 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             undo0,
         },
     ) {
-        Ok(applied) => applied,
+        Ok(applied) => {
+            s.step_kept(before);
+            applied
+        }
         // The file step has made the catalog's originals records, and photos browsed in Local the library's. A catalog
         // the import then can't apply (a capture time that isn't a full date, collections it can't match safely, an
         // album id it can't give) must not leave them so, without the catalog's ratings, flags, edits or collections,
-        // while it reports only the error: take that step back. It is records only: Add moves and copies no file.
+        // while it reports only the error: take that step back, with the redo history and the oldest undo step it would
+        // have dropped. It is records only: Add moves and copies no file.
         Err(e) => {
-            let Some(step) = file_step else { return Err(e) };
-            return Err(match s.take_back(step) {
+            let Some(step) = file_step else {
+                s.step_kept(before);
+                return Err(e);
+            };
+            return Err(match s.take_back(step, before) {
                 Ok(()) => e,
                 Err(back) => crate::EngineError::Other(format!("{e}; the photos it added could not be taken back: {back}")),
             });
@@ -637,20 +652,21 @@ mod tests {
             album_step(&mut s, "mine");
             let before = s.before_step();
             album_step(&mut s, "import");
-            let step = s.committed_step(before).unwrap();
+            let step = s.committed_step(&before).unwrap();
             change(&mut s);
             let (albums, undo) = (s.catalog.albums().count(), undo_labels(&s));
-            let e = s.take_back(step).unwrap_err();
+            let e = s.take_back(step, before).unwrap_err();
             assert!(e.to_string().contains("no longer the last one"), "{what}: {e}");
             assert_eq!((s.catalog.albums().count(), undo_labels(&s)), (albums, undo), "{what}: nothing was taken back");
         }
         // no step, or two, since: nothing to take back
         let mut s = crate::Session::new();
         let before = s.before_step();
-        assert!(s.committed_step(before).is_none());
+        assert!(s.committed_step(&before).is_none());
         album_step(&mut s, "one");
         album_step(&mut s, "two");
-        assert!(s.committed_step(before).is_none());
+        assert!(s.committed_step(&before).is_none());
+        s.step_kept(before);
     }
 
     /// The step leaves the queue for the library's log when it hasn't been written, so neither it nor its reversal
@@ -662,9 +678,9 @@ mod tests {
             album_step(&mut s, "mine");
             let before = s.before_step();
             let id = album_step(&mut s, "import");
-            let step = s.committed_step(before).unwrap();
+            let step = s.committed_step(&before).unwrap();
             let log = if written { s.drain_log() } else { Vec::new() };
-            s.take_back(step).unwrap();
+            s.take_back(step, before).unwrap();
             assert!(s.catalog.album(id).is_none());
             assert_eq!(undo_labels(&s), ["mine"], "written: {written}");
             assert!(s.redo.is_empty(), "nothing to redo");
@@ -684,11 +700,46 @@ mod tests {
         let mut s = crate::Session::new();
         let before = s.before_step();
         let id = album_step(&mut s, "import");
-        let step = s.committed_step(before).unwrap();
+        let step = s.committed_step(&before).unwrap();
         // the album goes behind the step's back: its reversal (removing it) has nothing to remove
         s.apply_system(lightcraft_catalog::Op::RemoveAlbum { id }).unwrap();
-        assert!(s.take_back(step).is_err());
+        assert!(s.take_back(step, before).is_err());
         assert_eq!(undo_labels(&s), ["import"]);
+    }
+
+    /// A take-back leaves the history as it was: the redo steps a commit clears and the oldest undo step it pushes out
+    /// at the cap come back. A step that is kept drops them, as any commit does.
+    #[test]
+    fn a_take_back_brings_back_the_history_the_step_pushed_out() {
+        let labels = |entries: &[crate::UndoEntry]| entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        for kept in [false, true] {
+            let mut s = crate::Session::new();
+            for i in 0..crate::UNDO_LIMIT {
+                album_step(&mut s, &format!("a{i}"));
+            }
+            // one step undone leaves a redo; one more commit's worth of room is then refilled to the cap, without
+            // clearing that redo, by putting the undone step back on the undo stack as a copy
+            s.undo_step().unwrap();
+            let last = s.undo.last().cloned().unwrap();
+            s.undo.push(last);
+            assert_eq!((s.undo.len(), s.redo.len()), (crate::UNDO_LIMIT, 1));
+            let (undo, redo) = (labels(&s.undo), labels(&s.redo));
+            let before = s.before_step();
+            let id = album_step(&mut s, "import");
+            if kept {
+                assert!(s.committed_step(&before).is_some());
+                s.step_kept(before);
+                let mut want = undo[1..].to_vec();
+                want.push("import".into());
+                assert_eq!(labels(&s.undo), want, "only the oldest step is dropped");
+                assert!(s.redo.is_empty(), "the commit cleared the redo history");
+            } else {
+                let step = s.committed_step(&before).unwrap();
+                s.take_back(step, before).unwrap();
+                assert!(s.catalog.album(id).is_none());
+                assert_eq!((labels(&s.undo), labels(&s.redo)), (undo, redo));
+            }
+        }
     }
 
     #[test]

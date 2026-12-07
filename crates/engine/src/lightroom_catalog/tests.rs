@@ -1577,8 +1577,7 @@ fn catalog_with_capture_times(path: &Path, photos: &Path, names: &[(&str, &str)]
 
 /// A photo Lightroom dates by its year alone (a scanned print, #3501) fails the catalog step of an import on this
 /// version. The photos the import's file step touched are then as they were: the one it added is gone, the one
-/// browsed in Local is Local again, the one already in the library is unchanged; the undo history is too. The redo
-/// history is not kept: the file step's commit cleared it, as any new step does.
+/// browsed in Local is Local again, the one already in the library is unchanged; the undo and redo history are too.
 #[test]
 fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     let root = std::env::temp_dir().join(format!("lightcraft-lrcat-failed-capture-{}", std::process::id()));
@@ -1609,13 +1608,16 @@ fn a_failed_import_leaves_the_photos_that_were_there_as_they_were() {
     };
     let before = photos_now(&s);
     let undo: Vec<_> = s.undo.iter().map(|e| e.label.clone()).collect();
+    let redo: Vec<_> = s.redo.iter().map(|e| e.label.clone()).collect();
     assert_eq!((before.len(), s.redo.len()), (2, 1));
     let err = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap_err().to_string();
     assert!(err.contains("not a date: 2004"), "{err}");
     assert_eq!(photos_now(&s), before, "the added photo is gone and the others are as they were (the Local one still Local)");
     assert!(s.catalog.photos().any(|p| p.file_name == "local.ARW" && p.local));
     assert_eq!(s.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), undo);
-    assert!(s.redo.is_empty(), "the file step's commit cleared the redo history");
+    assert_eq!(s.redo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), redo, "the redo history is kept");
+    s.redo_step().unwrap();
+    assert_eq!(s.catalog.photo(there).map(|p| p.rating), Some(5), "and can still be redone");
     drop(s);
     let mut reopened = crate::Session::new();
     reopened.open_library(&lib, false).unwrap();
