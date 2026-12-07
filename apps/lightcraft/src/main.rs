@@ -26,7 +26,7 @@
 
 mod alloc_release;
 mod appearance;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod appkit_defaults;
 #[cfg(test)]
 mod build_channel;
@@ -530,11 +530,11 @@ fn main() -> eframe::Result {
         }
     }
     // before the menu bar exists, after the arguments: AppKit reads these defaults when it builds
-    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing
+    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing. The
+    // keys a launch argument or an installed profile keeps on are told to the user once the
+    // window is up, in their language.
     #[cfg(target_os = "macos")]
-    if !in_memory {
-        appkit_defaults::install();
-    }
+    let appkit_rows_on = if in_memory { Vec::new() } else { appkit_defaults::install() };
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
     let LaunchArgs { files, library: launch_library, notices: launch_notices } = launch_imports(&files);
@@ -654,6 +654,8 @@ fn main() -> eframe::Result {
                 app.notices.extend(prefs_warning);
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice);
+                #[cfg(target_os = "macos")]
+                app.notices.extend(appkit_defaults::still_on_notice(&appkit_rows_on));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
