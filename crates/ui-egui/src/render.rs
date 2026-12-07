@@ -171,7 +171,13 @@ struct Finished {
 
 impl Finished {
     fn from_result(mut result: RenderResult, look: Option<(u64, bool)>, color: Option<Arc<egui::ColorImage>>) -> Self {
-        let hdr = result.rendered.as_mut().ok().and_then(|r| r.deep.take()).and_then(|d| crate::hdr_view::HdrPixels::of(result.key, d)).map(Arc::new);
+        let hdr = result
+            .rendered
+            .as_mut()
+            .ok()
+            .and_then(|r| r.deep.take())
+            .and_then(|d| crate::hdr_view::HdrPixels::of(result.request_id, d))
+            .map(Arc::new);
         Self { look, result, color, hdr }
     }
 }

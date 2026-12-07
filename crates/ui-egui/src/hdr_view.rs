@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// A display-linear sRGB texture ready for upload. Reference white is 1.0.
 #[derive(Debug, PartialEq)]
 pub struct HdrPixels {
-    /// The render key changes when the texture needs an upload.
+    /// The render request ID. A fresh render of the same edit needs a fresh texture upload.
     pub key: u64,
     pub width: usize,
     pub height: usize,
@@ -18,7 +18,7 @@ pub struct HdrPixels {
 
 impl HdrPixels {
     /// Pack the worker's float rendition as opaque, little-endian RGBA16F.
-    pub fn of(key: u64, deep: lightcraft_pipeline::DeepImage) -> Option<Self> {
+    pub fn of(request_id: u64, deep: lightcraft_pipeline::DeepImage) -> Option<Self> {
         let lightcraft_pipeline::DeepSamples::F32(rgb) = deep.samples else { return None };
         let n = deep.width.checked_mul(deep.height)?;
         if n == 0 {
@@ -32,7 +32,7 @@ impl HdrPixels {
             }
             rgba.extend_from_slice(&0x3c00u16.to_le_bytes());
         }
-        Some(Self { key, width: deep.width, height: deep.height, rgba })
+        Some(Self { key: request_id, width: deep.width, height: deep.height, rgba })
     }
 
     pub fn rgba_f16(&self) -> &[u8] {

@@ -687,6 +687,32 @@ mod in_the_loupe {
         fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) {}
     }
 
+    #[test]
+    fn discarding_previews_refreshes_the_hdr_upload_after_a_file_changes() {
+        let fixture = crate::tests_fixtures::SyntheticLibrary::with_photos("hdr-cache-refresh", 2);
+        let mut h = Headless::new(fixture.app(), [900.0, 700.0], 1.0);
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.request("ui.set", json!({"view": "detail"}), T);
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        assert!(h.settle(SETTLE));
+        let main = &h.app.renderer.textures[&Slot::Main];
+        let original = main.hdr.clone().expect("the original HDR rendition");
+        let edit_key = main.key;
+        let photo = h.app.session.catalog.photo(main.photo).unwrap();
+        let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("expected a fixture file") };
+        std::fs::copy(std::path::Path::new(path).with_file_name("b.png"), path).unwrap();
+        h.app.run("library.clearPreviews", json!({})).unwrap();
+        assert!(h.settle(SETTLE));
+        let main = &h.app.renderer.textures[&Slot::Main];
+        let replacement = main.hdr.as_ref().expect("the refreshed HDR rendition");
+        assert_eq!(main.key, edit_key, "the catalog edit did not change");
+        assert!(original.rgba_f16() != replacement.rgba_f16(), "the render read the replacement file");
+        assert_ne!(original.key, replacement.key, "the presenter must upload the replacement");
+        let upload = replacement.key;
+        h.step();
+        assert_eq!(h.app.renderer.textures[&Slot::Main].hdr.as_ref().unwrap().key, upload, "a repaint reuses the upload");
+    }
+
     // A fitted HDR edit returns to sharp SDR tiles at high zoom, including both sides of a comparison.
     #[test]
     fn an_hdr_edit_keeps_sharp_sdr_tiles_at_high_zoom() {
