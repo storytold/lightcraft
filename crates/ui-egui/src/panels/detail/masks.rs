@@ -664,9 +664,10 @@ fn object_tool(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
+    let press = click_press_origin(ui, resp.id);
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
-        && press_in_clip(clip, ui.input(|i| i.pointer.press_origin()).or(Some(q)))
+        && press_in_clip(clip, press)
     {
         if let Some(mid) = other_pin_at(grips, app.session.active_mask, q) {
             let _ = app.run("mask.select", json!({"id": mid}));
@@ -860,6 +861,20 @@ fn press_in_clip(clip: Rect, at: Option<Pos2>) -> bool {
     at.is_some_and(|q| clip.contains(q))
 }
 
+/// Where the primary press that ended in a click began. egui clears `press_origin` on release, so it is stored on
+/// the press frame; call this every frame. `None` when no press was seen: a click then does not count.
+fn click_press_origin(ui: &egui::Ui, id: egui::Id) -> Option<Pos2> {
+    let key = id.with("press-origin");
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        let at = ui.input(|i| i.pointer.press_origin());
+        ui.data_mut(|d| match at {
+            Some(p) => d.insert_temp(key, p),
+            None => d.remove::<Pos2>(key),
+        });
+    }
+    ui.data(|d| d.get_temp::<Pos2>(key))
+}
+
 /// Grabbing mask grips and component bodies: select, drag, release. A press outside `clip` is ignored.
 fn grip_gestures(
     app: &mut LightcraftApp,
@@ -881,9 +896,10 @@ fn grip_gestures(
             })
             .copied()
     };
+    let press = click_press_origin(ui, resp.id);
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
-        && press_in_clip(clip, ui.input(|i| i.pointer.press_origin()).or(Some(q)))
+        && press_in_clip(clip, press)
         && let Some((mid, ..)) = hit(q)
         && Some(mid) != active
     {
@@ -1056,6 +1072,26 @@ mod press_clip_tests {
         assert!(press_in_clip(after, Some(pos2(300.0, 100.0))));
         assert!(!press_in_clip(after, Some(pos2(100.0, 100.0))), "the Before pane");
         assert!(!press_in_clip(after, None));
+    }
+
+    #[test]
+    fn a_click_keeps_the_press_position_not_the_release_position() {
+        let ctx = egui::Context::default();
+        let after = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 400.0));
+        let id = egui::Id::new("canvas");
+        let frame = |events: Vec<egui::Event>| {
+            let mut seen = None;
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| seen = click_press_origin(ui, id));
+            seen
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(vec![]), None, "no press seen: the click does not count");
+        let before = pos2(100.0, 100.0);
+        frame(vec![egui::Event::PointerMoved(before), button(before, true)]);
+        let release = pos2(210.0, 100.0);
+        let seen = frame(vec![egui::Event::PointerMoved(release), button(release, false)]);
+        assert!(!press_in_clip(after, seen), "pressed in Before, released in After");
     }
 }
 
