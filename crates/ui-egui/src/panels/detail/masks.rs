@@ -435,7 +435,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         brush_tool(app, ui, resp, map, p, clip, d);
         return;
     }
-    grip_gestures(app, ui, resp, map, d, &grips);
+    grip_gestures(app, ui, resp, map, d, &grips, clip);
 }
 
 /// The outline of one mask component, and (on the selected mask) its grips, registered and
@@ -846,7 +846,13 @@ fn live_due(live: Option<(f64, usize)>, len: usize, now: f64) -> bool {
     }
 }
 
-/// Grabbing mask grips and component bodies: select, drag, release.
+/// Whether a press at `at` lands on the pane the photo shows in. Side by side the canvas response also covers the
+/// Before pane, where nothing is drawn, so a press there must not select or grab anything.
+fn press_in_clip(clip: Rect, at: Option<Pos2>) -> bool {
+    at.is_some_and(|q| clip.contains(q))
+}
+
+/// Grabbing mask grips and component bodies: select, drag, release. A press outside `clip` is ignored.
 fn grip_gestures(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
@@ -854,6 +860,7 @@ fn grip_gestures(
     map: &CanvasMap,
     d: &DevelopSettings,
     grips: &[(u32, usize, u8, Pos2)],
+    clip: Rect,
 ) {
     let active = app.session.active_mask;
     // the grip under the pointer: the selected mask's first, then the nearest
@@ -868,6 +875,7 @@ fn grip_gestures(
     };
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
+        && press_in_clip(clip, Some(q))
         && let Some((mid, ..)) = hit(q)
         && Some(mid) != active
     {
@@ -875,6 +883,7 @@ fn grip_gestures(
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+        && press_in_clip(clip, Some(q))
     {
         let grip = hit(q).map(|(m, c, h, _)| (m, c, h)).or_else(|| {
             let m = d.masks.iter().find(|m| Some(m.id) == active)?;
@@ -1026,6 +1035,19 @@ pub(crate) fn record_pressure(pressure: &mut Vec<f32>, index: usize, force: Opti
         (Some(f), _) => pressure.push(f),
         (None, Some(last)) => pressure.push(last),
         (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod press_clip_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_outside_the_pane_is_not_a_mask_gesture() {
+        let after = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 400.0));
+        assert!(press_in_clip(after, Some(pos2(300.0, 100.0))));
+        assert!(!press_in_clip(after, Some(pos2(100.0, 100.0))), "the Before pane");
+        assert!(!press_in_clip(after, None));
     }
 }
 
