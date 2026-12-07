@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Catalog, CatalogError, Meta, Op, Result};
+use crate::{Catalog, CatalogError, Meta, Op, PhotoId, Result};
 
 /// Separator of hierarchical keyword levels.
 pub const SEP: char = '|';
@@ -1017,13 +1017,104 @@ impl Catalog {
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
     /// library's keywords containing it (those starting with it first); otherwise keywords that
     /// appear together with `current` on other photos, then the most used ones. Most frequent
-    /// first, at most `n`, never one of `current`.
+    /// first, at most `n`, never one of `current`; spellings that differ only in case are one
+    /// suggestion, the one the library writes most.
     pub fn keyword_suggestions(&self, current: &[String], prefix: &str, n: usize) -> Vec<String> {
-        self.keyword_suggestions_among(self.keywords(), current, prefix, n)
+        let index = self.keyword_index();
+        // asked on every selection change: the only strings copied in here are a keyword that
+        // changes under lowercasing and the names offered out of the vocabulary
+        // the keywords `current` already has, by their group
+        let mut excluded = vec![false; index.entries().len()];
+        for c in current {
+            if let Some(group) = index.group_of(c)
+                && let Some(x) = excluded.get_mut(group)
+            {
+                *x = true;
+            }
+        }
+        let q = prefix.trim().to_lowercase();
+        let mut scored: Vec<(usize, usize, usize, usize)> = if !q.is_empty() {
+            index
+                .entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    if excluded[e.group] {
+                        return None;
+                    }
+                    let leaf = e.lower.rsplit(SEP).next().unwrap_or(&e.lower);
+                    let rank = if e.lower.starts_with(&q) || leaf.starts_with(&q) {
+                        2
+                    } else if e.lower.contains(&q) {
+                        1
+                    } else {
+                        return None;
+                    };
+                    Some((rank, index.total_of(e.group), e.count, i))
+                })
+                .collect()
+        } else {
+            // the photos that have one of `current`, each read once: their other
+            // keywords are what `current` appears together with, counted by group row
+            let mut co = vec![0usize; index.entries().len()];
+            if !current.is_empty() {
+                let mut seen: std::collections::HashSet<PhotoId> = Default::default();
+                let mut walked: std::collections::HashSet<usize> = Default::default();
+                // a group counts once per photo, regardless of spelling variants
+                let mut counted: std::collections::HashSet<usize> = Default::default();
+                for c in current {
+                    if let Some(group) = index.group_of(c)
+                        && walked.insert(group)
+                    {
+                        for id in index.photos_of(c) {
+                            if seen.insert(*id)
+                                && let Some(p) = self.photo(*id)
+                            {
+                                counted.clear();
+                                for k in &p.meta.keywords {
+                                    if let Some(row) = index.row_of(k)
+                                        && let Some(e) = index.entries().get(row)
+                                        && !excluded[e.group]
+                                        && counted.insert(e.group)
+                                        && let Some(count) = co.get_mut(e.group)
+                                    {
+                                        *count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            index
+                .entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    // a row carries the count its whole spelling group collected
+                    let co_count = co.get(e.group).copied().unwrap_or(0);
+                    (!excluded[e.group]).then_some((co_count, index.total_of(e.group), e.count, i))
+                })
+                .collect()
+        };
+        scored.sort_by(|a, b| {
+            (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)).then_with(|| {
+                index.entries().get(a.3).map_or("", |e| e.lower.as_str()).cmp(index.entries().get(b.3).map_or("", |e| e.lower.as_str()))
+            })
+        });
+        // one offer per keyword: within a group the spelling with the most applications comes first
+        let mut offered: std::collections::HashSet<usize> = Default::default();
+        scored
+            .into_iter()
+            .filter(|(_, _, _, i)| offered.insert(index.entries()[*i].group))
+            .take(n)
+            .filter_map(|(_, _, _, i)| index.entries().get(i).map(|e| e.name.as_str()))
+            .map(str::to_string)
+            .collect()
     }
 
-    /// [`Self::keyword_suggestions`] from the photos' keywords and their counts as
-    /// [`Self::keywords`] gives them, for a caller that asks more than once of the same library.
+    /// Keyword suggestions from a given vocabulary and its counts, for a caller that asks
+    /// more than once of the same library; each spelling is its own suggestion.
     pub fn keyword_suggestions_among(&self, keywords: Vec<(String, usize)>, current: &[String], prefix: &str, n: usize) -> Vec<String> {
         // the photos' keywords with their counts, and those only the list has (none)
         let mut all = keywords;
