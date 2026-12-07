@@ -17,6 +17,7 @@ struct SurfaceState {
     capture: Option<CaptureState>,
     pending_captures: Vec<egui::ScreenshotCallback>,
     checked_output: Option<web_time::Instant>,
+    #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
     monitor: Option<winit::monitor::MonitorHandle>,
     fresh_ui_needed: bool,
     surface: wgpu::Surface<'static>,
@@ -297,8 +298,8 @@ impl Painter {
         let result = Self::configure_output(state, render, config);
         let next = result.as_ref().ok().copied().flatten();
         if state.output != next {
-            // Windows sampled this monitor while selecting the new format.
-            #[cfg(not(windows))]
+            // Windows measurements and Wayland surface feedback survive swapchain changes.
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "wayland-hdr"))))]
             {
                 state.hdr = Default::default();
             }
@@ -368,9 +369,7 @@ impl Painter {
 
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
         {
-            let levels = (surface_state.output == Some(output))
-                .then(|| surface_state.hdr.levels())
-                .flatten();
+            let levels = surface_state.hdr.levels();
             pollster::block_on(lightcraft_wincolor::vulkan::configure(
                 &mut surface_state.surface,
                 &render_state.device,
@@ -556,6 +555,7 @@ impl Painter {
                 capture: None,
                 pending_captures: Vec::new(),
                 checked_output: None,
+                #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
                 monitor: None,
                 fresh_ui_needed: false,
                 surface,
@@ -873,6 +873,7 @@ impl Painter {
             }
         }
 
+        #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
         if render_state.hdr_scene {
             let monitor = window.current_monitor();
             if surface_state.monitor != monitor {
@@ -914,16 +915,13 @@ impl Painter {
         #[cfg(windows)]
         let new_levels = false;
         #[cfg(not(windows))]
-        let new_levels = surface_state
-            .output
-            .and_then(|o| o.space)
-            .is_some_and(|space| {
+        let new_levels = render_state.hdr_scene
+            && surface_state.output.is_some_and(|output| {
                 surface_state.hdr.refresh(
                     window,
-                    surface_state.monitor.as_ref(),
                     &surface_state.surface,
                     render_state,
-                    space,
+                    output.space,
                 )
             });
         if new_levels {

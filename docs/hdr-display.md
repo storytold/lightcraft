@@ -15,7 +15,8 @@ Testers who use a prebuilt package only need the package for their operating sys
 
 LightCraft renders the photo and controls in linear sRGB in a floating-point texture.
 It selects a presentation format for the current monitor. White in the controls stays at the display’s SDR reference level.
-The renderer checks the output that contains the window about once a second while the window draws.
+On macOS and Windows, the renderer checks the current display about once a second while the window draws.
+On Wayland, it reads the compositor’s preferred color description for the window before each draw.
 When the current headroom reaches 1× or becomes unknown, LightCraft shows the photo’s SDR rendition.
 
 | Desktop | Output | Display data |

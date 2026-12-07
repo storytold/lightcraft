@@ -56,20 +56,20 @@ impl WindowHdr {
     pub(super) fn refresh(
         &mut self,
         _window: &std::sync::Arc<winit::window::Window>,
-        _monitor: Option<&winit::monitor::MonitorHandle>,
         _surface: &wgpu::Surface<'_>,
         _render: &RenderState,
-        space: wgpu::SurfaceColorSpace,
+        space: Option<wgpu::SurfaceColorSpace>,
     ) -> bool {
-        if self
-            .last_read
-            .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
-        {
-            return false;
-        }
-        self.last_read = Some(Instant::now());
         #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
         let (headroom, white_nits, changed) = {
+            if space.is_none()
+                || self
+                    .last_read
+                    .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
+            {
+                return false;
+            }
+            self.last_read = Some(Instant::now());
             let info = _surface.display_hdr_info(&_render.adapter);
             (
                 info.tone_map_headroom(),
@@ -79,15 +79,19 @@ impl WindowHdr {
         };
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
         let (headroom, white_nits, changed) = {
-            use winit::platform::wayland::MonitorHandleExtWayland as _;
-            let previous = self.wayland.as_ref().and_then(|query| query.levels());
             if self.wayland.is_none() {
+                if self
+                    .last_read
+                    .is_some_and(|t| t.elapsed() < REFRESH_INTERVAL)
+                {
+                    return false;
+                }
+                self.last_read = Some(Instant::now());
                 self.wayland = lightcraft_wincolor::wayland::OutputQuery::new(_window.clone());
             }
-            let levels = self
-                .wayland
-                .as_mut()
-                .and_then(|query| query.read(_monitor.map(|m| m.native_id())));
+            // Dispatch window feedback before every draw. No socket read blocks the UI.
+            let previous = self.levels();
+            let levels = self.wayland.as_mut().and_then(|query| query.read());
             (
                 levels.and_then(|l| l.headroom()),
                 levels.map(|l| l.white as f32),
@@ -96,7 +100,7 @@ impl WindowHdr {
         };
         self.headroom = headroom;
         let white_nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
-        self.white = if space == wgpu::SurfaceColorSpace::Bt2100Pq {
+        self.white = if space == Some(wgpu::SurfaceColorSpace::Bt2100Pq) {
             white_nits.unwrap_or(f32::from(PQ_REFERENCE_WHITE))
         } else {
             1.0

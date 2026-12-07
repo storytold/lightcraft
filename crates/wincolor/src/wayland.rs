@@ -2,15 +2,15 @@
 //! Adapted from storytold/lightcraft#1700, copyright 2026 ArtCraft Team and the LightCraft contributors.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use std::{collections::HashMap, sync::Arc};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::sync::Arc;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, delegate_noop,
-    protocol::{wl_output, wl_registry},
+    Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, WEnum,
+    protocol::{wl_registry, wl_surface},
 };
 use wayland_protocols::wp::color_management::v1::client::{
-    wp_color_management_output_v1::{self, WpColorManagementOutputV1},
-    wp_color_manager_v1::WpColorManagerV1,
+    wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
+    wp_color_manager_v1::{self, WpColorManagerV1},
     wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
     wp_image_description_v1::{self, WpImageDescriptionV1},
 };
@@ -33,17 +33,18 @@ impl Luminance {
     }
 }
 
-/// A subscription on the display connection that owns a native window.
+/// The compositor’s preferred color description for this window, on its own display connection.
 pub struct OutputQuery {
     state: State,
     queue: EventQueue<State>,
+    surface: wl_surface::WlSurface,
     // Drop the guest backend before the owner of its wl_display.
     _owner: Arc<dyn HasDisplayHandle + Send + Sync>,
 }
 
 impl OutputQuery {
     #[allow(unsafe_code, reason = "Wayland requires a live wl_display to attach a guest queue")]
-    pub fn new(owner: Arc<dyn HasDisplayHandle + Send + Sync>) -> Option<Self> {
+    pub fn new<W: HasDisplayHandle + HasWindowHandle + Send + Sync + 'static>(owner: Arc<W>) -> Option<Self> {
         let RawDisplayHandle::Wayland(handle) = owner.display_handle().ok()?.as_raw() else {
             return None;
         };
@@ -51,26 +52,28 @@ impl OutputQuery {
         // proxies and guest queue drop. The guest backend never disconnects the display.
         let backend = unsafe { wayland_client::backend::Backend::from_foreign_display(handle.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
+        let RawWindowHandle::Wayland(window) = owner.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // SAFETY: The owner retains this wl_surface and its wl_display for the lifetime of the guest proxy.
+        let id = unsafe { wayland_client::backend::ObjectId::from_ptr(wl_surface::WlSurface::interface(), window.surface.as_ptr().cast()) }.ok()?;
+        let surface = wl_surface::WlSurface::from_id(&conn, id).ok()?;
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
-        Some(Self { state: State::default(), queue, _owner: owner })
+        Some(Self { state: State::default(), queue, surface, _owner: owner })
     }
 
-    /// The last complete description of the current output.
+    /// The last complete preferred image description for this window.
     pub fn levels(&self) -> Option<Luminance> {
         self.state.levels
     }
 
-    /// Read luminance for a wl_output registry name. The window's event loop reads the display socket.
-    pub fn read(&mut self, current: Option<u32>) -> Option<Luminance> {
-        if self.state.monitor != current {
-            self.state.clear_subscription();
-            self.state.monitor = current;
-        }
+    /// Dispatch pending feedback for this window on its own display connection.
+    pub fn read(&mut self) -> Option<Luminance> {
         if self.queue.dispatch_pending(&mut self.state).is_err() {
             self.state.levels = None;
         } else {
-            self.state.subscribe(&self.queue.handle());
+            self.state.subscribe(&self.surface, &self.queue.handle());
         }
         self.state.levels
     }
@@ -78,10 +81,10 @@ impl OutputQuery {
 
 #[derive(Default)]
 struct State {
-    outputs: HashMap<u32, wl_output::WlOutput>,
     manager: Option<(u32, WpColorManagerV1)>,
-    monitor: Option<u32>,
-    subscription: Option<WpColorManagementOutputV1>,
+    manager_ready: bool,
+    parametric: bool,
+    subscription: Option<WpColorManagementSurfaceFeedbackV1>,
     description: Option<WpImageDescriptionV1>,
     info: Option<WpImageDescriptionInfoV1>,
     incoming: Luminance,
@@ -100,26 +103,31 @@ impl State {
         self.levels = None;
     }
 
-    fn subscribe(&mut self, qh: &QueueHandle<Self>) {
-        if self.subscription.is_none()
+    fn subscribe(&mut self, surface: &wl_surface::WlSurface, qh: &QueueHandle<Self>) {
+        if self.manager_ready
+            && self.subscription.is_none()
             && let Some((_, manager)) = &self.manager
-            && let Some(output) = self.monitor.and_then(|id| self.outputs.get(&id))
         {
-            let subscription = manager.get_output(output, qh, ());
-            self.description = Some(subscription.get_image_description(qh, ()));
+            let subscription = manager.get_surface_feedback(surface, qh, ());
+            self.request_preferred(&subscription, qh);
             self.subscription = Some(subscription);
         }
+    }
+
+    fn request_preferred(&mut self, feedback: &WpColorManagementSurfaceFeedbackV1, qh: &QueueHandle<Self>) {
+        // An ICC-only description has no luminance events. Ask for numeric levels when supported.
+        let next = if self.parametric { feedback.get_preferred_parametric(qh, ()) } else { feedback.get_preferred(qh, ()) };
+        if let Some(previous) = self.description.replace(next) {
+            previous.destroy();
+        }
+        self.info = None;
+        self.levels = None;
     }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         self.clear_subscription();
-        for output in self.outputs.values() {
-            if output.version() >= 3 {
-                output.release();
-            }
-        }
         if let Some((_, manager)) = self.manager.take() {
             manager.destroy();
         }
@@ -129,51 +137,51 @@ impl Drop for State {
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(s: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match ev {
-            wl_registry::Event::Global { name, interface, version } => match interface.as_str() {
-                "wl_output" => {
-                    s.outputs.insert(name, reg.bind(name, version.min(4), qh, ()));
-                }
-                "wp_color_manager_v1" if s.manager.is_none() => s.manager = Some((name, reg.bind(name, version.min(2), qh, ()))),
-                _ => {}
-            },
-            wl_registry::Event::GlobalRemove { name } => {
-                if s.monitor == Some(name) {
-                    s.clear_subscription();
-                }
-                if let Some(output) = s.outputs.remove(&name)
-                    && output.version() >= 3
-                {
-                    output.release();
-                }
-                if s.manager.as_ref().is_some_and(|(id, _)| *id == name) {
-                    s.clear_subscription();
-                    if let Some((_, manager)) = s.manager.take() {
-                        manager.destroy();
-                    }
+            wl_registry::Event::Global { name, interface, version } if interface == "wp_color_manager_v1" && s.manager.is_none() => {
+                s.manager = Some((name, reg.bind(name, version.min(2), qh, ())));
+            }
+            wl_registry::Event::GlobalRemove { name } if s.manager.as_ref().is_some_and(|(id, _)| *id == name) => {
+                s.clear_subscription();
+                s.manager_ready = false;
+                s.parametric = false;
+                if let Some((_, manager)) = s.manager.take() {
+                    manager.destroy();
                 }
             }
             _ => {}
         }
     }
 }
-delegate_noop!(State: ignore wl_output::WlOutput);
-delegate_noop!(State: ignore WpColorManagerV1);
+impl Dispatch<WpColorManagerV1, ()> for State {
+    fn event(s: &mut Self, manager: &WpColorManagerV1, ev: wp_color_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if s.manager.as_ref().is_some_and(|(_, current)| current == manager) {
+            match ev {
+                wp_color_manager_v1::Event::SupportedFeature { feature: WEnum::Value(wp_color_manager_v1::Feature::Parametric) } => {
+                    s.parametric = true
+                }
+                wp_color_manager_v1::Event::Done => s.manager_ready = true,
+                _ => {}
+            }
+        }
+    }
+}
 
-impl Dispatch<WpColorManagementOutputV1, ()> for State {
+impl Dispatch<WpColorManagementSurfaceFeedbackV1, ()> for State {
     fn event(
         s: &mut Self,
-        output: &WpColorManagementOutputV1,
-        ev: wp_color_management_output_v1::Event,
+        output: &WpColorManagementSurfaceFeedbackV1,
+        ev: wp_color_management_surface_feedback_v1::Event,
         _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if matches!(ev, wp_color_management_output_v1::Event::ImageDescriptionChanged) && s.subscription.as_ref() == Some(output) {
-            if let Some(desc) = s.description.replace(output.get_image_description(qh, ())) {
-                desc.destroy();
-            }
-            s.info = None;
-            s.levels = None;
+        if matches!(
+            ev,
+            wp_color_management_surface_feedback_v1::Event::PreferredChanged { .. }
+                | wp_color_management_surface_feedback_v1::Event::PreferredChanged2 { .. }
+        ) && s.subscription.as_ref() == Some(output)
+        {
+            s.request_preferred(output, qh);
         }
     }
 }
