@@ -1012,6 +1012,36 @@ fn sixteen_bit_zip_tiff_is_never_larger_than_uncompressed() {
     }
 }
 
+/// Issue #5068: PNG Best is smaller than Fast and decodes to the same pixels, at 8 and 16 bit.
+#[test]
+fn png_best_compression_is_smaller_with_identical_pixels() {
+    assert_eq!(ExportOptions::default().png_compression, PngCompression::Fast, "Fast is the default");
+    let pixels = |bytes: &[u8]| {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).expect("decodes");
+        let v: Vec<u32> = (0..d.image.height)
+            .flat_map(|y| (0..d.image.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| d.image.get(x, y).iter().map(|c| c.to_bits()).collect::<Vec<_>>())
+            .collect();
+        (d.bit_depth, v)
+    };
+    let r = noisy_render(0.01);
+    let opts = |bit_depth, png_compression| ExportOptions { format: ExportFormat::Png, bit_depth, png_compression, ..Default::default() };
+    let eight = |c| encode_image(&r.image, &opts(Some(8), c)).unwrap();
+    let sixteen = |c| {
+        assert!(matches!(r.deep.as_ref().unwrap().samples, DeepSamples::U16(_)));
+        encode_rendered(&r, &opts(Some(16), c), None).unwrap()
+    };
+    for (name, fast, best) in [
+        ("8-bit", eight(PngCompression::Fast), eight(PngCompression::Best)),
+        ("16-bit", sixteen(PngCompression::Fast), sixteen(PngCompression::Best)),
+    ] {
+        assert!(best.len() < fast.len(), "{name}: Best {} B is not smaller than Fast {} B", best.len(), fast.len());
+        assert_eq!(pixels(&best), pixels(&fast), "{name}: compression must not change pixels");
+    }
+    let o = opts(None, PngCompression::Best);
+    assert_eq!(ExportOptions::from_json(&o.to_json()).png_compression, PngCompression::Best, "presets keep the PNG compression");
+}
+
 #[test]
 fn sixteen_bit_tiff_and_png_have_no_banding() {
     let tiff = |bit_depth| ExportOptions { format: ExportFormat::Tiff, bit_depth, ..Default::default() };
