@@ -443,14 +443,13 @@ impl Session {
                 && b.failed.load(Ordering::Relaxed) == 0
                 && let Some((generation, marker)) = pending
                 && generation == self.library_generation()
+                && self.prep.prepared != Some(marker)
             {
-                if self.prep.prepared != Some(marker) {
-                    self.prep.prepared = Some(marker);
-                    if self.library.as_ref().is_some_and(|l| l.on_disk)
-                        && let Err(e) = self.save_prefs()
-                    {
-                        log::warn!("background preparation: {e}");
-                    }
+                self.prep.prepared = Some(marker);
+                if self.library.as_ref().is_some_and(|l| l.on_disk)
+                    && let Err(e) = self.save_prefs()
+                {
+                    log::warn!("background preparation: {e}");
                 }
             }
             if b.cancel.load(Ordering::Relaxed) {
