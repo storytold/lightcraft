@@ -626,15 +626,33 @@ fn main() -> eframe::Result {
     let app_log_file = log_file.clone();
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut options = options;
-    // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
-    // manager showed a "no" cursor; but X11 windows get no HDR surface. See `hdr_display::use_xwayland`.
     #[cfg(all(unix, not(target_os = "macos")))]
-    if hdr_display::use_xwayland(std::env::var_os("DISPLAY").is_some(), std::env::var("LIGHTCRAFT_WAYLAND").ok().as_deref(), hdr_display) {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
-    }
+    let display = {
+        use hdr_display::UnixDisplay;
+        use winit::platform::{wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11};
+        let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        let display = hdr_display::unix_display(
+            set("DISPLAY"),
+            set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
+            std::env::var("LIGHTCRAFT_WAYLAND").ok().as_deref(),
+            renderer,
+            cfg!(target_os = "linux") && hdr_display,
+        );
+        match display {
+            UnixDisplay::X11 => {
+                options.event_loop_builder = Some(Box::new(|b| {
+                    b.with_x11();
+                }))
+            }
+            UnixDisplay::Wayland | UnixDisplay::WaylandWithX11Fallback => {
+                options.event_loop_builder = Some(Box::new(|b| {
+                    b.with_wayland();
+                }))
+            }
+            UnixDisplay::Default => {}
+        }
+        display
+    };
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
@@ -794,6 +812,20 @@ fn main() -> eframe::Result {
         // Nightly record is finished first (a clean hand-off), so the new process owns its own
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if display == hdr_display::UnixDisplay::WaylandWithX11Fallback
+            && matches!(e, eframe::Error::WinitEventLoop(winit::error::EventLoopError::Os(_)))
+            && let Ok(exe) = std::env::current_exe()
+        {
+            use std::os::unix::process::CommandExt as _;
+            // winit permits only one event loop per process. Keep the renderer and arguments for the X11 attempt.
+            log::warn!("Wayland could not open the event loop ({e}). Retrying on X11.");
+            win_files.clear_start_marker();
+            finish();
+            let error = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("LIGHTCRAFT_WAYLAND", "0").exec();
+            log::error!("Could not restart on X11: {error}");
+            win_files.arm(window_renderer);
+        }
         if window_gpu::relaunch_after_failure(&win_files, finish) {
             log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());

@@ -35,18 +35,25 @@ pub fn surface_override(env: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Whether to run through XWayland on a Wayland desktop (`display`: X11 is there). XWayland gives
-/// file drag-and-drop from the file manager (winit has none on Wayland), but X11 windows get no HDR
-/// surface. On Linux, the HDR backend needs native Wayland. `LIGHTCRAFT_WAYLAND=1` forces native
-/// Wayland, `=0` XWayland.
+/// X11 supports file drops. An HDR Wgpu window needs native Wayland on Linux.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-pub fn use_xwayland(display: bool, wayland_env: Option<&str>, hdr_display: bool) -> bool {
-    display
-        && match wayland_env {
-            Some("0") => true,
-            Some(_) => false,
-            None => !(cfg!(target_os = "linux") && hdr_display),
-        }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnixDisplay {
+    Default,
+    X11,
+    Wayland,
+    WaylandWithX11Fallback,
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer: eframe::Renderer, native_hdr: bool) -> UnixDisplay {
+    match preference {
+        Some("1") => UnixDisplay::Wayland,
+        Some("0") if x11 => UnixDisplay::X11,
+        None if x11 && wayland && native_hdr && renderer == eframe::Renderer::Wgpu => UnixDisplay::WaylandWithX11Fallback,
+        None if x11 => UnixDisplay::X11,
+        _ => UnixDisplay::Default,
+    }
 }
 
 #[cfg(test)]
@@ -82,16 +89,17 @@ mod tests {
     }
 
     #[test]
-    fn hdr_display_selects_native_wayland_only_on_linux() {
-        // no X11 to fall back to: native Wayland whatever is asked
-        assert!(!use_xwayland(false, None, false));
-        assert!(!use_xwayland(false, Some("0"), true));
-        // HDR display on: native Wayland (only it gets an HDR surface); off: XWayland for drops
-        assert_eq!(use_xwayland(true, None, true), !cfg!(target_os = "linux"));
-        assert!(use_xwayland(true, None, false));
-        // LIGHTCRAFT_WAYLAND forces either way
-        assert!(!use_xwayland(true, Some("1"), false));
-        assert!(use_xwayland(true, Some("0"), true));
+    fn only_automatic_hdr_with_both_displays_can_retry_on_x11() {
+        use UnixDisplay::{Default, Wayland, WaylandWithX11Fallback, X11};
+        use eframe::Renderer::{Glow, Wgpu};
+        assert_eq!(unix_display(true, true, None, Wgpu, true), WaylandWithX11Fallback);
+        assert_eq!(unix_display(true, true, None, Glow, true), X11);
+        assert_eq!(unix_display(true, true, None, Wgpu, false), X11);
+        assert_eq!(unix_display(true, false, None, Wgpu, true), X11);
+        assert_eq!(unix_display(false, true, None, Wgpu, true), Default);
+        assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
+        assert_eq!(unix_display(true, true, Some("0"), Wgpu, true), X11);
+        assert_eq!(unix_display(false, true, Some("0"), Wgpu, true), Default);
     }
 
     #[test]
