@@ -122,7 +122,7 @@ const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0u;
 const WRAP_MODE_REPEAT: u32 = 1u;
 const WRAP_MODE_MIRRORED_REPEAT: u32 = 2u;
 
-/// The first word describes nearest filtering and wrapping. The second requests hardware sampling for mipmaps or custom sampler options.
+/// The first word describes nearest filtering and wrapping. The second selects uniform, hardware, or mixed minification/magnification filtering.
 ///
 /// Bit 0: `TEX_FLAG_NEAREST`.
 /// Bits 1+: one of the `WRAP_MODE_*` constants.
@@ -151,7 +151,7 @@ fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
 }
 
 fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
-    let hardware = r_tex_flags.y != 0u;
+    let hardware = r_tex_flags.y == 1u;
     if r_locals.predictable_texture_filtering == 0 && (!linear || hardware) {
         // Hardware filtering: fast, but varies across GPUs and drivers.
         let texel = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
@@ -161,7 +161,15 @@ fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
         let texture_size = vec2<i32>(textureDimensions(r_tex_color, 0));
         let texture_size_f = vec2<f32>(texture_size);
 
-        if (r_tex_flags[0] & TEX_FLAG_NEAREST) != 0u {
+        var nearest = (r_tex_flags.x & TEX_FLAG_NEAREST) != 0u;
+        if r_tex_flags.y == 2u && r_locals.predictable_texture_filtering == 0 {
+            // Mixed filters use the opposite of the magnification filter when a pixel spans more than one texel.
+            let coords = in.tex_coord * texture_size_f;
+            let dx = dpdx(coords);
+            let dy = dpdy(coords);
+            if max(dot(dx, dx), dot(dy, dy)) > 1.0 { nearest = !nearest; }
+        }
+        if nearest {
             // Nearest filtering: load the texel under the sample position.
             let texel = wrap_texel_coord(vec2<i32>(floor(in.tex_coord * texture_size_f)), texture_size);
             return sample_texel(texel, linear);

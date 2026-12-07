@@ -612,8 +612,14 @@ mod tests {
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
-            check_ui_readback(&device, &queue, format, false);
-            check_ui_readback(&device, &queue, format, true);
+            let linear = epaint::textures::TextureOptions::LINEAR;
+            check_ui_readback(&device, &queue, format, false, linear);
+            check_ui_readback(&device, &queue, format, true, linear);
+            let mixed = epaint::textures::TextureOptions {
+                minification: epaint::textures::TextureFilter::Nearest,
+                ..linear
+            };
+            check_ui_readback(&device, &queue, format, false, mixed);
         }
     }
 
@@ -623,6 +629,7 @@ mod tests {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         transparent: bool,
+        filtering: epaint::textures::TextureOptions,
     ) {
         let size = wgpu::Extent3d {
             width: 4,
@@ -657,7 +664,7 @@ mod tests {
                         epaint::Color32::from_gray(128),
                     ],
                 ),
-                epaint::textures::TextureOptions::LINEAR,
+                filtering,
             ),
         );
         let mut filtered = epaint::Mesh::with_texture(filtered_id);
