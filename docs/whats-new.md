@@ -9,6 +9,16 @@
 
 ## Unreleased
 
+### Folders of albums show their photos
+- Clicking a folder in the sidebar's Albums section shows the photos of every album and smart album inside it,
+  folders inside it included, each photo once. The grid is titled with the folder's name and follows the sort and
+  the filter bar. The triangle beside the folder opens and closes it; a click on the row no longer does.
+- A folder's view can be saved as a smart album that follows the folder. It can't be made in, or moved into, the
+  folder it shows (it would include itself): that folder is no place to drop it, isn't offered under Move to, and
+  commands say why.
+- Agents show a folder with `library.source {"kind": "album", "id": <folder id>}`; `albums.list` reports a folder's
+  `count`.
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
