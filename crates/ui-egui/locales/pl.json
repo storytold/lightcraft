@@ -2397,5 +2397,6 @@
   "The photo changed; calculate reflections again": "Zdjęcie się zmieniło; oblicz odbicia ponownie",
   "Reflections calculated; adjust Amount on the right": "Obliczono odbicia; dostosuj intensywność po prawej",
   "Recalculate": "Przelicz ponownie",
-  "Reflection removal failed": "Nie udało się usunąć odbić"
+  "Reflection removal failed": "Nie udało się usunąć odbić",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Wagi modelu nie są częścią LightCraft. Pobierasz je od ich autorów i używasz zgodnie z ich warunkami."
 }

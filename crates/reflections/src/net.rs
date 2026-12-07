@@ -1,3 +1,8 @@
+//! Ported from mingcv/DSRNet (https://github.com/mingcv/DSRNet, revision
+//! 7953e4045f89dd0b76d63bd3ac3eb4946f5cabc6), Copyright Qiming Hu and Xiaojie Guo, Apache-2.0.
+//! Changed by LightCraft contributors, 2026: rewritten in Rust/Candle (see NOTICE).
+//! The VGG19 layer layout follows torchvision (BSD-3-Clause).
+//!
 //! DSRNet's VGG19 pyramid and dual-stream MuGI blocks. The training-only LRM residue
 //! head is deliberately omitted: it does not feed the transmission/reflection outputs.
 use crate::{MAX_EDGE, Manifest};

@@ -476,6 +476,8 @@ Modifications: safe Rust/Candle inference, efficient shifted-product depthwise
 convolutions, bounded input and weights, omission of the training-only LRM
 residue branch, CPU and Metal execution. The existing root LICENSE-APACHE
 contains the required license. This derived crate is Apache-2.0 only.
-VGG19 convolutional features follow torchvision's BSD-3-Clause implementation;
-only user-downloaded tensor weights are used. No Python source, pretrained
-weights, datasets or Adobe assets are redistributed in the application.
+VGG19 convolutional features follow torchvision's BSD-3-Clause implementation.
+No pretrained weights, datasets, Python source or Adobe assets are part of
+LightCraft or redistributed with it. Users who enable this feature obtain the
+DSRNet and VGG19 weights themselves from their authors (mingcv/DSRNet and
+download.pytorch.org) and use them under those authors' terms.

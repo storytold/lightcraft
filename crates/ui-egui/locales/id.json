@@ -2445,5 +2445,6 @@
   "Remove Reflections": "Hapus Pantulan",
   "The photo changed; calculate reflections again": "Foto berubah; hitung pantulan lagi",
   "Uses an embedded sky matte or an estimate. Limit the area for exact protection.": "Menggunakan matte langit tersemat atau perkiraan. Batasi area untuk perlindungan yang tepat.",
-  "Wait for reflection removal to finish": "Tunggu hingga penghapusan pantulan selesai"
+  "Wait for reflection removal to finish": "Tunggu hingga penghapusan pantulan selesai",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Bobot model bukan bagian dari LightCraft. Anda mengunduhnya dari pembuatnya dan menggunakannya sesuai ketentuan mereka."
 }

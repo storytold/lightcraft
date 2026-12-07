@@ -2638,5 +2638,6 @@
   "The photo changed; calculate reflections again": "La foto è cambiata; calcola nuovamente i riflessi",
   "Reflections calculated; adjust Amount on the right": "Riflessi calcolati; regola l’intensità a destra",
   "Recalculate": "Ricalcola",
-  "Reflection removal failed": "Rimozione dei riflessi non riuscita"
+  "Reflection removal failed": "Rimozione dei riflessi non riuscita",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "I pesi del modello non fanno parte di LightCraft. Li scarichi dai loro autori e li usi secondo le loro condizioni."
 }

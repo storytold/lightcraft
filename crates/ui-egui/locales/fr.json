@@ -3657,5 +3657,6 @@
   "Start the app with --control 7980 (or LIGHTCRAFT_CONTROL_PORT), then lightcraft-cli mcp --connect attaches one to it.": "Démarrez l'application avec --control 7980 (ou LIGHTCRAFT_CONTROL_PORT), puis lightcraft-cli mcp --connect y connecte un agent.",
   "Welcome": "Bienvenue",
   "Next": "Suivant",
-  "Get Started": "Commencer"
+  "Get Started": "Commencer",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Les poids du modèle ne font pas partie de LightCraft. Vous les téléchargez auprès de leurs auteurs et les utilisez selon leurs conditions."
 }

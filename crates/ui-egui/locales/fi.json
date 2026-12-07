@@ -2431,5 +2431,6 @@
   "Remove Reflections": "Poista heijastukset",
   "The photo changed; calculate reflections again": "Kuva muuttui; laske heijastukset uudelleen",
   "Uses an embedded sky matte or an estimate. Limit the area for exact protection.": "Käyttää upotettua taivasmaskia tai arviota. Rajaa alue tarkkaa suojausta varten.",
-  "Wait for reflection removal to finish": "Odota, että heijastusten poisto valmistuu"
+  "Wait for reflection removal to finish": "Odota, että heijastusten poisto valmistuu",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Mallin painot eivät ole osa LightCraftia. Lataat ne niiden tekijöiltä ja käytät niitä tekijöiden ehdoin."
 }

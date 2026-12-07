@@ -2520,5 +2520,6 @@
   "The photo changed; calculate reflections again": "Snímek se změnil; vypočítejte odlesky znovu",
   "Reflections calculated; adjust Amount on the right": "Odlesky byly vypočítány; upravte intenzitu vpravo",
   "Recalculate": "Přepočítat",
-  "Reflection removal failed": "Odstranění odlesků se nezdařilo"
+  "Reflection removal failed": "Odstranění odlesků se nezdařilo",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Váhy modelu nejsou součástí LightCraftu. Stáhnete si je od jejich autorů a používáte je podle jejich podmínek."
 }

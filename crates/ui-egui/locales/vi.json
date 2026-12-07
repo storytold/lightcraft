@@ -2759,5 +2759,6 @@
   "Remove Reflections": "Xóa phản chiếu",
   "The photo changed; calculate reflections again": "Ảnh đã thay đổi; hãy tính lại phản chiếu",
   "Uses an embedded sky matte or an estimate. Limit the area for exact protection.": "Dùng mặt nạ bầu trời nhúng sẵn hoặc ước tính. Giới hạn vùng để bảo vệ chính xác.",
-  "Wait for reflection removal to finish": "Chờ quá trình xóa phản chiếu hoàn tất"
+  "Wait for reflection removal to finish": "Chờ quá trình xóa phản chiếu hoàn tất",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Trọng số mô hình không thuộc LightCraft. Bạn tự tải chúng từ tác giả và sử dụng theo điều khoản của họ."
 }

@@ -258,6 +258,15 @@ pub fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         if !available {
             ui.add(egui::Label::new(tr("Install a reflection model first")).wrap());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr(
+                        "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.",
+                    ))
+                    .small(),
+                )
+                .wrap(),
+            );
             let r = ui.add_enabled(!busy, egui::Button::new(tr("Install Reflection Model…")));
             register(ui, "reflection:install", r.rect);
             if r.clicked() {
@@ -359,6 +368,7 @@ mod tests {
             "Reflections calculated; adjust Amount on the right",
             "Recalculate",
             "Reflection removal failed",
+            "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.",
         ];
         for locale in crate::i18n::Locale::ALL.iter().filter(|locale| **locale != crate::i18n::Locale::En) {
             for source in messages {

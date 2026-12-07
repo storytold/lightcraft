@@ -8,14 +8,14 @@ Sky protection uses an embedded sky matte when available, otherwise a heuristic 
 
 ## Getting the model
 
-Weights are not distributed with LightCraft. Use the author's Apache-2.0 [DSRNet repository](https://github.com/mingcv/DSRNet) and its trained-weight links. All three variants have pinned source hashes in the conversion script. Conversion requires Python once; the installed app uses Rust/Candle, with Metal on macOS, and requires no Python runtime.
+Model weights are not part of LightCraft and are never shipped or downloaded by the app. You obtain them yourself from their authors: the DSRNet checkpoints from the [DSRNet repository](https://github.com/mingcv/DSRNet) (DSRNet-S is committed there under Apache-2.0; the L variants are linked from its README) and the VGG19 features from download.pytorch.org (torchvision). You use them under their authors' terms; the conversion script asks you to confirm that with `--accept-upstream-terms`. All three variants have pinned source hashes in the conversion script. Conversion requires Python once; the installed app uses Rust/Candle, with Metal on macOS, and requires no Python runtime.
 
 From this repository, on macOS or Linux:
 
 ```sh
 python3 -m venv .venv-reflections
 .venv-reflections/bin/pip install -r tools/requirements-reflection-convert.txt
-.venv-reflections/bin/python tools/convert-reflection-model.py --model dsrnet-l-nature --download --output ./dsrnet-l-nature
+.venv-reflections/bin/python tools/convert-reflection-model.py --model dsrnet-l-nature --download --accept-upstream-terms --output ./dsrnet-l-nature
 ```
 
 On Windows use `py -m venv .venv-reflections`, then `.venv-reflections\Scripts\pip.exe` and `.venv-reflections\Scripts\python.exe` with the same arguments. Substitute `dsrnet-s` for the smaller model or `dsrnet-l` for the standard large model. Downloading the Nature checkpoint and VGG features requires roughly 1 GB of temporary storage, in addition to the converted model. The installed Nature model is approximately 542 MB.

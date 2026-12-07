@@ -2535,5 +2535,6 @@
   "Remove Reflections": "Ta bort reflexer",
   "The photo changed; calculate reflections again": "Bilden har ändrats; beräkna reflexerna igen",
   "Uses an embedded sky matte or an estimate. Limit the area for exact protection.": "Använder en inbäddad himmelsmask eller en uppskattning. Begränsa området för exakt skydd.",
-  "Wait for reflection removal to finish": "Vänta tills borttagningen av reflexer är klar"
+  "Wait for reflection removal to finish": "Vänta tills borttagningen av reflexer är klar",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "Modellvikterna ingår inte i LightCraft. Du laddar ner dem från upphovspersonerna och använder dem enligt deras villkor."
 }

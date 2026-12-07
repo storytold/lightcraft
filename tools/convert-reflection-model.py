@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Install verified DSRNet/VGG19 weights for LightCraft's native Rust inference.
 Python is needed for this one-time conversion only, never by the running app.
+
+The weights are not part of LightCraft. --download fetches them from their authors
+(mingcv/DSRNet and download.pytorch.org); you use them under those authors' terms,
+which you confirm with --accept-upstream-terms.
 """
 import argparse, hashlib, json, pathlib, shutil, tempfile, urllib.request, os
 S_SHA='3d85041c53c025511c654b1b42da35a404d6c76cb1fb790a2adad4028875554c'
@@ -30,7 +34,10 @@ def main():
  p.add_argument('--checkpoint',type=pathlib.Path);p.add_argument('--checkpoint-sha256',help='Required expected SHA256 for a user-supplied large checkpoint')
  p.add_argument('--vgg',type=pathlib.Path);p.add_argument('--output',required=True,type=pathlib.Path)
  p.add_argument('--download',action='store_true',help='Fetch the official model and VGG19 (about 590 MB for S or 1.05 GB for L variants)')
+ p.add_argument('--accept-upstream-terms',action='store_true',help="Confirm that you obtain the weights from their authors and use them under the authors' terms (required with --download)")
  a=p.parse_args()
+ if a.download and not a.accept_upstream_terms:
+  p.error("--download fetches third-party weights from their authors (mingcv/DSRNet, download.pytorch.org); they are not part of LightCraft. Read their terms, then add --accept-upstream-terms")
  if a.output.exists():p.error('Output directory already exists; choose a new directory')
  cache=pathlib.Path.home()/'.cache/lightcraft-reflections-convert'
  checkpoint=a.checkpoint

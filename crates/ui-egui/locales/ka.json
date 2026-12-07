@@ -3740,5 +3740,6 @@
   "The photo changed; calculate reflections again": "ფოტო შეიცვალა; ხელახლა გამოთვალეთ ანარეკლები",
   "Reflections calculated; adjust Amount on the right": "ანარეკლები გამოთვლილია; შეცვალეთ ინტენსივობა მარჯვნივ",
   "Recalculate": "ხელახლა გამოთვლა",
-  "Reflection removal failed": "ანარეკლების მოცილება ვერ მოხერხდა"
+  "Reflection removal failed": "ანარეკლების მოცილება ვერ მოხერხდა",
+  "Model weights are not part of LightCraft. You download them from their authors and use them under their terms.": "მოდელის წონები LightCraft-ის ნაწილი არ არის. მათ ავტორებისგან ჩამოტვირთავთ და მათი პირობებით იყენებთ."
 }
