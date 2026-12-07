@@ -1,4 +1,5 @@
-//! Diagnostic samples at the selected Tone Curve's input, in the preview's encoded domain.
+//! Diagnostic samples at the selected Tone Curve's input, where the photo's process applies its curves (the
+//! preview's encoded output up to V17, the curve stage from V18).
 //!
 //! The normal renderer is unchanged. A small, separate render shares its spatial stages and
 //! per-pixel code, stopping before the selected curve and everything that follows it.
@@ -54,12 +55,19 @@ impl CurveInput {
 }
 
 /// Sample the whole cropped frame, at most [`EDGE`] pixels per edge. A zoom window is deliberately
-/// ignored: panning does not change the photo's tonal distribution. Uses the request's rendition
-/// and output primaries (including display/proof transforms), with no diagnostic overlays.
+/// ignored: panning does not change the photo's tonal distribution. No diagnostic overlays.
 ///
-/// The image is a diagnostic view of the encoded input; its histogram is binned from floats,
-/// before quantization. For Master/Parametric, `luma` is an encoded luminance summary (the actual
-/// curves act on each RGB component). Values outside 0..1 and nonfinite values are not plotted.
+/// Where the sample is taken depends on the process. Up to V17 the curves act on the output: the
+/// sample uses the request's rendition and output primaries (including display/proof transforms),
+/// and `luma` weighs by the output's luminance (`out_luma`). From V18 they act at the curve stage:
+/// the sample is sRGB-encoded linear ProPhoto RGB right after it, before the colour tools, with no
+/// gamut map or display transform, and `luma` weighs by ProPhoto's luminance
+/// ([`crate::light_v3::PRO_Y`]). `Rendered::image` holds the same values as 8-bit pixels; read it as
+/// ProPhoto under V18 (the targeted Tone Curve tool does), never as a displayable picture.
+///
+/// The histogram is binned from floats, before quantization. For Master/Parametric, `luma` is a
+/// luminance summary (the actual curves act on each RGB component). Values outside 0..1 and
+/// nonfinite values are not plotted.
 /// An 8-bit preview request of an HDR edit uses its SDR rendition, like the main preview.
 ///
 /// Fails when a visible brush mask is over its dab budget at this diagnostic's own size and crop

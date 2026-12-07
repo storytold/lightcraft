@@ -45,13 +45,12 @@ pub struct CurveStage {
     pub whites: Option<Lut1>,
 }
 
-/// A bump of peak 1 at `p / (p + q)`, 0 at black and white and outside them.
+/// A bump of peak 1 at `p / (p + q)`, near 0 at black and white. `x` and `1 − x` are held at 1e-12 and above, as in
+/// the fit (`tools/lr_tone_charts.py`, `bump`), so the model's ends are the fitted ones.
 fn bump(x: f64, p: f64, q: f64) -> f64 {
-    if x <= 0.0 || x >= 1.0 {
-        return 0.0;
-    }
     let peak = p / (p + q);
-    (p * (x / peak).ln() + q * ((1.0 - x) / (1.0 - peak)).ln()).exp()
+    let (u, v) = (x.clamp(1e-12, 1.0), (1.0 - x).clamp(1e-12, 1.0));
+    (p * (u / peak).ln() + q * (v / (1.0 - peak)).ln()).exp()
 }
 
 /// The fitted response of a slider at `amount` (−100 to 100, clamped) for input `x`: output minus input on
@@ -412,8 +411,13 @@ mod tests {
                     }
                     assert_eq!(response(fit, sign * 150.0, x), response(fit, sign * 100.0, x));
                 }
-                assert_eq!(response(fit, sign * 60.0, 0.0), 0.0);
-                assert_eq!(response(fit, sign * 60.0, 1.0), 0.0);
+                // black and white stay in place (inside half an 8-bit level) once the stage clamps to 0..1
+                for a in (0..=20).map(|j| sign * 5.0 * j as f32) {
+                    for end in [0.0f32, 1.0] {
+                        let out = (end + response(fit, a, end)).clamp(0.0, 1.0);
+                        assert!((out - end).abs() < 0.5 / 255.0, "fit {i}, amount {a}: {end} → {out}");
+                    }
+                }
             }
             assert_eq!(response(fit, 0.0, 0.5), 0.0);
             assert_eq!(response(fit, f32::NAN, 0.5), 0.0);
