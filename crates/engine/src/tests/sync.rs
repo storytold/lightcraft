@@ -229,6 +229,16 @@ fn detected_region_edits_only_invalidate_the_scanned_photos() {
     assert!(s.take_folder_changes(&folder).is_none(), "an edit to a scanned photo invalidates the scan");
 }
 
+#[test]
+fn opening_another_library_forgets_detected_region_edits() {
+    let dir = Scratch::new("detector-switch");
+    let (mut s, id, _) = detector_region_library(&dir);
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    assert!(s.detector_region_edits.contains_key(&id), "the edit to the detected box is counted");
+    s.open_library(dir.path("other-library"), false).unwrap();
+    assert!(s.detector_region_edits.is_empty(), "photo ids are per library, so no count carries over: {:?}", s.detector_region_edits);
+}
+
 /// A library holding `trip/a.png` and `trip/day1/b.png`, the session clock at a fixed past time.
 fn library(dir: &Scratch) -> Session {
     write_png(&dir.path("trip/a.png"), 1);

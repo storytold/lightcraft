@@ -847,6 +847,8 @@ impl Session {
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
+        // nor do counts of edits to the last one's detector-made regions
+        self.detector_region_edits.clear();
         self.interaction = None;
         self.pending_log.clear();
         self.selection = Selection::default();

@@ -11,7 +11,9 @@
 
 ### Synchronize Folder after resizing or removing a face box
 - Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
-  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160).
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
 
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no

@@ -236,8 +236,9 @@ pub(crate) fn is_detected(r: &Region) -> bool {
     r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
 }
 
-/// A region the background detector made and nobody has named: what a saved folder scan ignores (see
-/// [`crate::sync::FolderChanges`]) and what [`Session::detector_region_edits`] counts the undo steps of.
+/// A region the face detector made, in background detection or a manual Detect Faces, and nobody has named: what a
+/// saved folder scan ignores (see [`crate::sync::FolderChanges`]) and what [`Session::detector_region_edits`] counts the
+/// undo steps of (a user's resize or removal, a manual Detect Faces, an undo or a redo).
 pub(crate) fn detector_made(r: &Region) -> bool {
     r.name.is_none() && is_detected(r)
 }
