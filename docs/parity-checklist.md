@@ -810,6 +810,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-08 | patch | LR-MASK-BRUSH, LR-REM-BRUSH-PARAMS: on a cropped photo the brush and Remove cursors are drawn at the size the render paints (stroke and spot sizes are in units of the uncropped photo's long edge, `CanvasMap::per_long`); they were drawn from the cropped frame's long edge, so strokes painted larger than the circle shown; the ⌃⌥-drag size preview and the Lens Blur Focus cursor likewise (`a_brush_cursor_on_a_cropped_photo_is_the_size_the_render_paints`, `cursors_on_a_cropped_photo_are_the_size_the_render_paints`) |
 | 2026-12-03 | patch | LR-FILT-TYPE: an Originals / Virtual copies choice in the filter bar (`library.filter` `virtualCopy`, #5029); status unchanged |
 | 2026-12-03 | patch | LR-FILT-LABEL: a No label choice in the filter bar shows the photos without a colour label (`library.filter` `unlabeled`, #5028); status unchanged |
 | 2026-12-01 | patch | MENU-VIEW-MAP ✅ → 🟡: the Map view's commands moved from View ▸ Map to Window ▸ Map, beside the Map panel toggles, because View is at the 40-row menu limit; Map View (⌘⌥3) is there too |
