@@ -53,7 +53,7 @@ pub(crate) fn file_uri(path: impl AsRef<std::path::Path>) -> String {
 
 /// `file_uri` with an explicit base directory for relative paths, so tests need not change the
 /// process working directory.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn file_uri_in(path: &std::path::Path, base: &std::path::Path) -> String {
     encode_file_uri(&absolute_in(path, base))
 }
