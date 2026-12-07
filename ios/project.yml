@@ -1,0 +1,61 @@
+name: PhotoLight
+options:
+  bundleIdPrefix: com.augustgisler
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_ALLOWED: NO
+    ENABLE_BITCODE: NO
+    LIBRARY_SEARCH_PATHS:
+      - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release"
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-llightcraft_ios"
+      - "-lc++"
+      - "-framework"
+      - "Metal"
+      - "-framework"
+      - "QuartzCore"
+      - "-framework"
+      - "UIKit"
+      - "-framework"
+      - "Foundation"
+      - "-framework"
+      - "CoreGraphics"
+      - "-framework"
+      - "CoreText"
+      - "-framework"
+      - "IOSurface"
+      - "-framework"
+      - "GameController"
+      - "-framework"
+      - "CoreVideo"
+      - "-framework"
+      - "AVFoundation"
+      - "-framework"
+      - "AudioToolbox"
+      - "-framework"
+      - "Accelerate"
+      - "-framework"
+      - "Security"
+      - "-framework"
+      - "SystemConfiguration"
+targets:
+  PhotoLight:
+    type: application
+    platform: iOS
+    sources:
+      - path: PhotoLight
+    info:
+      path: PhotoLight/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.augustgisler.photolight
+        PRODUCT_NAME: PhotoLight
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_EMIT_LOC_STRINGS: YES
