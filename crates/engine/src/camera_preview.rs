@@ -38,7 +38,7 @@ pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
-    fit_look_with, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
+    fit_look_with, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, with_smooth_tone, without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
@@ -101,7 +101,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 30: the bundled NIKON D780, D750 and D90 profiles.
 /// 31: the conditional-median tone fallback is refused when its pooling holds more than half a stop of the scene at
 /// one level (`tone::MAX_POOLED_STOPS`).
-pub const LOOK_VERSION: u32 = 31;
+/// 32: fitted tone curves are smoothed, and a DRO-lowered one follows Sony's curve between knots (#1369).
+pub const LOOK_VERSION: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
