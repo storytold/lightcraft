@@ -1011,6 +1011,7 @@ impl Renderer {
         self.preview_generation = None;
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
+        self.embedded_thumbs.clear();
         self.textures.clear();
         self.curve_histogram = None;
         self.curve_input_request = None;
@@ -1059,8 +1060,13 @@ impl Renderer {
     }
 
     /// The size bucket this photo's thumbnail was last asked for at (rendered or through the camera's
-    /// embedded preview), if it was.
+    /// embedded preview), while that thumbnail is here or on its way. A request that failed gives
+    /// none, so a caller asks at its own size rather than behind the failure.
     pub fn thumb_bucket(&self, id: PhotoId) -> Option<usize> {
+        let held = self.thumb(id).is_some() || self.is_pending(Slot::Thumb(id)) || self.is_pending(Slot::ThumbQuick(id));
+        if !held {
+            return None;
+        }
         self.thumb_inputs.get(&id).map(|e| e.1).or_else(|| self.embedded_thumbs.get(&id).map(|e| e.1))
     }
 
