@@ -9,6 +9,29 @@
 
 ## Unreleased
 
+### Sync a library with your other computers, directly over your network
+- Settings ▸ Other Computers pairs this computer with another on the same network: both screens show the same
+  6-digit code, and you confirm it on each. Then Sync Now (or automatically, whenever both are on the network)
+  brings each library the other's changes, with no server and nothing leaving your network; conversations are
+  encrypted and each computer proves who it is. Each computer chooses what it takes from the other besides the
+  catalog: smart previews (every photo can be seen and edited, the files stay there) or the photos' files, which
+  resume where a cut transfer stopped. Agents use the `peer.*` commands (docs/library-sync.md; part of #880).
+- Only what you share travels: an album's or folder's menu has Share with Other Computers, and nothing is shared
+  until you share it. A shared folder shares the albums in it; what isn't shared stays on this computer, edits
+  included. The top bar's two-screens icon says how much is shared, and shared albums carry a small mark in
+  the sidebar. Agents use `album.setShared` and `library.sharing`.
+- Automatic sync sends your edits about 3 seconds after you stop, and the other computer's window answers at
+  once rather than at its next tick; each sync's report says how long each part took.
+
+### Carry your edits between two copies of a library
+- File ▸ Export Changes… writes what changed in this library to a file, and File ▸ Import Changes… reads it into
+  another copy of the library (a laptop and a desktop, by USB key or a shared folder). Ratings, flags, labels,
+  metadata, keywords, develop settings, albums and photos added or removed travel; each setting takes the newer
+  of the two changes, and a photo whose develop settings give way keeps its own as a step back in its History.
+  Reading a file is one undo step, and reading it again changes nothing. A photo removed in one copy leaves the
+  other's library, never the disk. Agents use `library.exportChanges`, `library.importChanges` and
+  `library.syncInfo` (docs/library-sync.md; part of #880).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
