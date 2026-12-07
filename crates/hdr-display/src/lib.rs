@@ -271,7 +271,9 @@ impl HdrPresenter for HdrDisplay {
     }
 
     fn headroom(&self) -> Option<f32> {
-        self.output.read().headroom.filter(|h| h.is_finite() && *h >= 1.0)
+        let output = self.output.read();
+        output.color_space?;
+        output.headroom.filter(|h| h.is_finite() && *h >= 1.0)
     }
 
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
@@ -355,12 +357,14 @@ mod tests {
 
     #[test]
     fn headroom_ignores_values_below_sdr_white_and_damaged_ones() {
-        let d = HdrDisplay { max_side: 4096, headroom: Default::default() };
+        let d = HdrDisplay { max_side: 4096, output: Default::default() };
         assert_eq!(d.headroom(), None);
-        *d.headroom.write() = Some(3.5);
+        d.output.write().headroom = Some(3.5);
+        assert_eq!(d.headroom(), None, "an SDR surface cannot present HDR");
+        d.output.write().color_space = Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
         assert_eq!(d.headroom(), Some(3.5));
         for bad in [Some(0.5), Some(f32::NAN), Some(f32::INFINITY), None] {
-            *d.headroom.write() = bad;
+            d.output.write().headroom = bad;
             assert_eq!(d.headroom(), None, "{bad:?}");
         }
     }
