@@ -9,6 +9,14 @@
 
 ## Unreleased
 
+### One Enter Full Screen row in the macOS View menu
+- On macOS the View menu showed two "Enter Full Screen" rows: LightCraft's and the one macOS adds itself (not with
+  LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
+  and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
+  doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
+  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
+  start.)
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
@@ -240,14 +248,6 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
-
-### One Enter Full Screen row in the macOS View menu
-- On macOS the View menu showed two "Enter Full Screen" rows: LightCraft's and the one macOS adds itself (not with
-  LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
-  and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
-  doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
-  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
-  start.)
 
 ## 2026-11-02
 
