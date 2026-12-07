@@ -1,0 +1,45 @@
+name: iOS portability check
+
+on:
+  push:
+    branches: [ios-port]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-port-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-ios-targets:
+    name: Check iOS Rust targets
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out PhotoLight
+        uses: actions/checkout@v4
+
+      - name: Install Rust and Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Show Apple toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          rustc --version
+          cargo --version
+
+      - name: Check device build
+        run: cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui --target aarch64-apple-ios
+
+      - name: Check simulator build
+        run: cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui --target aarch64-apple-ios-sim
