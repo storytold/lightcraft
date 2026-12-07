@@ -194,7 +194,7 @@ fn resizing_a_detected_region_refreshes_the_saved_scan() {
     let dir = Scratch::new("detector-resize");
     let (mut s, id, folder) = detector_region_library(&dir);
     assert!(paths(&scan(&mut s, &folder), "metadata").is_empty(), "matching regions are not news");
-    s.execute("photo.setRegion", &json!({"id": id.0, "index": 1, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.3}})).unwrap();
+    s.execute("photo.setRegion", &json!({"id": id.0, "index": 1, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.4, "y1": 0.4}})).unwrap();
     assert_saved_scan_agrees_with_a_fresh_one(&mut s, &folder, true);
 }
 
