@@ -295,6 +295,23 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    /// Whether two whole-frame jobs for this photo can use the same original file decode.
+    pub fn same_file_decode(&self, other: &Self) -> bool {
+        fn inputs(source: &SourceRef) -> Option<(&str, usize, Option<&str>, bool, Option<&str>)> {
+            match source {
+                SourceRef::File { path, max_edge, camera_profile, outliers, denoise, reduced: None, .. } => Some((
+                    path.as_str(),
+                    *max_edge,
+                    camera_profile.as_ref().map(|p| p.0.as_str()),
+                    *outliers,
+                    denoise.as_ref().map(|d| d.0.key.as_str()),
+                )),
+                _ => None,
+            }
+        }
+        inputs(self).is_some_and(|ours| Some(ours) == inputs(other))
+    }
+
     pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
         self.load_source().map(|s| s.image)
     }

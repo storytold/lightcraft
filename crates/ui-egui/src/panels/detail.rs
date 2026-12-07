@@ -263,8 +263,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Hover and zoom stand-ins only need the preview source.
     let se = app.ui.settings.stand_in_edge(want, texture_side);
     let (sw, sh) = if aspect >= 1.0 { (se, short(se, aspect)) } else { (short(se, 1.0 / aspect), se) };
-    let ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay, hdr_after };
-    let settling = request_main_or_settle(app, ui, &ask, [rw, rh], plan.window_edge.is_none(), now);
+    let mut ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay, hdr_after, main_decode: None };
+    let settling = request_main_or_settle(app, ui, &mut ask, [rw, rh], plan.window_edge.is_none(), now);
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
@@ -828,12 +828,13 @@ struct LoupeAsk {
     fit_px: [usize; 2],
     overlay: lightcraft_pipeline::Overlay,
     hdr_after: bool,
+    main_decode: Option<lightcraft_engine::media::SourceRef>,
 }
 
 /// Stepping fast (an arrow held down): the render waits until the photo stays, the camera JPEG or
 /// thumbnail shows meanwhile, and a render queued for a photo already left is dropped. Otherwise
 /// the loupe's own render is requested. Whether the photo is still settling.
-fn request_main_or_settle(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, size: [usize; 2], whole_draft: bool, now: f64) -> bool {
+fn request_main_or_settle(app: &mut LightcraftApp, ui: &egui::Ui, a: &mut LoupeAsk, size: [usize; 2], whole_draft: bool, now: f64) -> bool {
     let settling = !a.interacting && app.loupe_timing.settling(a.id, now);
     if !settling {
         request_main(app, ui, a, size, whole_draft);
@@ -954,7 +955,7 @@ fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, sho
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
-fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: [usize; 2], whole_draft: bool) {
+fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &mut LoupeAsk, [rw, rh]: [usize; 2], whole_draft: bool) {
     let (id, interacting, fit_px, overlay) = (a.id, a.interacting, a.fit_px, a.overlay);
     if let Some(mut job) = app.session.loupe_job(id, rw.max(8), rh.max(8), a.with_crop) {
         // editing: the photo is rendered from its source, which stays decoded for the first slider
@@ -970,6 +971,10 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
         let job = job.with_hdr_display(a.hdr_after);
+        if a.hdr_after && job.level == lightcraft_engine::SourceLevel::Full && matches!(job.source, lightcraft_engine::media::SourceRef::File { .. })
+        {
+            a.main_decode = Some(job.source.clone());
+        }
         app.renderer.request(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
@@ -1021,6 +1026,9 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, main: [usize; 2], stand
     // A fitted HDR comparison uses whole frames for both sides, with no sharp tile over Before.
     let [w, h] = if a.hdr_after { main } else { stand_in };
     if let Some(job) = app.session.render_job(a.id, w.max(8), h.max(8), true, a.with_crop) {
+        if app.renderer.is_pending(Slot::Main) && a.main_decode.as_ref().is_some_and(|source| source.same_file_decode(&job.source)) {
+            return; // Build Before again when Main has returned the decoded original to the session.
+        }
         // (the same display fit as the After view, so both panes are the same texture size)
         let job = if a.interacting { job } else { job.with_display_fit(a.fit_px[0], a.fit_px[1]) };
         app.renderer.request(Slot::Before, job, 90);

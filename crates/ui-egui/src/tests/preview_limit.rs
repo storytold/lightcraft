@@ -793,13 +793,21 @@ mod in_the_loupe {
         h.app.ui.settings.preview_limit = 0;
         h.size = egui::vec2(3900.0, 2680.0);
         h.step();
-        let work = work.borrow();
-        let job = |slot| &work.jobs.iter().find(|(s, _)| *s == slot).unwrap().1;
-        let (after, before) = (job(Slot::Main), job(Slot::Before));
-        assert!(after.hdr_display && !before.hdr_display);
-        assert!(after.request.max_w > SourceLevel::Preview.max_edge(), "the fitted photo exceeds the stand-in size");
-        assert_eq!((before.request.max_w, before.request.max_h), (after.request.max_w, after.request.max_h));
-        assert!(!work.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
+        let main = {
+            let mut w = work.borrow_mut();
+            assert!(!w.jobs.iter().any(|(s, _)| *s == Slot::Before), "Before waits for the original");
+            let i = w.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
+            w.jobs.remove(i).1
+        };
+        let dimensions = (main.request.max_w, main.request.max_h);
+        assert!(main.hdr_display && dimensions.0 > SourceLevel::Preview.max_edge());
+        work.borrow_mut().finished.push((Slot::Main, main.run(), 0.0));
+        h.step();
+        let w = work.borrow();
+        let before = &w.jobs.iter().find(|(s, _)| *s == Slot::Before).unwrap().1;
+        assert!(matches!(before.source, SourceRef::Loaded(_)) && !before.hdr_display);
+        assert_eq!((before.request.max_w, before.request.max_h), dimensions);
+        assert!(!w.jobs.iter().any(|(slot, _)| *slot == Slot::Region), "no SDR tile over the HDR photo");
     }
 
     #[test]
