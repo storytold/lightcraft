@@ -628,8 +628,8 @@ fail. Error 1603 has other causes too; if this doesn't help, open an issue with 
 
 RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc 2.39 or newer, e.g. Ubuntu 24.04+).
 
-On Linux, enable **Show HDR photos in HDR on HDR displays** in Settings ▸ Performance to request
-native Wayland with the WGPU renderer. The setting defaults to off. LightCraft uses XWayland when
+On Linux, enable **Show HDR photos in HDR on HDR displays** in Settings ▸ Performance.
+Restart LightCraft to request native Wayland with the WGPU renderer. The setting defaults to off. LightCraft uses XWayland when
 available if HDR is off, if it uses the Glow renderer, or if the automatic Wayland connection fails.
 XWayland supports file drops from the file manager. Native Wayland supports HDR and fractional scaling.
 `LIGHTCRAFT_WAYLAND=1` forces native Wayland. `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available.
