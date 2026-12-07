@@ -22,7 +22,7 @@ fn no_update_check_is_a_single_launch_option() {
 }
 
 #[test]
-fn desktop_clear_color_stays_opaque_with_a_modal_open() {
+fn desktop_clear_color_matches_the_framebuffer_with_a_modal_open() {
     let mut app = App(
         LightcraftApp::new(Session::new(), Services::default()),
         PrefsWriter::default(),
@@ -33,8 +33,16 @@ fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     );
     app.0.run("app.settings", serde_json::json!({})).unwrap();
     assert!(app.0.ui.dialog.is_some());
-    for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
-        assert_eq!(eframe::App::clear_color(&app, &visuals)[3], 1.0);
+    use eframe::wgpu::TextureFormat as F;
+    let background = egui::Color32::from_rgb(12, 12, 12);
+    let gamma = background.to_normalized_gamma_f32();
+    let linear = egui::Rgba::from(background).to_array();
+    for (target_format, expected) in [(None, gamma), (Some(F::Bgra8Unorm), gamma), (Some(F::Bgra8UnormSrgb), linear), (Some(F::Rgba16Float), linear)]
+    {
+        app.2 = Some(HostWindow { ctx: egui::Context::default(), textures: None, target_format });
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(eframe::App::clear_color(&app, &visuals), expected);
+        }
     }
 }
 

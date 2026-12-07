@@ -122,6 +122,7 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 
 /// Host ownership, not a Context retained by its own plugin; the legacy `None` constructor remains valid.
 struct HostWindow {
+    target_format: Option<eframe::wgpu::TextureFormat>,
     ctx: egui::Context,
     textures: Option<WindowTextures>,
 }
@@ -214,8 +215,9 @@ impl eframe::App for App {
         // The transparency-capable DirectComposition window is a presentation workaround;
         // translucent UI layers (disabled panels, modal dimming) must not reveal the desktop.
         let background = egui::Color32::from_rgb(12, 12, 12);
-        if self.0.hdr_presenter.is_some() {
-            // The HDR window blends and clears in linear light.
+        let target = self.2.as_ref().and_then(|window| window.target_format);
+        if target.is_some_and(|format| format == eframe::wgpu::TextureFormat::Rgba16Float || format.is_srgb()) {
+            // Match the linear framebuffer shader in egui-wgpu, including sRGB attachments.
             egui::Rgba::from(background).to_array()
         } else {
             background.to_normalized_gamma_f32()
@@ -750,7 +752,7 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow { target_format: state.map(|s| s.target_format), ctx: cc.egui_ctx.clone(), textures: window_textures }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -814,7 +816,8 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app =
+            App(inner, PrefsWriter::default(), Some(HostWindow { target_format: None, ctx: ctx.clone(), textures: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());
