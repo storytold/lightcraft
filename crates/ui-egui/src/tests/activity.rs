@@ -313,7 +313,10 @@ fn export_row_is_there_before_its_photos_are_prepared() {
     assert_eq!(seen["activity"][0]["cancellable"], true, "{}", seen["activity"]);
     assert!(written.lock().unwrap().is_empty(), "nothing is written before the photos are prepared");
     assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
-    assert_eq!(written.lock().unwrap().len(), 5, "{:?}", written.lock().unwrap());
+    {
+        let paths = written.lock().unwrap();
+        assert_eq!(paths.len(), 5, "{paths:?}");
+    }
     let last = h.app.last_export_result.clone().expect("the export reports");
     assert_eq!(last["files"].as_array().map(Vec::len), Some(5), "{last}");
     assert!(h.app.session.activity.list().is_empty(), "the row is gone");
@@ -411,7 +414,8 @@ fn an_exports_photos_are_prepared_in_a_full_screen_preview() {
     assert!(h.step_until(Duration::from_secs(60), |h| !preparing(h)), "still preparing in full screen");
     h.app.ui.fullscreen = false;
     assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
-    assert_eq!(written.lock().unwrap().len(), 5, "{:?}", written.lock().unwrap());
+    let paths = written.lock().unwrap();
+    assert_eq!(paths.len(), 5, "{paths:?}");
 }
 
 /// Photo ids belong to one library: when another is opened while the photos are being prepared, the export
