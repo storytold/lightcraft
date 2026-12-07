@@ -1538,7 +1538,8 @@ fn a_failed_import_takes_back_the_originals_it_added() {
     assert!(root.join("second/Photos/test.ARW").is_file(), "the original stays where it was");
     // and so is the library on disk (its log: closing would write a snapshot of the library in memory)
     drop(s);
-    let log = std::fs::read_to_string(lib.join(lightcraft_catalog::journal::LOG)).unwrap();
+    // (the log is JSON, which writes the `\` of a Windows path as `\\`)
+    let log = std::fs::read_to_string(lib.join(lightcraft_catalog::journal::LOG)).unwrap().replace("\\\\", "/");
     assert!(log.contains("first/Photos/test.ARW"), "the log holds the first import");
     // neither the records nor their removal: a write cut short can't keep one without the other
     assert!(!log.contains("second/Photos/test.ARW"), "the failed import reached the log");
