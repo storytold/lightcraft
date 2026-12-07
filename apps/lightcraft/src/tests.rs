@@ -823,6 +823,12 @@ fn batch_reveal_falls_back_without_a_second_show_items() {
     assert_eq!(opened.borrow().as_slice(), [folder.to_string_lossy().to_string()]);
 }
 
+/// A bare file name's fallback folder is the current directory, not the empty string.
+#[test]
+fn parent_dir_for_a_bare_name_is_the_current_directory() {
+    assert_eq!(platform::parent_dir_for("a.jpg"), ".");
+}
+
 /// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
 #[test]
 fn single_reveal_selects_or_falls_back_to_its_parent() {

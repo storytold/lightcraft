@@ -97,22 +97,47 @@ pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
 /// Open `dir` with the default handler (`xdg-open`), as the reveal fallback did before #4652.
 /// Only called on Linux/FreeBSD (see `linux_reveal_one`); kept unconditional so the Windows and
 /// macOS builds still reference the reveal helpers (runtime `cfg!` dispatch in `session`).
-/// Waits for the opener, so a failure is reported (review on #4653) — safe because the reveal
-/// runs on a worker thread (`Services::reveal_many`), never the UI thread (issue #4658: the old
-/// `.status()` on the UI thread froze the window until the file manager closed).
+/// Waits only briefly for the opener (`REVEAL_OPEN_GRACE`): a failure that shows up in that time is
+/// reported (review on #4653), but an opener that stays up until the file manager closes counts as
+/// started, so the task's activity row ends and a later failure is not reported. Safe because the
+/// reveal runs on a worker thread (`Services::reveal_many`), never the UI thread (issue #4658).
 fn xdg_open_dir(dir: &str) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(dir)
-        .status()
-        .map_err(|e| e.to_string())
-        .and_then(|s| if s.success() { Ok(()) } else { Err(format!("opening the folder failed: {s}")) })
+    let child = std::process::Command::new("xdg-open").arg(dir).spawn().map_err(|e| e.to_string())?;
+    wait_briefly(child, REVEAL_OPEN_GRACE)
+}
+
+/// How long a reveal waits for `xdg-open` to fail before treating it as started.
+const REVEAL_OPEN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Poll `child` for up to `grace`: a non-zero exit in that time is an error, a zero exit or a
+/// child still running is `Ok`. A child still running is reaped on a helper thread.
+fn wait_briefly(mut child: std::process::Child, grace: std::time::Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("opening the folder failed: {status}")),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// The folder a reveal falls back to opening when selection fails (issue #4652): the file's
-/// parent, or `"."` when the path has none. Extracted so the batch fallback opens it directly
+/// parent, or `"."` when the path has none (a bare `a.jpg` has the empty parent). Extracted so the batch fallback opens it directly
 /// instead of retrying `ShowItems` for the first file.
 pub(crate) fn parent_dir_for(path: &str) -> String {
-    std::path::Path::new(path).parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or_else(|| ".".into())
+    std::path::Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".into())
 }
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
@@ -135,7 +160,7 @@ pub(crate) fn reveal_one_with(
 
 /// Reveal several files with the backends injected (see `reveal_one_with`): one `ShowItems`
 /// call selects them in the same window; when that fails the first file's folder opens
-/// directly. The fallback never retries `ShowItems` for the first file, so an unresponsive
+/// directly (callers put the folder to prefer first, see `show_in_finder`). The fallback never retries `ShowItems` for the first file, so an unresponsive
 /// file manager costs at most one reply timeout on one UI command.
 pub(crate) fn reveal_files_with(
     paths: &[String],
