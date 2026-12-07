@@ -5,6 +5,63 @@ use lightcraft_raster::Rgba8;
 use super::*;
 
 #[test]
+fn replacing_one_scope_keeps_unrelated_renders_and_persists_its_namespace() {
+    let dir = temp_dir("scope-revisions");
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    let (a, b) = (hash_bytes(b"original-and-copy"), hash_bytes(b"unrelated"));
+    let key = |cache: &PreviewCache, scope: Hash128| Hasher128::new().u64(scope.0 as u64).u64(cache.scope_revision(scope)).finish();
+    let (old_a, old_b) = (key(&cache, a), key(&cache, b));
+    let image = Arc::new(gradient(8, 8, 100));
+    cache.put(old_a, image.clone());
+    cache.put(old_b, image.clone());
+    let generation = cache.generation();
+    cache
+        .update_scope(a, || {
+            assert_eq!(key(&cache, a), old_a, "not published until the source replacement finishes");
+            assert!(cache.get(old_b).is_some(), "unrelated cache users are not blocked");
+            Ok(())
+        })
+        .unwrap();
+    let new_a = key(&cache, a);
+    assert_ne!(new_a, old_a);
+    assert_eq!(key(&cache, b), old_b);
+    assert_eq!(cache.generation(), generation, "no whole-cache invalidation");
+    cache.put_at(generation, old_a, image.clone()); // an old job finishing late
+    assert!(cache.get(new_a).is_none(), "obsolete writes cannot refill the current namespace");
+    cache.put(new_a, image);
+    cache.update_scope(a, || Ok(())).unwrap(); // exercise the append path too
+    let failed = cache.update_scope::<()>(a, || Err("source write failed".into()));
+    assert!(failed.is_err()); // the persisted namespace is still the one published after a failure
+    let current_a = key(&cache, a);
+    cache.retire();
+    let reopened = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    assert_eq!(key(&reopened, a), current_a);
+    assert_eq!(key(&reopened, b), old_b);
+    assert!(reopened.get(current_a).is_none());
+    assert!(reopened.get(old_b).is_some(), "unrelated disk previews survive refresh and reopen");
+    reopened.clear();
+}
+
+#[test]
+fn an_unavailable_revision_store_does_not_replace_the_source() {
+    let dir = temp_dir("scope-unavailable");
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    cache.disk().unwrap().set_gate(Arc::new(|| false));
+    let scope = hash_bytes(b"source");
+    let mut replaced = false;
+    assert!(
+        cache
+            .update_scope(scope, || {
+                replaced = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!replaced);
+    assert_eq!(cache.scope_revision(scope), 0);
+}
+
+#[test]
 fn cleared_generation_cannot_read_or_repopulate_memory_or_disk() {
     let dir = std::env::temp_dir().join(format!("lc-thumbnail-generation-{}-{}", std::process::id(), next_tick()));
     let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));

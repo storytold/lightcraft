@@ -318,6 +318,12 @@
   Photo Grid. Populated-library launches without image arguments keep their saved view. (#3028)
 ## 2026-10-30
 
+### Dark Sony uncompressed RAWs keep their colours
+- Uncompressed Sony files that report 12 bits but store 16-bit words now use the same sample scale in dark and
+  bright scenes. On affected ILCA-99M2 photos, the old brightness-dependent scale subtracted the wrong black level,
+  so the image turned purple after its camera preview was replaced by the RAW render. Existing cached previews
+  and denoise results are refreshed from the original when it is available; no conversion is needed.
+
 ### The pointer stays visible in the Flatpak on GNOME Wayland when its cursor theme loads by name
 - In the Flatpak on a Wayland desktop without the cursor-shape protocol (GNOME 46, for one), the mouse pointer could
   vanish for good after Crop & Rotate or a brush hid it: the sandbox couldn't see any cursor theme. The Flatpak now
