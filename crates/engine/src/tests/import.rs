@@ -1797,9 +1797,23 @@ fn cube_imported_twice_is_one_profile() {
     let other = changed["imported"][0]["id"].as_str().unwrap().to_string();
     assert_ne!(other, id, "{changed}");
     assert_eq!((s.lut_profiles.len(), copies()), (2, 2));
+    // the library's copy deleted: importing again writes it back instead of reporting the profile as there
+    let gone = s.lut_profiles.iter().find(|p| p.id == other).map(|p| p.file.clone()).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let before = copies();
+    let redone = import(&mut s);
+    assert_ne!(redone["imported"][0]["existing"], true, "{redone}");
+    assert!(copies() > before, "a copy in Profiles/ again");
+    // the same LUT twice in one batch is one entry
+    let batch = s
+        .execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy(), src.join("Twice Looks").to_string_lossy()]}))
+        .unwrap();
+    assert_eq!(batch["imported"].as_array().map(Vec::len), Some(1), "{batch}");
+    let redone_id = redone["imported"][0]["id"].as_str().unwrap().to_string();
     drop(s);
     lightcraft_pipeline::lut::unregister(&id);
     lightcraft_pipeline::lut::unregister(&other);
+    lightcraft_pipeline::lut::unregister(&redone_id);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }

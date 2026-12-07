@@ -2131,13 +2131,18 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let profiles = v["imported"].as_array().map_or(0, Vec::len);
+            let all = v["imported"].as_array().map_or(0, Vec::len);
+            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
+            let profiles = all - already;
             if profiles > 0 {
                 news.parts.push(crate::i18n::tr_format!(
                     "Imported {profiles} profile{} (Profile browser → their groups)",
                     crate::i18n::plural_s(profiles),
                     profiles = profiles
                 ));
+            }
+            if already > 0 {
+                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
             }
             news.problems.extend(failed_files(&v));
             v

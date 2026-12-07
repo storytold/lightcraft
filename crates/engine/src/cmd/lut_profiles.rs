@@ -118,16 +118,27 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
         // the same LUT imported again (name, group and table): keep the one there is. The name already
-        // stands for the title, so a file without a TITLE line, named like it, is the same LUT
+        // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
+        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the registry
         let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
             l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
         };
-        let same = s
-            .lut_profiles
-            .iter()
-            .find(|p| p.name == display && p.group == group && lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l)));
+        let same_copy = |p: &LutProfile| {
+            if dir.is_some() {
+                std::fs::read_to_string(&p.file)
+                    .ok()
+                    .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
+                    .is_some_and(|l| same_table(&l))
+            } else {
+                lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l))
+            }
+        };
+        let same = s.lut_profiles.iter().find(|p| p.name == display && p.group == group && same_copy(p));
         if let Some(p) = same {
-            imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
+            // twice in one batch (a folder and its zip): one entry
+            if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
+                imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
+            }
             continue;
         }
         let slug = crate::presets::slug(&format!("{group}-{display}"));
@@ -171,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel}], failed}",
+            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?}], failed} (existing: true when that profile was already imported and nothing was added)",
             always,
             import
         ),
