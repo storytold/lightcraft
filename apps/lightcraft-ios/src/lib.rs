@@ -4,7 +4,7 @@
 //! the rendering surface and lifecycle from there; the original LightCraft egui frontend is
 //! reused without rebuilding its editing interface in SwiftUI.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use lightcraft_engine::Session;
@@ -35,6 +35,7 @@ impl eframe::App for PhotoLightHost {
 ///
 /// # Safety
 /// This function is an FFI entry point and takes no pointers or references from the caller.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn start_winit_app() {
     let options = eframe::NativeOptions {
