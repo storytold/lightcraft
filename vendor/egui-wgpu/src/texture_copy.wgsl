@@ -45,6 +45,11 @@ fn pq(nits: vec3f) -> vec3f {
     return pow((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p), vec3f(2523.0 / 32.0));
 }
 
+fn srgb(linear: vec3f) -> vec3f {
+    let c = clamp(linear, vec3f(0.0), vec3f(1.0));
+    return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
+}
+
 @fragment
 fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
     let rgba = textureLoad(r_color, vec2i(vertex.position.xy), 0);
@@ -55,6 +60,13 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
                               vec3f(0.329283, 0.919540, 0.088013),
                               vec3f(0.043313, 0.011362, 0.895595));
         return vec4f(pq(to_2020 * rgb), rgba.a);
+    }
+    if output_params.z != 0.0 {
+        // An 8-bit unorm surface expects sRGB code values. An sRGB attachment encodes in hardware.
+        if rgba.a == 0.0 || rgba.a == 1.0 { return vec4f(srgb(rgb), rgba.a); }
+        let covered = min(rgb, vec3f(rgba.a));
+        let additive = max(rgb - covered, vec3f(0.0));
+        return vec4f(srgb(covered / rgba.a) * rgba.a + srgb(additive / (1.0 - rgba.a)) * (1.0 - rgba.a), rgba.a);
     }
     return vec4f(rgb, rgba.a);
 }

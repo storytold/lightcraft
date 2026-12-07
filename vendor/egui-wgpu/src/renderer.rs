@@ -251,7 +251,7 @@ pub struct Renderer {
     /// Uniform buffers each holding a single `u32` of texture flags
     /// (see [`texture_flags`]), indexed by that flag value.
     /// Read by the shader when `predictable_texture_filtering` is on.
-    texture_flag_buffers: [wgpu::Buffer; NUM_TEXTURE_FLAGS],
+    texture_flag_buffers: [wgpu::Buffer; 2 * NUM_TEXTURE_FLAGS],
 
     /// Map of egui texture IDs to textures and their associated bindgroups (texture view +
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
@@ -376,11 +376,12 @@ impl Renderer {
             })
         };
 
-        let texture_flag_buffers = core::array::from_fn::<_, NUM_TEXTURE_FLAGS, _>(|flag| {
-            let flag = flag as u32;
+        let texture_flag_buffers = core::array::from_fn(|index| {
+            let flag = (index % NUM_TEXTURE_FLAGS) as u32;
+            let custom = (index / NUM_TEXTURE_FLAGS) as u32;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("egui_texture_flags_{flag}")),
-                contents: bytemuck::bytes_of(&[flag, 0, 0, 0]),
+                contents: bytemuck::bytes_of(&[flag, custom, 0, 0]),
                 usage: wgpu::BufferUsages::UNIFORM,
             })
         });
@@ -410,7 +411,7 @@ impl Renderer {
                 label: Some("egui_pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(if output_color_format == wgpu::TextureFormat::Rgba16Float || output_color_format.is_srgb() { "vs_linear" } else { "vs_main" }),
                     module: &module,
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: 5 * 4,
@@ -750,6 +751,7 @@ impl Renderer {
             let nearest =
                 image_delta.options.magnification == epaint::textures::TextureFilter::Nearest;
             let wrap_mode = wrap_mode_flag(image_delta.options.wrap_mode);
+            let custom = image_delta.options.magnification != image_delta.options.minification;
             let sampler = self
                 .samplers
                 .entry(image_delta.options)
@@ -770,7 +772,8 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                        resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
+                            + usize::from(custom) * NUM_TEXTURE_FLAGS]
                             .as_entire_binding(),
                     },
                 ],
@@ -877,6 +880,7 @@ impl Renderer {
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
         let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
+        let custom = needs_hardware_sampling(&sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -896,7 +900,8 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
+                        + usize::from(custom) * NUM_TEXTURE_FLAGS]
                         .as_entire_binding(),
                 },
             ],
@@ -940,6 +945,7 @@ impl Renderer {
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
         let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
+        let custom = needs_hardware_sampling(&sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -959,7 +965,8 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
+                        + usize::from(custom) * NUM_TEXTURE_FLAGS]
                         .as_entire_binding(),
                 },
             ],
@@ -1169,6 +1176,13 @@ fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
         epaint::textures::TextureWrapMode::Repeat => WRAP_MODE_REPEAT,
         epaint::textures::TextureWrapMode::MirroredRepeat => WRAP_MODE_MIRRORED_REPEAT,
     }
+}
+
+fn needs_hardware_sampling(sampler: &wgpu::SamplerDescriptor<'_>) -> bool {
+    sampler.min_filter != sampler.mag_filter
+        || sampler.address_mode_u != sampler.address_mode_v
+        || sampler.address_mode_u == wgpu::AddressMode::ClampToBorder
+        || sampler.anisotropy_clamp > 1
 }
 
 fn address_mode_wrap_flag(address_mode: wgpu::AddressMode) -> u32 {

@@ -80,17 +80,28 @@ fn position_from_screen(screen_pos: vec2<f32>) -> vec4<f32> {
     );
 }
 
+// A filtered additive color may exceed its alpha. Split coverage and additive light before decoding.
+fn to_linear_premultiplied(c: vec4f) -> vec4f {
+    if c.a == 0.0 || c.a == 1.0 {
+        return vec4f(linear_from_gamma_rgb(c.rgb), c.a);
+    }
+    let covered = linear_from_gamma_rgb(min(c.rgb / c.a, vec3f(1.0))) * c.a;
+    let additive = max(c.rgb - c.a, vec3f(0.0)) / (1.0 - c.a);
+    return vec4f(covered + linear_from_gamma_rgb(additive) * (1.0 - c.a), c.a);
+}
+
+fn vertex(pos: vec2f, uv: vec2f, color: vec4f) -> VertexOutput {
+    return VertexOutput(uv, color, position_from_screen(pos));
+}
+
 @vertex
-fn vs_main(
-    @location(0) a_pos: vec2<f32>,
-    @location(1) a_tex_coord: vec2<f32>,
-    @location(2) a_color: u32,
-) -> VertexOutput {
-    var out: VertexOutput;
-    out.tex_coord = a_tex_coord;
-    out.color = unpack_color(a_color);
-    out.position = position_from_screen(a_pos);
-    return out;
+fn vs_main(@location(0) pos: vec2f, @location(1) uv: vec2f, @location(2) color: u32) -> VertexOutput {
+    return vertex(pos, uv, unpack_color(color));
+}
+
+@vertex
+fn vs_linear(@location(0) pos: vec2f, @location(1) uv: vec2f, @location(2) color: u32) -> VertexOutput {
+    return vertex(pos, uv, to_linear_premultiplied(unpack_color(color)));
 }
 
 // Fragment shader bindings
@@ -111,7 +122,7 @@ const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0u;
 const WRAP_MODE_REPEAT: u32 = 1u;
 const WRAP_MODE_MIRRORED_REPEAT: u32 = 2u;
 
-/// Texture flags, only read when `predictable_texture_filtering` is on.
+/// The first word describes nearest filtering and wrapping. The second requests a custom hardware sampler.
 ///
 /// Bit 0: `TEX_FLAG_NEAREST`.
 /// Bits 1+: one of the `WRAP_MODE_*` constants.
@@ -133,10 +144,19 @@ fn wrap_texel_coord(coord: vec2<i32>, texture_size: vec2<i32>) -> vec2<i32> {
 }
 
 
-fn sample_texture(in: VertexOutput) -> vec4<f32> {
-    if r_locals.predictable_texture_filtering == 0 {
+fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
+    let texel = textureLoad(r_tex_color, coords, 0);
+    if linear { return to_linear_premultiplied(texel); }
+    return texel;
+}
+
+fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
+    let hardware = r_tex_flags.y != 0u || textureNumLevels(r_tex_color) > 1u;
+    if (linear && hardware) || (!linear && r_locals.predictable_texture_filtering == 0) {
         // Hardware filtering: fast, but varies across GPUs and drivers.
-        return textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
+        let texel = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
+        if linear { return to_linear_premultiplied(texel); }
+        return texel;
     } else {
         let texture_size = vec2<i32>(textureDimensions(r_tex_color, 0));
         let texture_size_f = vec2<f32>(texture_size);
@@ -144,7 +164,7 @@ fn sample_texture(in: VertexOutput) -> vec4<f32> {
         if (r_tex_flags[0] & TEX_FLAG_NEAREST) != 0u {
             // Nearest filtering: load the texel under the sample position.
             let texel = wrap_texel_coord(vec2<i32>(floor(in.tex_coord * texture_size_f)), texture_size);
-            return textureLoad(r_tex_color, texel, 0);
+            return sample_texel(texel, linear);
         }
 
         // Manual bilinear filtering with four taps at pixel centers using textureLoad
@@ -158,10 +178,10 @@ fn sample_texture(in: VertexOutput) -> vec4<f32> {
         let p11 = wrap_texel_coord(pixel_floor + vec2<i32>(1, 1), texture_size);
 
         // Load at pixel centers
-        let tl = textureLoad(r_tex_color, p00, 0);
-        let tr = textureLoad(r_tex_color, p10, 0);
-        let bl = textureLoad(r_tex_color, p01, 0);
-        let br = textureLoad(r_tex_color, p11, 0);
+        let tl = sample_texel(p00, linear);
+        let tr = sample_texel(p10, linear);
+        let bl = sample_texel(p01, linear);
+        let br = sample_texel(p11, linear);
 
         // Manual bilinear interpolation
         let top = mix(tl, tr, pixel_fract.x);
@@ -172,30 +192,21 @@ fn sample_texture(in: VertexOutput) -> vec4<f32> {
 
 @fragment
 fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
-    // We expect "normal" textures that are NOT sRGB-aware.
-    let tex_gamma = sample_texture(in);
-    var out_color_gamma = in.color * tex_gamma;
-    // Dither the float color down to eight bits to reduce banding.
-    // This step is optional for egui backends.
-    // Note that dithering is performed on the gamma encoded values,
-    // because this function is used together with a srgb converting target.
-    if r_locals.dithering == 1 {
-        let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
-        out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
+    let c = in.color * sample_texture(in, true);
+    if r_locals.dithering == 0 || c.a == 0.0 {
+        return c;
     }
-    // egui supplies premultiplied sRGB. Decode straight RGB, then premultiply in linear light.
-    if out_color_gamma.a > 0.0 {
-        let straight = out_color_gamma.rgb / out_color_gamma.a;
-        return vec4<f32>(linear_from_gamma_rgb(straight) * out_color_gamma.a, out_color_gamma.a);
-    }
-    // Alpha zero with nonzero RGB denotes additive color in egui.
-    return vec4<f32>(linear_from_gamma_rgb(out_color_gamma.rgb), 0.0);
+    // Dither the straight color. Scale the result by coverage and preserve additive light.
+    let covered = min(c.rgb, vec3f(c.a));
+    let straight = gamma_from_linear_rgb(covered / c.a);
+    let dithered = clamp(dither_interleaved(straight, 256.0, in.position), vec3f(0.0), vec3f(1.0));
+    return vec4f(linear_from_gamma_rgb(dithered) * c.a + (c.rgb - covered), c.a);
 }
 
 @fragment
 fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     // We expect "normal" textures that are NOT sRGB-aware.
-    let tex_gamma = sample_texture(in);
+    let tex_gamma = sample_texture(in, false);
     var out_color_gamma = in.color * tex_gamma;
     // Dither the float color down to eight bits to reduce banding.
     // This step is optional for egui backends.

@@ -16,6 +16,7 @@ use wgpu::{BindGroupLayout, MultisampleState, StoreOp};
 /// surface texture at all: an occluded or minimized window, which has none to give, can still
 /// be captured.
 pub struct CaptureState {
+    output_format: wgpu::TextureFormat,
     padding: BufferPadding,
     output: wgpu::Buffer,
     pub texture: wgpu::Texture,
@@ -34,6 +35,15 @@ pub struct CapturedFrame {
 impl CaptureState {
     /// `size` and `format` are those of the surface we would otherwise render to.
     pub fn new(device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> Self {
+        Self::for_output(device, size, format, format)
+    }
+
+    pub(crate) fn for_output(
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("texture_copy.wgsl"));
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -49,7 +59,7 @@ impl CaptureState {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(format.into())],
+                targets: &[Some(output_format.into())],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -74,6 +84,7 @@ impl CaptureState {
             Self::create_texture(device, size, format, &bind_group_layout, &output);
 
         Self {
+            output_format,
             padding,
             output,
             texture,
@@ -195,10 +206,20 @@ impl CaptureState {
     }
 
     pub(crate) fn set_output(&self, queue: &wgpu::Queue, white: f32, pq: bool) {
+        let encode_srgb = self.texture.format() == wgpu::TextureFormat::Rgba16Float
+            && matches!(
+                self.output_format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            );
         queue.write_buffer(
             &self.output,
             0,
-            bytemuck::bytes_of(&[white, f32::from(u8::from(pq)), 0.0, 0.0]),
+            bytemuck::bytes_of(&[
+                white,
+                f32::from(u8::from(pq)),
+                f32::from(u8::from(encode_srgb)),
+                0.0,
+            ]),
         );
     }
 
@@ -243,12 +264,12 @@ impl CaptureState {
         let to_rgba = match format {
             // (an scRGB HDR surface, `Rgba16Float`, is linear half floats: read back as sRGB below,
             // with HDR values clipped)
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba16Float => [0, 1, 2, 3],
-            wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
+            wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Rgba16Float => [0, 1, 2, 3],
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => [2, 1, 0, 3],
             _ => {
-                log::error!(
-                    "Screen can't be captured unless the surface format is Rgba8Unorm, Bgra8Unorm or Rgba16Float. Current surface format is {format:?}"
-                );
+                log::error!("Screen capture does not support surface format {format:?}");
                 return;
             }
         };
@@ -311,7 +332,8 @@ fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
             .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         f16_to_f32(bits).clamp(0.0, 1.0)
     };
-    epaint::ecolor::Rgba::from_rgba_premultiplied(channel(0), channel(2), channel(4), channel(6)).into()
+    epaint::ecolor::Rgba::from_rgba_premultiplied(channel(0), channel(2), channel(4), channel(6))
+        .into()
 }
 
 /// The value of an IEEE 754 half float.
@@ -369,12 +391,14 @@ mod tests {
             height: 1,
             depth_or_array_layers: 1,
         };
-        let scene = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
-        let mut output = CaptureState::new(&device, size, wgpu::TextureFormat::Rgba16Float);
-        for (white, pq, expected) in [
-            (2.0, false, [4.0, 2.0, 1.0]),
-            (100.0, true, [0.556326, 0.514262, 0.452572]),
+        use wgpu::TextureFormat::{Rgba8Unorm, Rgba16Float};
+        for (format, white, pq, expected) in [
+            (Rgba16Float, 2.0, false, [4.0, 2.0, 1.0]),
+            (Rgba16Float, 100.0, true, [0.556326, 0.514262, 0.452572]),
+            (Rgba8Unorm, 1.0, false, [255.0, 255.0, 188.0]),
         ] {
+            let scene = CaptureState::for_output(&device, size, Rgba16Float, format);
+            let mut output = CaptureState::new(&device, size, format);
             scene.set_output(&queue, white, pq);
             let mut encoder = device.create_command_encoder(&Default::default());
             let view = scene.texture.create_view(&Default::default());
@@ -406,6 +430,10 @@ mod tests {
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
             let data = readback.buffer.slice(..).get_mapped_range().unwrap();
+            if format == Rgba8Unorm {
+                assert_eq!(&data[..3], &expected.map(|v| v as u8));
+                continue;
+            }
             for (bytes, expected) in data.chunks_exact(2).zip(expected) {
                 let value = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
                 assert!(
@@ -426,17 +454,26 @@ mod tests {
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let format = wgpu::TextureFormat::Rgba16Float;
+        for format in [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            check_ui_readback(&device, &queue, format);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_ui_readback(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) {
         let size = wgpu::Extent3d {
-            width: 2,
+            width: 4,
             height: 1,
             depth_or_array_layers: 1,
         };
-        let mut target = CaptureState::new(&device, size, format);
-        let mut renderer = crate::Renderer::new(&device, format, Default::default());
+        let mut target = CaptureState::new(device, size, format);
+        let mut renderer = crate::Renderer::new(device, format, Default::default());
         renderer.update_texture(
-            &device,
-            &queue,
+            device,
+            queue,
             epaint::TextureId::default(),
             &epaint::ImageDelta::full(
                 epaint::ColorImage::filled([1, 1], epaint::Color32::WHITE),
@@ -447,7 +484,48 @@ mod tests {
         let rect = |x| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(1.0, 1.0));
         mesh.add_colored_rect(rect(0.0), epaint::Color32::from_white_alpha(128));
         mesh.add_colored_rect(rect(1.0), epaint::Color32::from_rgb_additive(128, 128, 128));
+        let filtered_id = epaint::TextureId::Managed(1);
+        renderer.update_texture(
+            device,
+            queue,
+            filtered_id,
+            &epaint::ImageDelta::full(
+                epaint::ColorImage::new(
+                    [2, 1],
+                    vec![
+                        epaint::Color32::from_rgb_additive(128, 128, 128),
+                        epaint::Color32::from_gray(128),
+                    ],
+                ),
+                epaint::textures::TextureOptions::LINEAR,
+            ),
+        );
+        let mut filtered = epaint::Mesh::with_texture(filtered_id);
+        let midpoint = egui::pos2(0.5, 0.5);
+        filtered.add_rect_with_uv(
+            rect(2.0),
+            egui::Rect::from_min_max(midpoint, midpoint),
+            epaint::Color32::WHITE,
+        );
+        let mut edge = epaint::Mesh::default();
+        edge.add_colored_rect(
+            egui::Rect::from_min_max(egui::pos2(3.0, 0.0), egui::pos2(50_003.0, 1.0)),
+            epaint::Color32::TRANSPARENT,
+        );
+        for v in &mut edge.vertices {
+            if v.pos.x > 3.0 {
+                v.color = epaint::Color32::WHITE;
+            }
+        }
         let jobs = [
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(edge),
+            },
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(filtered),
+            },
             epaint::ClippedPrimitive {
                 clip_rect: egui::Rect::NOTHING,
                 primitive: epaint::Primitive::Mesh(Default::default()),
@@ -462,11 +540,11 @@ mod tests {
             },
         ];
         let screen = crate::ScreenDescriptor {
-            size_in_pixels: [2, 1],
+            size_in_pixels: [4, 1],
             pixels_per_point: 1.0,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
-        let commands = renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+        let commands = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
         let view = target.texture.create_view(&Default::default());
         let mut pass = encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -484,10 +562,10 @@ mod tests {
             .forget_lifetime();
         renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
-        let frame = target.copy_textures(&device, None, &mut encoder);
+        let frame = target.copy_textures(device, None, &mut encoder);
         queue.submit(commands.into_iter().chain([encoder.finish()]));
 
-        target.update(&device, wgpu::Extent3d { width: 128, ..size });
+        target.update(device, wgpu::Extent3d { width: 128, ..size });
         let (tx, rx) = std::sync::mpsc::channel();
         target.read_screen_rgba(
             frame,
@@ -497,9 +575,18 @@ mod tests {
         );
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let image = rx.recv().unwrap();
-        assert_eq!(image.size, [2, 1]);
-        assert_eq!(image.pixels[0], epaint::Color32::from_gray(188));
-        assert_eq!(image.pixels[1], epaint::Color32::from_gray(128));
+        assert_eq!(image.size, [4, 1]);
+        let tolerance = u8::from(format.is_srgb());
+        for (pixel, expected) in image.pixels.iter().zip([188, 128, 128, 0]) {
+            let [red, green, blue, alpha] = pixel.to_array();
+            assert_eq!(alpha, 255);
+            assert!(
+                [red, green, blue]
+                    .iter()
+                    .all(|channel| channel.abs_diff(expected) <= tolerance),
+                "{format:?}: {pixel:?} vs {expected}"
+            );
+        }
     }
 
     #[test]

@@ -13,6 +13,9 @@ pub(crate) mod hdr;
 
 struct SurfaceState {
     hdr: hdr::WindowHdr,
+    output: Option<SurfaceOutput>,
+    capture: Option<CaptureState>,
+    checked_output: Option<std::time::Instant>,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
@@ -26,6 +29,48 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SurfaceOutput {
+    format: wgpu::TextureFormat,
+    space: Option<wgpu::SurfaceColorSpace>,
+}
+
+impl SurfaceOutput {
+    fn select(
+        caps: &wgpu::SurfaceCapabilities,
+        render_format: wgpu::TextureFormat,
+        hdr: Option<wgpu::SurfaceColorSpace>,
+    ) -> Option<Self> {
+        use wgpu::TextureFormat as F;
+        if let Some(space) = hdr {
+            if space
+                .to_color_spaces()
+                .is_some_and(|flags| caps.color_spaces(render_format).contains(flags))
+            {
+                return Some(Self {
+                    format: render_format,
+                    space: Some(space),
+                });
+            }
+            // Keep drawing with the shared linear pipeline. The final blit converts to this window's SDR format.
+            let format = caps.formats.iter().copied().find(|f| {
+                matches!(
+                    f,
+                    F::Bgra8Unorm | F::Rgba8Unorm | F::Bgra8UnormSrgb | F::Rgba8UnormSrgb
+                )
+            })?;
+            return Some(Self {
+                format,
+                space: None,
+            });
+        }
+        caps.formats.contains(&render_format).then_some(Self {
+            format: render_format,
+            space: None,
+        })
+    }
 }
 
 /// The size to configure a window's surface at, and the factor egui
@@ -108,7 +153,6 @@ pub struct Painter {
     config: WgpuConfiguration,
     options: RendererOptions,
     support_transparent_backbuffer: bool,
-    screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
@@ -145,7 +189,6 @@ impl Painter {
             config,
             options,
             support_transparent_backbuffer,
-            screen_capture_state: None,
 
             instance,
             render_state: None,
@@ -187,7 +230,7 @@ impl Painter {
     }
 
     fn configure_surface(
-        surface_state: &SurfaceState,
+        surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
     ) {
@@ -210,28 +253,49 @@ impl Painter {
         let width = surface_state.width;
         let height = surface_state.height;
 
-        let mut surf_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: render_state.target_format,
-            color_space: render_state.hdr_color_space.unwrap_or_default(),
-            present_mode,
-            alpha_mode: surface_state.alpha_mode,
-            view_formats: vec![render_state.target_format],
-            ..surface_state
-                .surface
-                .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
-        };
-
-        if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
-            surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
+        if width == 0 || height == 0 {
+            surface_state.output = None;
+            return;
         }
+        surface_state.checked_output = Some(std::time::Instant::now());
+        let caps = surface_state
+            .surface
+            .get_capabilities(&render_state.adapter);
+        let previous = surface_state.output;
+        surface_state.output = SurfaceOutput::select(
+            &caps,
+            render_state.target_format,
+            render_state.hdr_color_space,
+        );
+        if previous != surface_state.output {
+            surface_state.hdr = Default::default();
+            surface_state.capture = None;
+        }
+        let Some(output) = surface_state.output else {
+            log::warn!("The window has no compatible presentation format");
+            return;
+        };
+        let surf_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: output.format,
+            color_space: output.space.unwrap_or_default(),
+            width,
+            height,
+            present_mode,
+            alpha_mode: if caps.alpha_modes.contains(&surface_state.alpha_mode) {
+                surface_state.alpha_mode
+            } else {
+                wgpu::CompositeAlphaMode::Auto
+            },
+            view_formats: vec![],
+            desired_maximum_frame_latency: desired_maximum_frame_latency.unwrap_or(2),
+        };
 
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-        if let Some(space) = render_state.hdr_color_space {
+        if let Some(space) = output.space {
             surface_state
                 .hdr
                 .set_metadata(&render_state.device, &surface_state.surface, space);
@@ -361,11 +425,26 @@ impl Painter {
             self.install_surface(surface, viewport_id, size.width, size.height, false);
         })
         .await;
+        let installed = installed
+            .map_err(crate::WgpuError::ConfigureSurface)
+            .and_then(|()| {
+                if size.width > 0
+                    && size.height > 0
+                    && self
+                        .surfaces
+                        .get(&viewport_id)
+                        .is_none_or(|s| s.output.is_none())
+                {
+                    Err(crate::WgpuError::NoSurfaceFormatsAvailable)
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(error) = installed {
             self.surfaces.remove(&viewport_id);
             self.depth_texture_view.remove(&viewport_id);
             self.msaa_texture_view.remove(&viewport_id);
-            return Err(crate::WgpuError::ConfigureSurface(error));
+            return Err(error);
         }
         Ok(())
     }
@@ -414,6 +493,9 @@ impl Painter {
             viewport_id,
             SurfaceState {
                 hdr: Default::default(),
+                output: None,
+                capture: None,
+                checked_output: None,
                 surface,
                 width: fit_width,
                 height: fit_height,
@@ -684,24 +766,6 @@ impl Painter {
             return vsync_sec;
         };
 
-        if let Some(space) = render_state.hdr_color_space {
-            surface_state
-                .hdr
-                .refresh(window, &surface_state.surface, render_state, space);
-            if viewport_id == ViewportId::ROOT {
-                let mut headroom = render_state.display_headroom.write();
-                if *headroom != surface_state.hdr.headroom {
-                    *headroom = surface_state.hdr.headroom;
-                    self.context.request_repaint_of(viewport_id);
-                }
-            }
-            self.context
-                .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
-        }
-        let pq = render_state.hdr_color_space == Some(wgpu::SurfaceColorSpace::Bt2100Pq);
-        let white = surface_state.hdr.white;
-        let transform_output = pq || white != 1.0;
-
         let mut encoder =
             render_state
                 .device
@@ -716,7 +780,7 @@ impl Painter {
             pixels_per_point: pixels_per_point * surface_state.render_scale,
         };
 
-        let user_cmd_bufs = {
+        {
             let mut renderer = render_state.renderer.write();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
@@ -729,20 +793,74 @@ impl Painter {
                     );
                 }
             }
+        }
 
-            renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            )
-        };
-
+        if surface_state.width > 0
+            && surface_state.height > 0
+            && !surface_state.needs_reconfigure
+            && render_state.hdr_color_space.is_some()
+            && surface_state
+                .checked_output
+                .is_none_or(|last| last.elapsed() >= hdr::REFRESH_INTERVAL)
+        {
+            surface_state.checked_output = Some(std::time::Instant::now());
+            let caps = surface_state
+                .surface
+                .get_capabilities(&render_state.adapter);
+            surface_state.needs_reconfigure = SurfaceOutput::select(
+                &caps,
+                render_state.target_format,
+                render_state.hdr_color_space,
+            ) != surface_state.output;
+        }
         if surface_state.needs_reconfigure {
             Self::configure_surface(surface_state, render_state, &self.config.surface);
             surface_state.needs_reconfigure = false;
         }
+
+        let Some(output) = surface_state.output else {
+            if viewport_id == ViewportId::ROOT {
+                *render_state.display_headroom.write() = None;
+            }
+            render_state.queue.submit([]);
+            render_queue_guard.commands_submitted = true;
+            let mut renderer = render_state.renderer.write();
+            for id in textures_delta.free.drain() {
+                renderer.free_texture(&id);
+            }
+            if surface_state.width > 0 && surface_state.height > 0 {
+                self.context
+                    .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
+            }
+            return vsync_sec;
+        };
+        if let Some(space) = output.space {
+            surface_state
+                .hdr
+                .refresh(window, &surface_state.surface, render_state, space);
+        }
+        if render_state.hdr_color_space.is_some() {
+            if viewport_id == ViewportId::ROOT {
+                let mut headroom = render_state.display_headroom.write();
+                if *headroom != surface_state.hdr.headroom {
+                    *headroom = surface_state.hdr.headroom;
+                    self.context.request_repaint_of(viewport_id);
+                }
+            }
+            self.context
+                .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
+        }
+        let pq = output.space == Some(wgpu::SurfaceColorSpace::Bt2100Pq);
+        let white = surface_state.hdr.white;
+        let transform_output = pq || white != 1.0 || output.format != render_state.target_format;
+
+        let user_cmd_bufs = render_state.renderer.write().update_buffers(
+            &render_state.device,
+            &render_state.queue,
+            &mut encoder,
+            clipped_primitives,
+            &screen_descriptor,
+        );
 
         let output_frame = {
             profiling::scope!("get_current_texture");
@@ -794,27 +912,22 @@ impl Painter {
                 // The frame we would have presented decides the capture, when there is one.
                 // Without it we have only the surface we configured, which is the same thing
                 // as long as no resize is in flight.
-                let (size, format) = match &output_frame {
-                    Some(output_frame) => {
-                        (output_frame.texture.size(), output_frame.texture.format())
-                    }
-                    None => (
-                        wgpu::Extent3d {
-                            width: surface_state.width,
-                            height: surface_state.height,
-                            depth_or_array_layers: 1,
-                        },
+                let size = output_frame.as_ref().map_or(
+                    wgpu::Extent3d {
+                        width: surface_state.width,
+                        height: surface_state.height,
+                        depth_or_array_layers: 1,
+                    },
+                    |frame| frame.texture.size(),
+                );
+                let capture_state = surface_state.capture.get_or_insert_with(|| {
+                    CaptureState::for_output(
+                        &render_state.device,
+                        size,
                         render_state.target_format,
-                    ),
-                };
-                if size.width == 0 || size.height == 0 {
-                    log::warn!("Cannot capture a screenshot of a zero-sized surface");
-                    return vsync_sec;
-                }
-
-                let capture_state = self
-                    .screen_capture_state
-                    .get_or_insert_with(|| CaptureState::new(&render_state.device, size, format));
+                        output.format,
+                    )
+                });
                 capture_state.update(&render_state.device, size);
                 capture_state.set_output(&render_state.queue, white, pq);
 
@@ -892,14 +1005,14 @@ impl Painter {
                 &screen_descriptor,
             );
 
-            if capture && let Some(capture_state) = &mut self.screen_capture_state {
+            if capture && let Some(capture_state) = &mut surface_state.capture {
                 capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,
                     output_frame.as_ref(),
                     &mut encoder,
                 ));
             } else if transform_output
-                && let Some(state) = &self.screen_capture_state
+                && let Some(state) = &surface_state.capture
                 && let Some(output) = &output_frame
             {
                 state.present(&output.texture, &mut encoder);
@@ -937,7 +1050,7 @@ impl Painter {
         }
 
         if let Some(capture_buffer) = capture_buffer
-            && let Some(screen_capture_state) = &mut self.screen_capture_state
+            && let Some(screen_capture_state) = &mut surface_state.capture
         {
             screen_capture_state.read_screen_rgba(capture_buffer, capture_data);
         }
@@ -972,6 +1085,28 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::surface_fit;
+
+    #[test]
+    fn an_sdr_viewport_uses_its_own_format_with_an_hdr_renderer() {
+        use wgpu::{SurfaceColorSpace as S, TextureFormat as F};
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![F::Bgra8Unorm],
+            ..Default::default()
+        };
+        let output =
+            super::SurfaceOutput::select(&caps, F::Rgba16Float, Some(S::ExtendedSrgbLinear));
+        assert_eq!(
+            output,
+            Some(super::SurfaceOutput {
+                format: F::Bgra8Unorm,
+                space: None
+            })
+        );
+        assert!(
+            super::SurfaceOutput::select(&Default::default(), F::Rgba16Float, Some(S::Bt2100Pq))
+                .is_none()
+        );
+    }
 
     #[test]
     fn surface_fit_keeps_windows_within_the_limit() {
