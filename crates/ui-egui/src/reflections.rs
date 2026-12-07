@@ -14,6 +14,13 @@ pub fn command(app: &mut LightcraftApp, name: &str, p: &Value) -> Result<Value, 
     if name == "reflection.install" {
         return install(app, p);
     }
+    if name == "reflection.clearUnused" {
+        if app.tasks.is_running(TASK) {
+            return Err(tr("Wait for reflection removal to finish").into());
+        }
+        let (files, bytes) = app.session.reflections_clear_unused()?;
+        return Ok(json!({"files":files,"bytes":bytes}));
+    }
     if name == "reflection.models" {
         return Ok(
             json!({"models":MODELS.iter().map(|(id,label)|json!({"id":id,"label":label,"installed":lightcraft_engine::reflections::available_model(id)})).collect::<Vec<_>>() }),
@@ -31,12 +38,18 @@ pub fn command(app: &mut LightcraftApp, name: &str, p: &Value) -> Result<Value, 
             }
             let mut d = (*app.session.develop_of(id).ok_or("Photo missing")?).clone();
             let on = p.get("enabled").and_then(Value::as_bool).unwrap_or(!d.reflection.enabled);
-            if on
-                && (d.reflection.correction.is_empty()
-                    || p.get("quality").and_then(Value::as_u64).is_some_and(|q| q != d.reflection.quality as u64)
-                    || p.get("model").and_then(Value::as_str).is_some_and(|m| m != d.reflection.model))
-            {
-                return start(app, id, p);
+            if on {
+                let other = p.get("quality").and_then(Value::as_u64).is_some_and(|q| q != d.reflection.quality as u64)
+                    || p.get("model").and_then(Value::as_str).is_some_and(|m| m != d.reflection.model);
+                // An existing correction needs no model to switch on, only the same photo content.
+                let current = app.session.render_job(id, 384, 384, false, false).map(|j| lightcraft_engine::reflections::identity(j.source_key));
+                let fits = !d.reflection.correction.is_empty() && current.as_deref() == Some(d.reflection.source_key.as_str());
+                if !fits || other {
+                    if !fits && !d.reflection.correction.is_empty() && lightcraft_engine::reflections::installed_models().is_empty() {
+                        return Err(tr("The photo changed; calculate reflections again").into());
+                    }
+                    return start(app, id, p);
+                }
             }
             d.reflection.enabled = on;
             app.session.set_develop(id, d, "Reflection visibility").map_err(|e| e.to_string())?;
@@ -88,20 +101,26 @@ fn install(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             let source = std::path::Path::new(&path);
             let (m, bytes) = lightcraft_reflection_install(source)?;
             let target = root.join(&m);
-            if target.exists() {
+            if lightcraft_engine::reflections::available_model(&m) {
                 return Err("Reflection model already installed".into());
             }
             std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            // Exclusive directory creation; a failure never replaces another installation.
-            std::fs::create_dir(&target).map_err(|e| e.to_string())?;
+            // Written into a staging folder and renamed into place: an interrupted install leaves
+            // no half model behind that would block the next one.
+            let staging = root.join(format!(".installing-{m}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&staging);
             let result = (|| {
-                std::fs::write(target.join("model.safetensors"), bytes).map_err(|e| e.to_string())?;
-                std::fs::copy(source.join("manifest.json"), target.join("manifest.json")).map_err(|e| e.to_string())?;
+                std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
+                std::fs::write(staging.join("model.safetensors"), bytes).map_err(|e| e.to_string())?;
+                std::fs::copy(source.join("manifest.json"), staging.join("manifest.json")).map_err(|e| e.to_string())?;
+                // (a folder an older, interrupted install left without its manifest)
+                if target.exists() {
+                    std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                }
+                std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
                 Ok(m)
             })();
-            if result.is_err() {
-                let _ = std::fs::remove_dir_all(target);
-            }
+            let _ = std::fs::remove_dir_all(&staging);
             result
         },
         |app, ctx, result| match result {
@@ -128,14 +147,26 @@ fn start(app: &mut LightcraftApp, id: PhotoId, p: &Value) -> Result<Value, Strin
     if app.tasks.is_running(TASK) {
         return Err(tr("Wait for reflection removal to finish").into());
     }
-    let model = p.get("model").and_then(Value::as_str).unwrap_or(&app.reflection_model).to_string();
+    // A parameter left out keeps what this photo's correction used, then what the panel shows.
+    let stored = app.session.develop_of(id).map(|d| d.reflection.clone()).unwrap_or_default();
+    let model = p
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| lightcraft_engine::reflections::valid_model(&stored.model).then(|| stored.model.clone()))
+        .unwrap_or_else(|| app.reflection_model.clone());
     if !lightcraft_engine::reflections::available_model(&model) {
         return Err(tr("Install a reflection model first").into());
     }
-    let edge = p.get("quality").and_then(Value::as_u64).unwrap_or(app.reflection_quality as u64);
+    let edge = p
+        .get("quality")
+        .and_then(Value::as_u64)
+        .or_else(|| matches!(stored.quality, 384 | 768 | 1024).then_some(stored.quality as u64))
+        .unwrap_or(app.reflection_quality as u64);
     if !matches!(edge, 384 | 768 | 1024) {
         return Err("Invalid reflection quality".into());
     }
+    let dir = app.session.reflections_dir().ok_or("Reflection removal needs a library saved on disk")?;
     let job = app.session.render_job(id, edge as usize, edge as usize, false, false).ok_or("Photo cannot be loaded")?;
     app.reflection_model = model.clone();
     app.reflection_quality = edge as u32;
@@ -146,7 +177,7 @@ fn start(app: &mut LightcraftApp, id: PhotoId, p: &Value) -> Result<Value, Strin
         app,
         TASK,
         Some("reflection"),
-        move || lightcraft_engine::reflections::make(job.source, key, edge as u32, &model),
+        move || lightcraft_engine::reflections::make(job.source, key, edge as u32, &model, Some(&dir)),
         move |app, ctx, result| {
             if generation != app.session.library_generation() {
                 return;
@@ -163,7 +194,7 @@ fn start(app: &mut LightcraftApp, id: PhotoId, p: &Value) -> Result<Value, Strin
                     };
                     let mut d = (*d).clone();
                     // Recalculation keeps the user's chosen strength and protections.
-                    if !d.reflection.correction.is_empty() && !d.reflection.model.is_empty() {
+                    if !d.reflection.is_default() {
                         correction.amount = d.reflection.amount;
                         correction.limit_region = d.reflection.limit_region;
                         correction.left = d.reflection.left;
@@ -209,10 +240,8 @@ pub fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         app.reflection_quality = if matches!(d.reflection.quality, 384 | 768 | 1024) { d.reflection.quality } else { 768 };
         app.reflection_model = if lightcraft_engine::reflections::valid_model(&d.reflection.model) {
             d.reflection.model.clone()
-        } else if lightcraft_engine::reflections::available_model("dsrnet-l-nature") {
-            "dsrnet-l-nature".into()
         } else {
-            "dsrnet-s".into()
+            lightcraft_engine::reflections::installed_models().first().copied().unwrap_or("dsrnet-s").into()
         };
     }
     let available = lightcraft_engine::reflections::available_model(&app.reflection_model);
@@ -220,42 +249,28 @@ pub fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         let mut on = d.reflection.enabled;
-        let r = ui.add_enabled(!busy && (available || on), egui::Checkbox::new(&mut on, tr("Apply")));
+        // A calculated correction switches on and off without its model.
+        let r = ui.add_enabled(!busy && (available || ready || on), egui::Checkbox::new(&mut on, tr("Apply")));
         register(ui, "reflection:enabled", r.rect);
         register(ui, "reflection:apply", r.rect);
         if r.changed()
-            && let Err(e) = app.run("reflection.toggle", json!({"enabled":on,"quality":app.reflection_quality,"model":app.reflection_model}))
+            && let Err(e) = app.run(
+                "reflection.toggle",
+                if ready { json!({"enabled":on}) } else { json!({"enabled":on,"quality":app.reflection_quality,"model":app.reflection_model}) },
+            )
         {
             app.toast(ui.ctx(), e);
         }
-        ui.horizontal(|ui| {
-            ui.add_sized([58.0, 22.0], egui::Label::new(tr("Model")));
-            let label = MODELS.iter().find(|(id, _)| *id == app.reflection_model).map(|(_, name)| *name).unwrap_or("DSRNet-S");
-            let r = crate::widgets::combo_box("reflection-model").selected_text(label).show_ui(ui, |ui| {
-                for (id, name) in MODELS {
-                    let r = ui.selectable_value(&mut app.reflection_model, id.into(), name);
-                    register(ui, format!("reflection:model:{id}"), r.rect);
-                }
-            });
-            crate::widgets::name_combo(&r.response, tr("Model"));
-            register(ui, "reflection:model", r.response.rect);
-        });
-        ui.horizontal(|ui| {
-            ui.add_sized([58.0, 22.0], egui::Label::new(tr("Quality")));
-            let name = match app.reflection_quality {
-                384 => "Preview",
-                1024 => "High",
-                _ => "Standard",
-            };
-            let r = crate::widgets::combo_box("reflection-quality").selected_text(tr(name)).show_ui(ui, |ui| {
-                for (q, name) in [(384, "Preview"), (768, "Standard"), (1024, "High")] {
-                    let r = ui.selectable_value(&mut app.reflection_quality, q, tr(name));
-                    register(ui, format!("reflection:quality:{q}"), r.rect);
-                }
-            });
-            crate::widgets::name_combo(&r.response, tr("Quality"));
-            register(ui, "reflection:quality", r.response.rect);
-        });
+        // Registers `dropdown:reflection:model` and each item as `reflection:model:{id}`.
+        let models = MODELS.map(|(id, name)| (id, name, id));
+        let current = MODELS.iter().find(|(id, _)| *id == app.reflection_model).map_or("dsrnet-s", |(id, _)| *id);
+        if let Some(model) = crate::widgets::labeled_dropdown(ui, "reflection:model", "Model", "", &models, current) {
+            app.reflection_model = model.into();
+        }
+        let qualities = [(384u32, "Preview", "384"), (768, "Standard", "768"), (1024, "High", "1024")];
+        if let Some(q) = crate::widgets::labeled_dropdown(ui, "reflection:quality", "Quality", "", &qualities, app.reflection_quality) {
+            app.reflection_quality = q;
+        }
         if !available {
             ui.add(egui::Label::new(tr("Install a reflection model first")).wrap());
             ui.add(

@@ -13,10 +13,10 @@ mod run;
 mod ui_commands;
 
 pub use files::{confirm_delete, delete_in_album, reveal_label, show_in_folders_enabled};
+pub(crate) use run::resize_brush;
 pub use run::{parse_rgb, run_ui_command};
 pub use ui_commands::{LANGUAGE_COMMANDS, UI_COMMANDS, language_from_command, ui_commands};
 
-pub mod menu_level;
 pub mod menubar;
 
 /// (id, label, shortcut, menu path)
@@ -37,6 +37,8 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "dialog.slideshowExport" | "app.slideshowExport" => {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
         }
+        "photo.showInMap" => app.session.active().is_some(),
+        "panel.map" | "map.navigator" | "map.filterBar" | "map.legend" | "map.lock" => true,
         s if s.starts_with("panel.") || s.starts_with("tool.") || s.starts_with("section.") => app.session.active().is_some() || s == "panel.close",
         "app.export" | "dialog.export" | "dialog.createPreset" | "dialog.rename" | "dialog.captureTime" | "dialog.copySettings" => {
             app.session.active().is_some()
@@ -45,7 +47,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "photo.removeReflections" | "reflection.apply" => {
             app.session.active().is_some() && lightcraft_engine::reflections::available() && !app.tasks.is_running("Remove Reflections")
         }
-        "reflection.install" | "reflection.models" | "reflection.instructions" => !cfg!(target_arch = "wasm32"),
+        "reflection.install" | "reflection.models" | "reflection.instructions" | "reflection.clearUnused" => !cfg!(target_arch = "wasm32"),
         "reflection.reset" | "reflection.status" | "reflection.toggle" | "reflection.panel" => app.session.active().is_some(),
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
