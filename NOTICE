@@ -12,6 +12,12 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in assets/ATTRIBUTION.md.
 
+vendor/egui-wgpu contains the egui 0.37.0 renderer from Storytold revision 07c20531, with the
+HDR surface and display changes from commits 1248e05c and 19a95f8d. The source and shaders match
+the renderer tested on the three desktop platforms. The egui authors license it under MIT or
+Apache-2.0. The license texts are in vendor/egui-wgpu/. For the change history, see
+https://github.com/storytold/egui/pull/101.
+
 Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. The licence text is
 assets/fonts/OFL-Inter.txt in the source tree; release packages ship it beside NOTICE as
 OFL-Inter.txt (Windows installers include it in FONT-LICENCES.txt).

@@ -3169,7 +3169,7 @@ dependencies = [
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "bytemuck",
  "emath",
@@ -3202,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -3238,7 +3238,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "accesskit",
  "ahash",
@@ -3257,7 +3257,6 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
 dependencies = [
  "ahash",
  "ash",
@@ -3280,7 +3279,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -3305,7 +3304,7 @@ dependencies = [
 [[package]]
 name = "egui_extras"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "ahash",
  "egui",
@@ -3318,7 +3317,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3331,7 +3330,7 @@ dependencies = [
 [[package]]
 name = "egui_kittest"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "dify",
  "eframe",
@@ -3378,7 +3377,7 @@ dependencies = [
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "bytemuck",
 ]
@@ -3471,7 +3470,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -3497,7 +3496,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 dependencies = [
  "brotli",
  "brotli-decompressor 6.0.1",
@@ -11678,14 +11677,14 @@ dependencies = [
 [[patch.unused]]
 name = "egui_demo_lib"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 
 [[patch.unused]]
 name = "egui_inspection"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"
 
 [[patch.unused]]
 name = "egui_system_font_provider"
 version = "0.37.0"
-source = "git+https://github.com/AhmedKhan-GH/egui.git?rev=19a95f8de1406fe67ab6f1f6781f3f688884143d#19a95f8de1406fe67ab6f1f6781f3f688884143d"
+source = "git+https://github.com/storytold/egui.git?rev=07c20531f89717e461c0f387dd1f9649553f9321#07c20531f89717e461c0f387dd1f9649553f9321"

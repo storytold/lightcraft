@@ -7,8 +7,9 @@ native Wayland affects file drag and drop.
 
 ## Source Build
 
-Run `cargo build --locked -p lightcraft` in the LightCraft checkout. Cargo fetches the pinned
-egui renderer. Testers who use a prebuilt package only need the package for their operating system.
+Run `cargo build --locked -p lightcraft` in the LightCraft checkout. Cargo builds the HDR renderer
+from `vendor/egui-wgpu`. The other egui crates use LightCraft’s existing Storytold revision.
+Testers who use a prebuilt package only need the package for their operating system.
 
 ## Display Output
 
@@ -56,7 +57,8 @@ A screenshot clips highlights to SDR white. Check above-white output on the phys
 Use `0`, `off`, `false`, or `no` to disable it. The app ignores case and surrounding whitespace.
 Other values use the saved setting.
 
-The egui checkout also includes a GPU test that can run on an SDR display. Run
+The vendored source includes a GPU test that can run on an SDR display. In the matching egui
+source checkout at revision `19a95f8d`, run
 `cargo test --locked -p egui-wgpu --lib --features winit hdr_blit -- --nocapture`.
 The test reads pixels from the GPU after the final output transform. It checks SDR white
 and a brighter highlight in both scRGB and PQ. The output names the adapter if the test

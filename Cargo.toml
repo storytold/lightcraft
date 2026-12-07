@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+exclude = ["vendor/egui-wgpu"]
 
 [workspace.package]
 version = "0.22.0"
@@ -217,20 +218,24 @@ jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
-# HDR renderer based on the existing Storytold 0.37 pin.
+# Keep the egui family on LightCraft’s existing Storytold revision.
 [patch.crates-io]
-ecolor = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-emath = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-epaint = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-epaint_default_fonts = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui-winit = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui-wgpu = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_glow = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_extras = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_kittest = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_system_font_provider = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-eframe = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_demo_lib = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
-egui_inspection = { git = "https://github.com/AhmedKhan-GH/egui.git", rev = "19a95f8de1406fe67ab6f1f6781f3f688884143d" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
+egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+
+# eframe also depends on egui-wgpu from inside the egui Git workspace.
+[patch."https://github.com/storytold/egui.git"]
+egui-wgpu = { path = "vendor/egui-wgpu" }
