@@ -16,6 +16,8 @@ struct SurfaceState {
     output: Option<SurfaceOutput>,
     capture: Option<CaptureState>,
     pending_captures: Vec<egui::ScreenshotCallback>,
+    #[cfg(not(target_arch = "wasm32"))]
+    capture_wake: Option<Arc<web_time::Instant>>,
     checked_output: Option<web_time::Instant>,
     #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
     monitor: Option<winit::monitor::MonitorHandle>,
@@ -36,6 +38,47 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    fn request_next_paint(&mut self, ctx: &Context, viewport: ViewportId) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let now = web_time::Instant::now();
+        if let Some(at) = self.recreate_after.filter(|at| *at > now) {
+            ctx.request_repaint_after_for(at - now, viewport);
+            // eframe consumes the screenshot action on the first paint. An ordinary timed
+            // repaint of a hidden window only runs logic. Wake it with a paint action when due.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.pending_captures.is_empty() && self.capture_wake.as_deref() != Some(&at) {
+                let ticket = Arc::new(at);
+                let weak = Arc::downgrade(&ticket);
+                let ctx = ctx.clone();
+                match std::thread::Builder::new()
+                    .name("egui screenshot retry".into())
+                    .spawn(move || {
+                        std::thread::sleep(at.saturating_duration_since(web_time::Instant::now()));
+                        if weak.upgrade().is_some() {
+                            Self::request_capture_paint(&ctx, viewport);
+                        }
+                    }) {
+                    Ok(_) => self.capture_wake = Some(ticket),
+                    Err(err) => log::warn!("Could not schedule screenshot retry: {err}"),
+                }
+            }
+        } else if self.pending_captures.is_empty() {
+            ctx.request_repaint_of(viewport);
+        } else {
+            Self::request_capture_paint(ctx, viewport);
+        }
+    }
+
+    fn request_capture_paint(ctx: &Context, viewport: ViewportId) {
+        ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::RequestPaintWhileHidden);
+        if viewport != ViewportId::ROOT {
+            // The root logic pass dispatches commands for hidden secondary viewports too.
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
     fn select_output(
         &mut self,
         viewport: ViewportId,
@@ -560,6 +603,8 @@ impl Painter {
                 output: None,
                 capture: None,
                 pending_captures: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                capture_wake: None,
                 checked_output: None,
                 #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
                 monitor: None,
@@ -943,36 +988,21 @@ impl Painter {
         } else if tracks_hdr {
             surface_state.publish_output(render_state);
         }
-        let fresh_ui = std::mem::take(&mut surface_state.fresh_ui_needed);
-        if new_levels || fresh_ui {
-            if !surface_state.pending_captures.is_empty()
-                && surface_state.width > 0
-                && surface_state.height > 0
-            {
-                // eframe already consumed the one-shot screenshot command for this paint.
-                self.context.send_viewport_cmd_to(
-                    viewport_id,
-                    egui::ViewportCommand::RequestPaintWhileHidden,
-                );
-            } else {
-                self.context.request_repaint_of(viewport_id);
-            }
-        }
-        let Some(output) = surface_state.output.filter(|_| !new_levels && !fresh_ui) else {
+        let mut skip_frame = || {
             render_state.queue.submit([]);
             render_queue_guard.commands_submitted = true;
             let mut renderer = render_state.renderer.write();
             for id in textures_delta.free.drain() {
                 renderer.free_texture(&id);
             }
-            if surface_state.width > 0 && surface_state.height > 0 {
-                self.context
-                    .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
-            }
+        };
+        let fresh_ui = std::mem::take(&mut surface_state.fresh_ui_needed);
+        let Some(output) = surface_state.output.filter(|_| !new_levels && !fresh_ui) else {
+            surface_state.request_next_paint(&self.context, viewport_id);
+            skip_frame();
             return vsync_sec;
         };
-        let capture_data = std::mem::take(&mut surface_state.pending_captures);
-        let capture = !capture_data.is_empty();
+        let capture = !surface_state.pending_captures.is_empty();
         if tracks_hdr {
             self.context
                 .request_repaint_after_for(hdr::REFRESH_INTERVAL, viewport_id);
@@ -985,14 +1015,6 @@ impl Painter {
         };
         let transform_output = pq || white != 1.0 || output.format != render_state.target_format;
 
-        let user_cmd_bufs = render_state.renderer.write().update_buffers(
-            &render_state.device,
-            &render_state.queue,
-            &mut encoder,
-            clipped_primitives,
-            &screen_descriptor,
-        );
-
         let output_frame = {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
@@ -1002,9 +1024,8 @@ impl Painter {
             output_frame
         };
 
-        // `None` when there is no frame to present to. A capture is rendered to its own
-        // texture and copied back to the cpu, so it is served even then — that is how a hidden
-        // window, which the compositor gives no surface texture, is screenshotted at all.
+        // Occluded windows can capture offscreen. A lost or outdated surface must first
+        // select its output again so the UI uses the rendition for the current display.
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1013,36 +1034,48 @@ impl Painter {
                 Some(frame)
             }
             other => {
-                match (*self.config.on_surface_status)(&other) {
+                let action = (*self.config.on_surface_status)(&other);
+                match action {
                     SurfaceErrorAction::Reconfigure => {
-                        // Finish an offscreen capture with this frame's format. Choose the new
-                        // output and invalidate its capture pipeline together on the next paint.
                         surface_state.needs_reconfigure = true;
                         #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
                         {
                             surface_state.hdr = Default::default();
                         }
-                        if viewport_id == ViewportId::ROOT {
-                            *render_state.display_output.write() = Default::default();
-                        }
-                        self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::RecreateSurface => {
                         surface_state.output = None;
                         surface_state.recreate_after = Some(web_time::Instant::now());
-                        if viewport_id == ViewportId::ROOT {
-                            *render_state.display_output.write() = Default::default();
-                        }
-                        self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::SkipFrame => {}
                 }
-                if !capture {
+                let recover = !matches!(action, SurfaceErrorAction::SkipFrame);
+                if recover {
+                    if viewport_id == ViewportId::ROOT {
+                        *render_state.display_output.write() = Default::default();
+                    }
+                    surface_state.request_next_paint(&self.context, viewport_id);
+                }
+                if recover || !capture {
+                    skip_frame();
                     return vsync_sec;
                 }
                 None
             }
         };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            surface_state.capture_wake = None;
+        }
+        let capture_data = std::mem::take(&mut surface_state.pending_captures);
+        let user_cmd_bufs = render_state.renderer.write().update_buffers(
+            &render_state.device,
+            &render_state.queue,
+            &mut encoder,
+            clipped_primitives,
+            &screen_descriptor,
+        );
 
         let mut capture_buffer = None;
         {
