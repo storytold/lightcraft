@@ -343,11 +343,10 @@ fn export_items(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
 /// album that moves with it shows).
 fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     let cat = &app.session.catalog;
-    let mut folders: Vec<(u64, String)> = cat
-        .albums()
-        .filter(|f| f.folder && !is_within(app, f.id, a.id) && cat.album_move_would_loop(a.id, f.id).is_none())
-        .map(|f| (f.id.0, f.name.clone()))
-        .collect();
+    // (one search for every folder, not one per folder: the menu is drawn each frame it is open)
+    let loops_in = cat.album_move_loops_in(a.id);
+    let mut folders: Vec<(u64, String)> =
+        cat.albums().filter(|f| f.folder && !is_within(app, f.id, a.id) && !loops_in.contains(&f.id)).map(|f| (f.id.0, f.name.clone())).collect();
     folders.sort_by_key(|(_, n)| n.to_lowercase());
     submenu(ui, crate::i18n::tr("Move to"), None, true, |ui, _| {
         if entry("move", crate::i18n::tr("Top Level")).enabled(a.parent.is_some()).show(ui) {

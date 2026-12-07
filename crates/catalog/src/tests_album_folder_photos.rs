@@ -264,6 +264,40 @@ fn a_move_that_would_loop_names_the_smart_album() {
     assert_eq!(c.album_move_would_loop(AlbumId(999), trips), None);
 }
 
+/// Feature: Move to offers only folders a move can't make loop
+///   Scenario: Every folder an album or folder can't go into is found in one search
+///     Given folders Trips ⊃ Europe ⊃ Rome, and Other and Box
+///     And a smart album in Box limited to Trips
+///     And a smart album in Other that reaches Europe through another smart album
+///     When the folders each album or folder can't be moved into are asked at once
+///     Then each folder is in the answer exactly when moving there one folder at a time would loop
+///     And Rome is refused for the Trips view, Europe for Other, and Trips for Box
+#[test]
+fn the_folders_a_move_would_loop_in_are_found_at_once() {
+    let mut c = Catalog::new();
+    let trips = folder(&mut c, "Trips", None);
+    let europe = folder(&mut c, "Europe", Some(trips));
+    let rome = folder(&mut c, "Rome", Some(europe));
+    let other = folder(&mut c, "Other", None);
+    let boxed = folder(&mut c, "Box", None);
+    let view = smart(&mut c, "Trips view", Some(boxed), Filter { album: Some(trips), ..Default::default() });
+    album(&mut c, "Plain", Some(boxed), &[]);
+    let europe_view = smart(&mut c, "Europe view", None, Filter { album: Some(europe), ..Default::default() });
+    let tests_view: Filter =
+        serde_json::from_value(serde_json::json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": europe_view.0}]}})).unwrap();
+    smart(&mut c, "Through Europe view", Some(other), tests_view);
+    let folders: Vec<AlbumId> = c.albums().filter(|a| a.folder).map(|a| a.id).collect();
+    for id in c.albums().map(|a| a.id).chain([AlbumId(999)]) {
+        let refused = c.album_move_loops_in(id);
+        for f in &folders {
+            assert_eq!(refused.contains(f), c.album_move_would_loop(id, *f).is_some(), "album {} into folder {}", id.0, f.0);
+        }
+    }
+    assert!(c.album_move_loops_in(view).contains(&rome), "deep inside the folder it shows");
+    assert!(c.album_move_loops_in(other).contains(&europe), "a folder whose smart album reaches Europe through another");
+    assert!(c.album_move_loops_in(boxed).contains(&trips));
+}
+
 /// Two libraries asked in one pass (one's pass consulting the other): each folder's photos are
 /// its own library's, though the folders share an id.
 #[test]

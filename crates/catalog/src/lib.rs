@@ -660,10 +660,15 @@ impl Catalog {
     /// sidebar lists it: a parent that is no folder, or is gone, leads nowhere. Parents that lead
     /// round in a ring (a damaged library) end the search after one pass round it.
     fn album_is_within(&self, album: &Album, folder: AlbumId) -> bool {
+        self.album_is_within_any(album, |p| p == folder)
+    }
+
+    /// [`Self::album_is_within`] one of the folders `is_one` picks.
+    fn album_is_within_any(&self, album: &Album, is_one: impl Fn(AlbumId) -> bool) -> bool {
         let mut parent = album.parent;
         for _ in 0..=self.albums.len() {
             match parent {
-                Some(p) if p == folder => return true,
+                Some(p) if is_one(p) => return true,
                 Some(p) => match self.albums.get(&p) {
                     Some(between) if between.folder => parent = between.parent,
                     _ => return false,
@@ -714,6 +719,29 @@ impl Catalog {
             .find(|m| self.albums.get(m).and_then(|a| a.smart.as_deref()).is_some_and(|rules| self.smart_album_would_loop_in(rules, parent)))
     }
 
+    /// Every folder that album or folder `id` can't be moved into, as [`Self::album_move_would_loop`]
+    /// answers folder by folder, found in one search (what a Move to menu offers): the folders the
+    /// rules of the smart albums that move lead to, and the folders inside those.
+    pub fn album_move_loops_in(&self, id: AlbumId) -> std::collections::HashSet<AlbumId> {
+        let start: Vec<AlbumId> =
+            self.album_members(id).iter().filter_map(|m| self.albums.get(m)?.smart.as_deref()).flat_map(Filter::albums_tested).collect();
+        let mut reached = std::collections::HashSet::new();
+        self.album_search(start, |a| {
+            if self.albums.get(&a).is_some_and(|f| f.folder) {
+                reached.insert(a);
+            }
+            false
+        });
+        if reached.is_empty() {
+            return reached;
+        }
+        self.albums
+            .values()
+            .filter(|f| f.folder && (reached.contains(&f.id) || self.album_is_within_any(f, |p| reached.contains(&p))))
+            .map(|f| f.id)
+            .collect()
+    }
+
     /// The albums whose photos decide those of `a`: the albums a smart album tests, or the albums
     /// inside a folder.
     fn album_leads_to(&self, a: AlbumId) -> Vec<AlbumId> {
@@ -726,7 +754,7 @@ impl Catalog {
 
     /// Whether `found` holds for one of `start` or for an album they lead to
     /// ([`Self::album_leads_to`]); each album is looked at once.
-    fn album_search(&self, start: Vec<AlbumId>, found: impl Fn(AlbumId) -> bool) -> bool {
+    fn album_search(&self, start: Vec<AlbumId>, mut found: impl FnMut(AlbumId) -> bool) -> bool {
         let mut seen: std::collections::HashSet<AlbumId> = std::collections::HashSet::new();
         let mut next = start;
         while let Some(a) = next.pop() {
