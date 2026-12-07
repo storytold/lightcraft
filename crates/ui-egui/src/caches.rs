@@ -404,15 +404,16 @@ impl Caches {
     }
 
     /// [`Caches::album_counts`] for the `albums.list` command, with how far they are from the catalog and the clock as
-    /// they are now: the command answers at once from them (marking the albums that are behind), and never counts a
-    /// photo on the UI thread.
+    /// they are now, and whether the count of every photo that would bring them up to date failed (it isn't tried
+    /// again for the same library, catalog and minute): the command answers at once from them (marking the albums that
+    /// are behind as pending, or as failed), and never counts a photo on the UI thread.
     pub fn album_counts_for_list(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
         library: u64,
         now: &str,
         ctx: &egui::Context,
-    ) -> (std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>>, lightcraft_engine::CountsAge) {
+    ) -> (std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>>, lightcraft_engine::CountsAge, bool) {
         use lightcraft_engine::CountsAge;
         let counts = self.album_counts(cat, library, now, ctx);
         let (_, minute) = Self::album_clock(cat, now);
@@ -426,7 +427,10 @@ impl Caches {
             }
             _ => CountsAge::Behind,
         };
-        (counts, age)
+        let failed = age != CountsAge::Current
+            && self.album_recount.is_none()
+            && self.album_recount_failed.as_ref().is_some_and(|(l, r, m)| *l == library && *r == cat.revision && m == minute);
+        (counts, age, failed)
     }
 
     /// A count of every photo is running ([`Caches::album_counts`]).
@@ -499,6 +503,19 @@ impl Caches {
                 self.album_counts = Some(AlbumCounts { library, minute, tally, shown });
             }
             Err(_) => self.album_recount_failed = Some((library, revision, minute)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Caches {
+    /// The count of every photo under way fails, as one whose count panicked does (`guard::catch` makes that an
+    /// error); the next frame takes the failure.
+    pub(crate) fn fail_album_recount(&mut self) {
+        let (failed, done) = std::sync::mpsc::channel();
+        let _ = failed.send(Err("the count panicked".to_string()));
+        if let Some(job) = self.album_recount.as_mut() {
+            job.done = done;
         }
     }
 }

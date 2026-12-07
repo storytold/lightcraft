@@ -38,10 +38,12 @@ pub fn photo_summary(p: &Photo) -> Value {
 /// instead of overflowing the stack.
 const MAX_ALBUM_DEPTH: usize = 64;
 
-/// The counts [`album_json`] shows a smart album with, and how far they are from the catalog and the clock as they are now.
+/// The counts [`album_json`] shows a smart album with, how far they are from the catalog and the clock as they are now,
+/// and whether the count that would bring them up to date failed.
 struct AlbumCounts<'a> {
     counts: &'a HashMap<AlbumId, usize>,
     age: CountsAge,
+    failed: bool,
 }
 
 fn album_json(a: &Album, all: &[Album], counts: &AlbumCounts, cat: &lightcraft_catalog::Catalog, depth: usize) -> Value {
@@ -63,12 +65,15 @@ fn album_json(a: &Album, all: &[Album], counts: &AlbumCounts, cat: &lightcraft_c
     });
     if let Some(rules) = &a.smart {
         // Behind the catalog (an edit counted by every photo is under way), or behind the clock for an album whose rules
-        // ask about "the last N days": the count is the one before (0 before any), and the real one is being worked out.
-        v["countPending"] = json!(match counts.age {
+        // ask about "the last N days": the count is the one before (0 before any), and the real one is being worked out
+        // (pending), or failed to be and isn't tried again until the library changes (failed).
+        let behind = match counts.age {
             CountsAge::Current => false,
             CountsAge::ClockBehind => crate::filter_depends_on_clock(rules, cat),
             CountsAge::Behind => true,
-        });
+        };
+        v["countPending"] = json!(behind && !counts.failed);
+        v["countFailed"] = json!(behind && counts.failed);
         v["smart"] = json!(true);
         v["rules"] = serde_json::to_value(rules).unwrap_or_default();
         v["rulesText"] = json!(rules.describe_with(cat));
@@ -168,13 +173,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 .unwrap_or_default();
             Ok(json!({"exif": exif, "xmp": xmp}))
         }),
-        cmd!(read "albums.list", "List Albums", [], None, "{} → [{id, name, folder, count, cover, children, smart?, rules?, rulesText?, problems?, countPending?}] — a smart album's `count` comes from the counts kept (`countPending: true`: not of the catalog as it is now yet, the ones before or 0)", always, |s, _| {
+        cmd!(read "albums.list", "List Albums", [], None, "{} → [{id, name, folder, count, cover, children, smart?, rules?, rulesText?, problems?, countPending?, countFailed?}] — a smart album's `count` comes from the counts kept (`countPending: true`: not of the catalog as it is now yet, the ones before or 0; `countFailed: true`: counting it again failed, the ones before, not tried again until the library changes)", always, |s, _| {
             let all: Vec<Album> = s.catalog.albums().cloned().collect();
             // counted nowhere here when a window keeps the counts; else every album in one pass, so a smart album tested
             // by others is worked out once, and kept
             let (now, library) = ((s.clock)(), s.library_generation());
             let counted = s.album_counts.answer(&s.catalog, library, &now);
-            let counts = AlbumCounts { counts: &counted.counts, age: counted.age };
+            let counts = AlbumCounts { counts: &counted.counts, age: counted.age, failed: counted.failed };
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, &counts, &s.catalog, 0)).collect()))
         }),
         cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {

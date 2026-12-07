@@ -1,7 +1,7 @@
 //! `albums.list` answers at once from the counts the sidebar keeps: it never counts a smart album's photos on the UI
 //! thread (in a large library that is seconds in which the window doesn't answer). A count that isn't of the catalog
-//! as it is now is listed as pending (`countPending`), and the ones the sidebar follows through small edits are current
-//! at once.
+//! as it is now is listed as pending (`countPending`), or as failed (`countFailed`) once counting it again failed, and
+//! the ones the sidebar follows through small edits are current at once.
 
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,40 @@ fn a_new_minute_leaves_only_the_albums_asking_about_the_last_hour_pending() {
     assert_eq!(album(&done, recent)["count"], count_of(&app, recent));
     assert_eq!(app.caches.album_count_scans, 2, "every photo was counted again for the new minute");
     lightcraft_catalog::rules::set_now(None);
+}
+
+/// A count of every photo that fails is not tried again until the library changes, so the albums it would have
+/// brought up to date are listed as failed (`countFailed`, with the count before), not pending: a client that asks
+/// again until nothing is pending stops. The next change to the library counts every photo again.
+#[test]
+fn a_failed_count_is_listed_as_failed_and_not_pending_for_good() {
+    let mut app = app(3000);
+    let ctx = egui::Context::default();
+    let four = smart(&mut app, "Four stars or more", json!({"rating": 4}));
+    list(&mut app, &ctx);
+    let before = album(&settled(&mut app, &ctx, four), four)["count"].clone();
+
+    run(&mut app, "album.setRules", json!({"id": four, "rules": {"rating": 5}}));
+    let counting = list(&mut app, &ctx);
+    assert_eq!(album(&counting, four)["countPending"], true, "new rules: every photo is counted again: {counting:?}");
+    assert!(app.caches.album_recount.is_some(), "on the worker");
+    app.caches.fail_album_recount();
+
+    for _ in 0..3 {
+        let failed = list(&mut app, &ctx);
+        assert_eq!(album(&failed, four)["countPending"], false, "a count that failed is not pending: {failed:?}");
+        assert_eq!(album(&failed, four)["countFailed"], true, "it says the count failed: {failed:?}");
+        assert_eq!(album(&failed, four)["count"], before, "the count it had stays: {failed:?}");
+    }
+    assert_eq!(app.caches.album_count_scans, 2, "the failed count is not tried again for the same library");
+
+    run(&mut app, "library.select", json!({"ids": [2]}));
+    run(&mut app, "photo.rate", json!({"ids": [2], "rating": 5}));
+    let retried = list(&mut app, &ctx);
+    assert_eq!(album(&retried, four)["countFailed"], false, "a change to the library counts again: {retried:?}");
+    let done = settled(&mut app, &ctx, four);
+    assert_eq!(album(&done, four)["count"], count_of(&app, four));
+    assert_eq!(app.caches.album_count_scans, 3);
 }
 
 /// In a large library with many smart albums the answer comes in a fraction of the time it takes to count the albums

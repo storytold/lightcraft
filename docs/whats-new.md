@@ -15,9 +15,11 @@
   in which the window did not respond. It now answers at once from the counts the Albums list in the sidebar keeps.
   A smart album whose count is not of the library as it is now yet (new rules, an edit to many photos, a library just
   opened, or a new minute for an album asking about “the last N days”, itself or through an album it tests) has
-  `countPending: true`, with the count made before (0 if there is none); ask again a moment later. A script or MCP
-  client with no window (`lightcraft-cli run`, the headless MCP server) gets the counts counted once and kept, followed
-  through edits to a few photos instead of counted again with every call.
+  `countPending: true`, with the count made before (0 if there is none); ask again a moment later. If that count fails,
+  the album has `countFailed: true` instead of staying pending, so a script that waits for the counts can stop: the
+  app counts again once the library changes. A script or MCP client with no window (`lightcraft-cli run`, the headless
+  MCP server) gets the counts counted once and kept, followed through edits to a few photos instead of counted again
+  with every call.
 
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no

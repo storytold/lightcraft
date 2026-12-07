@@ -100,6 +100,35 @@ fn counts_a_window_offers_are_listed_with_nothing_counted_here() {
     assert_eq!(counts_and_flags(&mut s), [(2, false), (4, false)]);
 }
 
+/// Counts a window offers after its count of every photo failed won't catch up (the count isn't tried again until the
+/// library changes): the albums they are behind for are listed as failed with the count before, and none as pending.
+#[test]
+fn counts_whose_recount_failed_are_listed_as_failed_not_pending() {
+    let mut s = library(&[5, 1, 1, 4]);
+    s.clock = Box::new(|| "2026-09-30T12:00:00".to_string());
+    let good = smart(&mut s, "Good", json!({"rating": 4}));
+    let recent_rules = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": {"n": 1, "unit": "hours"}}]}});
+    let recent = smart(&mut s, "Recent", recent_rules);
+    let offered = Arc::new(std::collections::HashMap::from([(AlbumId(good), 7), (AlbumId(recent), 8)]));
+    let states = |s: &mut Session| -> Vec<(u64, bool, bool)> {
+        let list = s.execute("albums.list", &json!({})).unwrap();
+        let flag = |a: &Value, k: &str| a[k].as_bool().unwrap_or_else(|| panic!("no `{k}` in {a}"));
+        list.as_array().unwrap().iter().map(|a| (a["count"].as_u64().unwrap(), flag(a, "countPending"), flag(a, "countFailed"))).collect()
+    };
+
+    s.offer_failed_album_counts(offered.clone(), CountsAge::Behind);
+    assert_eq!(states(&mut s), [(7, false, true), (8, false, true)]);
+
+    // failed for this minute: only the album whose rules ask about the clock is behind
+    s.offer_failed_album_counts(offered.clone(), CountsAge::ClockBehind);
+    assert_eq!(states(&mut s), [(7, false, false), (8, false, true)]);
+
+    // counts that are current have nothing to fail
+    s.offer_failed_album_counts(offered, CountsAge::Current);
+    assert_eq!(states(&mut s), [(7, false, false), (8, false, false)]);
+    assert_eq!(s.album_counts.scans, 0, "nothing is counted for an offer");
+}
+
 /// "In the last hour" counts back from the session clock: the counts kept are of its minute, so an hour later they
 /// are counted again though the catalog didn't change.
 #[test]
@@ -116,5 +145,19 @@ fn counts_of_albums_asking_about_the_last_hour_follow_the_session_clock() {
     *now.lock().unwrap() = "2026-09-30T13:00:10".into();
     assert_eq!(listed(&mut s, recent)["count"], 0, "an hour later the photo is out of it");
     assert_eq!(s.album_counts.scans, 2);
+    lightcraft_catalog::rules::set_now(None);
+}
+
+/// Listing the albums without a window counts "in the last hour" back from the session clock, but leaves the clock
+/// other rules on this thread count back from as it was.
+#[test]
+fn listing_the_albums_leaves_the_rules_clock_as_it_was() {
+    let mut s = library(&[1]);
+    s.clock = Box::new(|| "2026-09-30T12:00:00".to_string());
+    let rules = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": {"n": 1, "unit": "hours"}}]}});
+    let recent = smart(&mut s, "Recent", rules);
+    lightcraft_catalog::rules::set_now(Some("2030-01-01T00:00:00".into()));
+    assert_eq!(listed(&mut s, recent)["count"], 1, "counted back from the session clock");
+    assert_eq!(lightcraft_catalog::rules::now(), "2030-01-01T00:00:00", "the rules clock is as it was");
     lightcraft_catalog::rules::set_now(None);
 }

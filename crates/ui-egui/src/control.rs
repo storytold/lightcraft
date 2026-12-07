@@ -352,14 +352,18 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
 /// [`LightcraftApp::run`], except that `albums.list` answers from the counts the sidebar keeps
 /// ([`crate::Caches::album_counts_for_list`]: counted on a worker thread, followed through small edits) instead of
 /// counting every smart album's photos here, on the UI thread, for as long as the library takes. Counts not ready
-/// are listed as pending (`countPending`).
+/// are listed as pending (`countPending`), or as failed (`countFailed`) when counting them again failed.
 fn run_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     if id != "albums.list" {
         return app.run(id, params);
     }
     let now = (app.session.clock)();
-    let (counts, age) = app.caches.album_counts_for_list(&app.session.catalog, app.session.library_generation(), &now, ctx);
-    app.session.offer_album_counts(counts, age);
+    let (counts, age, failed) = app.caches.album_counts_for_list(&app.session.catalog, app.session.library_generation(), &now, ctx);
+    if failed {
+        app.session.offer_failed_album_counts(counts, age);
+    } else {
+        app.session.offer_album_counts(counts, age);
+    }
     let r = app.run(id, params);
     app.session.withdraw_album_counts();
     r

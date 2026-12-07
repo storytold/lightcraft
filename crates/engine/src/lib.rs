@@ -567,10 +567,17 @@ impl Session {
 
     /// The next `albums.list` answers with `counts` and counts nothing itself: a window that keeps the albums' counts
     /// (counted off its UI thread) offers them with how far they are from the catalog and the clock as they are now,
-    /// and `albums.list` marks the smart albums whose count is behind as pending.
+    /// and `albums.list` marks the smart albums whose count is behind as pending (being counted again).
     /// [`Session::withdraw_album_counts`] takes the offer back once the command has run.
     pub fn offer_album_counts(&mut self, counts: Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>>, age: CountsAge) {
-        self.album_counts.offer(counts, age);
+        self.album_counts.offer(counts, age, false);
+    }
+
+    /// [`Session::offer_album_counts`] when the window's count of every photo that would bring `counts` up to date
+    /// failed and isn't tried again until the library changes: `albums.list` marks the smart albums whose count is
+    /// behind as failed instead of pending, so a client waiting for them can stop.
+    pub fn offer_failed_album_counts(&mut self, counts: Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>>, age: CountsAge) {
+        self.album_counts.offer(counts, age, true);
     }
 
     /// Take back what [`Session::offer_album_counts`] offered, if `albums.list` didn't use it.

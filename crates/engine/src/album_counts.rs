@@ -29,10 +29,12 @@ pub enum CountsAge {
     Behind,
 }
 
-/// Counts, and how current they are.
+/// Counts, how current they are, and whether the count that would bring them up to date failed (a window doesn't
+/// count again until the library changes, so counts behind then stay behind: they aren't pending).
 pub(crate) struct Answer {
     pub counts: Counts,
     pub age: CountsAge,
+    pub failed: bool,
 }
 
 /// The counts a session keeps for `albums.list`.
@@ -58,9 +60,10 @@ struct Kept {
 }
 
 impl AlbumCounts {
-    /// `albums.list` takes `counts` next, `age` being how far they are from the catalog and the clock as they are now.
-    pub fn offer(&mut self, counts: Counts, age: CountsAge) {
-        self.offered = Some(Answer { counts, age });
+    /// `albums.list` takes `counts` next, `age` being how far they are from the catalog and the clock as they are now,
+    /// and `failed` whether the count that would bring them up to date failed.
+    pub fn offer(&mut self, counts: Counts, age: CountsAge, failed: bool) {
+        self.offered = Some(Answer { counts, age, failed });
     }
 
     /// Nothing is offered any more.
@@ -75,10 +78,21 @@ impl AlbumCounts {
         }
         let relative = cat.albums().any(|a| a.smart.as_ref().is_some_and(|f| f.depends_on_now()));
         let minute = if relative { crate::clock_minute(now) } else { "" };
-        if relative {
-            // "in the last N days" counts back from the session clock, as in the grid
-            lightcraft_catalog::rules::set_now(Some(now.to_string()));
-        }
+        let kept = if relative {
+            // "in the last N days" counts back from the session clock, as in the grid; the clock other rules on this
+            // thread count back from is left as it was
+            lightcraft_catalog::rules::with_now(Some(now.to_string()), || self.follow_or_count(cat, library, minute))
+        } else {
+            self.follow_or_count(cat, library, minute)
+        };
+        let counts = kept.shown.clone();
+        self.kept = Some(kept);
+        Answer { counts, age: CountsAge::Current, failed: false }
+    }
+
+    /// The counts kept, followed up to `cat` when they are of this library and minute and the edits since were to a
+    /// photo or a few, else every photo counted again.
+    fn follow_or_count(&mut self, cat: &Catalog, library: u64, minute: &str) -> Kept {
         let followed = self.kept.take().filter(|k| k.library == library && k.minute == minute).and_then(|mut k| {
             if k.tally.revision() == cat.revision {
                 return Some(k);
@@ -88,14 +102,11 @@ impl AlbumCounts {
                 k
             })
         });
-        let kept = followed.unwrap_or_else(|| {
+        followed.unwrap_or_else(|| {
             self.scans += 1;
             let tally = AlbumTally::of(cat);
             let shown = Arc::new(tally.counts().clone());
             Kept { library, minute: minute.to_string(), tally, shown }
-        });
-        let counts = kept.shown.clone();
-        self.kept = Some(kept);
-        Answer { counts, age: CountsAge::Current }
+        })
     }
 }
