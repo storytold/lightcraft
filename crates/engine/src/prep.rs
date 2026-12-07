@@ -353,8 +353,10 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
 /// and each photo's view-preview key, which holds everything its preview is made from (its develop
 /// settings, camera and lens profiles, denoised picture, decoder and renderer). A photo edited, or
 /// rendered differently, since the build gives another value, so the view is gone over again.
-/// Worked out when a build would start (once per view), from what the photos are then.
-fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
+/// Worked out when a build would start (once per view), from what the photos are then. AI Defringe
+/// counts by the correction a photo uses (its model, content and lens profile), not by whether it
+/// is in memory now as the renderer's key does: a correction let go of from memory isn't a change.
+pub(crate) fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
     // (most photos share their settings: each shared value is hashed once)
     let mut settings: std::collections::HashMap<*const lightcraft_develop::DevelopSettings, u64> = std::collections::HashMap::new();
     let mut h = lightcraft_preview::Hasher128::new();
@@ -363,7 +365,7 @@ fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
         h.u64(*id);
         let Some(p) = s.catalog.photo(PhotoId(*id)) else { continue };
         let hash = *settings.entry(Arc::as_ptr(&p.develop)).or_insert_with(|| p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop));
-        let key = s.view_key_with(p, true, hash);
+        let key = s.view_key_defringed(p, true, hash, s.aidefringe_identity(p));
         h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
     }
     h.finish().0 as u64
@@ -524,6 +526,9 @@ impl Session {
         // a view a build finished on in an earlier session, whose previews are still there: nothing
         // to go over (issue #5138)
         let edge = crate::cmd::previews::standard_edge(self);
+        // (the installed defringe model read first, as a render would: a session that hasn't
+        // looked yet doesn't take the photos' corrections for changed)
+        self.aidefringe_refresh(false);
         let marker = Prepared { view: prepared_marker(self, sig, &ids), edge };
         // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
         let focus = (want.scope != Scope::Marked || marked(self, at)).then_some(at);
