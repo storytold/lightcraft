@@ -372,14 +372,18 @@ impl CapturedFrame {
                         [color[0], color[1], color[2], color[3]]
                     };
                     let pixel = if format.is_srgb() && a != 0 && a != 255 {
-                        use epaint::ecolor::{Rgba, linear_f32_from_gamma_u8 as linear};
-                        Rgba::from_rgba_premultiplied(
-                            linear(r),
-                            linear(g),
-                            linear(b),
-                            f32::from(a) / 255.0,
-                        )
-                        .into()
+                        use epaint::ecolor::{gamma_u8_from_linear_f32, linear_f32_from_gamma_u8};
+                        let alpha = f32::from(a) / 255.0;
+                        let covered_white = gamma_u8_from_linear_f32(alpha);
+                        // A quantized sRGB sample of covered white can decode slightly above alpha.
+                        let rgb = [r, g, b].map(|c| {
+                            if c == covered_white {
+                                alpha
+                            } else {
+                                linear_f32_from_gamma_u8(c)
+                            }
+                        });
+                        linear_pixel_to_color32(rgb, alpha)
                     } else {
                         epaint::Color32::from_rgba_premultiplied(r, g, b, a)
                     };
@@ -408,8 +412,23 @@ fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
             .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         f16_to_f32(bits).clamp(0.0, 1.0)
     };
-    epaint::ecolor::Rgba::from_rgba_premultiplied(channel(0), channel(2), channel(4), channel(6))
-        .into()
+    linear_pixel_to_color32([channel(0), channel(2), channel(4)], channel(6))
+}
+
+// Match the SDR presentation shader: light above the channel's covered white is additive.
+fn linear_pixel_to_color32(rgb: [f32; 3], alpha: f32) -> epaint::Color32 {
+    use epaint::ecolor::{gamma_from_linear, linear_u8_from_linear_f32 as byte};
+    let [r, g, b] = rgb.map(|value| {
+        let gamma = if alpha == 0.0 || alpha == 1.0 {
+            gamma_from_linear(value)
+        } else if value < alpha {
+            gamma_from_linear(value / alpha) * alpha
+        } else {
+            alpha + gamma_from_linear((value - alpha) / (1.0 - alpha)) * (1.0 - alpha)
+        };
+        byte(gamma)
+    });
+    epaint::Color32::from_rgba_premultiplied(r, g, b, byte(alpha))
 }
 
 /// The value of an IEEE 754 half float.
@@ -660,8 +679,8 @@ mod tests {
                 epaint::ColorImage::new(
                     [2, 1],
                     vec![
-                        epaint::Color32::from_rgb_additive(128, 128, 128),
-                        epaint::Color32::from_gray(128),
+                        epaint::Color32::from_rgb_additive(128, 255, 128),
+                        epaint::Color32::from_rgb(128, 255, 128),
                     ],
                 ),
                 filtering,
@@ -754,15 +773,21 @@ mod tests {
                 image.pixels[1],
                 epaint::Color32::from_rgb_additive(128, 128, 128)
             );
+            // The filtered green channel contains more light than half-covered white.
+            // Red and blue fit in the covered portion of the same pixel.
+            let midpoint = image.pixels[2].to_array();
+            for (actual, expected) in midpoint.into_iter().zip([88, 255, 88, 128]) {
+                assert!(actual.abs_diff(expected) <= 1, "{format:?}: {midpoint:?}");
+            }
             return;
         }
-        for (pixel, expected) in image.pixels.iter().zip([188, 128, 128, 0]) {
+        for (i, (pixel, expected)) in image.pixels.iter().zip([188, 128, 128, 0]).enumerate() {
             let [red, green, blue, alpha] = pixel.to_array();
             assert_eq!(alpha, 255);
             assert!(
-                [red, green, blue]
-                    .iter()
-                    .all(|channel| channel.abs_diff(expected) <= tolerance),
+                red.abs_diff(expected) <= tolerance
+                    && green.abs_diff(if i == 2 { 255 } else { expected }) <= tolerance
+                    && blue.abs_diff(expected) <= tolerance,
                 "{format:?}: {pixel:?} vs {expected}"
             );
         }
