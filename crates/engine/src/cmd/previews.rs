@@ -749,11 +749,18 @@ fn smart_cancellations(jobs: &[SmartJob], action: SmartAction) -> Vec<Arc<Atomic
 #[cfg(not(target_arch = "wasm32"))]
 fn discard_smart_preview(dir: &std::path::Path, path: std::path::PathBuf) -> bool {
     let mut writers = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = crate::smart::existing_file_path(dir, path.clone());
+    let removed = match std::fs::remove_file(existing) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return false,
+    };
+    // A failed removal must leave Refresh alive to finish or keep the scan pending. Once the
+    // file is gone, cancel every older writer under the same lock so it cannot recreate it.
     if let Some(writer) = writers.remove(&path) {
         writer.cancel();
     }
-    let path = crate::smart::existing_file_path(dir, path);
-    std::fs::remove_file(path).is_ok()
+    removed
 }
 
 /// What Build / Discard Smart Previews did.
@@ -1396,6 +1403,69 @@ mod smart_provenance_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn failed_discard_during_refresh_never_marks_a_stale_proxy_checked() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        for readable in [false, true] {
+            let dir = Cleanup(temp(if readable { "failed-discard-online" } else { "failed-discard-offline" }).unwrap());
+            let path = dir.0.join("target.lcsp");
+            let bytes = crate::smart::encode(&lightcraft_raster::Rgb32f::new(32, 24), None).unwrap();
+            let start = b"LCSP1\n".len();
+            let nl = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
+            let mut header: serde_json::Value = serde_json::from_slice(&bytes[start..nl]).unwrap();
+            header["look_version"] = serde_json::json!(0);
+            let mut stale = bytes[..start].to_vec();
+            stale.extend_from_slice(header.to_string().as_bytes());
+            stale.extend_from_slice(&bytes[nl..]);
+            std::fs::write(&path, &stale).unwrap();
+            assert!(crate::smart::is_stale(&path));
+            let target = path.clone();
+            let folder = dir.0.clone();
+            let first = AtomicBool::new(true);
+            let mut session = crate::Session::new();
+            session.media.file_loader = Some(Arc::new(move |_, _, _| {
+                if first.swap(false, Ordering::Relaxed) {
+                    // A temporary directory makes unlink fail on every platform. Restore the
+                    // original proxy before decoding resumes, as after a transient file lock.
+                    let backup = target.with_extension("saved");
+                    std::fs::rename(&target, &backup).unwrap();
+                    std::fs::create_dir(&target).unwrap();
+                    assert!(!super::discard_smart_preview(&folder, target.clone()));
+                    std::fs::remove_dir(&target).unwrap();
+                    std::fs::rename(backup, &target).unwrap();
+                }
+                if readable { Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default())) } else { Err("original is offline".into()) }
+            }));
+            let origin = Source::File { path: dir.0.join("original.arw").to_string_lossy().into_owned() };
+            let refresh = |session: &mut crate::Session| {
+                let jobs = [PhotoId(1), PhotoId(2)]
+                    .into_iter()
+                    .map(|id| {
+                        let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
+                        (id, path.clone(), Some(source), Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })
+                    })
+                    .collect();
+                super::refresh_stale(&dir.0, jobs, &PreviewCache::memory(1 << 20), &Default::default());
+            };
+            refresh(&mut session);
+            assert_eq!(crate::smart::look_checked(&dir.0), readable, "an unrefreshed proxy must keep the opening scan pending");
+            assert_eq!(crate::smart::source_checked(&dir.0), readable, "neither completion marker may hide the pending proxy");
+            assert_eq!(crate::smart::is_stale(&path), !readable);
+            if !readable {
+                assert_eq!(std::fs::read(&path).unwrap(), stale, "the offline proxy remains usable");
+                session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))));
+                refresh(&mut session);
+                assert!(!crate::smart::is_stale(&path));
+                assert!(crate::smart::look_checked(&dir.0) && crate::smart::source_checked(&dir.0), "a later successful refresh completes the scan");
+            }
+        }
     }
 
     #[test]
