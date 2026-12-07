@@ -304,9 +304,6 @@ struct BufferPadding {
 
 /// One `Rgba16Float` pixel (little-endian, linear, premultiplied) as a gamma-encoded
 /// [`epaint::Color32`]; values outside `0..=1` (HDR highlights) are clipped.
-///
-/// Gamma-encoding premultiplied channels is exact only for opaque pixels (encoding and
-/// premultiplying don't commute otherwise). That's fine here: window captures are opaque.
 fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
     let channel = |i: usize| {
         let bits = px
@@ -314,13 +311,7 @@ fn linear_f16_to_color32(px: &[u8]) -> epaint::Color32 {
             .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         f16_to_f32(bits).clamp(0.0, 1.0)
     };
-    let gamma = epaint::ecolor::gamma_u8_from_linear_f32;
-    epaint::Color32::from_rgba_premultiplied(
-        gamma(channel(0)),
-        gamma(channel(2)),
-        gamma(channel(4)),
-        epaint::ecolor::linear_u8_from_linear_f32(channel(6)),
-    )
+    epaint::ecolor::Rgba::from_rgba_premultiplied(channel(0), channel(2), channel(4), channel(6)).into()
 }
 
 /// The value of an IEEE 754 half float.
@@ -540,6 +531,10 @@ mod tests {
         assert_eq!(
             linear_f16_to_color32(&px(0x3800, 0x3800, 0x3800, 0x3c00)).r(),
             188
+        );
+        assert_eq!(
+            linear_f16_to_color32(&px(0x3800, 0x3800, 0x3800, 0x3800)),
+            epaint::Color32::from_white_alpha(128)
         );
         // a short slice reads as missing channels instead of panicking
         assert_eq!(

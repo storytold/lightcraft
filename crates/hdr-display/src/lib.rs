@@ -278,7 +278,7 @@ impl HdrPresenter for HdrDisplay {
             return false;
         }
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let headroom = self.headroom().unwrap_or(0.0);
+        let Some(headroom) = self.headroom().filter(|h| *h > 1.0) else { return false };
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
             Callback { binding: Default::default(), size, pixels: pixels.clone(), headroom, rect },
