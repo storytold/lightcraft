@@ -457,10 +457,11 @@ impl SidecarData {
         }
         if other.regions.is_some() {
             self.regions = other.regions;
+            // what describes the regions goes with them: a replacement that states no size or orientation must not
+            // be turned by the earlier packet's
             self.stored_regions = other.stored_regions;
-            if other.stored_regions {
-                self.regions_drawn_on = other.regions_drawn_on;
-            }
+            self.regions_drawn_on = other.regions_drawn_on;
+            self.orientation = other.orientation;
         }
         if other.captured.is_some() {
             self.captured = other.captured;
@@ -1458,6 +1459,21 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// Replacing the regions replaces what describes them too: a packet with no size or orientation of its own
+    /// (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
+    #[test]
+    fn replacing_regions_drops_the_earlier_packets_size_and_orientation() {
+        let mut base = super::SidecarData {
+            regions: Some(Vec::new()),
+            regions_drawn_on: Some((32.0, 24.0)),
+            orientation: Some(lightcraft_meta::Orientation::Rotate90),
+            ..Default::default()
+        };
+        base.override_with(super::SidecarData { regions: Some(Vec::new()), ..Default::default() });
+        assert!(base.regions_drawn_on.is_none());
+        assert!(base.orientation.is_none());
+    }
+
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips
     /// and a JPEG's Exif other long segments, so the orientation can be past the first [`super::ORIENTATION_SPAN`] of
     /// the file. Every file gives what the import gives reading it whole: Exif over XMP wherever each is, a WebP's last
