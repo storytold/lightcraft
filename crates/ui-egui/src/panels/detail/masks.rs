@@ -106,7 +106,7 @@ fn region_body_drag(
 /// just outside its right edge (its left edge, when the right one is at the edge of the view), so a small box can
 /// still be removed without first making it larger. When neither side has room, it goes inside the box, left of the
 /// right-edge handles. Wherever that is, the × is then moved into view, so a box whose corner is scrolled out of view
-/// can still be removed.
+/// can still be removed, and stepped off any handle that move put it on.
 fn remove_button(rect: Rect, clip: Rect) -> Rect {
     let size = vec2(16.0, 16.0);
     let c = if rect.width() >= 66.0 && rect.height() >= 66.0 {
@@ -120,11 +120,22 @@ fn remove_button(rect: Rect, clip: Rect) -> Rect {
     };
     // (2 px from the view's edge; a view too small for it keeps it at its top left)
     let inset = size / 2.0 + vec2(2.0, 2.0);
-    let c = pos2(
-        c.x.clamp(clip.left() + inset.x, (clip.right() - inset.x).max(clip.left() + inset.x)),
-        c.y.clamp(clip.top() + inset.y, (clip.bottom() - inset.y).max(clip.top() + inset.y)),
-    );
-    Rect::from_center_size(c, size)
+    let (lo, hi) = (clip.min + inset, (clip.max - inset).max(clip.min + inset));
+    let c = c.clamp(lo, hi);
+    // kept in view, it can land on a handle of a box running past the view's edge: it then steps just past that
+    // handle, to the first side that keeps it in view and clear of every handle
+    let handles: Vec<Rect> = handle_rects(rect).collect();
+    let clear = |c: Pos2| !handles.iter().any(|h| h.intersects(Rect::from_center_size(c, size)));
+    if clear(c) {
+        return Rect::from_center_size(c, size);
+    }
+    let fits = |c: Pos2| c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y;
+    let stepped = handles.iter().filter(|h| h.intersects(Rect::from_center_size(c, size))).find_map(|h| {
+        [pos2(h.left() - inset.x, c.y), pos2(h.right() + inset.x, c.y), pos2(c.x, h.top() - inset.y), pos2(c.x, h.bottom() + inset.y)]
+            .into_iter()
+            .find(|&c| fits(c) && clear(c))
+    });
+    Rect::from_center_size(stepped.unwrap_or(c), size)
 }
 
 /// Where a box's resize handles are hit.
@@ -1317,6 +1328,10 @@ mod region_drag_tests {
             Rect::from_min_max(pos2(100.0, 100.0), pos2(166.0, 166.0)),
             Rect::from_min_max(pos2(200.0, -100.0), pos2(700.0, 300.0)),
             Rect::from_min_max(pos2(-300.0, -300.0), pos2(700.0, 700.0)),
+            // its top edge near the view's bottom and its middle near the view's right: kept in view, the corner's ×
+            // would land on the top-middle handle
+            Rect::from_min_max(pos2(-100.0, 390.0), pos2(890.0, 1000.0)),
+            Rect::from_min_max(pos2(-100.0, -600.0), pos2(890.0, 8.0)),
         ] {
             let x = remove_button(b, clip);
             assert!(clip.contains_rect(x), "{b:?}");
