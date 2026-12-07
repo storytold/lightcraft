@@ -17,7 +17,6 @@ struct SurfaceState {
     capture: Option<CaptureState>,
     pending_captures: Vec<egui::ScreenshotCallback>,
     checked_output: Option<web_time::Instant>,
-    #[cfg(windows)]
     monitor: Option<winit::monitor::MonitorHandle>,
     fresh_ui_needed: bool,
     surface: wgpu::Surface<'static>,
@@ -557,7 +556,6 @@ impl Painter {
                 capture: None,
                 pending_captures: Vec::new(),
                 checked_output: None,
-                #[cfg(windows)]
                 monitor: None,
                 fresh_ui_needed: false,
                 surface,
@@ -875,12 +873,15 @@ impl Painter {
             }
         }
 
-        #[cfg(windows)]
         if render_state.hdr_scene {
             let monitor = window.current_monitor();
             if surface_state.monitor != monitor {
                 surface_state.monitor = monitor;
                 surface_state.checked_output = None;
+                #[cfg(not(windows))]
+                {
+                    surface_state.hdr.last_read = None;
+                }
             }
         }
 
@@ -917,9 +918,13 @@ impl Painter {
             .output
             .and_then(|o| o.space)
             .is_some_and(|space| {
-                surface_state
-                    .hdr
-                    .refresh(window, &surface_state.surface, render_state, space)
+                surface_state.hdr.refresh(
+                    window,
+                    surface_state.monitor.as_ref(),
+                    &surface_state.surface,
+                    render_state,
+                    space,
+                )
             });
         if new_levels {
             // Keep the last frame visible until the next paint installs the matching metadata.

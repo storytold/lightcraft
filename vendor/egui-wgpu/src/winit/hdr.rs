@@ -13,7 +13,7 @@ pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct WindowHdr {
     #[cfg(not(windows))]
-    last_read: Option<Instant>,
+    pub(super) last_read: Option<Instant>,
     pub(super) headroom: Option<f32>,
     /// SDR white in scRGB units, or in nits for a PQ surface.
     pub(super) white: f32,
@@ -56,6 +56,7 @@ impl WindowHdr {
     pub(super) fn refresh(
         &mut self,
         _window: &std::sync::Arc<winit::window::Window>,
+        _monitor: Option<&winit::monitor::MonitorHandle>,
         _surface: &wgpu::Surface<'_>,
         _render: &RenderState,
         space: wgpu::SurfaceColorSpace,
@@ -86,7 +87,7 @@ impl WindowHdr {
             let levels = self
                 .wayland
                 .as_mut()
-                .and_then(|query| query.read(_window.current_monitor().map(|m| m.native_id())));
+                .and_then(|query| query.read(_monitor.map(|m| m.native_id())));
             (
                 levels.and_then(|l| l.headroom()),
                 levels.map(|l| l.white as f32),
