@@ -739,11 +739,24 @@ fn the_settings_page_does_not_move_when_the_slide_preview_finishes_rendering() {
 fn a_click_on_a_control_scrolled_out_of_the_settings_page_is_refused() {
     // A compact window leaves the lower controls of the Slideshow settings page outside the
     // scrolled page room, but they are still laid out and registered.
-    let mut h = grid_sized([1000.0, 560.0]);
+    let fixture = SyntheticLibrary::new("slideshow-clipped-control");
+    let mut h = Headless::new(fixture.app(), [1000.0, 560.0], 1.0);
+    let preview = h.app.session.active().expect("there is a photo for the real preview");
     run(&mut h, "view.slideshowOptions", json!({}));
-    assert!(h.settle(SETTLE), "the settings page settles");
-    let target = latest_widget_rect(&h, "check:settings.slideshowRandom").expect("the checkbox is registered");
-    let hit = crate::control::widget_hit(&h.app, "check:settings.slideshowRandom").expect("the checkbox has an egui hit owner");
+    let checkbox = "check:settings.slideshowRandom";
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        renderer
+            .textures
+            .get(&Slot::SlidePreview)
+            .is_some_and(|texture| texture.photo == preview && Some(texture.key) == renderer.wanted(Slot::SlidePreview))
+            && !renderer.is_pending(Slot::SlidePreview)
+            && latest_widget_rect(h, checkbox).is_some()
+            && crate::control::widget_hit(&h.app, checkbox).is_some()
+    };
+    assert!(h.step_until(SETTLE, ready), "the preview and checkbox are laid out: {:?}", h.app.renderer.pending_slots());
+    let target = latest_widget_rect(&h, checkbox).expect("the checkbox is registered");
+    let hit = crate::control::widget_hit(&h.app, checkbox).expect("the checkbox has an egui hit owner");
     assert!(
         !crate::control::widget_target_visible(&h.view.ctx, Some(hit), target.center()),
         "the random-order checkbox is clipped out of the page: {target:?}"

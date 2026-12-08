@@ -2846,6 +2846,52 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     assert!(deleted(&h));
 }
 
+/// In Recently Deleted, the Delete key deletes the selected photos permanently, as the menus' Delete
+/// Permanently does there, with "Confirm before moving photos to Recently Deleted" on or off. It used
+/// to ask to move them to Recently Deleted, where they already were, and then do nothing (#4425).
+/// One Undo brings them back. A selection that holds a photo of the library too, with Recently Deleted
+/// or another view on screen, is moved as anywhere else: nothing of it is deleted permanently.
+#[test]
+fn the_delete_key_in_recently_deleted_deletes_permanently() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (photos, live) = (all[..3].to_vec(), all[3]);
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless, i: usize| h.app.session.catalog.photo(photos[i]).is_some_and(|p| p.deleted);
+
+    // (the setting, the photos selected, the one left alone)
+    for (confirm, pair, other) in [(true, [0, 1], 2), (false, [1, 2], 0)] {
+        h.app.ui.settings.confirm_delete = confirm;
+        exec(&mut h, "library.select", json!({"ids": pair.map(|i| ids[i])}));
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
+        assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
+        assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
+        exec(&mut h, "edit.undo", json!({}));
+        assert!(pair.iter().all(|&i| in_trash(&h, i)), "one Undo brings them back to Recently Deleted (confirm {confirm})");
+    }
+
+    // a photo of the library in the selection, with Recently Deleted or All Photos on screen: Delete
+    // asks to move photos to Recently Deleted as anywhere else, and deletes nothing permanently
+    h.app.ui.settings.confirm_delete = true;
+    for kind in ["recentlyDeleted", "all"] {
+        exec(&mut h, "library.source", json!({"kind": kind}));
+        exec(&mut h, "library.select", json!({"ids": [ids[0], live.0]}));
+        assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 2 }), "the move asks ({kind})");
+        h.request("ui.dialog.cancel", json!({}), T);
+        assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
+        assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
+    }
+}
+
 /// New Album's "Include selected photos" (as in Lightroom): on by default; unticked, the new album
 /// starts empty; with nothing selected the option isn't shown, and a folder never has it.
 #[test]
