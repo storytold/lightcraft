@@ -395,7 +395,7 @@ fn rotated_locked_edges_reach_the_largest_fitting_crop() {
                 Bottom => near(g.rect.y0, r.y0),
                 Left => near(g.rect.x1, r.x1),
                 Right => near(g.rect.x0, r.x0),
-                _ => unreachable!(),
+                _ => false,
             };
             assert!(anchored, "{hd:?}: {:?}", g.rect);
             assert!(g.rect.width() >= r.width() - EPS, "{hd:?} {angle}: {:?} should reach {r:?}", g.rect);
