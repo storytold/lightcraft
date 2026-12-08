@@ -335,8 +335,8 @@ tables are not read.
 ## Profiles: camera profiles (`.dcp`)
 
 The same command (and File ▸ Import Profiles & Presets…, drag & drop) reads DNG Camera Profiles — the user's own `.dcp`
-files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, group *Camera Profiles*,
-listed by `profiles.camera`). Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
+files, e.g. made with a colour-checker tool — as camera profiles (`dcp:<camera>-<file>` ids, grouped by the folder they
+were imported from, else *Camera Profiles*; listed by `profiles.camera`). Read per DNG specification chapter 6 (`crates/raw/src/dcp.rs`): `ProfileName`,
 `UniqueCameraModel`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `ProfileHueSatMap*`,
 `ProfileLookTable*`, `ProfileToneCurve` and `BaselineExposureOffset`. Choosing one (`develop.profile {id}`) replaces a raw
 file's colour model when it is decoded — the file's own white balance, analog balance and baseline exposure stay, and a
