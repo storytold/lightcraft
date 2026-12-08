@@ -462,7 +462,7 @@ pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], share
 }
 
 /// Check the destination packet just before its move: an earlier owner in the batch may have taken it along.
-pub(super) fn move_all_guarded(
+pub(crate) fn move_all_guarded(
     disk: &dyn MoveFs,
     moves: &[(String, String)],
     shares: &StemShares,
@@ -473,8 +473,23 @@ pub(super) fn move_all_guarded(
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done = Vec::new();
     let mut delivered: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    for m in moves {
+    let mut remaining: std::collections::VecDeque<_> = moves.iter().collect();
+    let mut deferred = 0;
+    while let Some(m) = remaining.pop_front() {
         let result = if displaces.contains(&m.1) && !crate::sidecar::same_stem(&m.0, &m.1) && has_stem_packet(disk, &m.1) {
+            // History can list moves in a different order than the original batch.
+            // Let the departing owner take its packet first, then recheck the disk.
+            if deferred < remaining.len()
+                && remaining.iter().any(|(from, to)| {
+                    crate::sidecar::same_stem(from, &m.1)
+                        && !crate::sidecar::same_stem(from, to)
+                        && matches!(share(from, to), StemShare::Owner | StemShare::Alone | StemShare::Demoted | StemShare::DemotedAlone)
+                })
+            {
+                remaining.push_back(m);
+                deferred += 1;
+                continue;
+            }
             Err(MoveError {
                 message: format!("Moving to {} would take another photo's XMP sidecar. Choose a different name.", m.1),
                 moved: false,
@@ -485,6 +500,7 @@ pub(super) fn move_all_guarded(
         };
         let e = match result {
             Ok(sidecars) => {
+                deferred = 0;
                 for op in &sidecars.done {
                     delivered.entry(folded_path(&op.to.to_string_lossy())).or_default().push(op.to.clone());
                 }
@@ -499,12 +515,23 @@ pub(super) fn move_all_guarded(
         if e.moved {
             stuck.push(m.clone());
         }
+        let mut stuck_packets = Vec::new();
         for (d, sidecars) in done.into_iter().rev() {
             if let Err(e) = move_one(fs, Path::new(&d.1), Path::new(&d.0)) {
                 message.push_str(&format!("; {} could not be moved back to {}: {e}", d.1, d.0));
                 stuck.push(d.clone());
+                stuck_packets.extend(sidecars.packets);
             } else {
                 pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
+            }
+        }
+        // A failed return leaves that photo and its completed packets at their new
+        // paths. Keep the observations with any unfinished repair from this batch.
+        for repair in &mut pending_sidecars {
+            for packet in &stuck_packets {
+                if !repair.companions.contains(packet) {
+                    repair.companions.push(packet.clone());
+                }
             }
         }
         return Err(BatchMoveError { message, stuck, pending_sidecars });

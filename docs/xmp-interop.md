@@ -108,6 +108,11 @@ library share a stem, the stem sidecar belongs to one of them — a raw first, o
 the others write and read `<file>.xmp` (`IMG_0001.JPG.xmp`), falling back to the stem sidecar for reading when they
 have none. So saving one photo never overwrites the other's metadata (`Session::sidecar_naming`).
 
+With stem naming, Rename Photos and Move to Folder refuse a destination where the arriving photo would take
+another catalogued photo's existing stem sidecar. For example, if `b.jpg` already owns `b.xmp`, choose a different
+name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check the destination again because a
+sidecar may have been created since the original move.
+
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).

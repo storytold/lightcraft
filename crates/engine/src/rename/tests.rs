@@ -1671,3 +1671,36 @@ fn a_batch_without_a_delivery_keeps_the_raws_new_packet_on_undo() {
     assert!(!root.join("c.xmp").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn redo_checks_for_a_new_packet_at_a_shared_destination() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("redo-new-packet", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    std::fs::write(root.join("b.xmp"), b"new JPEG edits").unwrap();
+    let before = files_under(&root);
+    let error = s.execute("edit.redo", &serde_json::json!({})).unwrap_err();
+    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::rename(root.join("b.xmp"), root.join("saved.xmp")).unwrap();
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_stuck_batch_keeps_its_delivered_packet_with_pending_repairs() {
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B edits")]);
+    let moves = [("/p/a.jpg".into(), "/p/x.jpg".into()), ("/p/b.jpg".into(), "/p/y.jpg".into())];
+    fs.fail.borrow_mut().extend(["/p/b.xmp".into(), "/p/y.jpg".into(), "/p/x.jpg".into()]);
+    let mut error = move_all(&fs, &moves).unwrap_err();
+    let repair = &error.pending_sidecars[0];
+    assert!(repair.companions.iter().any(|p| p.path == Path::new("/p/x.xmp") && p.version == Some(PacketVersion::of(b"A edits"))));
+    fs.fail.borrow_mut().clear();
+    let idx = fs.idx(Path::new("/p/x.xmp")).unwrap();
+    fs.files.borrow_mut()[idx].1 = b"changed".to_vec();
+    assert!(retry_sidecars(&fs, &mut error.pending_sidecars).is_err());
+    fs.files.borrow_mut()[idx].1 = b"A edits".to_vec();
+    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+}
