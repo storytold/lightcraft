@@ -5,7 +5,7 @@
 //! app, CLI, MCP and the web build share it; writing the file is the caller's job.
 
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, JxlOptions, NamedSpace, Samples, encode, icc};
-pub use lightcraft_codecs::{JxlEffort, TiffCompression};
+pub use lightcraft_codecs::{JxlEffort, PngCompression, TiffCompression};
 use lightcraft_meta::{DateTime, Gps, Metadata};
 pub use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -83,6 +83,8 @@ pub struct ExportOptions {
     pub conflict: Conflict,
     /// TIFF compression.
     pub tiff_compression: TiffCompression,
+    /// PNG compression (zlib effort).
+    pub png_compression: PngCompression,
     /// DNG export: how the raw data is stored.
     pub dng_compression: DngCompression,
     pub metadata: MetadataPolicy,
