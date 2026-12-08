@@ -201,8 +201,8 @@ fn lightroom_radial_mask_inverted_is_outside() {
 }
 
 /// Issue #3592: Lightroom Classic 15.6 (Camera Raw 18.7) writes an inverted radial with
-/// `MaskInverted="true"` and `Flipped="false"`. Both read as "outside" cancelled out, so the mask
-/// imported not inverted; the inversion is the component's, and the radial stays "inside".
+/// `MaskInverted="true"` and `Flipped="false"`. The two "outside" readings cancelled each other out,
+/// so the mask imported not inverted; the inversion is the component's, and the radial stays "inside".
 #[test]
 fn lightroom_15_inverted_radial_with_flipped_false_is_outside() {
     // the reporter's mask, as Lightroom 15.6 saved it to the XMP
