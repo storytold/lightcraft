@@ -355,6 +355,20 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn optional_address(args: &[String], i: &mut usize) -> String {
+    let Some(value) = args.get(*i + 1) else { return DEFAULT_ADDR.to_string() };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let address = if digits(value) {
+        format!("127.0.0.1:{value}")
+    } else if !value.contains(['=', '/', '\\']) && value.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && digits(port)) {
+        value.clone()
+    } else {
+        return DEFAULT_ADDR.to_string();
+    };
+    *i += 1;
+    address
+}
+
 fn mcp(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
     let mut headless = false;
@@ -366,20 +380,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--connect" => {
-                // Optional address argument. A bare port (all digits) is taken as a port on the
-                // loopback default — matches the help's `--connect [ADDR]` hint alongside the
-                // `--control 7980` example. A non-numeric, non-`--`-prefixed token (e.g. a
-                // command id like `ui.inspect`) leaves the address at its default so the
-                // command is still consumed next. (#1178)
-                match args.get(i + 1).filter(|a| a.contains(':') || a.chars().all(|c| c.is_ascii_digit())) {
-                    Some(a) => {
-                        connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                        i += 1;
-                    }
-                    None => connect = Some(DEFAULT_ADDR.to_string()),
-                }
-            }
+            "--connect" => connect = Some(optional_address(args, &mut i)),
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--headless" => {
                 connect = None;
@@ -623,13 +624,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 break;
             }
-            "--connect" => match args.get(i + 1).filter(|a| !a.contains('=') && (a.contains(':') || a.chars().all(|c| c.is_ascii_digit()))) {
-                Some(a) => {
-                    connect = Some(if a.contains(':') { a.clone() } else { format!("127.0.0.1:{a}") });
-                    i += 1;
-                }
-                None => connect = Some(DEFAULT_ADDR.to_string()),
-            },
+            "--connect" => connect = Some(optional_address(args, &mut i)),
             a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
             "--demo" => demo = true,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
@@ -894,6 +889,7 @@ fn render(args: &[String]) -> Result<(), String> {
 fn snapshot(args: &[String]) -> Result<(), String> {
     use lightcraft_ui_egui::headless::Headless;
     use std::time::{Duration, Instant};
+    let mut demo = false;
     let mut library: Option<String> = None;
     let mut script: Option<String> = None;
     let mut output: Option<String> = None;
@@ -903,7 +899,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--demo" => {}
+            "--demo" => demo = true,
             "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
             "--script" => script = Some(take_value(args, &mut i, "--script")?.to_string()),
             "-o" | "--output" => output = Some(take_value(args, &mut i, "-o")?.to_string()),
@@ -917,6 +913,9 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             f => files.push(f.to_string()),
         }
         i += 1;
+    }
+    if demo && (library.is_some() || !files.is_empty()) {
+        return Err("snapshot: --demo cannot be combined with --library or input files".into());
     }
     if script.is_none() && output.is_none() {
         return Err("snapshot: give -o OUT.png and/or --script FILE".into());
