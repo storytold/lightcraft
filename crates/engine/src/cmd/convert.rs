@@ -904,6 +904,13 @@ mod tests {
         let original_keys = keys(&mut s);
         online.store(false, Ordering::Relaxed);
         assert_eq!(keys(&mut s), original_keys, "an offline photo without a Smart Preview can use its existing cached renders");
+        let p = s.catalog.photo(id).unwrap();
+        let proxy = crate::smart::PreviewPath::new(&dir, p);
+        let path = proxy.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(8, 8);
+        std::fs::write(path, crate::smart::encode(&image, None).unwrap()).unwrap();
+        assert_eq!(keys(&mut s), original_keys, "an incompatible Smart Preview cannot claim the render cache slot");
         write_compatible_proxy(&dir, s.catalog.photo(id).unwrap());
         let proxy_keys = keys(&mut s);
         online.store(true, Ordering::Relaxed);
