@@ -277,7 +277,7 @@ impl ImportJob {
         self
     }
 
-    /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
+    /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
         self.expand_report(paths).files
@@ -709,6 +709,7 @@ impl Session {
             display_fit: None,
             ai_defringe: None,
             curve_input: None,
+            cache_only: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -725,6 +726,7 @@ impl Session {
             embedded_on_disk: false,
             minimum_embedded_edge,
             small: Some(Box::new(small)),
+            cache_only: None,
         })
     }
 
