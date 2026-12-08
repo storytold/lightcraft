@@ -116,6 +116,11 @@
   of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
   second under a new id (#4903).
 
+### Print shows the photo with its latest edits
+- The Print dialog's page could show a photo as it was before its latest edits, for example still in colour after
+  switching it to black and white in Develop, when no grid or filmstrip had shown the photo since. The page now
+  updates each photo to its current edits, as the grid does; the printed PDF was already right (#4849).
+
 ## 2026-10-31
 
 ### Filter for unrated photos
