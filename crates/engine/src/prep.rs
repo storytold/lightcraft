@@ -227,9 +227,10 @@ pub struct PrepState {
     signature_cache: Option<((u64, usize, Scope, u64), u64)>,
     last_at: Option<PhotoId>,
     steps: usize,
-    /// The view whose previews a finished build left all there ([`Prepared`]); kept in the
-    /// library's `prefs.json`, so opening the library again doesn't go over its photos.
-    pub prepared: Option<Prepared>,
+    /// The views whose previews a finished build left all there ([`Prepared`]), the latest first, at
+    /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
+    /// doesn't go over its photos.
+    pub prepared: Vec<Prepared>,
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
@@ -255,7 +256,24 @@ impl std::fmt::Debug for PrepState {
     }
 }
 
+/// How many prepared views are remembered: a build on another view (an album, a folder, a filter)
+/// doesn't make the library forget the big view.
+pub const MAX_PREPARED: usize = 8;
+
 impl PrepState {
+    /// Whether previews at least `marker.edge` large were left all there for `marker.view`.
+    pub(crate) fn is_prepared(&self, marker: Prepared) -> bool {
+        self.prepared.iter().any(|p| p.view == marker.view && p.edge >= marker.edge)
+    }
+
+    /// Remember `marker` as the latest: its view's earlier entry goes, and the oldest entry past
+    /// [`MAX_PREPARED`].
+    pub(crate) fn remember(&mut self, marker: Prepared) {
+        self.prepared.retain(|p| p.view != marker.view);
+        self.prepared.insert(0, marker);
+        self.prepared.truncate(MAX_PREPARED);
+    }
+
     /// The settings in use.
     pub fn settings(&self) -> PrepSettings {
         self.library.unwrap_or(self.app)
@@ -381,12 +399,15 @@ thread_local! {
     pub(crate) static SPOT_CHECKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Whether the previews of `ids` (a view remembered as prepared) are still there: a spread of them
-/// is looked at, so a cache that was pruned or cleared since starts the build again.
+/// Whether the previews of `ids` (a view remembered as prepared) are still there: a spread of at
+/// most [`SPOT_CHECKS`] of them, and the photo on screen when it is one of them, is looked at, so a
+/// cache that was pruned or cleared since starts the build again.
 fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
     let edge = Some(crate::cmd::previews::standard_edge(s));
-    let step = (ids.len() / SPOT_CHECKS).max(1);
-    let sample = ids.iter().copied().step_by(step).chain(at.map(|a| a.0));
+    let step = ids.len().div_ceil(SPOT_CHECKS).max(1);
+    let spread: Vec<u64> = ids.iter().copied().step_by(step).collect();
+    let on_screen = at.map(|a| a.0).filter(|a| ids.contains(a) && !spread.contains(a));
+    let sample = spread.into_iter().chain(on_screen);
     sample.into_iter().all(|id| {
         #[cfg(test)]
         SPOT_CHECKED.with(|c| c.borrow_mut().push(id));
@@ -475,14 +496,18 @@ impl Session {
             // previews are all made, and it isn't gone over again when the library is next opened
             if mine
                 && wanted
-                && b.finished.load(Ordering::Relaxed)
+                // (`finished` first, with Acquire: it is stored after the lanes are joined, so their
+                // `failed` counts are seen)
+                && b.finished.load(Ordering::Acquire)
                 && !b.cancel.load(Ordering::Relaxed)
                 && b.failed.load(Ordering::Relaxed) == 0
+                && b.error().is_none()
                 && let Some((generation, marker)) = pending
                 && generation == self.library_generation()
-                && self.prep.prepared != Some(marker)
+                && self.prep.prepared.first() != Some(&marker)
             {
-                let previous = self.prep.prepared.replace(marker);
+                let previous = self.prep.prepared.clone();
+                self.prep.remember(marker);
                 // (not saved: not remembered either, and nothing is left unsaved for it, since the
                 // library only goes over its photos again)
                 if self.library.as_ref().is_some_and(|l| l.on_disk)
@@ -552,7 +577,7 @@ impl Session {
         // (a photo outside the scope isn't looked at: the build wouldn't make its preview)
         let focus = (want.scope != Scope::Marked || marked(self, at)).then_some(at);
         // (previews made at least as large as asked for now serve; smaller ones are made again)
-        if self.prep.prepared.is_some_and(|p| p.view == marker.view && p.edge >= edge) && still_prepared(self, &ids, focus) {
+        if self.prep.is_prepared(marker) && still_prepared(self, &ids, focus) {
             return;
         }
         let p = json!({"ids": ids, "background": true, "from": at.0, "backward": backward, "edge": edge});

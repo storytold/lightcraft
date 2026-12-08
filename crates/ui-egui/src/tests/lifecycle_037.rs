@@ -2445,7 +2445,7 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     }
     assert!(!build.running(), "built");
     s.prep_tick(Mode::Library, Some(ids[2]), false);
-    let kept = s.prep.prepared.expect("remembered");
+    let kept = s.prep.prepared.first().copied().expect("remembered");
     s.close_library().unwrap();
     drop(s);
 
@@ -2491,7 +2491,7 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     assert!(wakes > 0, "the window woke with no input");
     assert!(!app.session.prep_waits_for_denoise_index(), "the view was looked at once the index was made");
     assert!(app.session.preview_build.is_none(), "a prepared view isn't built again");
-    assert_eq!(app.session.prep.prepared, Some(kept), "and stays the one remembered");
+    assert_eq!(app.session.prep.prepared, [kept], "and stays the one remembered");
     app.session.close_library().unwrap();
     drop(app);
     let _ = std::fs::remove_dir_all(&lib);

@@ -1267,7 +1267,7 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     // the view prepared and remembered
     let b = super::preview_prep::prepare_view(&mut s, &ids);
     assert_eq!(b.failed.load(Ordering::Relaxed), 0);
-    let kept = s.prep.prepared.expect("remembered");
+    let kept = s.prep.prepared.first().copied().expect("remembered");
     s.close_library().unwrap();
     drop(s);
 
@@ -1284,7 +1284,7 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
         s.prep_tick(mode, Some(*id), false);
     }
     assert!(s.preview_build.is_none(), "no build while the index waits");
-    assert_eq!(s.prep.prepared, Some(kept), "nor another marker");
+    assert_eq!(s.prep.prepared, [kept], "nor another marker");
     assert!(crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "nothing looked at yet");
 
     // indexed by the pump: the same denoised picture counts again, and the view is the prepared one
@@ -1293,7 +1293,7 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     assert_ne!(denoised(&s), 0, "renders use the denoised picture again");
     s.prep_tick(mode, Some(ids[2]), false);
     assert!(s.preview_build.is_none(), "prepared: nothing to build");
-    assert_eq!(s.prep.prepared, Some(kept));
+    assert_eq!(s.prep.prepared, [kept]);
     assert!(!crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "recognised as prepared and spot-checked");
     s.close_library().unwrap();
     drop(s);

@@ -302,10 +302,9 @@ fn the_background_preparation_starts_when_culling_and_can_be_stopped() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// skylartaylor on #5145 (issue #5138): a library whose view was prepared isn't gone over again
-/// when it is opened: a spread of its previews is looked at, not every photo's. A preview lost
-/// outside that spread is rendered when the photo is browsed to, and doesn't start the whole
-/// background build again.
+/// A library whose view was prepared isn't gone over again when it is opened (issue #5138): a
+/// spread of its previews is looked at, not every photo's. A preview lost outside that spread
+/// doesn't start the whole background build again; the photo is rendered when it is shown.
 #[test]
 fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     let (mut s, root, ids) = library("reopen", 12);
@@ -324,7 +323,7 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     assert!(!b.running(), "built");
     // (seen finished: the view is remembered as prepared)
     s.prep_tick(mode, Some(ids[2]), false);
-    assert!(s.prep.prepared.is_some(), "a build that ran to the end is remembered");
+    assert!(!s.prep.prepared.is_empty(), "a build that ran to the end is remembered");
     drop(s);
 
     // opened again: nothing starts, and only a spread of the photos is looked at
@@ -356,19 +355,43 @@ fn a_prepared_view_is_sampled_on_reopen_not_gone_over_again() {
     assert!(removed > 0, "the view preview was on disk");
     drop(s);
 
-    // opened again on other photos: still sampled, so still nothing starts
+    // opened again, stepping through other photos (not the lost one): the spread is looked at, and
+    // the lost preview isn't in it, so nothing starts
     let mut s = reopen(&root);
-    for id in &ids[..3] {
+    for id in ids[3..7].iter().filter(|id| **id != gone) {
         s.prep_tick(mode, Some(*id), false);
     }
     assert!(s.preview_build.is_none(), "the lost preview isn't in the spread");
-    // browsed to: no whole-view build, the photo is rendered when it is shown
+    // (the view is looked at once per session, so browsing on doesn't check it again)
     s.prep_tick(mode, Some(gone), false);
-    assert!(s.preview_build.is_none(), "the whole build isn't started again");
+    assert!(s.preview_build.is_none(), "browsing to the photo starts no whole-view build");
     let r = s.loupe_job(gone, 400, 400, true).unwrap().run();
     assert_ne!(r.quick, Some(QuickSource::Cached), "nothing built is left to take it from");
     assert!(r.rendered.is_ok(), "rendered on demand");
     drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Views prepared in turn are remembered together, the latest first and no more than a few, so a
+/// build on another view doesn't make the library forget the first; a view prepared at a smaller
+/// size than is asked for now isn't taken as prepared.
+#[test]
+fn several_prepared_views_are_remembered_a_bounded_number() {
+    let (mut s, root, _) = library("prep-markers", 1);
+    let marker = |view: u64, edge: usize| crate::prep::Prepared { view, edge };
+    s.prep.remember(marker(1, 100));
+    s.prep.remember(marker(2, 100));
+    assert!(s.prep.is_prepared(marker(1, 100)), "the first view is still remembered");
+    assert!(s.prep.is_prepared(marker(1, 50)), "previews larger than asked for serve");
+    assert!(!s.prep.is_prepared(marker(1, 200)), "smaller previews don't");
+    s.prep.remember(marker(1, 100));
+    assert_eq!(s.prep.prepared.first(), Some(&marker(1, 100)), "remembered again: the latest");
+    assert_eq!(s.prep.prepared.len(), 2, "a view is there once");
+    for view in 10..10 + 2 * crate::prep::MAX_PREPARED as u64 {
+        s.prep.remember(marker(view, 100));
+    }
+    assert_eq!(s.prep.prepared.len(), crate::prep::MAX_PREPARED, "the oldest go");
+    assert!(!s.prep.is_prepared(marker(1, 100)));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -399,7 +422,7 @@ fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
     let (mut s, root, ids) = library("prep-edited", 12);
     let mode = crate::prep::Mode::Library;
     prepare_view(&mut s, &ids);
-    assert!(s.prep.prepared.is_some(), "remembered");
+    assert!(!s.prep.prepared.is_empty(), "remembered");
     drop(s);
 
     // opened again: nothing to make, and the photos the spot check looks at are known
@@ -440,7 +463,7 @@ fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
     std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
     let b = prepare_view(&mut s, &ids);
     assert!(b.finished.load(Ordering::Relaxed) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
-    assert!(s.prep.prepared.is_none(), "not saved, so not remembered");
+    assert!(s.prep.prepared.is_empty(), "not saved, so not remembered");
     assert_eq!(s.unsaved(), None, "nothing the user changed is waiting to be saved");
     assert!(s.close_library().is_ok(), "the library closes");
     drop(s);
