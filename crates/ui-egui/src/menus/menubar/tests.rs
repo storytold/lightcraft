@@ -198,6 +198,22 @@ fn file_menu_starts_with_the_import_entry_points() {
     assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "no add-folder wording left in the menus");
 }
 
+#[test]
+fn library_picker_items_follow_the_host() {
+    let mut app = app();
+    let items = |app: &LightcraftApp| -> Vec<MenuNode> { menu_bar(app).into_iter().flat_map(|(_, nodes)| nodes).collect() };
+    let menu = items(&app);
+    for id in ["app.newLibrary", "app.openLibrary", "file.importLightroom"] {
+        assert!(find(&menu, id).is_none(), "{id}");
+    }
+    app.services.pick_folder = Some(Box::new(|| None));
+    let menu = items(&app);
+    assert!(find(&menu, "app.newLibrary").is_some() && find(&menu, "app.openLibrary").is_some());
+    assert!(find(&menu, "file.importLightroom").is_none());
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert!(find(&items(&app), "file.importLightroom").is_some());
+}
+
 /// Back Up / Restore Library are the browser build's (its library lives in browser storage):
 /// absent from the desktop's menus, present and wired to the host where it provides them.
 #[test]
@@ -358,6 +374,59 @@ fn select_by_submenu_and_text_prompt() {
     assert_eq!(app.session.catalog.photo(id).unwrap().versions[0].name, "Final");
 }
 
+/// #3311: Select by offers each rating on its own beside "and higher", and an exact row selects
+/// only the photos in view with that rating.
+#[test]
+fn select_by_offers_exact_ratings() {
+    let mut app = app();
+    let ids = app.session.visible().to_vec();
+    for (i, id) in ids.iter().enumerate() {
+        app.session.execute("library.select", &json!({"ids": [id]})).unwrap();
+        app.session.execute("photo.rate", &json!({"rating": i % 6})).unwrap();
+    }
+    let bar = menu_bar(&app);
+    let edit = &bar.iter().find(|(t, _)| t == "Edit").unwrap().1;
+    let Some(MenuNode::Submenu { children, .. }) = edit.iter().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Select by")) else {
+        panic!("no Select by submenu")
+    };
+    let exact = |r: u8| {
+        children.iter().find_map(|n| match n {
+            MenuNode::Item { id, params, .. } if id == "library.selectBy" && *params == json!({"rating": r, "ratingOp": "eq"}) => {
+                Some(params.clone())
+            }
+            _ => None,
+        })
+    };
+    for r in 1..=5 {
+        assert!(exact(r).is_some(), "no row for exactly {r} stars");
+    }
+    let visible = app.session.visible().to_vec();
+    let want: Vec<_> = visible.iter().copied().filter(|&p| app.session.catalog.photo(p).unwrap().rating == 3).collect();
+    assert!(!want.is_empty() && want.len() < visible.len(), "the demo holds photos rated 3 and others");
+    run_item(&mut app, "library.selectBy", exact(3).unwrap()).unwrap();
+    assert_eq!(app.session.selection.ids, want);
+}
+
+/// #3311: an exact-rating row is labelled apart from the "and higher" row for the same stars, through
+/// the translatable "{} only" key (its translations follow in storytold/craft-i18n).
+#[test]
+fn select_by_exact_rating_rows_are_labelled_apart_from_and_higher() {
+    fn label_of(nodes: &[MenuNode], want: &serde_json::Value) -> Option<String> {
+        nodes.iter().find_map(|n| match n {
+            MenuNode::Item { id, params, label, .. } if id == "library.selectBy" && params == want => Some(label.clone()),
+            MenuNode::Submenu { children, .. } => label_of(children, want),
+            _ => None,
+        })
+    }
+    let app = app();
+    let bar = menu_bar(&app);
+    let edit = &bar.iter().find(|(t, _)| t == "Edit").unwrap().1;
+    let only = label_of(edit, &json!({"rating": 3, "ratingOp": "eq"})).expect("the three-star-only row");
+    let higher = label_of(edit, &json!({"rating": 3})).expect("the three-star-and-higher row");
+    assert_eq!(only, crate::i18n::tr_format!("{} only", "★★★"));
+    assert_ne!(only, higher);
+}
+
 #[test]
 fn help_opens_the_docs_and_merge_last_needs_photos() {
     let mut app = app();
@@ -431,7 +500,8 @@ fn find_missing_and_locate() {
 }
 
 // Regression test for #49: the in-window menu headings (File, Edit, ...) sat only egui's default
-// 8 px apart, too close to read or aim at.
+// 8 px apart, too close to read or aim at. The framework bar's titles pad their captions on both
+// sides, so they are targets with room around the caption and no overlap.
 #[test]
 fn in_window_menu_headings_are_spaced_apart() {
     let mut a = app();
@@ -443,7 +513,10 @@ fn in_window_menu_headings_are_spaced_apart() {
     let titles: Vec<_> = ["File", "Edit", "View", "Photo", "Window", "Help"].iter().map(|t| rect(&format!("menu:{t}"))).collect();
     for pair in titles.windows(2) {
         let gap = pair[1].left() - pair[0].right();
-        assert!(gap >= 24.0 - 0.5, "headings {:?} and {:?} are only {gap} px apart", pair[0], pair[1]);
+        assert!(gap >= -0.5, "headings {:?} and {:?} overlap by {} px", pair[0], pair[1], -gap);
+    }
+    for title in &titles {
+        assert!(title.width() >= 30.0 && title.height() >= 20.0, "{title:?} is a target with room around its caption");
     }
 }
 
@@ -957,6 +1030,51 @@ fn edit_menu_places_the_select_and_paste_rows_with_their_kin() {
     assert!(pos("app.settings") > pos("library.selectOnlyActive"), "Settings… stays after them");
     let after = &nodes[pos("app.settings") + 1..];
     assert!(!after.iter().any(|n| matches!(n, MenuNode::Item { .. })), "no row follows Settings… but a submenu: {after:?}");
+}
+
+/// Show in Map is present in Photo menu and Window contains a Map submenu with map controls.
+#[test]
+fn show_in_map_and_window_map_menu() {
+    let mut a = app();
+    let bar = menu_bar(&a);
+
+    // Verify photo.showInMap is in Photo menu
+    let photo_nodes = &bar.iter().find(|(title, _)| title == "Photo").unwrap().1;
+    assert!(find(photo_nodes, "photo.showInMap").is_some(), "photo.showInMap must be in Photo menu");
+
+    // Verify @Map is in Window menu and has items
+    let window_nodes = &bar.iter().find(|(title, _)| title == "Window").unwrap().1;
+    assert!(find(window_nodes, "panel.map").is_some(), "panel.map must be in Window>Map");
+    assert!(find(window_nodes, "map.navigator").is_some(), "map.navigator must be in Window>Map");
+    assert!(find(window_nodes, "map.filterBar").is_some(), "map.filterBar must be in Window>Map");
+    assert!(find(window_nodes, "map.legend").is_some(), "map.legend must be in Window>Map");
+    assert!(find(window_nodes, "map.lockMarkers").is_some(), "Lock Markers must be in Window>Map");
+    assert!(find(window_nodes, "map.fit").is_some(), "the Map view's commands must be in Window>Map");
+
+    // Test running map.navigator toggles navigator_open
+    let nav_before = a.ui.map.navigator_open;
+    run_item(&mut a, "map.navigator", Value::Null).unwrap();
+    assert_eq!(a.ui.map.navigator_open, !nav_before);
+
+    // Test running map.filterBar toggles show_filter_bar
+    let bar_before = a.ui.map.show_filter_bar;
+    run_item(&mut a, "map.filterBar", Value::Null).unwrap();
+    assert_eq!(a.ui.map.show_filter_bar, !bar_before);
+
+    // Test running map.legend toggles legend_open
+    let legend_before = a.ui.map.legend_open;
+    run_item(&mut a, "map.legend", Value::Null).unwrap();
+    assert_eq!(a.ui.map.legend_open, !legend_before);
+
+    // Test running map.lock toggles locked
+    let lock_before = a.ui.map.locked;
+    run_item(&mut a, "map.lock", Value::Null).unwrap();
+    assert_eq!(a.ui.map.locked, !lock_before);
+
+    // Test running panel.map switches to ViewMode::Map
+    a.ui.view = ViewMode::PhotoGrid;
+    run_item(&mut a, "panel.map", Value::Null).unwrap();
+    assert_eq!(a.ui.view, ViewMode::Map);
 }
 
 /// The interface language is chosen in Settings ▸ General (one choice per language), so Edit has no

@@ -72,8 +72,10 @@ pub struct PanoResult {
     pub crop: Option<[f64; 4]>,
     /// The projection used (never `Auto`).
     pub projection: Projection,
-    /// Indices (into the inputs) of the frames in the panorama; the others didn't connect.
+    /// Indices (into the inputs) of the frames with recovered cameras in this panorama.
     pub used: Vec<usize>,
+    /// Measurements for the first [`camera::MAX_PAIR_DIAGNOSTICS`] input pairs, including rejected pairs.
+    pub pairs: Vec<camera::PairDiagnostic>,
     /// Cameras of the inputs (`None` = not used), in their full-resolution pixels, straightened.
     pub cameras: Vec<Option<Camera>>,
     /// Per-input exposure gains applied.
@@ -176,6 +178,11 @@ struct Tile {
 
 /// Register the frames: cameras for the connected set.
 pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Camera>>, f64, f64)> {
+    let (cameras, before, after, _) = register_impl(frames, progress, false)?;
+    Ok((cameras, before, after))
+}
+
+fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> Result<(Vec<Option<Camera>>, f64, f64, Vec<camera::PairDiagnostic>)> {
     let n = frames.len();
     let work: Vec<(crate::features::Features, f64)> = frames
         .par_iter()
@@ -188,10 +195,11 @@ pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Cam
     check(progress, 0.2, "Matching")?;
     let feats: Vec<_> = work.iter().map(|(f, _)| f.clone()).collect();
     let scales: Vec<f64> = work.iter().map(|(_, s)| *s).collect();
-    let pairs = camera::match_pairs(&feats, &scales);
+    let (pairs, diagnostics) =
+        if report_pairs { camera::match_pairs_with_diagnostics(&feats, &scales) } else { (camera::match_pairs(&feats, &scales), Vec::new()) };
     let ids = camera::largest_component(n, &pairs);
     if ids.len() < 2 {
-        return Err(MergeError::NoOverlap("the photos don't overlap enough to be stitched".into()));
+        return Err(MergeError::NoOverlap("could not align at least two photos for a panorama".into()));
     }
     check(progress, 0.3, "Aligning")?;
     // focal length: EXIF 35 mm equivalent, else the homographies, else ~50° horizontal
@@ -220,7 +228,7 @@ pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Cam
     let adj = camera::bundle_adjust(&cams, &pairs, anchor, 60);
     let mut cams = adj.cameras;
     camera::straighten(&mut cams);
-    Ok((cams, adj.rms_before, adj.rms))
+    Ok((cams, adj.rms_before, adj.rms, diagnostics))
 }
 
 /// A frame's focal length in pixels, from EXIF's 35 mm equivalent.
@@ -239,7 +247,7 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         return Err(MergeError::TooMany(n, MAX_FRAMES));
     }
     check(progress, 0.01, "Finding features")?;
-    let (cams, rms_before, rms) = register(&frames, progress)?;
+    let (cams, rms_before, rms, pairs) = register_impl(&frames, progress, true)?;
     let used: Vec<usize> = (0..n).filter(|&i| cams[i].is_some()).collect();
     let fov = fov(&frames, &cams);
     let projection = match opts.projection {
@@ -339,16 +347,17 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
     let mut label = vec![u16::MAX; pw * ph];
     for (i, t) in tiles.iter().enumerate() {
         let Some(t) = t else { continue };
-        for ty in 0..t.h {
-            let row = (t.y0 + ty) * pw + t.x0;
+        let rows = t.y0 * pw..(t.y0 + t.h) * pw;
+        best[rows.clone()].par_chunks_mut(pw).zip(label[rows].par_chunks_mut(pw)).enumerate().for_each(|(ty, (best, label))| {
             for tx in 0..t.w {
-                let w = t.wgt[ty * t.w + tx];
-                if w > best[row + tx] {
-                    best[row + tx] = w;
-                    label[row + tx] = i as u16;
+                let x = t.x0 + tx;
+                let weight = t.wgt[ty * t.w + tx];
+                if weight > best[x] {
+                    best[x] = weight;
+                    label[x] = i as u16;
                 }
             }
-        }
+        });
     }
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
@@ -357,19 +366,19 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         let g = gains[i] as f32;
         let mut vals = Buf::new(t.w, t.h, 3);
         let mut mask = Buf::new(t.w, t.h, 1);
-        for ty in 0..t.h {
+        vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).enumerate().for_each(|(ty, (values, mask))| {
             for tx in 0..t.w {
                 let k = ty * t.w + tx;
                 if t.wgt[k] > 0.0 {
                     for c in 0..3 {
-                        vals.data[k * 3 + c] = (t.rgb[k][c] * g).max(1e-6).ln();
+                        values[tx * 3 + c] = (t.rgb[k][c] * g).max(1e-6).ln();
                     }
                 }
                 if label[(t.y0 + ty) * pw + t.x0 + tx] == i as u16 {
-                    mask.data[k] = 1.0;
+                    mask[tx] = 1.0;
                 }
             }
-        }
+        });
         push_pull(&mut vals, &t.wgt);
         blender.add(t.x0, t.y0, vals, mask);
         check(progress, 0.7 + 0.2 * (i + 1) as f32 / n as f32, "Blending")?;
@@ -377,15 +386,15 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
     let out = blender.finish();
     let mut image = Rgb32f::new(cw, ch);
     let mut alpha = Plane::new(cw, ch);
-    for y in 0..ch {
+    image.data.par_chunks_mut(cw).zip(alpha.data.par_chunks_mut(cw)).enumerate().for_each(|(y, (row, alpha))| {
         for x in 0..cw {
             let k = y * pw + x;
             if label[k] != u16::MAX {
-                image.data[y * cw + x] = [0, 1, 2].map(|c| out.data[k * 3 + c].exp());
-                alpha.data[y * cw + x] = 1.0;
+                row[x] = [0, 1, 2].map(|c| out.data[k * 3 + c].exp());
+                alpha[x] = 1.0;
             }
         }
-    }
+    });
     check(progress, 0.92, "Finishing")?;
     let (mut image, alpha) = finish::boundary_warp(&image, &alpha, opts.boundary_warp / 100.0);
     let crop = if opts.auto_crop {
@@ -408,6 +417,7 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         crop,
         projection,
         used,
+        pairs,
         cameras: cams,
         gains,
         rms_before,

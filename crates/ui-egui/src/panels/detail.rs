@@ -18,6 +18,7 @@ mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+pub(crate) mod host;
 mod info;
 mod lens_blur;
 mod look_ahead;
@@ -27,8 +28,10 @@ mod window;
 
 pub(crate) use brush::settle_wheel_edit;
 use brush::{brush_drag, brush_wheel};
+#[cfg(test)]
 pub(crate) use crop::crop_angle_label;
 use crop::crop_overlay;
+pub(crate) use crop::crop_size_text;
 #[cfg(test)]
 pub(crate) use crop::readout_rect;
 #[cfg(test)]
@@ -43,7 +46,7 @@ pub use geometry::CanvasMap;
 #[cfg(test)]
 pub(crate) use geometry::focus_box;
 use geometry::{animated_rect, middle_pan};
-pub(crate) use geometry::{fit_rect, fit_texture_rect, focus_pan, navigate_gesture, output_px, pan_image, snap_fit_rect, texture_side};
+pub(crate) use geometry::{fit_rect, fit_texture_rect, focus_pan, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect, texture_side};
 #[cfg(test)]
 use info::RENDERING_AFTER_SECS;
 use info::camera_preview_badge;
@@ -248,12 +251,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // The short side is rounded, not truncated: a truncated box (2560 x 1706 for a 2560 x 1707
     // source) made the render a slightly anisotropic resample of its source, a 2-tap blur along
     // one axis only. A box that matches the source to rounding is rendered at exactly its size.
-    let short = |e: usize, a: f32| ((e as f32 / a).round() as usize).max(1);
-    let (rw, rh) = if aspect >= 1.0 { (want, short(want, aspect)) } else { (short(want, 1.0 / aspect), want) };
+    let (rw, rh) = render_size(want, aspect);
     note_loupe_edge(app, sizes.canvas_long, !interacting && !split && !split_view);
     // hover and before renders are stand-ins: the preview size is plenty and keeps them cheap
     let se = app.ui.settings.stand_in_edge(want, texture_side);
-    let (sw, sh) = if aspect >= 1.0 { (se, short(se, aspect)) } else { (short(se, 1.0 / aspect), se) };
+    let (sw, sh) = render_size(se, aspect);
     let ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay };
     let settling = request_main_or_settle(app, ui, &ask, [rw, rh], plan.window_edge.is_none(), now);
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
@@ -299,6 +301,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Vec::new()
     };
     let windows = request_windows(app, &window_ctx, window_views);
+    for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore, Slot::Hover] {
+        app.renderer.set_texture_zoom(slot, app.ui.zoom);
+    }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
     let p = ui.painter_at(canvas);
@@ -391,7 +396,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, &resp, id);
+    loupe_context_menu(app, ui, &resp, id);
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -401,16 +406,17 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
 }
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu.
-fn loupe_context_menu(app: &mut LightcraftApp, resp: &egui::Response, id: PhotoId) {
-    crate::widgets::context_menu(resp, |ui| {
-        crate::widgets::menu_button(ui, crate::i18n::tr("Zoom"), |ui| {
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId) {
+    use craft::ui::contract::Show as _;
+    host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
-                if ui.button(crate::i18n::tr(label)).clicked() {
+                if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
                     let _ = app.run(cmd, json!({}));
                 }
             }
         });
-        ui.separator();
+        craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
 }
@@ -498,14 +504,17 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
     if app.renderer.is_pending(Slot::Main) || app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id) {
         return;
     }
-    let ids = app.session.visible_cloned();
     let mode = prep_mode(app);
     let prep = app.session.prep_settings();
     let ahead = prep.ahead(mode);
     // editing: the next photos are decoded and kept, ready for their edits (their view render is not
     // what is wanted, and a cached one would leave the photo undecoded)
     let develop = mode == lightcraft_engine::prep::Mode::Develop;
-    let Some(i) = ids.iter().position(|p| *p == id).filter(|_| ahead > 0) else { return };
+    if ahead == 0 {
+        return;
+    }
+    let (_, ids) = app.session.visible_shared();
+    let Some(i) = ids.iter().position(|p| *p == id) else { return };
     let mut targets = app.look_ahead.targets_n(&ids, i, ahead, BEHIND);
     if prep.scope(mode) == lightcraft_engine::prep::Scope::Marked {
         targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
@@ -655,7 +664,7 @@ fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, settled: bool, shown: 
 /// The pill over the photo (the After in two views; in the crop tool's wide margin, under it): the
 /// failure, or View Options' "Show message when loading or rendering photos".
 fn status_pill(
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     app: &LightcraftApp,
     photo: &lightcraft_catalog::Photo,
     [canvas, over]: [Rect; 2],
@@ -774,11 +783,11 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
     }
     match tv.right {
         RightPanel::Crop => crop_overlay(app, ui, resp, map, tv.frame, d, tv.id),
-        RightPanel::Masking => mask_overlay(app, ui, resp, map, d),
+        RightPanel::Masking => mask_overlay(app, ui, resp, map, d, if tv.split { v.main_area } else { v.canvas }),
         RightPanel::Remove => remove_overlay(app, ui, resp, map, d),
         RightPanel::RedEye => eye_overlay(app, ui, resp, map, d),
         RightPanel::Edit if app.ui.tool == "lensBlurShape" => lens_blur_shape_overlay(app, ui, resp, map, d),
-        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map),
+        RightPanel::Edit if app.ui.tool.starts_with("lensBlur") => lens_blur_brush_overlay(app, ui, resp, map, d),
         _ => {
             // side by side / stacked: Before shows the same frame, so a click in its view (white
             // balance, colour samples, targeted adjustment) means the same point of the photo.
@@ -1180,6 +1189,8 @@ pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
+    // The local scalar row uses a namespaced marker to own its edit; the overlay only needs the control id.
+    let id = id.strip_prefix("mask-local:").unwrap_or(id);
     matches!(id, "refine" | "smoothness" | "edge" | "feather")
 }
 
@@ -1344,7 +1355,9 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let n = map.norm(q);
+            // the selector samples the photo's own pixels, so the point clicked goes back through
+            // lens and perspective correction to the pixel shown under the pointer
+            let n = map.photo_point(q);
             let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
             app.ui.tool.clear();
         }
