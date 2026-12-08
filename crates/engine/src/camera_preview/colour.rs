@@ -1,4 +1,4 @@
-use super::look_fit::{fit_dng_tone, fit_preview, look_proxies};
+use super::look_fit::{fit_dng_tone, fit_preview, look_proxies, with_smooth_tone};
 use super::mono::{fit_dark_tone, monochrome_look};
 use super::proxy::LensGeometry;
 use super::{CameraLook, CameraTone, CameraTransform, ColorData, D50, D65, Mat3, ProfileLook, REC2020, RawFormat, RawImage, ToneCurve, Xy, bradford};
@@ -61,11 +61,11 @@ pub(crate) fn starting_colour(
                 return None;
             }
             let (sensor, reference, clipped) = look_proxies(raw, bytes, t, lens, embedded)?;
-            fit_dark_tone(&sensor, &reference, &clipped)
+            fit_dark_tone(&sensor, &reference, &clipped).map(with_smooth_tone)
         },
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
-        let look = fit_dng_tone(raw, bytes, &t, embedded);
+        let look = fit_dng_tone(raw, bytes, &t, embedded).map(with_smooth_tone);
         return (xy, t, look);
     }
     (xy, t, look)
