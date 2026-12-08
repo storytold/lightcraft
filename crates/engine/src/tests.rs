@@ -1206,41 +1206,49 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
 }
 
-/// Copying Lens Blur takes the source's Boost, brushes, shape and focus area even at their defaults (issue #5190),
-/// while Auto Sync carries only what changed and leaves the other photo's area and brushes as they are.
+/// Copying Lens Blur takes the source's Boost, brushes, shape and focus area even at their defaults (issue #5190).
+/// Auto Sync carries Boost, Transition and the shape back to their defaults too, and never touches the other photo's
+/// focus area, brushes or focus mask.
 #[test]
 fn lens_blur_copy_takes_the_defaults_and_auto_sync_keeps_each_photos_area() {
     use lightcraft_catalog::PhotoId;
     use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
-    let mut setup = (*s.develop_of(ids[1]).unwrap()).clone();
-    setup.lens_blur.enabled = true;
-    setup.lens_blur.amount = 50.0;
-    setup.lens_blur.boost = 40.0;
-    setup.lens_blur.focus_strokes = vec![BrushStroke::default()];
-    setup.lens_blur.blur_strokes = vec![BrushStroke::default()];
-    setup.lens_blur.shape = FocusShape::Round;
-    setup.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
-    for id in &ids {
+    for (i, id) in ids.iter().enumerate() {
         let mut d = (*s.develop_of(*id).unwrap()).clone();
-        d.lens_blur = setup.lens_blur.clone();
+        let b = &mut d.lens_blur;
+        b.enabled = true;
+        b.amount = 50.0;
+        b.boost = 40.0;
+        b.transition = 90.0;
+        b.focus_mask = Some(1);
+        b.focus_strokes = vec![BrushStroke::default()];
+        b.blur_strokes = vec![BrushStroke::default()];
+        b.shape = FocusShape::Round;
+        b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.2 + 0.4 * i as f64, 0.4), rx: 0.1, ry: 0.1 });
         s.set_develop(*id, d, "Setup").unwrap();
     }
     let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
     let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
-    d.lens_blur.amount = 70.0;
-    d.lens_blur.boost = 0.0;
-    d.lens_blur.focus_strokes.clear();
-    d.lens_blur.blur_strokes.clear();
-    d.lens_blur.shape = FocusShape::Auto;
-    d.lens_blur.area = None;
+    let b = &mut d.lens_blur;
+    b.amount = 70.0;
+    b.boost = 0.0;
+    b.transition = lightcraft_develop::LensBlur::default().transition;
+    b.shape = FocusShape::Auto;
+    b.focus_mask = None;
+    b.focus_strokes.push(BrushStroke::default());
+    b.blur_strokes.clear();
+    b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.25, 0.45), rx: 0.1, ry: 0.1 });
     s.set_develop(ids[0], d, "Lens Blur").unwrap();
+    let active = s.develop_of(ids[0]).unwrap().lens_blur.clone();
     let synced = s.develop_of(ids[1]).unwrap().lens_blur.clone();
-    assert_eq!(synced.amount, 70.0, "the changed Amount is carried");
-    assert_eq!(lightcraft_develop::LensBlur { amount: other.amount, ..synced }, other, "the area, brushes, shape and Boost stay");
+    let sliders = |b: &lightcraft_develop::LensBlur| (b.amount, b.boost, b.transition, b.shape);
+    assert_eq!(sliders(&synced), sliders(&active), "Amount, Boost, Transition and shape follow, defaults included");
+    let own = |b: &lightcraft_develop::LensBlur| (b.area, b.focus_strokes.clone(), b.blur_strokes.clone(), b.focus_mask);
+    assert_eq!(own(&synced), own(&other), "the focus area, brushes and focus mask stay with their photo");
     // copy / paste of the Lens Blur group: the target takes the source's values, defaults included
     s.execute("develop.autoSync", &json!({"on": false})).unwrap();
     s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();

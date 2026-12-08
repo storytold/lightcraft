@@ -18,10 +18,6 @@ pub use settings::*;
 
 use serde_json::Value;
 
-/// The Lens Blur fields [`DevelopSettings::to_json_for_merge`] states at their defaults for copy / paste only. Auto
-/// Sync compares them as stored, so a recentred focus area or a cleared brush stays on the photo it was done on.
-pub const LENS_BLUR_COPY_ONLY: [&str; 7] = ["boost", "transition", "focus_mask", "focus_strokes", "blur_strokes", "shape", "area"];
-
 impl DevelopSettings {
     /// Settings for a freshly imported raw file (Lightroom applies capture sharpening and colour
     /// noise reduction by default to raw files).
@@ -63,7 +59,7 @@ impl DevelopSettings {
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
         }
         // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
-        // defaults: copying Lens Blur must bring those back to the source's values too ([`LENS_BLUR_COPY_ONLY`])
+        // defaults: copying Lens Blur must bring those back to the source's values too
         if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
             let b = &self.lens_blur;
             lens_blur.insert("boost".into(), Value::from(b.boost));
@@ -560,13 +556,6 @@ mod tests {
         target.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
         let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
         assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur, source.lens_blur);
-        // the stored JSON (and hash) still leaves the defaults out
-        assert!(source.to_json()["lens_blur"].get("boost").is_none());
-        // Auto Sync's list names the fields the merge states
-        let stated = DevelopSettings::default().to_json_for_merge();
-        for k in LENS_BLUR_COPY_ONLY {
-            assert!(stated["lens_blur"].get(k).is_some(), "{k}");
-        }
     }
 
     #[test]
