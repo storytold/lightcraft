@@ -331,7 +331,7 @@ impl WbScaleOf {
         let presets = camera.is_none() && model.is_some_and(|model| lightcraft_raw::kelvin_presets::covers(meta.make.as_deref(), model));
         // samples already balanced (Sony M / S ARWs) carry unit multipliers; As Shot is the white they were balanced to
         // (issue #4078: the unit multipliers read through the camera's matrices as a very warm, green white)
-        let as_shot = color.balanced_with.or(wb_multipliers);
+        let as_shot = usable_balance(color).or(wb_multipliers);
         let scale_white = match camera {
             Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
             None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, as_shot),
@@ -381,10 +381,15 @@ impl WbScaleOf {
 /// to, through `color`'s matrices, explicit as-shot tags first. [`WbScaleOf`] does this through the camera's measured
 /// matrices; this covers an imported camera profile's, where the scale has no white of its own (issue #4078).
 pub(super) fn balanced_white(color: &lightcraft_raw::ColorData, xy: lightcraft_color::Xy) -> lightcraft_color::Xy {
-    match color.balanced_with.filter(|m| m.iter().all(|v| *v > 0.0 && v.is_finite())) {
+    match usable_balance(color) {
         Some(m) => lightcraft_raw::color::as_shot_white_of(color, Some(m)),
         None => xy,
     }
+}
+
+/// The multipliers a pre-balanced raw's samples were balanced with, when every gain is positive and finite.
+fn usable_balance(color: &lightcraft_raw::ColorData) -> Option<[f32; 3]> {
+    color.balanced_with.filter(|m| m.iter().all(|v| *v > 0.0 && v.is_finite()))
 }
 
 /// The raw's gain table map with where its developed picture (the default crop, oriented) sits in

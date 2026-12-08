@@ -68,10 +68,6 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
     }
 }
 
-/// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
-/// fitted-look file is absolute through its camera's measured matrices, which only read the as-shot
-/// multipliers as Kelvin; any other raw stays relative (6500 / 0 = as shot). The catalog's decision from the
-/// format and camera string agrees.
 /// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
 /// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
 /// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
@@ -90,6 +86,11 @@ fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
     // without the white it was balanced to, the unit multipliers read as a very warm, green white
     let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
     assert!(unit.0 < 2500.0 && unit.1 < -100.0, "{unit:?}");
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
 }
 
 /// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
@@ -116,6 +117,10 @@ fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to(
     assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
 }
 
+/// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
+/// fitted-look file is absolute through its camera's measured matrices, which only read the as-shot
+/// multipliers as Kelvin; any other raw stays relative (6500 / 0 = as shot). The catalog's decision from the
+/// format and camera string agrees.
 #[test]
 fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
     use lightcraft_raw::{ColorData, RawFormat};
