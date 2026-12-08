@@ -9,6 +9,15 @@
 
 ## Unreleased
 
+### Photos are known by their SHA-256
+- LightCraft now knows each photo's original file by its SHA-256, the checksum other tools compute too, and uses it
+  to tell whether two files are the same photo: when importing duplicates, finding missing photos, moving a folder's
+  location, synchronizing a folder and reloading from disk. A library made by an older version opens as before and
+  is upgraded in the background, a few files at a time, with a row in the activity stack that can be stopped; it
+  goes on from where it was the next time. Thumbnails, Smart Previews and AI Denoise results are renamed, not made
+  again. File ▸ Upgrade Content Hashes does it now. Photos whose originals can't be read stay as they are until
+  their files are back. Opening a library upgrades its catalog format; the older files are kept beside it (issue #5232).
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the

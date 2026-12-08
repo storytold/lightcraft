@@ -197,6 +197,17 @@ stands still; fades (toasts, the slideshow) stay.
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
 
+A photo's `sha256` in `photo.inspect` is the SHA-256 of its original file (64 lowercase hex digits), which is what
+its content is known by. A photo catalogued by an older version is known by an older content hash until it is
+upgraded ([catalog-persistence.md](catalog-persistence.md)): `library.upgradeContentHashes {wait?, ids?}` reads the
+files of those photos (all, or `ids`), gives each its `sha256`, renames its Smart Preview, cached thumbnails and AI
+results, and drops the older hash, on a background job (activity kind `contentHashes`). It replies
+`{upgraded, alreadyDone, skipped: [{id, reason: missing | offline | notLocal | changed | unreadable}], remaining,
+running, cancelled}`; `wait: true` returns when the run is done, else the reply says what was so when it started.
+`library.info` has `onOlderContentHash`, the number of photos still to upgrade. The app calls
+`contentHashes.pump {pace}` every frame to drive the job, which starts by itself once per library opening unless
+the user stopped it on this computer (running the command lifts that).
+
 With several photos selected, the Info panel's Show Metadata For is `view.infoSelectedPhotos {on?}` (no `on`, or
 `on: null`, toggles; any other value that is not true or false is refused; replies `{on}`;
 `settings.infoSelectedPhotos`): off (Target Photo) shows the active photo's values and saves edits to it alone, on (Selected Photos, the default)
