@@ -349,6 +349,8 @@ pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
 pub const FILM_HEIGHT_MIN: f32 = 142.0;
 /// The tallest the filmstrip can be dragged (points); a short window caps it lower ([`film_height`]).
 pub const FILM_HEIGHT_MAX: f32 = 360.0;
+/// One Up / Down press on the filmstrip's focused top edge makes it this much taller / shorter (points).
+pub const FILM_HEIGHT_STEP: f32 = 20.0;
 
 /// The filmstrip's height for a stored `want` in a view `full_h` points tall: between
 /// [`FILM_HEIGHT_MIN`] and [`FILM_HEIGHT_MAX`], and at most 40 % of the view, so the photo keeps most

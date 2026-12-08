@@ -11,7 +11,8 @@
 
 ### A taller filmstrip
 - Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
-  Lightroom; double-click the edge for the usual height. LightCraft remembers the height (issue #4110).
+  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
+  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage

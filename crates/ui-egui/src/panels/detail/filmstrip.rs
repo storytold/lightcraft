@@ -64,16 +64,27 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     // height (issue #4110). The height is kept with the window layout.
     let edge = Rect::from_min_size(r.min, vec2(r.width(), 6.0));
     let grip = ui.interact(edge, egui::Id::unique("filmstripResize"), Sense::click_and_drag());
-    crate::widgets::announce(&grip, crate::i18n::tr("Filmstrip height"));
     register(ui, "filmstripResize", edge);
+    let view_h = ui.max_rect().height();
+    let tallest = crate::state::film_height(crate::state::FILM_HEIGHT_MAX, view_h);
+    describe_height_grip(ui, &grip, r.height(), tallest);
     if grip.hovered() || grip.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if grip.dragged() {
-        app.ui.film_height = crate::state::film_height(r.height() - grip.drag_delta().y, ui.max_rect().height());
+        app.ui.film_height = crate::state::film_height(r.height() - grip.drag_delta().y, view_h);
     }
     if grip.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT_MIN;
+    }
+    if grip.has_focus() {
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 2.0)), 0.0, t.accent);
+    }
+    match height_keys(ui, &grip) {
+        Some(HeightKey::Steps(n)) => app.ui.film_height = crate::state::film_height(r.height() + n * crate::state::FILM_HEIGHT_STEP, view_h),
+        Some(HeightKey::Usual) => app.ui.film_height = crate::state::FILM_HEIGHT_MIN,
+        Some(HeightKey::Tallest) => app.ui.film_height = tallest,
+        None => {}
     }
     let (_, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
@@ -218,6 +229,69 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
         },
     );
+}
+
+/// The filmstrip's top edge to a screen reader: a splitter named "Filmstrip height" whose value is the strip's
+/// height in points, between the usual height and the tallest it can be in this window.
+fn describe_height_grip(ui: &egui::Ui, grip: &egui::Response, height: f32, tallest: f32) {
+    let name = crate::i18n::tr("Filmstrip height").to_string();
+    grip.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Splitter, true, name.clone());
+        info.value = Some(f64::from(height));
+        info
+    });
+    ui.ctx().accesskit_node_builder(grip.id, |node| {
+        // the photo above and the strip below: a horizontal divider
+        node.set_orientation(egui::accesskit::Orientation::Horizontal);
+        node.set_min_numeric_value(f64::from(crate::state::FILM_HEIGHT_MIN));
+        node.set_max_numeric_value(f64::from(tallest));
+        node.set_numeric_value_step(f64::from(crate::state::FILM_HEIGHT_STEP));
+        if height < tallest {
+            node.add_action(egui::accesskit::Action::Increment);
+        }
+        if height > crate::state::FILM_HEIGHT_MIN {
+            node.add_action(egui::accesskit::Action::Decrement);
+        }
+    });
+}
+
+/// A height change asked of the filmstrip's top edge from the keyboard or a screen reader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeightKey {
+    /// Taller (positive) or shorter by this many steps: Up / Down (Shift: four steps), or a screen reader's
+    /// increment / decrement.
+    Steps(f32),
+    /// Home: the usual height, as a double click on the edge.
+    Usual,
+    /// End: the tallest it can be.
+    Tallest,
+}
+
+/// What the keys did to the focused top edge this frame. While it has the focus it keeps the up and down
+/// arrows, so they resize the strip instead of moving the focus.
+fn height_keys(ui: &egui::Ui, grip: &egui::Response) -> Option<HeightKey> {
+    use egui::{Key, Modifiers};
+    let mut steps = ui.input(|i| {
+        i.num_accesskit_action_requests(grip.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(grip.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let mut jump = None;
+    if grip.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(grip.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+        ui.input_mut(|i| {
+            // Shift first: a plain arrow's match would take Shift+arrow too
+            for (m, n) in [(Modifiers::SHIFT, 4.0), (Modifiers::NONE, 1.0)] {
+                steps += n * (i.count_and_consume_key(m, Key::ArrowUp) as f32 - i.count_and_consume_key(m, Key::ArrowDown) as f32);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Home) {
+                jump = Some(HeightKey::Usual);
+            }
+            if i.consume_key(Modifiers::NONE, Key::End) {
+                jump = Some(HeightKey::Tallest);
+            }
+        });
+    }
+    jump.or((steps != 0.0).then_some(HeightKey::Steps(steps)))
 }
 
 /// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark).

@@ -101,3 +101,81 @@ fn a_filmstrip_height_that_is_not_a_number_loses_no_other_setting() {
     let ui: crate::UiState = serde_json::from_value(json!({})).unwrap();
     assert_eq!(ui.film_height, FILM_HEIGHT_MIN, "absent: the usual height");
 }
+
+fn key(h: &mut Headless, name: &str, shift: bool) {
+    let r = h.request("ui.key", json!({"key": name, "shift": shift}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+/// The filmstrip's top edge as a screen reader finds it: a splitter, and its value.
+fn spoken_height(h: &Headless) -> Option<f64> {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let update = tree.update();
+    let node = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| node.role() == egui::accesskit::Role::Splitter && node.label().is_some_and(|name| name == "Filmstrip height"))
+        .expect("the filmstrip's top edge is a splitter named Filmstrip height");
+    node.numeric_value()
+}
+
+/// The top edge works from the keyboard too (review of #4188): with the focus on it, Up and Down make the strip
+/// taller and shorter, End the tallest, Home the usual height, and the arrows never move to another photo. A screen
+/// reader reads its height, and Tab goes on past it.
+#[test]
+fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
+    let mut h = loupe();
+    h.view.ctx.enable_accesskit();
+    h.settle(SETTLE);
+    let photo = h.app.session.active();
+    let grip = egui::Id::unique("filmstripResize");
+    h.view.ctx.memory_mut(|m| m.request_focus(grip));
+    h.settle(SETTLE);
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the top edge takes the focus");
+    let strip0 = widget(&h, "filmstrip").height();
+    key(&mut h, "up", false);
+    let strip1 = widget(&h, "filmstrip").height();
+    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN && strip1 > strip0, "Up makes it taller: {strip0} → {strip1}");
+    key(&mut h, "up", true);
+    let strip2 = widget(&h, "filmstrip").height();
+    assert!(strip2 - strip1 > strip1 - strip0, "Shift+Up goes further: {strip0} → {strip1} → {strip2}");
+    assert_eq!(h.app.session.active(), photo, "the arrows resized the strip and left the photo alone");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the arrows kept the focus on the edge");
+    let spoken = spoken_height(&h).expect("the splitter has a value");
+    assert!((spoken - f64::from(h.app.ui.film_height)).abs() < 1.0, "a screen reader hears the height: {spoken}");
+    key(&mut h, "down", false);
+    assert!(widget(&h, "filmstrip").height() < strip2, "Down makes it shorter");
+    // End: as tall as it goes; another Up changes nothing
+    key(&mut h, "End", false);
+    let tallest = h.app.ui.film_height;
+    assert!(tallest > strip2);
+    key(&mut h, "up", false);
+    assert_eq!(h.app.ui.film_height, tallest, "End is the tallest");
+    // Home: the usual height, as a double click on the edge
+    key(&mut h, "Home", false);
+    assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
+    assert!((widget(&h, "filmstrip").height() - strip0).abs() < 0.5);
+    assert_eq!(h.app.session.active(), photo);
+    // no trap: Tab moves on
+    key(&mut h, "Tab", false);
+    assert_ne!(h.view.ctx.memory(|m| m.focused()), Some(grip), "Tab leaves the edge");
+}
+
+/// The stack badge in a photo's corner keeps its size on a taller filmstrip, as the other corner badges do: only
+/// the marks row grows (review of #4188), so the count never outgrows its badge.
+#[test]
+fn a_taller_filmstrip_keeps_its_stack_badges_size() {
+    let mut h = loupe();
+    let ids = h.app.session.visible_cloned();
+    let r = h.request("engine.execute", json!({"command": "stack.group", "params": {"ids": [ids[0].0, ids[1].0], "collapsed": false}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let badge = format!("film:stack:{}", ids[0].0);
+    let (badge0, cell0) = (widget(&h, &badge), widget(&h, &format!("film:{}", ids[0].0)));
+    drag_edge(&mut h, -150.0);
+    let (badge1, cell1) = (widget(&h, &badge), widget(&h, &format!("film:{}", ids[0].0)));
+    assert!(cell1.height() > cell0.height() * 1.5, "the strip grew: {cell0:?} → {cell1:?}");
+    assert!((badge1.width() - badge0.width()).abs() < 0.5 && (badge1.height() - badge0.height()).abs() < 0.5, "{badge0:?} → {badge1:?}");
+}
