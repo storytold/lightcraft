@@ -698,7 +698,11 @@ mod tests {
         s.media.smart_dir = Some(std::path::PathBuf::from("smart-preview-key-test"));
         let online = Arc::new(AtomicBool::new(true));
         let source_online = online.clone();
-        s.media.availability.set_probe(Arc::new(move |_| source_online.load(Ordering::Relaxed)));
+        let proxy_present = Arc::new(AtomicBool::new(false));
+        let proxy_online = proxy_present.clone();
+        s.media.availability.set_probe(Arc::new(move |path| {
+            if path == "/x.arw" { source_online.load(Ordering::Relaxed) } else { proxy_online.load(Ordering::Relaxed) }
+        }));
         let keys = |s: &mut Session| {
             let ph = s.catalog.photo(id).unwrap().clone();
             (
@@ -711,6 +715,8 @@ mod tests {
         };
         let original_keys = keys(&mut s);
         online.store(false, Ordering::Relaxed);
+        assert_eq!(keys(&mut s), original_keys, "an offline photo without a Smart Preview can use its existing cached renders");
+        proxy_present.store(true, Ordering::Relaxed);
         let proxy_keys = keys(&mut s);
         online.store(true, Ordering::Relaxed);
         s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));

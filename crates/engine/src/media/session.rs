@@ -8,16 +8,20 @@ impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
-        if self.media.smart_dir.is_some()
-            && p.develops_raw()
-            && !p.relative_wb()
-            && matches!(&p.source, Source::File { path } if self.media.availability.is_offline(path))
-        {
-            let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
-            Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
-        } else {
-            0
+        let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
+        if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
+            return 0;
         }
+        let sharded = crate::smart::sharded_file_path(dir, p);
+        let legacy = dir.join(crate::smart::file_name(p));
+        if self.media.availability.exists(&sharded.to_string_lossy()) != Some(true)
+            && self.media.availability.exists(&legacy.to_string_lossy()) != Some(true)
+        {
+            // Keep the original's cached render available when there is no Smart Preview.
+            return 0;
+        }
+        let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
+        Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
     }
 
     fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
