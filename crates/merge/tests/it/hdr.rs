@@ -480,3 +480,25 @@ fn an_hdr_panoramas_brackets_share_one_curve() {
     assert!(curves[0].is_some(), "the panorama gets a curve");
     assert_eq!(curves[0], curves[1], "every position the same one");
 }
+
+/// EXIF exposure times are nominal (1/60 s for 1/64 s, a rounded auto ISO). The fit takes them as they are, so their
+/// errors could pass for curve shape and also inflate the linear assumption's residual, making the gain test easier to
+/// pass. With errors of a sixth of a stop, a curved bracket still gets its curve and a linear one still gets none
+/// (wanikhawar on #4854).
+#[test]
+fn rounded_exif_exposures_still_recover_a_curve_only_where_there_is_one() {
+    let t = truth();
+    // the frames' true exposures; EXIF says otherwise by up to a sixth of a stop
+    let shots = [(0.25f32, 0.16), (1.0, -0.1), (4.0, 0.12)];
+    let bracket = |tone: fn(f32) -> f32| -> Vec<Frame> {
+        shots.iter().map(|(k, off)| Frame { exposure: Some((*k as f64).log2() + off), ..shoot_display(&t, *k, tone) }).collect()
+    };
+    let curved = merge_hdr(bracket(camera_curve), &NO_ALIGN, &no_progress).unwrap();
+    assert!(curved.response.is_some(), "the camera curve is still recovered");
+    let linear = merge_hdr(bracket(|x| x.clamp(0.0, 1.0)), &NO_ALIGN, &no_progress).unwrap();
+    assert!(linear.response.is_none(), "a linear bracket still gets none: residual ratio {:?}", linear.response.map(|c| c.residual_ratio));
+    let assumed_linear =
+        merge_hdr(bracket(camera_curve).into_iter().map(|f| Frame { display_referred: false, ..f }).collect(), &NO_ALIGN, &no_progress).unwrap();
+    let (with, without) = (scaled_log_error(&curved.radiance, &t), scaled_log_error(&assumed_linear.radiance, &t));
+    assert!(with < 0.5 * without, "recovered curve {with}, linear assumption {without}");
+}

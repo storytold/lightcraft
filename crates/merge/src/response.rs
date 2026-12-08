@@ -62,6 +62,11 @@ const MIN_DISTINCT_LEVELS: usize = LEVELS / 4;
 const FLAT_LEVELS: usize = 6;
 /// Smoothness against data: the weight of `g″` at a level relative to the data weight an average level gets.
 const LAMBDA: f64 = 30.0;
+/// Largest correction of a frame's log exposure (natural log) when the residuals are compared: a third of a stop, more
+/// than nominal EXIF values are off by (1/60 s for 1/64 s, a rounded auto ISO), too little to stand in for a curve.
+const MAX_SHIFT: f64 = std::f64::consts::LN_2 / 3.0;
+/// Rounds of the alternation between the pixels' `ln E` and the frames' exposure corrections.
+const SHIFT_ROUNDS: usize = 12;
 /// The fitted curve must leave at most this share of the linear assumption's squared residual.
 pub const MIN_GAIN: f64 = 0.5;
 
@@ -222,8 +227,8 @@ pub fn fit(sets: &[Samples]) -> Result<ResponseCurve, Linear> {
     let anchor = lin_g.get(MID).ok_or(Linear::NoFit)?.exp();
     for (c, out) in levels.iter_mut().enumerate() {
         let g = fit_channel(&samples, c).ok_or(Linear::NoFit)?;
-        fitted += residual(&samples, c, &g);
-        linear += residual(&samples, c, &lin_g);
+        fitted += sets.iter().map(|s| residual(&s.rows, c, &g)).sum::<f64>();
+        linear += sets.iter().map(|s| residual(&s.rows, c, &lin_g)).sum::<f64>();
         let mid = *g.get(MID).ok_or(Linear::NoFit)?;
         *out = g.iter().enumerate().map(|(z, v)| if z == 0 { 0.0 } else { (anchor * (v - mid).exp()) as f32 }).collect();
     }
@@ -340,25 +345,59 @@ fn fit_channel(samples: &[&[([u8; 3], f64)]], c: usize) -> Option<Vec<f64>> {
     (g.iter().all(|v| v.is_finite()) && top > mid).then_some(g)
 }
 
-/// The paper's data term for channel `c` under the curve `g`, each pixel at its best `ln E`.
-fn residual(samples: &[&[([u8; 3], f64)]], c: usize, g: &[f64]) -> f64 {
-    samples
+/// The paper's data term for channel `c` under the curve `g` over one bracket's samples, each pixel at its best `ln E`
+/// and each frame's log exposure moved by the offset, within [`MAX_SHIFT`], that fits `g` best (the first frame keeps
+/// its own: a common offset is in `ln E`). EXIF exposure times are nominal (1/60 s for 1/64 s, a rounded auto ISO):
+/// without the offsets their errors would weigh on the linear assumption, which can't bend to absorb them as a fitted
+/// curve does, and the gain test would pass brackets that are linear.
+fn residual(rows: &[Vec<([u8; 3], f64)>], c: usize, g: &[f64]) -> f64 {
+    let n = rows.first().map_or(0, Vec::len);
+    // each pixel's weighted rows, `(frame, weight, g(z) − ln Δt)`
+    let rows: Vec<Vec<(usize, f64, f64)>> = rows
         .iter()
         .map(|zs| {
-            let rows: Vec<(f64, f64)> = zs
-                .iter()
-                .filter_map(|(z, t)| {
+            zs.iter()
+                .enumerate()
+                .filter_map(|(j, (z, t))| {
                     let z = usize::from(z[c]);
                     let w = hat(z).powi(2);
-                    (w > 0.0).then(|| g.get(z).map(|gz| (w, gz - t))).flatten()
+                    (w > 0.0).then(|| g.get(z).map(|gz| (j, w, gz - t))).flatten()
                 })
-                .collect();
-            let d: f64 = rows.iter().map(|(w, _)| w).sum();
-            if d <= 0.0 {
-                return 0.0;
+                .collect()
+        })
+        .collect();
+    let ln_e = |zs: &[(usize, f64, f64)], shift: &[f64]| -> Option<f64> {
+        let d: f64 = zs.iter().map(|(_, w, _)| w).sum();
+        (d > 0.0).then(|| zs.iter().map(|(j, w, v)| w * (v - shift.get(*j).copied().unwrap_or(0.0))).sum::<f64>() / d)
+    };
+    let mut shift = vec![0f64; n];
+    for _ in 0..SHIFT_ROUNDS {
+        let (mut num, mut den) = (vec![0f64; n], vec![0f64; n]);
+        for zs in &rows {
+            let Some(e) = ln_e(zs, &shift) else { continue };
+            for &(j, w, v) in zs {
+                if let (Some(a), Some(b)) = (num.get_mut(j), den.get_mut(j)) {
+                    *a += w * (v - e);
+                    *b += w;
+                }
             }
-            let ln_e = rows.iter().map(|(w, v)| w * v).sum::<f64>() / d;
-            rows.iter().map(|(w, v)| w * (v - ln_e).powi(2)).sum::<f64>()
+        }
+        let base = match (num.first(), den.first()) {
+            (Some(a), Some(b)) if *b > 0.0 => a / b,
+            _ => 0.0,
+        };
+        for (j, s) in shift.iter_mut().enumerate() {
+            let own = match (num.get(j), den.get(j)) {
+                (Some(a), Some(b)) if *b > 0.0 => a / b,
+                _ => base,
+            };
+            *s = (own - base).clamp(-MAX_SHIFT, MAX_SHIFT);
+        }
+    }
+    rows.iter()
+        .map(|zs| match ln_e(zs, &shift) {
+            Some(e) => zs.iter().map(|(j, w, v)| w * (v - shift.get(*j).copied().unwrap_or(0.0) - e).powi(2)).sum::<f64>(),
+            None => 0.0,
         })
         .sum()
 }
