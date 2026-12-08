@@ -43,7 +43,7 @@ fn widgets(h: &mut Headless, filter: &str) -> Vec<String> {
 
 fn open_menu(h: &mut Headless) {
     click(h, "dropdown:cropAspect");
-    assert!(!widgets(h, "cropAspectPreset:").is_empty(), "the aspect menu is open");
+    assert!(!widgets(h, "button:cropAspect-").is_empty(), "the aspect menu is open");
 }
 
 /// Replace the text of a field with `text`.
@@ -82,10 +82,12 @@ fn a_saved_ratio_is_in_the_menu_and_locks_the_crop() {
     let mut h = crop_panel();
     exec(&mut h, "crop.customAspect.save", json!({"name": "Instagram Portrait", "aspect": [4, 5]}));
     open_menu(&mut h);
-    assert_eq!(widgets(&mut h, "cropAspectSaved:"), ["cropAspectSaved:0"]);
-    click(&mut h, "cropAspectSaved:0");
+    assert_eq!(widgets(&mut h, "button:cropAspectSaved-"), ["button:cropAspectSaved-0"]);
+    click(&mut h, "button:cropAspectSaved-0");
     assert_eq!(h.app.crop_tool_aspect(), Some((400, 500)));
-    assert!(widgets(&mut h, "cropAspectSaved:").is_empty(), "picking a ratio closes the menu");
+    // (the closed menu's rows are painted out for a few frames)
+    h.settle(SETTLE);
+    assert!(widgets(&mut h, "button:cropAspectSaved-").is_empty(), "picking a ratio closes the menu");
 }
 
 #[test]
@@ -93,10 +95,10 @@ fn a_hidden_built_in_ratio_leaves_the_menu() {
     let mut h = crop_panel();
     exec(&mut h, "crop.builtinAspect.hide", json!({"aspect": "16x9"}));
     open_menu(&mut h);
-    let shown = widgets(&mut h, "cropAspectPreset:");
-    assert!(shown.iter().any(|w| w == "cropAspectPreset:1x1"), "{shown:?}");
-    assert!(shown.iter().any(|w| w == "cropAspectPreset:free"), "{shown:?}");
-    assert!(!shown.iter().any(|w| w == "cropAspectPreset:16x9"), "{shown:?}");
+    let shown = widgets(&mut h, "button:cropAspect-");
+    assert!(shown.iter().any(|w| w == "button:cropAspect-1x1"), "{shown:?}");
+    assert!(shown.iter().any(|w| w == "button:cropAspect-free"), "{shown:?}");
+    assert!(!shown.iter().any(|w| w == "button:cropAspect-16x9"), "{shown:?}");
 }
 
 #[test]
@@ -132,7 +134,7 @@ fn a_custom_save_that_fails_says_why_and_keeps_the_menu_open() {
     assert!(custom_names(&h).is_empty(), "nothing saved");
     assert_eq!(h.app.crop_tool_aspect(), before, "nor applied");
     assert!(toast(&h).contains("aspect"), "the reason is shown: {:?}", toast(&h));
-    assert!(!widgets(&mut h, "cropAspectPreset:").is_empty(), "the menu stays open");
+    assert!(!widgets(&mut h, "button:cropAspect-").is_empty(), "the menu stays open");
     h.app.ui.toast = None;
     type_into(&mut h, "field:cropCustomW", "3");
     type_into(&mut h, "field:cropCustomH", "2");
@@ -140,7 +142,7 @@ fn a_custom_save_that_fails_says_why_and_keeps_the_menu_open() {
     click(&mut h, "button:cropCustomSave");
     assert!(custom_names(&h).is_empty());
     assert!(toast(&h).contains("built-in"), "{:?}", toast(&h));
-    assert!(!widgets(&mut h, "cropAspectPreset:").is_empty(), "the menu stays open");
+    assert!(!widgets(&mut h, "button:cropAspect-").is_empty(), "the menu stays open");
 }
 
 #[test]
@@ -164,9 +166,9 @@ fn edit_list_reorders_deletes_and_hides_without_closing_the_menu() {
     assert!(widgets(&mut h, "check:cropAspectShow:original").is_empty());
     // the menu stayed open through all of it; Done leaves the edit mode
     click(&mut h, "button:cropAspectEdit");
-    let shown = widgets(&mut h, "cropAspectPreset:");
-    assert!(!shown.iter().any(|w| w == "cropAspectPreset:4x5"), "{shown:?}");
-    assert_eq!(widgets(&mut h, "cropAspectSaved:").len(), 2);
+    let shown = widgets(&mut h, "button:cropAspect-");
+    assert!(!shown.iter().any(|w| w == "button:cropAspect-4x5"), "{shown:?}");
+    assert_eq!(widgets(&mut h, "button:cropAspectSaved-").len(), 2);
 }
 
 /// CodeRabbit on #3762: the button names the saved ratio whose rounded value is the lock, not
@@ -193,14 +195,14 @@ fn the_second_of_two_equal_saved_ratios_shows_its_own_name() {
     exec(&mut h, "crop.customAspect.save", json!({"name": "Client B", "aspect": [w, hh]}));
     let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
     open_menu(&mut h);
-    click(&mut h, "cropAspectSaved:1");
-    h.step();
+    click(&mut h, "button:cropAspectSaved-1");
+    h.settle(SETTLE);
     assert!(shows(&h, "Client B"), "the aspect button shows the ratio picked");
     assert!(!shows(&h, "Client A") && !shows(&h, crate::i18n::tr("Original")), "not another name for the same shape");
     // a built-in picked next drops the name
     open_menu(&mut h);
-    click(&mut h, "cropAspectPreset:1x1");
-    h.step();
+    click(&mut h, "button:cropAspect-1x1");
+    h.settle(SETTLE);
     assert!(!shows(&h, "Client B"));
 }
 

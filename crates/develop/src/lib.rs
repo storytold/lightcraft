@@ -39,15 +39,18 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::to_json`] with Remove Hot Pixels (`detail.nr_outliers`) and AI Defringe (`optics.ai_defringe`,
-    /// `optics.ai_defringe_on`) stated even at their defaults, for JSON that is copied,
-    /// merged, scaled or compared key by key (copy / paste, presets, Auto Sync). The stored JSON leaves it out when
-    /// off, so settings saved before it keep their hash; a merge needs the `false`, or copying Detail would not turn
-    /// the box off and a preset applied at an amount would not find its base value.
+    /// [`Self::to_json`] with the defaults for Remove Hot Pixels, AI Denoise and AI Defringe
+    /// stated explicitly for copy / paste, presets and Auto Sync. A merge needs to see a
+    /// default value when copying it must clear the target's setting. The stored JSON leaves
+    /// these defaults out so existing settings keep their hashes.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
             detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+        }
+        if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
+            enhance.entry("denoise_on").or_insert(Value::Null);
+            enhance.entry("denoise_model").or_insert(Value::Null);
         }
         // AI Defringe's Amount and switch are left out at their defaults too: a paste from a photo without it must
         // switch it off
@@ -73,6 +76,13 @@ impl DevelopSettings {
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut v = self.to_json();
         presets::deep_merge(&mut v, partial);
+        // An exact model identity is a single choice; a partial must never retain the
+        // previous model's SHA when the new identity has no SHA.
+        if let Some(model) = partial.get("enhance").and_then(|e| e.get("denoise_model"))
+            && let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut)
+        {
+            enhance.insert("denoise_model".into(), model.clone());
+        }
         let mut out = DevelopSettings::from_json(&v)?;
         if let Some(wb) = partial.get("wb").and_then(Value::as_object)
             && (wb.contains_key("temp") || wb.contains_key("tint"))
@@ -121,14 +131,23 @@ impl DevelopSettings {
         h
     }
 
-    /// True if nothing differs from a fresh default (ignoring white balance "as shot" values, and
-    /// the rendering process: that is not an edit).
+    /// True if nothing differs from a fresh default, ignoring as-shot white balance, the
+    /// rendering process and a denoiser choice on its own.
     pub fn is_unedited(&self) -> bool {
         let mut a = self.clone();
         let d = DevelopSettings::default();
         a.wb = d.wb;
         a.process = d.process;
+        a.enhance.denoise_model = None;
         a == d
+    }
+
+    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    pub fn matches_default_look(&self, mut defaults: Self) -> bool {
+        if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
+            defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
+        }
+        self == &defaults
     }
 
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -202,6 +221,7 @@ impl DevelopSettings {
             Section::Optics => self.optics.ai_defringe_on = None,
             Section::Detail => {
                 self.enhance.denoise_on = None;
+                self.enhance.denoise_model = None;
                 // not a slider: reset like them, to the general default (off)
                 self.detail.nr_outliers = false;
             }
@@ -555,6 +575,35 @@ mod tests {
         assert!(s.enhance.denoise_enabled());
         s.reset_section(Section::Detail);
         assert_eq!(s.enhance.denoise_on, None);
+    }
+
+    #[test]
+    fn detail_copies_the_entire_denoiser_identity_or_clears_it() {
+        let original = DevelopSettings::default();
+        let saved = original.to_json();
+        assert!(saved["enhance"].get("denoise_model").is_none());
+        assert_eq!(DevelopSettings::from_json(&saved).unwrap().hash64(), original.hash64());
+
+        let mut target = original.clone();
+        target.enhance.denoise_model = Some(DenoiseModelPin { id: "external".into(), version: "1".into(), sha256: Some("a".repeat(64)) });
+        assert!(target.is_unedited());
+        assert_ne!(target.hash64(), original.hash64());
+        target.enhance.denoise_on = Some(false);
+
+        let mut picked = original.clone();
+        picked.enhance.denoise_model = Some(DenoiseModelPin { id: "builtin".into(), version: "5".into(), sha256: None });
+        let groups = &[SettingsGroup::Detail];
+        let patch = extract_groups(&picked, groups);
+        assert_eq!(apply_partial(&target, &patch, 0.25).enhance.denoise_model, target.enhance.denoise_model);
+        for amount in [0.5, 1.0] {
+            let applied = apply_partial(&target, &patch, amount);
+            assert_eq!(applied.enhance.denoise_model, picked.enhance.denoise_model);
+            assert!(applied.enhance.denoise_on.is_none());
+        }
+        let cleared = apply_partial(&target, &extract_groups(&original, groups), 1.0);
+        assert_eq!(cleared.enhance, original.enhance);
+        picked.reset_section(Section::Detail);
+        assert!(picked.enhance.denoise_model.is_none());
     }
 
     #[test]

@@ -30,7 +30,7 @@ const MODULES: &[Module] = &[
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
-        entries: &["box_h", "box_v", "minmax", "median_h", "median_v"],
+        entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
     },
     Module {
         src: include_str!("wgsl/gauss.wgsl"),
@@ -198,10 +198,11 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // Only the median kernels (`blur.wgsl`, `med_tile`) use workgroup memory, and they
-            // load every element they read before the barrier, so wgpu's default zeroing is not
-            // needed. On DX12 it is written out as one assignment per element, which made FXC take
-            // about 87 s over these kernels at every start of a release build.
+            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
+            // workgroup memory, and they write every element they read before the barrier, so
+            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
+            // element, which made FXC take about 87 s over these kernels at every start of a
+            // release build.
             compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
@@ -431,6 +432,8 @@ fn constants() -> String {
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
     s += &format!("const TONE_MIN_GAIN: f32 = {:?};\n", 2f32.powf(LUT_MIN_EV));
+    use lightcraft_pipeline::proraw::{LR_KNOT_STEP, LR_KNOT0, LR_KNOTS};
+    s += &format!("const LR_K0: f32 = {LR_KNOT0:?};\nconst LR_KSTEP: f32 = {LR_KNOT_STEP:?};\nconst LR_KN: u32 = {LR_KNOTS}u;\n");
     let b = lightcraft_pipeline::geometry::BLANK;
     s += &format!("const BLANK_R: f32 = {:?};\nconst BLANK_G: f32 = {:?};\nconst BLANK_B: f32 = {:?};\n", b[0], b[1], b[2]);
     s += &format!(
@@ -590,42 +593,43 @@ impl Gpu {
             self.over_limit(size);
             return Buf { buf: Some(Tracked::new(self.placeholder())), len };
         }
-        let recycled = {
-            let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
-            // the smallest pooled buffer that holds `size` with at most 25 % to spare: photos of
-            // slightly different sizes reuse each other's buffers instead of piling up new ones
-            let b = f
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.0.size() >= size && b.0.size() <= size + size / 4)
-                .min_by_key(|(_, b)| b.0.size())
-                .map(|(i, _)| i)
-                .map(|i| f.swap_remove(i));
-            if let Some(b) = &b {
-                POOLED.fetch_sub(b.0.size(), Ordering::Relaxed);
-            }
-            b
-        };
-        let buf = recycled.unwrap_or_else(|| {
-            Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        });
+        let buf =
+            self.take_pooled(size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST).unwrap_or_else(|| {
+                Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }))
+            });
         Buf { buf: Some(buf), len }
     }
 
+    /// Take the smallest pooled buffer of exactly `usage` that holds `size` with at most 25 % to
+    /// spare: photos of slightly different sizes reuse each other's buffers instead of piling up
+    /// new ones. Storage and readback (staging) buffers share the pool but never each other's use.
+    fn take_pooled(&self, size: u64, usage: wgpu::BufferUsages) -> Option<Tracked> {
+        let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let i = f
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.0.usage() == usage && b.0.size() >= size && b.0.size() <= size + size / 4)
+            .min_by_key(|(_, b)| b.0.size())
+            .map(|(i, _)| i)?;
+        let b = f.swap_remove(i);
+        POOLED.fetch_sub(b.0.size(), Ordering::Relaxed);
+        Some(b)
+    }
+
     /// Submit command buffers, then make the buffers this thread dropped before reusable.
-    /// Nothing is submitted once this render has failed: the render is discarded and recomputed
-    /// on the CPU, and the failure contract says no further GPU work runs after a fatal failure.
-    pub fn submit(&self, cmds: impl IntoIterator<Item = wgpu::CommandBuffer>) {
-        if !failed() {
-            self.queue.submit(cmds);
-        }
+    /// Nothing is submitted once this render has failed (the render is discarded and recomputed
+    /// on the CPU, and the failure contract says no further GPU work runs after a fatal failure):
+    /// the result is then `None`, otherwise the submission's index.
+    pub fn submit(&self, cmds: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
+        let index = if failed() { None } else { Some(self.queue.submit(cmds)) };
         let retired = take_retired();
         self.pool(retired);
+        index
     }
 
     /// Put reusable buffers into the free pool (trimmed to its limit).
@@ -868,15 +872,22 @@ impl Gpu {
             return zeros();
         }
         let size = (len * 4) as u64;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: size.max(4),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        // a pooled staging buffer when one fits: a fresh ~96 MB one per export costs more than the copy
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let staging = self.take_pooled(size.max(4), usage).unwrap_or_else(|| {
+            Tracked::new(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: size.max(4),
+                usage,
+                mapped_at_creation: false,
+            }))
         });
-        enc.copy_buffer_to_buffer(src.raw(), 0, &staging, 0, size);
-        self.submit([enc.finish()]);
-        let slice = staging.slice(..size);
+        enc.copy_buffer_to_buffer(src.raw(), 0, &staging.0, 0, size);
+        let Some(index) = self.submit([enc.finish()]) else {
+            // the render failed between the check above and the submit: nothing was submitted
+            return zeros();
+        };
+        let slice = staging.0.slice(..size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -887,8 +898,9 @@ impl Gpu {
         };
         // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
         // the map callback never run: checking both keeps this from blocking forever (or handing
-        // back an unwritten buffer as the image).
-        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(READBACK_TIMEOUT) }) {
+        // back an unwritten buffer as the image). The wait is for this submission only: the queue
+        // is ordered, so it also covers earlier ones, but not later ones from other threads.
+        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
             return failed(e);
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
@@ -913,7 +925,10 @@ impl Gpu {
             }
         });
         drop(data);
-        staging.unmap();
+        staging.0.unmap();
+        // only a buffer that mapped and read cleanly goes back: after any failure above its map
+        // state is unknown, so it is dropped instead
+        self.pool([staging]);
         out
     }
 }
@@ -942,8 +957,13 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&std::env::var("LIGHTCRAFT_GPU_LIMITS").ok()?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The largest buffer the shaders can index: wgpu's Metal backend hands each binding's size to the bounds checks as a u32, so bytes past 4 GiB read as out of bounds (#5086).
+const SHADER_BUFFER_CAP: u64 = (1 << 32) - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`SHADER_BUFFER_CAP`] (4 GiB, on every backend; a bigger buffer renders on the CPU) and to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(SHADER_BUFFER_CAP);
+    limits.max_buffer_size = limits.max_buffer_size.min(SHADER_BUFFER_CAP);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -1242,6 +1262,19 @@ mod tests {
         assert!(1024 * 1024 * 3 * 4 > g.limit(), "a 12 MiB buffer is over it");
     }
 
+    /// #5086: on Metal a binding's size reaches the shaders as a u32, so no buffer past 4 GiB is allowed.
+    #[test]
+    fn no_buffer_is_allowed_past_what_the_shaders_can_index() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 16 << 30, max_buffer_size: 16 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size < 1 << 32 && c.max_buffer_size < 1 << 32);
+        let rgb_f32_700mp = 80890u64 * 8618 * 3 * 4;
+        assert!(rgb_f32_700mp > c.max_storage_buffer_binding_size.min(c.max_buffer_size));
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 31, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
+    }
+
     /// A device as eframe makes the window's (the adapter's own limits).
     fn test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
         let backends = crate::backend::compute_backends()?;
@@ -1335,6 +1368,36 @@ mod tests {
         let back: Vec<[u32; 3]> = g.finish_and_read(g.encoder(), &b, data.len());
         assert!(back.len() == 1 << 20 && back.as_flattened() == data.as_slice());
     }
+    /// Readback staging buffers are pooled and reused, and never handed out as storage buffers.
+    #[test]
+    fn readback_staging_buffers_are_pooled_apart_from_storage() {
+        // (serialised with the tests that change the pool limit, which would trim the pool under it)
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(g) = crate::device() else {
+            lightcraft_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let len = 1_234_567usize;
+        let want = (len * 4) as u64;
+        let mapped = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        // only the staging buffers this readback could reuse (`take_pooled`'s size band), so another
+        // test's readback of a different size on the shared device doesn't change the count
+        let count = || {
+            let f = g.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f.iter().filter(|b| b.0.usage() == mapped && b.0.size() >= want && b.0.size() <= want + want / 4).count()
+        };
+        let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+        let b = g.upload(&data);
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        assert!(back == data);
+        assert!(count() >= 1, "the staging buffer went back to the pool");
+        let before = count();
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        assert!(back == data, "a reused staging buffer reads back exactly");
+        assert!(count() <= before, "the second readback reused a pooled buffer instead of adding one");
+        assert!(g.buffer(len).raw().usage().contains(wgpu::BufferUsages::STORAGE), "a storage request got a staging buffer");
+    }
+
     /// An upload after this render has failed keeps the failure contract (`Gpu::submit` skips the
     /// submission, so nothing further runs on the GPU): the caller gets the placeholder with the
     /// requested length instead of a staging buffer holding a copy of the data for a submission
