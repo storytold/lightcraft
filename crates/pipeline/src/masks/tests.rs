@@ -864,15 +864,26 @@ fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing(
         if x % 23 < 12 { [l, l, l * 1.1] } else { [l * 1.2, l, l] }
     });
     let guide = img.map(crate::local::log_lum);
-    for (point, erase) in [(Point::new(0.57, 0.39), false), (Point::new(0.01, 0.98), true)] {
-        let stroke = BrushStroke { points: vec![point], size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
+    for (points, erase) in [
+        (vec![Point::new(0.57, 0.39)], false),
+        (vec![Point::new(0.01, 0.98)], true),
+        ((0..9).map(|i| Point::new(if i % 2 == 0 { 0.43 } else { 0.61 }, 0.39)).collect(), false),
+    ] {
+        let dense = points.len() > 1;
+        let stroke = BrushStroke { points, size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
         let bd = brush_dabs(&stroke, &f, w, h);
-        let centre = bd.dabs[0];
-        let reference = dab_pixel(centre, w, h);
+        if dense {
+            let (left, top, right, bottom) = stroke_bounds(&bd, w, h);
+            assert!(bd.dabs.len() as f64 * bd.r * bd.r > ((right - left) * (bottom - top)) as f64);
+        }
         let raw = Plane::from_fn(w, h, |x, y| {
-            let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(centre);
-            let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
-            dab_alpha(dd, bd.r, bd.hard) * sim
+            let pixel = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            bd.dabs.iter().enumerate().fold(0.0, |alpha, (k, &centre)| {
+                let reference = dab_pixel(centre, w, h);
+                let (r, hard, flow) = bd.dab(k);
+                let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
+                accumulate(alpha, dab_alpha(pixel.dist(centre), r, hard) * sim, flow, bd.density)
+            })
         });
         let (sigma, eps) = auto_refine(bd.r);
         let refined = guided_cross(&guide, &raw, sigma, eps);
@@ -882,7 +893,7 @@ fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing(
             let coverage = paint.max(q);
             let expected = if erase { 1.0 - coverage } else { coverage };
             // Cropping changes where the Gaussian running sums start.
-            assert!((a - expected).abs() < 5e-5, "{point:?}, erase={erase}: {a} versus {expected}");
+            assert!((a - expected).abs() < 5e-5, "dense={dense}, erase={erase}: {a} versus {expected}");
         }
     }
 }
