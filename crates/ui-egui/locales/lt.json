@@ -405,7 +405,7 @@
   "Always merge into the open library": "Visada sujungti su atidaryta biblioteka",
   "Always merge into the open library, or tick Don't ask again in the window. Ask where to import it brings the": "„Visada sujungti su atverta biblioteka“ arba pažymėkite dialogo langelyje „Daugiau neklausti“. Pasirinkus „Klausti, kur importuoti“,",
   "always said Cmd+Shift+I. Windows and Linux otherwise keep the order a shortcut is written in.": "visada būdavo „Cmd+Shift+I“. Kitose vietose „Windows“ ir „Linux“ sistemose spartieji klavišai pateikiami įprasta tvarka.",
-  "Amount": "Kiekis",
+  "Amount": "Stiprumas",
   "amount. The kept field now carries the look the photo had, and the result is stored on the scale that photo is": "Dabar nepakeistas parametras išsaugo ankstesnę nuotraukos išvaizdą, o rezultatas įrašomas ta pačia skale, kuria nuotrauka",
   "An alert dialog also carries what it says as its description: a screen reader can read the library problem's path, error and": "Įspėjamajame dialoge jo tekstas taip pat pateikiamas kaip aprašymas: ekrano skaitytuvas gali perskaityti bibliotekos problemos kelią, klaidą ir",
   "an edit to more than 256 photos, and each new minute for an album that asks about \"the last N days\" are still": "daugiau nei 256 nuotraukų redagavimas ir kiekviena nauja minutė albumui, kuris tikrina „paskutines N dienų“, vis dar",
@@ -3862,7 +3862,7 @@
   "source": "šaltinis",
   "Source": "Šaltinis",
   "Source code on GitHub": "Pirminis kodas „GitHub“ svetainėje",
-  "Specific folder": "Nurodytas aplankas",
+  "Specific folder": "Pasirinktas aplankas",
   "Speed": "Greitis",
   "Spherical": "Sferinė projekcija",
   "Spiral": "Spiralė",
@@ -4620,5 +4620,9 @@
   "Grey below SDR white; yellow, orange, red, magenta up to 1, 2, 3 and over 3 stops above it": "Pilka spalva – žemiau SDR baltos spalvos; geltona, oranžinė, raudona ir purpurinė – atitinkamai iki 1, 2, 3 ir daugiau nei 3 ekspozicijos žingsnių virš jos",
   "Perspective Correction": "Perspektyvos korekcija",
   "Guided Perspective": "Perspektyvos korekcija pagal gaires",
-  "Perspective Guides": "Perspektyvos korekcijos gairės"
+  "Perspective Guides": "Perspektyvos korekcijos gairės",
+  "Strength": "Stiprumas",
+  "Weak": "Silpnas",
+  "Strong": "Stiprus",
+  "No sharpening": "Neaštrinant"
 }
