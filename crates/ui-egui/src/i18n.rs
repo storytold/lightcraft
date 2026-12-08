@@ -249,6 +249,15 @@ pub(crate) fn framework_host(language: Locale) -> Option<std::sync::Arc<craft::h
         .clone()
 }
 
+/// The host English frames get: no catalogs, so the framework's words stay its own, but it names the app, so the
+/// framework's `{app}` words (Settings › AI Agents: "When LightCraft is closed") don't come out blank. Kept, as
+/// [`framework_host`]'s are: a new host is a new generation.
+pub(crate) fn english_host() -> std::sync::Arc<craft::host::Host> {
+    static HOST: std::sync::OnceLock<std::sync::Arc<craft::host::Host>> = std::sync::OnceLock::new();
+    let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+    std::sync::Arc::clone(HOST.get_or_init(|| std::sync::Arc::new(craft::host::Host::builder(app).build())))
+}
+
 /// The application name the framework's `{app}` words stand for.
 const APP_NAME: &str = "LightCraft";
 
@@ -662,6 +671,18 @@ pub fn rules_label(rules: &lightcraft_catalog::RuleSet, catalog: &lightcraft_cat
                         Kind::Album => lightcraft_catalog::rules::album_name(value, Some(catalog)),
                         Kind::Choice(_) => value.as_str().map_or_else(|| value.to_string(), |id| choice_text(field, id).to_string()),
                         Kind::Bool => lightcraft_catalog::rules::bool_value(value).map_or_else(|| value.to_string(), |b| bool_text(b).to_string()),
+                        Kind::Area => lightcraft_catalog::rules::GpsArea::parse(value).map_or_else(|_| value.to_string(), |a| a.describe()),
+                        Kind::Circle => lightcraft_catalog::rules::GpsCircle::parse(value).map_or_else(
+                            |_| value.to_string(),
+                            |c| {
+                                tr_format!(
+                                    "within {d} of {lat}, {lon}",
+                                    d = lightcraft_catalog::rules::format_distance(c.radius),
+                                    lat = c.lat,
+                                    lon = c.lon
+                                )
+                            },
+                        ),
                         _ if matches!(op.as_str(), "inLast" | "notInLast") => format!(
                             "{} {}",
                             value.get("n").unwrap_or(&serde_json::Value::Null),

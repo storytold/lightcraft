@@ -397,25 +397,25 @@ fn a_custom_order_left_over_sorts_an_album_filter_by_date() {
 }
 
 #[test]
-fn a_collapsed_stack_stays_put_when_custom_order_starts_from_the_album_order() {
+fn a_collapsed_stack_stays_put_when_custom_order_starts_from_the_capture_date_order() {
     let mut s = Session::with_demo();
     let mut p: Vec<u64> = s.visible_cloned().iter().take(5).map(|p| p.0).collect();
     p.sort_by_key(|id| s.catalog.photo(PhotoId(*id)).and_then(|x| x.captured.clone()));
     let a = s.execute("album.create", &json!({"name": "Story"})).unwrap()["id"].as_u64().unwrap();
-    // added out of date order: unfiltered by capture date, the album shows the order they were added in
+    // added out of date order: by capture date the album shows them by date, not in the order they were added
     let added = vec![p[3], p[1], p[4], p[0], p[2]];
     for id in &added {
         s.execute("album.addPhotos", &json!({"id": a, "ids": [id]})).unwrap();
     }
     s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
     s.execute("library.sort", &json!({"key": "captureDate", "ascending": true})).unwrap();
-    assert_eq!(shown(&mut s), added);
-    // a collapsed stack of the last two added; by date its hidden member p[0] comes just before p[1]
+    assert_eq!(shown(&mut s), p);
+    // a collapsed stack shown where its first member by date, the hidden p[0], is: before p[1]
     s.execute("stack.group", &json!({"ids": [p[0], p[2]], "top": p[2]})).unwrap();
     let before = shown(&mut s);
-    assert_eq!(before, vec![p[3], p[1], p[4], p[2]]);
+    assert_eq!(before, vec![p[2], p[1], p[3], p[4]]);
     s.execute("library.sort", &json!({"key": "custom"})).unwrap();
-    assert_eq!(shown(&mut s), before, "the hidden photo is placed by the album's order, as the grid had it");
+    assert_eq!(shown(&mut s), before, "the hidden photo is placed by the grid's order, so the stack stays where it was");
 }
 
 #[test]

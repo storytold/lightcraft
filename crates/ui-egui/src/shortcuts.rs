@@ -454,10 +454,24 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
 /// Default brackets rate in grids, and the default backslash shows / hides the Filter Bar there
 /// (Lightroom Classic's Library keys; Detail keeps brush size and Show Original). The full-screen
 /// preview keeps the grid's view but shows the photo alone, so backslash stays Show Original there.
+/// The Map view has no original to show, so its backslash shows / hides the map's filter bar, and
+/// its Cmd+K locks the markers instead of adding keywords (Lightroom Classic's Map module keys). In
+/// the Map view also: H hides / shows the pins (Remove elsewhere), O shows / hides the saved
+/// locations list (the mask overlay elsewhere), `=` / `-` zoom the map (the grid's thumbnail size
+/// elsewhere), and Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos.
 /// Remapped brush and Show Original keys retain their action, and a saved assignment of the key to
 /// another command takes precedence over this default.
-fn grid_key_command(keymap: &Keymap, grid: bool, fullscreen: bool, id: &'static str, shortcut: (Modifiers, Key)) -> Option<&'static str> {
+fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id: &'static str, shortcut: (Modifiers, Key)) -> Option<&'static str> {
     let command = match (grid, id, shortcut) {
+        (_, "view.showOriginal", (m, Key::Backslash)) if map && m == Modifiers::NONE && !fullscreen => "view.toggleMapFilter",
+        (_, "panel.addKeywords", (m, Key::K)) if map && m == Modifiers::COMMAND && !fullscreen => "map.lockMarkers",
+        (_, "panel.remove", (m, Key::H)) if map && m == Modifiers::NONE && !fullscreen => "map.showPins",
+        (_, "view.maskOverlay", (m, Key::O)) if map && m == Modifiers::NONE && !fullscreen => "map.showLocations",
+        (_, "view.thumbSizeUp", (m, Key::Equals)) if map && m == Modifiers::NONE && !fullscreen => "map.zoomIn",
+        (_, "view.thumbSizeDown", (m, Key::Minus)) if map && m == Modifiers::NONE && !fullscreen => "map.zoomOut",
+        (_, "view.zoomIn", (m, Key::Equals)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomIn",
+        (_, "view.zoomOut", (m, Key::Minus)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomOut",
+        (_, "view.zoomFit", (m, Key::Num0)) if map && m == Modifiers::COMMAND && !fullscreen => "map.fit",
         (true, "brush.smaller", (m, Key::OpenBracket)) if m == Modifiers::NONE => "photo.decreaseRating",
         (true, "brush.larger", (m, Key::CloseBracket)) if m == Modifiers::NONE => "photo.increaseRating",
         (true, "view.showOriginal", (m, Key::Backslash)) if m == Modifiers::NONE && !fullscreen => "view.filterBar",
@@ -580,18 +594,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let (mut fire, aliased, h_press) = pressed_commands(app, ctx, clips);
+    let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
+        // `+` sizes the grid's thumbnails; in the Map view it zooms the map, as `=` does there
+        let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
         fire_alias(app, ctx, id, params);
     }
     // while the Masking panel is open, an unmodified H that no assignment has claimed toggles the
     // mask pins (the View ▸ Show Mask Pins switch) instead of opening Remove; the full-screen
     // preview shows no panels and a minimized window hides the panel, so there H keeps its own
     // binding
-    if h_press
-        && app.ui.right == crate::state::RightPanel::Masking
-        && !app.ui.fullscreen
-        && crate::docking::exposed(app, crate::docking::Panel::Tools)
-    {
+    if h_press && tool_panel(app) == crate::state::RightPanel::Masking && crate::docking::exposed(app, crate::docking::Panel::Tools) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
@@ -671,7 +684,7 @@ fn pressed_commands(
                 && !native(sc)
                 && !(k == Key::Escape && popup_open)
                 && (matches_with(i, &window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
-                && let Some(id) = grid_key_command(keymap, grid, app.ui.fullscreen, b.id, (m, k))
+                && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
                 if id == "view.zoomToggle" && k == Key::Space {
                     // Toggle Zoom given Space in the keymap is the Space alias: the same hand and
@@ -918,7 +931,7 @@ fn fire_flag_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
             flag_toast(app, ctx, flag);
         }
         true
-    } else if matches!(f, "photo.pick" | "photo.reject" | "photo.unflag") && app.ui.right != crate::state::RightPanel::Crop {
+    } else if matches!(f, "photo.pick" | "photo.reject" | "photo.unflag") && tool_panel(app) != crate::state::RightPanel::Crop {
         cull(app, f, json!({}), false);
         let flag = match f {
             "photo.pick" => lightcraft_catalog::Flag::Pick,
@@ -932,11 +945,19 @@ fn fire_flag_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
     }
 }
 
+/// The right panel whose tool is on screen and so owns the keys it shares with the library: `ui.right` itself
+/// outlives its view (it is saved, and stays while the grid, a comparison or the full-screen preview is
+/// shown, where no tool can act), so everywhere but the single-photo view there is none.
+fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
+    if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
+}
+
 /// Delete acts on what's being edited: the active mask in the Masking panel; never the photo while retouching (spots
-/// are removed from their own panel). Whether the key was used up.
+/// are removed from their own panel). Whether the key was used up. Only a tool that is on screen ([`tool_panel`])
+/// takes it: otherwise Delete is the photo's, in the grids and the full-screen preview too.
 fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     use crate::state::RightPanel as R;
-    match app.ui.right {
+    match tool_panel(app) {
         R::Masking => {
             if app.session.active_mask.is_some() {
                 crate::panels::masking::delete_mask(app, None);
@@ -956,9 +977,30 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         R::RedEye => return true,
         _ => {}
     }
+    // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
+    // Delete Permanently does in their place (issue #4425)
+    if let Some(ids) = trashed_selection(app) {
+        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
+            app.toast(ctx, e);
+        }
+        return true;
+    }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
     // stay in the library and their folder (issue #1805)
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
+}
+
+/// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
+/// selection kept from another view, or one that adds a photo of the library to the deleted ones,
+/// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
+/// a photo that is not there permanently.
+fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
+        && !ids.is_empty()
+        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    trashed.then(|| ids.iter().map(|id| id.0).collect())
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted
@@ -1001,7 +1043,7 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 /// here, so nothing else runs for it.
 fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
-    let right = app.ui.right;
+    let right = tool_panel(app);
     match f {
         // X is both reject (library) and swap crop aspect (crop tool). When both bindings fire,
         // swap once: twice would put the crop straight back (issue #1866).

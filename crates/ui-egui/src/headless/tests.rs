@@ -128,6 +128,27 @@ fn the_headless_host_has_a_clipboard() {
     assert!(!view.owed.iter().any(|e| matches!(e, egui::Event::Paste(_))), "{:?}", view.owed);
 }
 
+/// Waiting on a render gives it the CPU: `settle` and `step_until` draw a frame each time a render
+/// finishes or [`BUSY_PAUSE`] passes, not one frame after another (#3981).
+#[test]
+fn waits_pace_their_frames_while_a_render_is_out() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [800.0, 600.0], 1.0);
+    // a render that never finishes
+    h.app.renderer.force_in_flight_for_test(1);
+    let limit = Duration::from_millis(300);
+    for wait in ["settle", "step_until"] {
+        assert!(h.busy(), "{wait}: the render is still out");
+        let (frames, t0) = (h.frames(), Instant::now());
+        let done = if wait == "settle" { h.settle(limit) } else { h.step_until(limit, |_| false) };
+        let (ran, took) = (h.frames() - frames, t0.elapsed());
+        assert!(!done, "{wait}: nothing finished");
+        // one frame per pause at most, and one more for the frame that found the limit passed
+        let paced = (took.as_millis() / BUSY_PAUSE.as_millis()) as u64 + 2;
+        assert!(ran <= paced, "{wait}: {ran} frames in {took:?}, at most {paced} paced ones");
+    }
+}
+
 #[test]
 fn screenshot_dimensions_are_checked_before_layout() {
     assert_eq!(viewport_pixels([1600.0, 1000.0], 2.0).unwrap(), [3200, 2000]);
@@ -1615,6 +1636,26 @@ fn filter_bar_labels_from_label_and_labels() {
     h.request("ui.clickWidget", json!({"id": "filter:label-green"}), t);
     let f = h.app.session.filter.clone();
     assert_eq!((f.label, f.labels), (None, vec![ColorLabel::Green]));
+    h.settle(SETTLE);
+}
+
+/// No label is one more choice of the label multi-select: a swatch clicked after it keeps it on, and clicking it again
+/// leaves the swatches as they were (#5028).
+#[test]
+fn filter_bar_no_label_combines_with_the_swatches() {
+    use lightcraft_catalog::ColorLabel;
+    let mut h = demo([1400.0, 800.0]);
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "view.filterBar"}), t);
+    for (w, labels, unlabeled) in
+        [("filter:label-none", vec![], true), ("filter:label-red", vec![ColorLabel::Red], true), ("filter:label-none", vec![ColorLabel::Red], false)]
+    {
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": w}), t);
+        assert_eq!(r["ok"], true, "{w}: {r}");
+        let f = h.app.session.filter.clone();
+        assert_eq!((f.label, f.labels, f.unlabeled), (None, labels, unlabeled), "after {w}");
+    }
     h.settle(SETTLE);
 }
 
@@ -3551,7 +3592,9 @@ fn browsing_the_same_folder_again_does_not_restart() {
     let (g, n) = (gate.clone(), started.clone());
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
         n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -3679,7 +3722,9 @@ fn folder_scan_cancel_and_busy() {
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        while !g.load(std::sync::atomic::Ordering::Relaxed) {
+        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })

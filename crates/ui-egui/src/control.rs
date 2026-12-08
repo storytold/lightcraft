@@ -163,7 +163,19 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         // commands waiting on a native file dialog shown off the UI thread (`pick`)
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
+        // the agent link: its port or problem, the suite flag and the launcher's switch (Settings › AI Agents)
+        "agents": agents_json(app),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_json(app: &LightcraftApp) -> Value {
+    app.agents.inspect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_json(_: &LightcraftApp) -> Value {
+    Value::Null
 }
 
 /// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
