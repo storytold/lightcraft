@@ -132,6 +132,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         unreadable: changes.unreadable.len(),
         missing: changes.missing.len(),
         changed: changes.changed.len(),
+        changed_paths: changes.changed.iter().map(|p| p.path.clone()).collect(),
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
@@ -199,14 +200,14 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     };
     if c.changed > 0 {
         dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
-        if let Some(changes) = &app.session.folder_changes {
-            let row = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical().max_height(4.0 * row).show_rows(ui, row, changes.changed.len(), |ui, rows| {
-                for item in &changes.changed[rows] {
-                    ui.label(&item.path);
-                }
-            });
-        }
+        let row = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both().max_height(4.0 * row).show_rows(ui, row, c.changed_paths.len(), |ui, rows| {
+            for path in &c.changed_paths[rows] {
+                // A literal line break is valid in a Unix filename. Keep the row a single
+                // line and expose the original spelling in the tooltip.
+                ui.add(egui::Label::new(path.replace(['\r', '\n'], "⏎")).extend()).on_hover_text(path);
+            }
+        });
     }
     if c.up_to_date() {
         // nothing to choose: the answer takes the choices' place, and the one button closes
