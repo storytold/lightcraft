@@ -250,7 +250,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
     let mut selected: std::collections::HashSet<_> = ids.iter().copied().collect();
     for &id in s.visible_shared().1.iter() {
-        if s.catalog.photo(id).is_some_and(&matches) && selected.insert(id) {
+        if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
             ids.push(id);
         }
     }
