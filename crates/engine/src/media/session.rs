@@ -12,11 +12,7 @@ impl crate::Session {
         if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
             return 0;
         }
-        let sharded = crate::smart::sharded_file_path(dir, p);
-        let legacy = dir.join(crate::smart::file_name(p));
-        if self.media.availability.exists(&sharded.to_string_lossy()) != Some(true)
-            && self.media.availability.exists(&legacy.to_string_lossy()) != Some(true)
-        {
+        if !self.media.smart_availability.exists(dir, p) {
             // Keep the original's cached render available when there is no Smart Preview.
             return 0;
         }

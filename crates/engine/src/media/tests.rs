@@ -193,11 +193,12 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
 #[test]
 fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
     let dir = crate::tests::TestDir::new("proxy-fallback-cache");
-    let path = dir.join("sample.lcsp");
-    let image = Rgb32f::new(64, 64);
-    std::fs::write(&path, crate::smart::encode(&image, None).unwrap()).unwrap();
     let mut s = crate::Session::with_demo();
     let id = s.active().unwrap();
+    let path = crate::smart::PreviewPath::new(&dir, s.catalog.photo(id).unwrap());
+    std::fs::create_dir_all(path.write_path().parent().unwrap()).unwrap();
+    let image = Rgb32f::new(64, 64);
+    std::fs::write(path.write_path(), crate::smart::encode(&image, None).unwrap()).unwrap();
     let mut job = s.loupe_job(id, 64, 64, true).unwrap();
     job.cache = s.thumb_job(id, 64).unwrap().cache;
     job.source = SourceRef::File {
