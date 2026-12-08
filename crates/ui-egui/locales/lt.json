@@ -1744,7 +1744,7 @@
   "Global Hue": "Bendras atspalvis",
   "Global Luminance": "Bendras skaistis",
   "Global Saturation": "Bendras sodrumas",
-  "Glossy": "Blizgus",
+  "Glossy": "Blizgiam popieriui",
   "Go back to listing them by name": "Grįžti prie jų sąrašo pagal vardus",
   "go by that can leave it out. It is safe to delete while LightCraft is closed, as before. A `thumbs` folder that": "atsižvelgia į šią žymą, galėtų jį praleisti. Kaip ir anksčiau, aplanką saugu ištrinti uždarius „LightCraft“. Jei aplanke `thumbs`",
   "Go to History Step": "Pereiti į istorijos veiksmą",
@@ -2444,7 +2444,7 @@
   "Match": "Atitikti",
   "Match Total Exposures": "Sulyginti bendrą ekspoziciją",
   "Matrix/TRC": "Matrica / TRC",
-  "Matte": "Matinis fonas",
+  "Matte": "Matiniam popieriui",
   "Matte Soft": "Švelniai matinis",
   "means no (it used to count as yes), and a value that is neither yes nor no is refused.": "reiškia „Ne“ (anksčiau ji buvo suprantama kaip „Taip“). Kitokios nei „Taip“ arba „Ne“ reikšmės nepriimamos.",
   "meantime; it opens as soon as that dialog is closed.": "atvėrėte. Ji atveriama iškart uždarius tą dialogą.",
@@ -3524,7 +3524,7 @@
   "scene) now develop from their sensor data with every editing tool, like the camera's other raws. Photos": "scenos – daugiau nei pusė jų), dabar ryškinami iš jutiklio duomenų naudojant visus redagavimo įrankius, kaip ir kiti šio fotoaparato RAW failai. Nuotraukos",
   "scores 3.7 to 10.4 dB higher than the noisy picture, the most at heavy noise, and keeps more fine texture there": "rezultatas yra 3,7–10,4 dB geresnis nei triukšmingo vaizdo, o didžiausias pagerėjimas pasiekiamas esant stipriam triukšmui. Išsaugoma daugiau smulkios tekstūros",
   "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.": "Įverčiai išsaugomi prie nuotraukų: naudokite filtrus arba kurkite išmaniuosius albumus pagal „Fokusavimo įvertį“ ir „Geriausią iš panašių kadrų“.",
-  "Screen": "Ekranas",
+  "Screen": "Ekranui",
   "screen and nearly as tall counts as zoomed.": "ekrano ir beveik tokio pat aukščio laikomas priartintu.",
   "screen are unchanged.": "nepakeisti.",
   "Screen readers and Voice Control name the grid's date headers as they read": "Ekrano skaitytuvai ir valdymas balsu įvardija tinklelio datų antraštes pagal jų tekstą",
@@ -3687,7 +3687,7 @@
   "share of the slide, so slides look the same on any screen. They are saved with the library. Agents use": "nustatytą vandens ženklą). Perdengos dydis nustatomas kaip skaidrės dalis, todėl skaidrės vienodai atrodo bet kuriame ekrane. Nustatymai išsaugomi bibliotekoje. Agentai naudoja",
   "Share your work": "Dalinkitės savo darbais",
   "shares the running check. A caller that stops waiting (the control server gives a request 60 s) gets the answer of": "prisijungia prie jau vykdomo tikrinimo. Jei užklausos siuntėjas nustoja laukti (valdymo serveris užklausai skiria 60 sek.), pakartojęs užklausą",
-  "Sharpen": "Aštrinti",
+  "Sharpen": "Aštrinimas",
   "sharpened, and Masking as the mask: white is sharpened, black is protected. Radius and Detail don't change the": "aštrinamos. Kaukė rodoma taip: balta spalva aštrinamos sritys, juoda – apsaugotos. Spindulys ir detalumas dar nekeičia",
   "Sharpening": "Aštrinimas",
   "Sharper resampling in HDR and panorama merges": "Ryškesnis HDR ir panoramų suliejimo perskaičiavimas",
@@ -5295,5 +5295,5 @@
   "Originals and copies": "Originalai ir kopijos",
   "Virtual copies": "Virtualios kopijos",
   "Sharpening strength": "Stiprumas",
-  "No sharpening": "Neaštrinant"
+  "No sharpening": "Be aštrinimo"
 }
