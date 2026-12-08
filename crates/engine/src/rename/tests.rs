@@ -1602,3 +1602,26 @@ fn an_arriving_raw_can_follow_a_departing_stem_owner_in_a_batch() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[test]
+fn rejected_batch_leaves_unrelated_destination_packets_alone() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-unrelated-rollback",
+        &[
+            ("x.jpg", "X", Some(Image)),
+            ("a.dng", "A", Some(Raw)),
+            ("b.jpg", "B", Some(Image)),
+            ("b.xmp", "B edits", None),
+            ("y.xmp", "unrelated stem", None),
+            ("y.jpg.xmp", "unrelated full name", None),
+        ],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let before = files_under(&root);
+    let error = s.apply_rename_with(&RealFs, &[plan(1, "x.jpg", "y.jpg"), plan(2, "a.dng", "b.dng")]).unwrap_err();
+    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
