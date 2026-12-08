@@ -553,43 +553,6 @@ mod tests_staging {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A link planted at a catalog name is refused, never read, cut back or appended through: the file it points to
-    /// keeps its bytes, a dangling link makes nothing at its target, and the library is refused with a message
-    /// instead of having its log's target emptied (issue #2552).
-    #[cfg(unix)]
-    #[test]
-    fn links_at_catalog_names_are_never_read_cut_or_appended_through() {
-        use crate::journal::{Journal, LOG};
-        use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("lc-store-links-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = FsStore::open(&dir).unwrap();
-        let victim = dir.join("victim.txt");
-        std::fs::write(&victim, b"keep").unwrap();
-        // not a record: the journal would cut the log back to its last good record, here 0 bytes
-        symlink(&victim, dir.join(LOG)).unwrap();
-        let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "the log's target was cut back");
-        let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
-        assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
-
-        symlink(&victim, dir.join("x.log")).unwrap();
-        assert!(store.read("x.log").is_err());
-        assert!(store.append("x.log", b"z").is_err());
-        assert!(store.truncate("x.log", 0).is_err());
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        let target = dir.join("made-through-link");
-        symlink(&target, dir.join("y.log")).unwrap();
-        assert!(store.append("y.log", b"z").is_err());
-        assert!(!target.exists(), "a dangling link's target was created");
-        // real files as before (the append handle kept between appends included)
-        store.append("z.log", b"ab").unwrap();
-        store.append("z.log", b"cd").unwrap();
-        store.truncate("z.log", 2).unwrap();
-        assert_eq!(store.read("z.log").unwrap().unwrap(), b"ab");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The journal's append and truncate (which recovery uses) refuse a non-regular file at the
     /// name instead of following it, so a link planted at `catalog.log` never receives library
     /// bytes (CWE-59, Audit row 107); the snapshot write already removes such a link (#1502).
@@ -611,6 +574,54 @@ mod tests_staging {
         std::fs::write(dir.join("catalog.log"), b"abc").unwrap();
         store.truncate("catalog.log", 1).unwrap();
         assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Issue #2552 on every system with file links, Windows included (review of #2637)
+#[cfg(all(test, any(unix, windows)))]
+mod tests_links {
+    use super::*;
+
+    /// A link planted at a catalog name is refused, never read, cut back or appended through: the file it points to
+    /// keeps its bytes, a dangling link makes nothing at its target, and the library is refused with a message
+    /// instead of having its log's target emptied (issue #2552).
+    #[test]
+    fn links_at_catalog_names_are_never_read_cut_or_appended_through() {
+        use crate::journal::{Journal, LOG};
+        use crate::safe_file::plant_link;
+        let symlink = |target: &std::path::Path, link: std::path::PathBuf| plant_link(target, &link);
+        let dir = std::env::temp_dir().join(format!("lc-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        // not a record: the journal would cut the log back to its last good record, here 0 bytes
+        if let Err(e) = symlink(&victim, dir.join(LOG)) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep", "the log's target was cut back");
+        let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
+        assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
+
+        symlink(&victim, dir.join("x.log")).unwrap();
+        assert!(store.read("x.log").is_err());
+        assert!(store.append("x.log", b"z").is_err());
+        assert!(store.truncate("x.log", 0).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let target = dir.join("made-through-link");
+        symlink(&target, dir.join("y.log")).unwrap();
+        assert!(store.append("y.log", b"z").is_err());
+        assert!(!target.exists(), "a dangling link's target was created");
+        // real files as before (the append handle kept between appends included)
+        store.append("z.log", b"ab").unwrap();
+        store.append("z.log", b"cd").unwrap();
+        store.truncate("z.log", 2).unwrap();
+        assert_eq!(store.read("z.log").unwrap().unwrap(), b"ab");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

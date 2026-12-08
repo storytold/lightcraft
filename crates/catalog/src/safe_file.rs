@@ -441,6 +441,19 @@ fn same_file_id(a: (u64, u64), b: (u64, u64), strict: bool) -> io::Result<bool> 
     Ok(a.1 != 0 && b.1 != 0 && a == b)
 }
 
+/// A file link at `link` to `target`, for the tests of links planted in a library folder.
+#[cfg(all(test, unix))]
+pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// A file link at `link` to `target`, for the tests of links planted in a library folder. It needs the
+/// symbolic-link privilege or developer mode; without them the test skips.
+#[cfg(all(test, windows))]
+pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,17 +565,31 @@ mod tests {
     }
 
     /// Review of #2637: the open itself is the system's no-follow open, so a link put at the name after it was looked
-    /// at is refused by the open, not only by the look before it.
-    #[cfg(unix)]
+    /// at never gives a handle to the file it points to. On Unix the open fails (`O_NOFOLLOW`); on Windows it opens
+    /// the link itself (`FILE_FLAG_OPEN_REPARSE_POINT`), and that handle is no regular file.
+    #[cfg(any(unix, windows))]
     #[test]
     fn the_open_itself_does_not_follow_a_link() {
         let d = temp("no-follow");
         let target = d.join("target.txt");
         fs::write(&target, b"x").unwrap();
         let link = d.join("link.txt");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let e = super::no_follow(fs::OpenOptions::new().read(true)).open(&link).unwrap_err();
-        assert!(super::is_link_refused(&e), "{e}");
+        if let Err(e) = super::plant_link(&target, &link) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        let opened = super::no_follow(fs::OpenOptions::new().read(true)).open(&link);
+        #[cfg(unix)]
+        {
+            let e = opened.unwrap_err();
+            assert!(super::is_link_refused(&e), "{e}");
+        }
+        #[cfg(windows)]
+        {
+            let f = opened.unwrap();
+            assert!(!f.metadata().unwrap().file_type().is_file(), "the open went through the link to its target");
+        }
         assert!(super::no_follow(fs::OpenOptions::new().read(true)).open(&target).is_ok(), "a regular file opens");
         let _ = fs::remove_dir_all(&d);
     }
@@ -605,8 +632,8 @@ mod tests {
 
     /// Issue #2552: only a regular file is opened in place. A link (even to a regular file), a
     /// folder, a FIFO or a device at the name is refused without being opened, and a missing file
-    /// is `None` until `open_or_create_regular` makes it.
-    #[cfg(unix)]
+    /// is `None` until `open_or_create_regular` makes it. The FIFO and the device are Unix-only.
+    #[cfg(any(unix, windows))]
     #[test]
     fn only_regular_files_are_opened_in_place() {
         let d = temp("regular");
@@ -615,11 +642,21 @@ mod tests {
         assert!(open_or_create_regular(&p, OpenOptions::new().append(true)).unwrap().1, "a missing file is made");
         assert!(!open_or_create_regular(&p, OpenOptions::new().append(true)).unwrap().1, "an existing one is opened");
         assert!(open_regular(&p, OpenOptions::new().read(true)).unwrap().is_some());
-        std::os::unix::fs::symlink(&p, d.join("link.log")).unwrap();
+        if let Err(e) = super::plant_link(&p, &d.join("link.log")) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
         fs::create_dir_all(d.join("folder.log")).unwrap();
-        let fifo = d.join("fifo.log");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        for refused in [d.join("link.log"), d.join("folder.log"), fifo, PathBuf::from("/dev/null")] {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut refused_names = vec![d.join("link.log"), d.join("folder.log")];
+        #[cfg(unix)]
+        {
+            let fifo = d.join("fifo.log");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            refused_names.extend([fifo, PathBuf::from("/dev/null")]);
+        }
+        for refused in refused_names {
             let e = open_regular(&refused, OpenOptions::new().read(true)).unwrap_err();
             assert!(e.to_string().contains("is a link or not a regular file"), "{}: {e}", refused.display());
             assert!(open_or_create_regular(&refused, OpenOptions::new().append(true)).is_err(), "{}", refused.display());
