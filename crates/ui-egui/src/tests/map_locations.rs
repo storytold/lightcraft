@@ -370,3 +370,51 @@ fn a_new_location_in_a_closed_folder_opens_it_to_be_named() {
     assert!(open(inner) && open(outer), "the folders above it opened");
     assert!(h.app.ui.map.renaming.as_ref().is_some_and(|(id, _)| *id == made), "named in place");
 }
+
+/// Given a saved location's row with the keyboard focus, When the Menu key is pressed, Then its menu
+/// opens (as a right-click does), and Tab and Return reach and run Rename…; Shift+F10 opens it too.
+#[test]
+fn a_saved_location_rows_menu_opens_by_keyboard() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 3);
+    let key = |h: &mut Headless, k: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key": k, "shift": shift}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{k}: {r}");
+        frames(h, 3);
+    };
+    let focused_on = |h: &Headless, w: &str| {
+        let focused = h.view.ctx.memory(|m| m.focused()).and_then(|f| h.view.ctx.read_response(f)).map(|r| r.rect.center());
+        widget(h, w).zip(focused).is_some_and(|(r, c)| r.contains(c))
+    };
+    let focus_row = |h: &mut Headless, w: &str| {
+        let id = crate::control::widget_hit(&h.app, w).expect("the row is registered").id;
+        h.view.ctx.memory_mut(|m| m.request_focus(id));
+        frames(h, 2);
+        assert!(focused_on(h, w), "{w} has the focus");
+    };
+    let tab_to = |h: &mut Headless, w: &str| {
+        for _ in 0..80 {
+            if focused_on(h, w) {
+                return;
+            }
+            key(h, "Tab", false);
+        }
+        panic!("Tab never reached {w}");
+    };
+    let row = format!("map:location:{spot}");
+    focus_row(&mut h, &row);
+    assert!(widget(&h, "map:location:menu:rename").is_none(), "no menu yet");
+    key(&mut h, "Menu", false);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "the Menu key opens the row's menu");
+    tab_to(&mut h, "map:location:menu:rename");
+    key(&mut h, "Enter", false);
+    assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(spot), "Rename… ran from the keyboard");
+    key(&mut h, "Escape", false);
+    h.app.ui.map.renaming = None;
+    frames(&mut h, 2);
+    focus_row(&mut h, &row);
+    key(&mut h, "F10", true);
+    assert!(widget(&h, "map:location:menu:rename").is_some(), "Shift+F10 opens it too");
+}
