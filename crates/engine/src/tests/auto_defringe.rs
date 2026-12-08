@@ -94,3 +94,27 @@ fn auto_defringe_keeps_a_green_correction() {
     let o = s.develop_of(id).unwrap().optics;
     assert_eq!((o.defringe_green_amount, o.defringe_green_hue_lo), (6.0, 35.0), "{o:?}");
 }
+
+/// Review of #4445: a measurement that finishes after a newer edit to the same photo does not overwrite it. The job
+/// is taken and measured, then Protect Colours is turned off and a purple amount set by hand before the result is
+/// applied; the result changes nothing and says it is stale.
+#[test]
+fn auto_defringe_result_does_not_override_a_newer_edit() {
+    let (mut s, id) = active_demo(true);
+    let job = s.auto_defringe_job(id).unwrap();
+    let found = job.measure().unwrap();
+    assert!(found.is_some(), "the photo has fringes to find");
+    s.execute("develop.merge", &json!({"settings": {"optics": {"defringe_purple_amount": 3.0, "defringe_protect": false}}})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let undo = s.undo.len();
+    let r = s.auto_defringe_apply(id, &job.settings(), found).unwrap();
+    assert_eq!(r["stale"], true, "{r}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "the newer edit stays");
+    assert_eq!(s.undo.len(), undo, "no undo step");
+    // measured again from the photo as it is now, the result lands
+    let job = s.auto_defringe_job(id).unwrap();
+    let found = job.measure().unwrap();
+    let r = s.auto_defringe_apply(id, &job.settings(), found).unwrap();
+    assert!(r.get("stale").is_none(), "{r}");
+    assert!(s.develop_of(id).unwrap().optics.defringe_protect);
+}

@@ -795,8 +795,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 const C: &str = "develop.autoDefringe";
                 let id = active(s, C)?;
                 // in place, for scripts; the app measures on a worker ([`AutoDefringeJob`]) and applies the result after
-                let found = s.auto_defringe_job(id)?.measure().map_err(|e| bad(C, e))?;
-                s.auto_defringe_apply(id, found)
+                let job = s.auto_defringe_job(id)?;
+                let found = job.measure().map_err(|e| bad(C, e))?;
+                s.auto_defringe_apply(id, &job.settings(), found)
             }
         ),
         cmd!("develop.treatment", "Black & White", ["Photo"], Some("V"), "{bw?: bool} (toggles when omitted)", has_active, |s, p| {
@@ -1619,6 +1620,12 @@ impl AutoDefringeJob {
         let req = lightcraft_pipeline::RenderRequest::fit(2048, 2048);
         Ok(lightcraft_pipeline::auto_defringe(&src, &self.info, &self.settings, &req))
     }
+
+    /// The photo's settings when the job was taken: what it measures with, and what
+    /// [`Session::auto_defringe_apply`] checks the photo still has.
+    pub fn settings(&self) -> std::sync::Arc<DevelopSettings> {
+        self.settings.clone()
+    }
 }
 
 impl Session {
@@ -1632,9 +1639,19 @@ impl Session {
 
     /// Set what [`AutoDefringeJob::measure`] found on photo `id` (whichever photo is active now), as one undo step: Remove
     /// Chromatic Aberration on, and the purple Defringe sliders with Protect Colours when fringes were found. Nothing
-    /// changes when there were none and Remove Chromatic Aberration was already on.
-    pub fn auto_defringe_apply(&mut self, id: PhotoId, found: Option<lightcraft_pipeline::optics::DefringeSliders>) -> Result<Value> {
-        let mut d = (*self.develop_of(id).ok_or_else(|| bad("develop.autoDefringe", "no such photo"))?).clone();
+    /// changes when there were none and Remove Chromatic Aberration was already on, nor when the photo's settings are
+    /// no longer `from`, the ones it was measured with (`stale`: an edit made meanwhile is newer than the result).
+    pub fn auto_defringe_apply(
+        &mut self,
+        id: PhotoId,
+        from: &DevelopSettings,
+        found: Option<lightcraft_pipeline::optics::DefringeSliders>,
+    ) -> Result<Value> {
+        let now = self.develop_of(id).ok_or_else(|| bad("develop.autoDefringe", "no such photo"))?;
+        if *now != *from {
+            return Ok(json!({"found": found.is_some(), "removeCa": false, "stale": true}));
+        }
+        let mut d = (*now).clone();
         let ca = !d.optics.remove_ca;
         if found.is_none() && !ca {
             return Ok(json!({"found": false, "removeCa": false}));

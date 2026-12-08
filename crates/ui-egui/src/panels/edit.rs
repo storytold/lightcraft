@@ -561,15 +561,19 @@ fn auto_defringe(app: &mut LightcraftApp, ctx: &egui::Context) {
         Ok(job) => job,
         Err(e) => return app.toast_error(ctx, e.to_string()),
     };
+    let from = job.settings();
     let started = crate::tasks::spawn(
         app,
         LABEL,
         Some("defringe"),
         move || job.measure(),
         move |app, ctx, found| {
-            let r = found
-                .and_then(|found| app.session.execute_fn("develop.autoDefringe", |s| s.auto_defringe_apply(id, found)).map_err(|e| e.to_string()));
+            let r = found.and_then(|found| {
+                app.session.execute_fn("develop.autoDefringe", |s| s.auto_defringe_apply(id, &from, found)).map_err(|e| e.to_string())
+            });
             match r {
+                Ok(r) if r["stale"] == true => app
+                    .toast(ctx, crate::i18n::tr("The photo was edited while Auto Defringe measured it; press Auto again to measure it as it is now")),
                 Ok(r) if r["found"] == true => app.toast(ctx, crate::i18n::tr("Purple fringes found and removed")),
                 Ok(r) if r["removeCa"] == true => app.toast(ctx, crate::i18n::tr("Chromatic aberration removed; no purple fringes found")),
                 Ok(_) => app.toast(ctx, crate::i18n::tr("No purple fringes found")),
