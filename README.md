@@ -627,6 +627,9 @@ fail. Error 1603 has other causes too; if this doesn't help, open an issue with 
 | Tarball | `lightcraft-<ver>-linux-x86_64.tar.gz` | `lightcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
 For a headless installation on x86_64 or aarch64, extract just the CLI from the release tarball.
+The tarball relies on system libraries. On a minimal Debian or Ubuntu system with glibc 2.35 or later,
+install the runtime dependencies first with `sudo apt-get install libc6 libgcc-s1`.
+
 Set `package` to the archive name without `.tar.gz` (replace the version and architecture below):
 
 ```sh
