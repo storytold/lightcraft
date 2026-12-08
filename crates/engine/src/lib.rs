@@ -985,12 +985,15 @@ impl Session {
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
         let applied = self.apply_through(op, Catalog::apply, false);
-        if applied.is_ok() || matches!(applied, Err(EngineError::Catalog(CatalogError::PartlyApplied { .. }))) {
-            // (a batch only partly taken back changed the catalog all the same: the journal has to say so)
-            self.pending_log.push(fwd);
-        }
-        applied?;
-        Ok(())
+        let changed = match &applied {
+            Ok(_) => &fwd,
+            Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
+            Err(_) => return applied.map(|_| ()),
+        };
+        // A batch only partly taken back changed the catalog all the same.
+        self.remember_committed_develop(changed);
+        self.pending_log.push(fwd);
+        applied.map(|_| ())
     }
 
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they

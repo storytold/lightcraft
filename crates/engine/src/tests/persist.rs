@@ -194,6 +194,40 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
 }
 
+#[test]
+fn reload_whose_save_fails_still_supersedes_an_older_read() {
+    use crate::{cmd::reload, media::ProbeInfo};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "image.png".into() }, "image.png", "PNG", 4, 3, "");
+    s.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.persist().unwrap();
+    let older = reload::plan(&mut s, &json!({ "id": id.0 })).unwrap();
+    let newer = reload::plan(&mut s, &json!({ "id": id.0 })).unwrap();
+    let info = |hash: &str| ProbeInfo {
+        kind: MediaKind::Image,
+        format: "PNG".into(),
+        width: 4,
+        height: 3,
+        content_hash: Some(hash.into()),
+        ..Default::default()
+    };
+
+    store.set_failing(true);
+    let result = s.execute_fn("photo.reload", |s| Ok(reload::apply(s, newer, vec![Ok(info("current"))])?.to_json()));
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash.as_deref(), Some("current"));
+    let stale = reload::apply(&mut s, older, vec![Ok(info("old"))]).unwrap();
+    assert!(stale.reloaded.is_empty());
+
+    store.set_failing(false);
+    s.persist().unwrap();
+    assert_eq!(open(&store, false).catalog.photo(id).unwrap().content_hash.as_deref(), Some("current"));
+}
+
 /// Undo is a command like any other: a failed write of its op is reported, and retried.
 #[test]
 fn failed_append_of_undo_is_reported_and_retried() {

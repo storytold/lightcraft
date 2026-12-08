@@ -32,11 +32,11 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{FsStore, Journal, LibraryLock, LoadReport, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
@@ -401,6 +401,30 @@ fn presets_json(s: &Session) -> String {
         profile_recent: s.profile_recent.clone(),
     };
     serde_json::to_string_pretty(&f).unwrap_or_default()
+}
+
+/// Write a format upgrade with the changes that cannot be appended to the old journal.
+fn snapshot_for_upgrade(
+    journal: &mut Journal,
+    catalog: &Catalog,
+    unlogged: u64,
+    interaction: Option<&Interaction>,
+) -> lightcraft_catalog::Result<()> {
+    let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
+        return journal.snapshot_with_unlogged(catalog, unlogged);
+    };
+    // The upgrade must save queued changes even during a drag. Use the committed settings
+    // on disk and keep the live catalog's preview in memory.
+    let (settings, edited) =
+        interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
+    let mut committed = catalog.clone();
+    committed.apply(Op::SetDevelop {
+        id: interaction.photo,
+        settings: settings.clone(),
+        label: interaction.label.clone(),
+        edited: edited.clone(),
+    })?;
+    journal.snapshot_with_unlogged(&committed, unlogged)
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -1105,26 +1129,7 @@ impl Session {
             let saved = if lib.journal.needs_snapshot_for(&self.pending_log) {
                 let unlogged = self.pending_log.len() as u64;
                 let before = lib.journal.seq();
-                let result = match &self.interaction {
-                    Some(interaction) if self.catalog.photo(interaction.photo).is_some() => {
-                        // The format upgrade must save the queued changes even during a drag.
-                        // Only the active photo's uncommitted settings differ in the snapshot.
-                        let mut catalog = self.catalog.clone();
-                        let (settings, edited) = interaction
-                            .superseded
-                            .as_ref()
-                            .map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
-                        catalog
-                            .apply(lightcraft_catalog::Op::SetDevelop {
-                                id: interaction.photo,
-                                settings: settings.clone(),
-                                label: interaction.label.clone(),
-                                edited: edited.clone(),
-                            })
-                            .and_then(|_| lib.journal.snapshot_with_unlogged(&catalog, unlogged))
-                    }
-                    _ => lib.journal.snapshot_with_unlogged(&self.catalog, unlogged),
-                };
+                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
                 match result {
                     Err(e) if lib.journal.seq() > before => {
                         log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
