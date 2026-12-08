@@ -467,11 +467,12 @@ const TITLE_HEIGHT: f32 = 44.0;
 /// takes seconds, a headless run's fast simulated clock would start the next one before settling.
 /// A catalog change during a timed refresh is pending from the frame it is seen, although its
 /// recount starts only when the refresh ends.
-pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
+pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
     #[derive(Clone, Default)]
     struct Job {
         n: std::sync::Arc<AtomicUsize>,
+        kde_mount: std::sync::Arc<AtomicBool>,
         running: std::sync::Arc<AtomicBool>,
         at: f64,
         rev: u64,
@@ -509,12 +510,23 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         #[cfg(test)]
         let test_delay = app.missing_count_test_delay;
         let (n, running, ctx, done) = (job.n.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
+        let kde_mount = job.kde_mount.clone();
         let work = move || {
             #[cfg(test)]
             if let Some(d) = test_delay {
                 std::thread::sleep(d);
             }
-            let missing = if cfg!(target_arch = "wasm32") { 0 } else { paths.iter().filter(|p| !std::path::Path::new(p).exists()).count() };
+            let mut missing = 0;
+            let mut temporary_mount = false;
+            if !cfg!(target_arch = "wasm32") {
+                for path in &paths {
+                    if !std::path::Path::new(path).exists() {
+                        missing += 1;
+                        temporary_mount |= is_kde_session_mount(path);
+                    }
+                }
+            }
+            kde_mount.store(temporary_mount, Relaxed);
             n.store(missing, Relaxed);
             running.store(false, Relaxed);
             // after the count is stored: a frame that sees the pending count drop also sees the row
@@ -535,5 +547,22 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         work();
         ui.data_mut(|d| d.insert_temp(id, job.clone()));
     }
-    job.n.load(Relaxed)
+    (job.n.load(Relaxed), job.kde_mount.load(Relaxed))
+}
+
+fn is_kde_session_mount(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/run/user/") else { return false };
+    let mut parts = rest.split('/');
+    let uid = parts.next().unwrap_or_default();
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().and_then(|part| part.strip_prefix("kio-fuse-")).is_some_and(|suffix| !suffix.is_empty())
+}
+
+#[test]
+fn kde_session_mount_matches_only_the_runtime_mount_component() {
+    assert!(is_kde_session_mount("/run/user/1000/kio-fuse-ABC123/smb/nas/photo.jpg"));
+    for ordinary in ["/mnt/nas/kio-fuse-ABC123/photo.jpg", "/run/user/1000/gvfs/photo.jpg", "/run/user/test/kio-fuse-ABC123/photo.jpg"] {
+        assert!(!is_kde_session_mount(ordinary));
+    }
 }

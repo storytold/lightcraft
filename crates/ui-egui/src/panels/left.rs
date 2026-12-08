@@ -78,7 +78,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-visible-right"), ui.cursor().left() + viewport.max.x));
             let src = app.session.source;
             // photos whose files can't be found (checked every few seconds, not every frame)
-            let missing = missing_count(app, ui);
+            let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
                 SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
                 SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
@@ -101,6 +101,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if let SideEvent::Activate(kind) = event {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
+            }
+            if src == LibrarySource::Missing && missing > 0 && kde_mount {
+                ui.add(egui::Label::new(crate::i18n::tr(
+                    "Some missing originals were on a temporary KDE mount. Open File → Find Missing Photos… and select the matching folder on a permanent mount of the same share.",
+                )).wrap());
             }
             // the album just made: the folders down to it open, once (also when the section is shut)
             let reveal = app.ui.reveal_album.take();
