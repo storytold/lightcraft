@@ -1090,6 +1090,11 @@ impl Catalog {
             }
             Op::PushHistory { id, mut step } => {
                 let p = self.photo_mut(id)?;
+                // only an empty History takes an Import step: a batch naming one photo twice prepares both edits
+                // from the same empty History, and the second Import step would hold a state the photo no longer had
+                if step.label == IMPORT_STEP && !p.history.is_empty() {
+                    return Ok(Op::SetHistory { id, history: p.history.clone() });
+                }
                 shared::Anchor::new(p.develop.clone()).step(&mut step);
                 let old = p.history.clone();
                 let old_cursor = p.history_cursor.take();

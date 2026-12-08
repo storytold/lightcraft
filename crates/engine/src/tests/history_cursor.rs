@@ -256,3 +256,26 @@ fn the_import_step_outlives_the_history_limit() {
     s.execute("history.clear", &json!({})).unwrap();
     assert!(s.catalog.photo(id).unwrap().history.len() <= 1, "Clear History clears it, the Import step included");
 }
+
+/// Review of #4216: a batch that names the same untouched photo twice prepares both edits from the same empty
+/// History, yet the photo still gets one Import step, at the bottom, holding the photo before the batch. Undo and redo
+/// keep it that way.
+#[test]
+fn a_photo_named_twice_in_one_batch_gets_one_import_step() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "a demo photo starts with no History");
+    s.execute("develop.set", &json!({"ids": [id.0, id.0], "control": "light.exposure", "value": 1.0})).unwrap();
+    let imports = |s: &Session| -> Vec<usize> {
+        let history = &s.catalog.photo(id).unwrap().history;
+        history.iter().enumerate().filter(|(_, h)| h.label == lightcraft_catalog::IMPORT_STEP).map(|(i, _)| i).collect()
+    };
+    assert_eq!(imports(&s), [0], "one Import step, at the bottom");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "undo takes the whole batch back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(imports(&s), [0], "redo brings back one Import step");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "it is the photo before the batch");
+}
