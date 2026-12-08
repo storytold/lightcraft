@@ -361,17 +361,19 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
 /// The Masking tool on the photo: outlines and handles of the selected mask, a pin per mask
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
-pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
+///
+/// `clip` is the pane the photo shows in: side by side, only the After pane, so nothing is drawn
+/// or grabbable on the Before pane.
+pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings, clip: Rect) {
     let active = app.session.active_mask;
-    let clip = app.canvas_rect.unwrap_or(map.rect);
     let mut painter = ui.painter_at(clip);
     // a slider at work: no lines, handles or pins over the effect
     if adjusting(app) {
         painter.set_invisible();
     }
     let p = &painter;
-    // (mask, component, handle, screen position) of everything that can be grabbed
-    let mut grips: Vec<(u32, usize, u8, Pos2)> = Vec::new();
+    // every handle and pin of the masks shown, on the pane or not
+    let mut handles: Vec<MaskHandle> = Vec::new();
     // pins follow Show Pins and the Tool Overlay mode (Shift+H); Auto hides them while brushing
     let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
     let mut pins = p.clone();
@@ -389,7 +391,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         let show_outline = sel || (app.ui.mask_overlay_all && m.visible && !m.components.is_empty());
         for (ci, c) in m.components.iter().enumerate() {
             if show_outline {
-                component_outline(ui, p, map, (m.id, ci), &c.shape, sel, &mut grips);
+                component_outline(ui, p, map, (m.id, ci), &c.shape, sel, &mut handles);
             }
             if app.ui.mask_pins
                 && mode.shows(sel, live)
@@ -397,11 +399,17 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
             {
                 let q = map.screen(at);
                 pin(&pins, q, sel);
-                register(ui, format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
-                grips.push((m.id, ci, 0, q));
+                // a pin outside the pane is invisible, so it must not stay grabbable either
+                let on_pane = clip.contains(q).then_some(q);
+                if let Some(q) = on_pane {
+                    register(ui, format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                }
+                handles.push(MaskHandle { mask: m.id, comp: ci, handle: 0, at, on_pane });
             }
         }
     }
+    // (mask, component, handle, screen position) of everything that can be grabbed: what is on the pane
+    let grips: Vec<(u32, usize, u8, Pos2)> = handles.iter().filter_map(|h| Some((h.mask, h.comp, h.handle, h.on_pane?))).collect();
     // the pointer on a pin shows that mask's overlay (as Lightroom Classic); of pins on top of each other, the
     // selected mask's, then the nearest: the one a drag there would move ([`grip_gestures`])
     if let Some(h) = resp.hover_pos()
@@ -411,7 +419,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
     {
         app.ui.mask_hover = app.session.active().map(|photo| (photo, *mid));
     }
-    mask_keys(app, ui, map, d, &grips);
+    mask_keys(app, ui, map, d, &handles, clip);
     object_marks(app, p, map, d, active);
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
     // never runs while it is open), so the eyedropper is handled here too.
@@ -423,18 +431,30 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         return;
     }
     if app.ui.tool == "object" {
-        object_tool(app, ui, resp, map, d, &grips);
+        object_tool(app, ui, resp, map, d, &grips, clip);
         return;
     }
     if app.ui.tool == "brush" {
         brush_tool(app, ui, resp, map, p, clip, d);
         return;
     }
-    grip_gestures(app, ui, resp, map, d, &grips);
+    grip_gestures(app, ui, resp, map, d, &grips, clip);
 }
 
-/// The outline of one mask component, and (on the selected mask) its grips, registered and
-/// collected into `grips`.
+/// A mask's handle or pin: `handle` as in [`mask_handle_name`], `at` its place in the mask's
+/// coordinates, and `on_pane` where it is drawn, `None` when it is not on the pane (outside it, or
+/// where the warp can't place it): then it is neither drawn nor grabbable.
+#[derive(Clone, Copy, Debug)]
+struct MaskHandle {
+    mask: u32,
+    comp: usize,
+    handle: u8,
+    at: Point,
+    on_pane: Option<Pos2>,
+}
+
+/// The outline of one mask component, and (on the selected mask) its handles: those on the pane
+/// drawn and registered, and all of them collected into `handles`.
 fn component_outline(
     ui: &egui::Ui,
     p: &egui::Painter,
@@ -442,43 +462,43 @@ fn component_outline(
     at: (u32, usize),
     shape: &MaskShape,
     sel: bool,
-    grips: &mut Vec<(u32, usize, u8, Pos2)>,
+    handles: &mut Vec<MaskHandle>,
 ) {
     let (mask, ci) = at;
     let stroke_a: u8 = if sel { 230 } else { 170 };
     match shape {
         MaskShape::Radial { center, rx, ry, angle, .. } => {
-            let pts: Vec<Pos2> = (0..64)
-                .map(|i| {
-                    let a = i as f64 / 64.0 * std::f64::consts::TAU;
-                    let (s, co) = angle.to_radians().sin_cos();
-                    let (x, y) = (rx * a.cos(), ry * a.sin());
-                    let l = frame_long_norm(map);
-                    map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1))
-                })
-                .collect();
-            p.add(egui::Shape::closed_line(pts, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+            for run in radial_outline(map, *center, *rx, *ry, *angle) {
+                p.add(egui::Shape::line(run, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+            }
 
             if sel {
-                let l = frame_long_norm(map);
+                // a grip the warp can't place, or that falls outside the pane, is not drawn or grabbable
+                let on_pane = |n: Point| map.try_screen(n).filter(|q| p.clip_rect().contains(*q));
                 for (i, a_deg) in [0.0_f64, 90.0_f64, 180.0_f64, 270.0_f64].into_iter().enumerate() {
-                    let a_local = a_deg.to_radians();
-                    let (s, co) = angle.to_radians().sin_cos();
-                    let (x, y) = (rx * a_local.cos(), ry * a_local.sin());
-                    let q = map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1));
-                    p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
-                    register(ui, format!("maskHandle:{}:{ci}:{}", mask, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
-                    grips.push((mask, ci, i as u8 + 1, q));
+                    let n = ellipse_point(map, *center, *rx, *ry, *angle, a_deg.to_radians());
+                    let q = on_pane(n);
+                    if let Some(q) = q {
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        register(ui, format!("maskHandle:{}:{ci}:{}", mask, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                    }
+                    handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
                 }
 
+                let l = frame_long_norm(map);
                 let (s, co) = angle.to_radians().sin_cos();
                 let rot_r = rx + 0.08;
-                let rot_q = map.screen(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
-                let h1_q = map.screen(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
-                p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
-                p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
-                register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
-                grips.push((mask, ci, 5, rot_q));
+                let rot_n = Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1);
+                let rot_q = on_pane(rot_n);
+                let h1_q = on_pane(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
+                if let Some(rot_q) = rot_q {
+                    if let Some(h1_q) = h1_q {
+                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                    }
+                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                    register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
+                }
+                handles.push(MaskHandle { mask, comp: ci, handle: 5, at: rot_n, on_pane: rot_q });
             }
         }
         MaskShape::Linear { start, end } => {
@@ -490,15 +510,80 @@ fn component_outline(
                 }
             }
             if sel {
-                for (i, q) in [a, b].iter().enumerate() {
-                    p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
-                    register(ui, format!("maskHandle:{}:{ci}:{i}", mask), Rect::from_center_size(*q, vec2(14.0, 14.0)));
-                    grips.push((mask, ci, i as u8 + 1, *q));
+                for (i, (n, q)) in [(*start, a), (*end, b)].into_iter().enumerate() {
+                    let q = p.clip_rect().contains(q).then_some(q);
+                    if let Some(q) = q {
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        register(ui, format!("maskHandle:{}:{ci}:{i}", mask), Rect::from_center_size(q, vec2(14.0, 14.0)));
+                    }
+                    handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
                 }
             }
         }
         _ => {}
     }
+}
+
+/// The point of a radial's ellipse at parameter `a` (radians), in normalized coordinates: the
+/// radii are in long-edge units and the ellipse is turned by `angle` degrees.
+fn ellipse_point(map: &CanvasMap, center: Point, rx: f64, ry: f64, angle: f64, a: f64) -> Point {
+    let (s, co) = angle.to_radians().sin_cos();
+    let (x, y) = (rx * a.cos(), ry * a.sin());
+    let l = frame_long_norm(map);
+    Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)
+}
+
+/// A radial gradient's ellipse as screen points. Under a lens or perspective warp the inverse can
+/// fail (or fold) for samples far off the photo, so the loop is cut there, and at chords across a
+/// fold, instead of joined by a stray line. An unbroken loop closes (last sample = first).
+pub(super) fn radial_outline(map: &CanvasMap, center: Point, rx: f64, ry: f64, angle: f64) -> Vec<Vec<Pos2>> {
+    loop_runs(96, |a| map.try_screen(ellipse_point(map, center, rx, ry, angle, a)))
+}
+
+/// A closed curve `at` (parameter 0..τ, `None` where it can't be placed) sampled in `steps` steps,
+/// as the screen runs to draw. Each step is checked on its own ([`unbroken_step`]), so a step that
+/// jumps across a fold is cut even in a run of two or three samples, where [`split_jumps`] has no
+/// usual step to compare it with.
+pub(super) fn loop_runs(steps: usize, at: impl Fn(f64) -> Option<Pos2>) -> Vec<Vec<Pos2>> {
+    let param = |i: usize| i as f64 / steps.max(1) as f64 * std::f64::consts::TAU;
+    let mut samples: Vec<Option<Pos2>> = Vec::with_capacity(steps + 2);
+    let mut prev: Option<(f64, Pos2)> = None;
+    for i in 0..=steps {
+        let a = param(i);
+        let q = at(a);
+        if let (Some(from), Some(to)) = (prev, q)
+            && !unbroken_step(&at, from, (a, to))
+        {
+            samples.push(None);
+        }
+        samples.push(q);
+        prev = q.map(|q| (a, q));
+    }
+    split_jumps(runs(samples))
+}
+
+/// Whether the curve `at` runs unbroken on screen from `from` to `to` (parameter, screen point).
+/// Halving the step and following its longer half again and again, an unbroken curve's piece
+/// shrinks with the parameter, while a jump (the warp's inverse landing on another branch) stays
+/// about as long as the whole step. A point in between that can't be placed breaks it too.
+fn unbroken_step(at: impl Fn(f64) -> Option<Pos2>, from: (f64, Pos2), to: (f64, Pos2)) -> bool {
+    let len = from.1.distance(to.1);
+    // (a step this short can't show as a stray line)
+    if !len.is_finite() || len <= 2.0 {
+        return len.is_finite();
+    }
+    let (mut lo, mut hi) = (from, to);
+    for _ in 0..10 {
+        let m = (lo.0 + hi.0) / 2.0;
+        let Some(q) = at(m) else { return false };
+        if lo.1.distance(q) >= q.distance(hi.1) {
+            hi = (m, q);
+        } else {
+            lo = (m, q);
+        }
+    }
+    // an unbroken step's piece is now well under a tenth of it (a 1024th when evenly spaced)
+    lo.1.distance(hi.1) < len / 4.0
 }
 
 /// A linear gradient's guide through `at` (its start or end): the line at right angles to it, as
@@ -636,12 +721,15 @@ fn object_tool(
     map: &CanvasMap,
     d: &DevelopSettings,
     grips: &[(u32, usize, u8, Pos2)],
+    clip: Rect,
 ) {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
+    let press = click_press_origin(ui, resp.id);
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
+        && press_in_clip(clip, press)
     {
         if let Some(mid) = other_pin_at(grips, app.session.active_mask, q) {
             let _ = app.run("mask.select", json!({"id": mid}));
@@ -697,6 +785,12 @@ fn brush_tool(
     let r = (app.ui.brush_size as f64 * long) as f32;
     if let Some(h) = resp.hover_pos() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        // (the whole canvas, not the After pane: the cursor must stay visible over the Before pane)
+        let mut canvas = ui.painter_at(resp.rect);
+        if adjusting(app) {
+            canvas.set_invisible();
+        }
+        let p = &canvas;
         p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
         p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
     }
@@ -826,7 +920,37 @@ fn live_due(live: Option<(f64, usize)>, len: usize, now: f64) -> bool {
     }
 }
 
-/// Grabbing mask grips and component bodies: select, drag, release.
+/// Whether a press at `at` lands on the pane the photo shows in. Side by side the canvas response also covers the
+/// Before pane, where nothing is drawn, so a press there must not select or grab anything.
+fn press_in_clip(clip: Rect, at: Option<Pos2>) -> bool {
+    at.is_some_and(|q| clip.contains(q))
+}
+
+/// Where the primary press that ended in a click began. egui clears `press_origin` on release, so it is stored on
+/// the press frame; call this every frame. `None` when no press was seen: a click then does not count.
+fn click_press_origin(ui: &egui::Ui, id: egui::Id) -> Option<Pos2> {
+    let key = id.with("press-origin");
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        // (a tap can press and release in one frame, when `press_origin` is already cleared: read the event)
+        let at = ui
+            .input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                    _ => None,
+                })
+            })
+            .or_else(|| ui.input(|i| i.pointer.press_origin()));
+        ui.data_mut(|d| match at {
+            Some(p) => {
+                d.insert_temp(key, p);
+            }
+            None => d.remove::<Pos2>(key),
+        });
+    }
+    ui.data(|d| d.get_temp::<Pos2>(key))
+}
+
+/// Grabbing mask grips and component bodies: select, drag, release. A press outside `clip` is ignored.
 fn grip_gestures(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
@@ -834,6 +958,7 @@ fn grip_gestures(
     map: &CanvasMap,
     d: &DevelopSettings,
     grips: &[(u32, usize, u8, Pos2)],
+    clip: Rect,
 ) {
     let active = app.session.active_mask;
     // the grip under the pointer: the selected mask's first, then the nearest
@@ -846,8 +971,10 @@ fn grip_gestures(
             })
             .copied()
     };
+    let press = click_press_origin(ui, resp.id);
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
+        && press_in_clip(clip, press)
         && let Some((mid, ..)) = hit(q)
         && Some(mid) != active
     {
@@ -855,6 +982,7 @@ fn grip_gestures(
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
+        && press_in_clip(clip, Some(q))
     {
         let grip = hit(q).map(|(m, c, h, _)| (m, c, h)).or_else(|| {
             let m = d.masks.iter().find(|m| Some(m.id) == active)?;
@@ -921,15 +1049,24 @@ fn mask_handle_name(mask: &str, shape: &MaskShape, handle: u8) -> String {
 
 /// Keyboard stand-ins for the mask handles and pins: an arrow press moves the focused one by a
 /// step (one undo step), as dragging it would; Return on a pin selects its mask.
-fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSettings, grips: &[(u32, usize, u8, Pos2)]) {
-    for &(mid, ci, handle, q) in grips {
+///
+/// A handle off the pane (`clip`) has a stand-in only while it holds the focus, as when the arrows
+/// moved it off: it stays the same control, focused, kept at the pane's edge, so the arrows can
+/// bring it back. Tab doesn't reach it otherwise, and the stand-in never takes the pointer.
+fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSettings, handles: &[MaskHandle], clip: Rect) {
+    for &MaskHandle { mask: mid, comp: ci, handle, at, on_pane } in handles {
         let Some(m) = d.masks.iter().find(|m| m.id == mid) else { continue };
         let Some(shape) = m.components.get(ci).map(|c| &c.shape) else { continue };
         let map = &map.for_mask(m.on_photo);
-        let at = map.norm(q);
+        let key = format!("mask:{mid}:{ci}:{handle}");
+        let q = match on_pane {
+            Some(q) => q,
+            None if ui.ctx().memory(|mem| mem.has_focus(crate::canvas_keys::id(&key))) => clip.clamp(map.screen(at)),
+            None => continue,
+        };
         let mask_name = if m.name.trim().is_empty() { format!("{} {mid}", crate::i18n::tr("Mask")) } else { m.name.clone() };
         let name = mask_handle_name(&mask_name, shape, handle);
-        let keys = crate::canvas_keys::handle(ui, &format!("mask:{mid}:{ci}:{handle}"), &name, crate::canvas_keys::position_text(at.x, at.y), q);
+        let keys = crate::canvas_keys::handle(ui, &key, &name, crate::canvas_keys::position_text(at.x, at.y), q);
         if keys.activated && app.session.active_mask != Some(mid) {
             let _ = app.run("mask.select", json!({"id": mid}));
         }
@@ -939,13 +1076,14 @@ fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
-        let (shape, map) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
+        let (shape, now) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
             _ => (shape.clone(), map.clone()),
         };
-        let at = map.norm(q);
+        // the handle's place in the coordinates the mask has now
+        let at = if now.warped() == map.warped() { at } else { now.norm(map.screen(at)) };
         let to = Point::new(at.x + dx, at.y + dy);
-        let new_shape = moved_shape(&shape, handle, Point::new(dx, dy), to, &map, false);
+        let new_shape = moved_shape(&shape, handle, Point::new(dx, dy), to, &now, false);
         let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
         let _ = app.run("develop.endInteraction", json!({}));
     }
@@ -1006,6 +1144,45 @@ pub(crate) fn record_pressure(pressure: &mut Vec<f32>, index: usize, force: Opti
         (Some(f), _) => pressure.push(f),
         (None, Some(last)) => pressure.push(last),
         (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod press_clip_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_outside_the_pane_is_not_a_mask_gesture() {
+        let after = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 400.0));
+        assert!(press_in_clip(after, Some(pos2(300.0, 100.0))));
+        assert!(!press_in_clip(after, Some(pos2(100.0, 100.0))), "the Before pane");
+        assert!(!press_in_clip(after, None));
+    }
+
+    #[test]
+    fn a_click_keeps_the_press_position_not_the_release_position() {
+        let ctx = egui::Context::default();
+        let after = Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 400.0));
+        let id = egui::Id::unique("canvas");
+        let frame = |events: Vec<egui::Event>| {
+            let mut seen = None;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| seen = click_press_origin(ui, id)).drop_without_applying_deltas();
+            seen
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(vec![]), None, "no press seen: the click does not count");
+        let before = pos2(100.0, 100.0);
+        frame(vec![egui::Event::PointerMoved(before), button(before, true)]);
+        let release = pos2(210.0, 100.0);
+        let seen = frame(vec![egui::Event::PointerMoved(release), button(release, false)]);
+        assert!(!press_in_clip(after, seen), "pressed in Before, released in After");
+        // press and release in one frame (a tap)
+        let tap = frame(vec![egui::Event::PointerMoved(before), button(before, true), button(release, false)]);
+        assert!(!press_in_clip(after, tap), "one-frame press in Before, release in After");
+        let inside = pos2(300.0, 100.0);
+        let tap = frame(vec![egui::Event::PointerMoved(inside), button(inside, true), button(inside, false)]);
+        assert!(press_in_clip(after, tap), "one-frame tap inside After counts");
     }
 }
 
