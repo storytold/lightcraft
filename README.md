@@ -626,6 +626,17 @@ fail. Error 1603 has other causes too; if this doesn't help, open an issue with 
 | Fedora/RHEL/openSUSE | `lightcraft-<ver>-linux-x86_64.rpm` | `lightcraft-<ver>-linux-aarch64.rpm` | |
 | Tarball | `lightcraft-<ver>-linux-x86_64.tar.gz` | `lightcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
+For a headless installation on x86_64 or aarch64, extract just the CLI from the release tarball.
+Set `package` to the archive name without `.tar.gz` (replace the version and architecture below):
+
+```sh
+package=lightcraft-0.22.0-linux-x86_64
+tar -xzf "$package.tar.gz" "$package/bin/lightcraft-cli"
+"$package/bin/lightcraft-cli" commands
+```
+
+The binary links directly to glibc (2.35 or later) and libgcc_s. Windowing and GPU libraries are loaded at runtime when used.
+
 RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc 2.39 or newer, e.g. Ubuntu 24.04+).
 
 On a Wayland desktop LightCraft runs through XWayland when it is available, because only X11 gives
