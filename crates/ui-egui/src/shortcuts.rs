@@ -415,7 +415,8 @@ fn take_clipboard(ctx: &egui::Context) -> Vec<egui::Event> {
         .collect()
 }
 
-fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
+/// Whether the key `m` + `k` was pressed this frame (as the keymap matches keys).
+pub(crate) fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
     matches_with(i, &[], m, k)
 }
 

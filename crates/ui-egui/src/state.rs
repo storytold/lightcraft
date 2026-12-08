@@ -17,7 +17,7 @@ pub use settings::{
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage,
     LightsOut, LoupeInfo, LoupeInfoField, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP,
-    ToolOverlay, ViewMode, Zoom,
+    ToolOverlay, ViewMode, ZOOM_MENU, ZOOM_STEPS, Zoom,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -355,6 +355,14 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    /// The second window's own zoom and pan (normalized image centre), set by its zoom bar, the
+    /// wheel, a pinch, a drag or `view.secondZoom`; the loupe's are [`Self::zoom`] / [`Self::pan`].
+    pub second_zoom: Zoom,
+    pub second_pan: (f32, f32),
+    /// Animate the second window's photo toward its zoom (a click-zoom or Toggle Zoom), as
+    /// [`Self::zoom_anim`] does the loupe's.
+    #[serde(skip)]
+    pub second_zoom_anim: bool,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
@@ -683,6 +691,9 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_zoom: Zoom::Fit,
+            second_pan: (0.5, 0.5),
+            second_zoom_anim: false,
             keyword_painter: None,
             keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),

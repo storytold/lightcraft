@@ -45,8 +45,10 @@ use filmstrip::navigator;
 pub use geometry::CanvasMap;
 #[cfg(test)]
 pub(crate) use geometry::focus_box;
-use geometry::{animated_rect, middle_pan};
-pub(crate) use geometry::{fit_rect, fit_texture_rect, focus_pan, navigate_gesture, output_px, pan_image, snap_fit_rect, texture_side};
+use geometry::middle_pan;
+pub(crate) use geometry::{
+    animated_rect, fit_rect, fit_texture_rect, focus_pan, gesture_view, navigate_gesture, output_px, pan_image, panned, snap_fit_rect, texture_side,
+};
 #[cfg(test)]
 use info::RENDERING_AFTER_SECS;
 use info::camera_preview_badge;
@@ -189,7 +191,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
     announce_photo(app, &resp, &photo);
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
-    let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
+    let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect, egui::Id::unique("loupe_anim"));
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     brush_wheel(app, ui, &resp, right);
     let navigating = areas.iter().any(|&view_area| {
