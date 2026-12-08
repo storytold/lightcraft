@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### A second 6, 7, 8 or 9 takes the colour label off
+- Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
+  ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo
+  decides, as the Info panel's colour circles do. Shift+6 to Shift+9 still set the label and go on (issue #3081).
+
 ### Delete in Recently Deleted deletes permanently
 - In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.
   It used to ask to move them to Recently Deleted, where they already were, and then do nothing. The files stay on

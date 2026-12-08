@@ -866,11 +866,21 @@ fn fire_rating_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> boo
     } else if matches!(f, "photo.decreaseRating" | "photo.increaseRating" | "photo.clearLabel") {
         cull(app, f, json!({}), false);
     } else if let Some(l) = f.strip_prefix("label:") {
+        let l = toggled_label(app, l);
         cull(app, "photo.label", json!({"label": l}), false);
     } else {
         return false;
     }
     true
+}
+
+/// The label a colour label key (6-9) or Photo ▸ Set Color Label item gives: `none` when the active
+/// photo has that label already, so a second press takes it off, as in Lightroom and as the Info
+/// panel's colour circles do (issue #3081); else `label`.
+pub(crate) fn toggled_label(app: &LightcraftApp, label: &str) -> String {
+    let s = &app.session;
+    let current = s.active().and_then(|id| s.catalog.photo(id)).and_then(|p| p.label);
+    if current.is_some() && current == lightcraft_catalog::ColorLabel::parse(label) { "none".to_string() } else { label.to_string() }
 }
 
 /// The keys of a grid or of Compare / Survey that move the active photo or the selection; whether `f` was one.
