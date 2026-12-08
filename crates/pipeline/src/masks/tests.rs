@@ -855,6 +855,38 @@ fn an_auto_mask_stroke_keeps_v9_accumulation() {
     assert_eq!(paint(Process::V16).data, paint(Process::V15).data);
 }
 
+#[test]
+fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing() {
+    let (w, h) = (157, 113);
+    let f = frame(w, h);
+    let img = Rgb32f::from_fn(w, h, |x, y| {
+        let l = 0.1 + (y % 9) as f32 * 0.002;
+        if x % 23 < 12 { [l, l, l * 1.1] } else { [l * 1.2, l, l] }
+    });
+    let guide = img.map(crate::local::log_lum);
+    for (point, erase) in [(Point::new(0.57, 0.39), false), (Point::new(0.01, 0.98), true)] {
+        let stroke = BrushStroke { points: vec![point], size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
+        let bd = brush_dabs(&stroke, &f, w, h);
+        let centre = bd.dabs[0];
+        let reference = dab_pixel(centre, w, h);
+        let raw = Plane::from_fn(w, h, |x, y| {
+            let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(centre);
+            let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
+            dab_alpha(dd, bd.r, bd.hard) * sim
+        });
+        let (sigma, eps) = auto_refine(bd.r);
+        let refined = guided_cross(&guide, &raw, sigma, eps);
+        let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
+        rasterize_brush(&[stroke], &f, w, h, &img, &guide, &mut actual);
+        for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
+            let coverage = paint.max(q);
+            let expected = if erase { 1.0 - coverage } else { coverage };
+            // Cropping changes where the Gaussian running sums start.
+            assert!((a - expected).abs() < 5e-5, "{point:?}, erase={erase}: {a} versus {expected}");
+        }
+    }
+}
+
 /// Process V16's edge plane covers only the stroke's bounds: a stroke across the corner of the
 /// frame and one in the middle paint as a full-frame plane would (nothing outside the bounds).
 #[test]
