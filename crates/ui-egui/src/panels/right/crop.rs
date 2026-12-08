@@ -155,6 +155,8 @@ fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: 
                     .and_then(|_| app.run("crop.aspect", json!({"aspect": [x, y]})));
                 match saved {
                     Ok(_) => {
+                        // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
+                        app.ui.crop_aspect_picked = Some(trimmed);
                         name.clear();
                         done = true;
                     }

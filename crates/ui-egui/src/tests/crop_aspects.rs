@@ -206,6 +206,33 @@ fn the_second_of_two_equal_saved_ratios_shows_its_own_name() {
     assert!(!shows(&h, "Client B"));
 }
 
+/// Review of #3762: Custom → Save makes the ratio just saved the one picked. With Client A picked, saving Client B of
+/// the same shape shows Client B; a Save the engine refuses leaves Client A picked.
+#[test]
+fn saving_a_ratio_of_the_picked_shape_shows_the_new_name() {
+    let mut h = crop_panel();
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [4, 5]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the picked ratio is on the button");
+    // refused: a built-in's name
+    open_menu(&mut h);
+    type_into(&mut h, "field:cropCustomW", "4");
+    type_into(&mut h, "field:cropCustomH", "5");
+    type_into(&mut h, "field:cropCustomName", "Free");
+    click(&mut h, "button:cropCustomSave");
+    assert_eq!(custom_names(&h), ["Client A"]);
+    assert_eq!(h.app.ui.crop_aspect_picked.as_deref(), Some("Client A"), "a refused Save picks nothing");
+    type_into(&mut h, "field:cropCustomName", "Client B");
+    click(&mut h, "button:cropCustomSave");
+    h.settle(SETTLE);
+    assert_eq!(custom_names(&h), ["Client A", "Client B"]);
+    assert!(shows(&h, "Client B"), "the button names the ratio just saved");
+    assert!(!shows(&h, "Client A"), "not the one picked before it, of the same shape");
+}
+
 /// Issue #1854: the list is app-wide, kept in the app's settings (ui.json): what is saved reaches them, and an app
 /// started with them hands them to its session.
 #[test]
