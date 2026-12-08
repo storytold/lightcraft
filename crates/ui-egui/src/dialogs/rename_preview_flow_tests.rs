@@ -104,7 +104,8 @@ impl Review {
                 }
             }
             egui::epaint::Shape::Text(text) if clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2())) => {
-                out.push(text.galley.job.text.clone());
+                // The backing job can contain text that did not survive elision. Read painted rows.
+                out.push(text.galley.rows.iter().map(|row| row.text()).collect());
             }
             _ => {}
         }
@@ -289,6 +290,9 @@ impl Review {
             .collect()
     }
     fn preview(&mut self, expected: &[RenamePlan], stage: &str) -> (u64, Rows) {
+        self.preview_when(expected, stage, |painted| expected.iter().all(|row| painted.contains(&row.from) && painted.contains(&row.to)))
+    }
+    fn preview_when(&mut self, expected: &[RenamePlan], stage: &str, visible: impl Fn(&[String]) -> bool) -> (u64, Rows) {
         let deadline = Instant::now() + Duration::from_secs(3);
         for frame in 0..120 {
             self.frame(vec![]);
@@ -297,11 +301,8 @@ impl Review {
             if let Some(rows) = rows {
                 assert_eq!(rows, expected, "the real async planner returned exact full preview rows");
                 assert!(rows.iter().all(|row| row.from_path.is_none() && row.to_path.is_none()));
-                if rows.iter().all(|row| self.painted.contains(&row.from) && self.painted.contains(&row.to)) {
-                    println!(
-                        "RENAME_PREVIEW_READY {}",
-                        json!({"stage":stage,"frames":frame,"key":key,"rows":rows,"paintedTargets":rows.iter().map(|row|&row.to).collect::<Vec<_>>() })
-                    );
+                if visible(&self.painted) {
+                    println!("RENAME_PREVIEW_READY {}", json!({"stage":stage,"frames":frame,"key":key,"rows":rows }));
                     return (key, shared);
                 }
             }
@@ -423,12 +424,15 @@ fn rename_preview_with_long_names_is_reachable_in_a_short_dialog() {
     let prefix = "LongFilename".repeat(16);
     r.replace(TEMPLATE, &format!("{prefix}-{{seq:3}}"));
     let expected = r.expected(Some([&format!("{prefix}-005"), &format!("{prefix}-006")]));
-    r.preview(&expected, "long-names");
+    let suffixes: Vec<_> = expected.iter().map(|row| &row.to[prefix.len()..]).collect();
+    let visible =
+        |painted: &[String], suffix: &str| painted.iter().any(|name| name.starts_with("LongFile") && name.contains('…') && name.ends_with(suffix));
+    r.preview_when(&expected, "visible long-name suffixes", |painted| suffixes.iter().all(|suffix| visible(painted, suffix)));
     r.size = egui::vec2(570.0, 240.0);
     r.idle();
     let window = r.rect("dialog:window");
     assert!(r.ctx.content_rect().contains_rect(window), "the short dialog fits: {window:?}");
-    assert!(expected.iter().any(|row| !r.painted.contains(&row.to)), "at least one preview row starts below the scroll clip");
+    assert!(suffixes.iter().any(|suffix| !visible(&r.painted, suffix)), "at least one preview row starts below the scroll clip");
     let at = r.visible(TEMPLATE).center();
     r.frame(vec![Event::PointerMoved(at)]);
     r.frame(vec![Event::MouseWheel {
@@ -439,12 +443,28 @@ fn rename_preview_with_long_names_is_reachable_in_a_short_dialog() {
         modifiers: Modifiers::NONE,
     }]);
     for _ in 0..24 {
-        if expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)) {
+        if suffixes.iter().all(|suffix| visible(&r.painted, suffix)) {
             break;
         }
         r.frame(vec![]);
     }
-    assert!(expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)), "scroll to both preview rows");
+    assert!(suffixes.iter().all(|suffix| visible(&r.painted, suffix)), "scroll to both preview rows with distinct painted endings");
+    assert!(expected.iter().all(|row| !r.painted.contains(&row.to)), "full destination names do not already paint in the short window");
     assert!(r.ctx.content_rect().contains_rect(r.rect("dialog:window")));
+
+    // No hover or requested focus: reach each elided destination by a real Tab and read its tooltip.
+    r.frame(vec![Event::PointerGone]);
+    let mut read = [false; 2];
+    for _ in 0..24 {
+        r.key(Key::Tab, Modifiers::NONE);
+        r.frame(vec![]);
+        for (i, row) in expected.iter().enumerate() {
+            read[i] |= r.painted.contains(&row.to);
+        }
+        if read.iter().all(|&full_name| full_name) {
+            break;
+        }
+    }
+    assert_eq!(read, [true; 2], "Tab reveals both entire destination names without a pointer");
     r.cancel();
 }
