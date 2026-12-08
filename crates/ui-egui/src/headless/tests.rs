@@ -5608,3 +5608,31 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
 }
+
+/// A loupe zoomed past 100 % shows the photo's pixels as blocks (its textures magnify nearest), not a blur between
+/// them; shrunk it stays filtered, and thumbnails, which a cell may stretch a little, stay filtered too.
+#[test]
+fn a_zoomed_in_loupe_shows_its_pixels_and_thumbnails_stay_smooth() {
+    use crate::render::Slot;
+    use egui::TextureFilter::{Linear, Nearest};
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    let filters = |h: &Headless, slot: Slot| {
+        let id = h.app.renderer.textures.get(&slot)?.id();
+        h.view.ctx.tex_manager().read().meta(id).map(|m| (m.options.magnification, m.options.minification))
+    };
+    h.settle(SETTLE);
+    let thumb = h.app.renderer.textures.keys().copied().find(|s| matches!(s, Slot::Thumb(_))).expect("the grid made a thumbnail");
+    assert_eq!(filters(&h, thumb), Some((Linear, Linear)), "a thumbnail is filtered both ways");
+    h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), t);
+    h.settle(SETTLE);
+    h.app.run("view.navigate", json!({"zoom": {"percent": 500.0}, "pan": [0.5, 0.5]})).unwrap();
+    h.settle(SETTLE);
+    assert!(
+        h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&Slot::Region) && !h.app.renderer.is_pending(Slot::Region)),
+        "the zoomed window rendered"
+    );
+    assert_eq!(filters(&h, Slot::Region), Some((Nearest, Linear)), "the zoomed window magnifies to pixel blocks");
+    assert_eq!(filters(&h, Slot::Main), Some((Nearest, Linear)), "and so does the whole-frame render under it");
+    assert_eq!(crate::render::texture_options(Slot::Second).magnification, Linear, "the second display stays smooth");
+}

@@ -89,6 +89,22 @@ pub(crate) fn geometry_look(settings: &lightcraft_develop::DevelopSettings) -> u
     geometry.hash64()
 }
 
+/// How a view's photo is sampled on screen: enlarged past 100 % each photo pixel shows as a block of screen pixels
+/// (nearest), so a close look shows the pixels the render holds instead of a blur between them; shrunk, it is filtered
+/// (linear), so a fitted or zoomed-out view doesn't shimmer.
+pub const VIEW_TEXTURE: egui::TextureOptions =
+    egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..egui::TextureOptions::LINEAR };
+
+/// How `slot`'s texture is sampled: [`VIEW_TEXTURE`] for the views one zooms into (the loupe, its stand-in, Before,
+/// Compare and their zoomed windows); filtered everywhere else (thumbnails, slides, the second display, hovers),
+/// where a picture stretched a little to its cell or screen would turn blocky.
+pub fn texture_options(slot: Slot) -> egui::TextureOptions {
+    match slot {
+        Slot::Main | Slot::Region | Slot::Before | Slot::RegionBefore | Slot::Preview | Slot::Compare(_) | Slot::CompareRegion(_) => VIEW_TEXTURE,
+        _ => egui::TextureOptions::LINEAR,
+    }
+}
+
 pub struct Tex {
     /// Frame geometry and crop mode captured when these pixels were requested.
     pub look: Option<(u64, bool)>,
@@ -131,9 +147,14 @@ impl Tex {
 /// renderer registers their textures. Installed by a host whose GPU renderer runs on the window's
 /// device (the desktop app); without one, every render comes back as pixels.
 pub trait ScreenTextures {
-    /// Show `frame` under `id` (one this returned before, updated in place) or a new id; `None`
-    /// when it can't be shown.
-    fn show(&mut self, frame: &lightcraft_engine::media::ScreenFrame, id: Option<egui::TextureId>) -> Option<egui::TextureId>;
+    /// Show `frame` under `id` (one this returned before, updated in place) or a new id, sampled as `options` says
+    /// ([`texture_options`] of its slot); `None` when it can't be shown.
+    fn show(
+        &mut self,
+        frame: &lightcraft_engine::media::ScreenFrame,
+        id: Option<egui::TextureId>,
+        options: egui::TextureOptions,
+    ) -> Option<egui::TextureId>;
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
     /// The pixels `frame` holds, read back from the GPU: only for a headless screenshot of a view
@@ -1382,7 +1403,7 @@ impl Renderer {
     fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, look: Option<(u64, bool)>, ms: f64) -> bool {
         let (Some(frame), Ok(rendered)) = (r.frame.as_ref(), r.rendered.as_ref()) else { return false };
         self.failed.remove(&slot);
-        let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied()));
+        let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied(), texture_options(slot)));
         let Some(id) = shown else {
             // can't be shown: from now on views come back as pixels
             log::warn!("render {slot:?}: a GPU-resident render can't be shown; rendering pixels");
@@ -1567,7 +1588,7 @@ impl Renderer {
             self.free_native(slot);
             match self.textures.get_mut(&slot) {
                 Some(t) => {
-                    t.tex.set(color, egui::TextureOptions::LINEAR);
+                    t.tex.set(color, texture_options(slot));
                     t.native = None;
                     t.pixels = pixels;
                     t.look = look;
@@ -1580,7 +1601,7 @@ impl Renderer {
                     t.slide_photo = r.slide_photo;
                 }
                 None => {
-                    let tex = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(name, color, texture_options(slot));
                     self.textures.insert(
                         slot,
                         Tex {

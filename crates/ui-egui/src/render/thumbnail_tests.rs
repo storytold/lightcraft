@@ -513,7 +513,7 @@ fn request(app: &mut crate::LightcraftApp) {
 struct TestScreen(lightcraft_engine::gpu::wgpu::Device, lightcraft_engine::gpu::wgpu::Queue, std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>);
 #[cfg(not(target_arch = "wasm32"))]
 impl ScreenTextures for TestScreen {
-    fn show(&mut self, _: &lightcraft_engine::media::ScreenFrame, _: Option<egui::TextureId>) -> Option<egui::TextureId> {
+    fn show(&mut self, _: &lightcraft_engine::media::ScreenFrame, _: Option<egui::TextureId>, _: egui::TextureOptions) -> Option<egui::TextureId> {
         Some(egui::TextureId::User(7))
     }
     fn free(&mut self, id: egui::TextureId) {

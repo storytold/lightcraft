@@ -428,7 +428,9 @@ fn rotating_the_crop_dims_nothing_inside_the_box() {
         }
     }
     assert!(checked >= 12, "{checked} points inside the box compared");
-    let corner_px = img.left_top() + egui::vec2(6.0, 6.0);
+    // A few photo pixels in from its corner, still outside the box: the synthetic photo's corner pixel itself is black,
+    // which no dimming darkens, and a zoomed-in view shows that pixel as a block, not blended with its neighbours.
+    let corner_px = img.left_top() + egui::vec2(img.width() * 0.04, img.height() * 0.05);
     let lum = |c: egui::Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
     assert!(lum(pixel(&rotated, corner_px)) < lum(pixel(&plain, corner_px)), "the photo's corner, outside the box, is dimmed");
 }
