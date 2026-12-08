@@ -2332,6 +2332,58 @@ fn a_waiting_export_waits_for_apple_photos() {
     assert!(at("/lc-photos-b/") < at("/lc-photos-c/") && at("/lc-photos-c/") < at("/lc-photos-d/"), "in the order asked for: {w:?}");
 }
 
+/// Issue #2965 (review of #4191): another library opened while an export waits doesn't take away the protection of
+/// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
+/// Overwrite, is refused when it starts in the other library, as it would have been in its own.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let original = dir.join("trip/a.jpg");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    std::fs::write(&original, &bytes).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let w = written.clone();
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let g = gate.clone();
+    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
+        let t0 = Instant::now();
+        while p.starts_with("/lc-switch-a/") && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-switch-a", "background": true, "longEdge": 16})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [id], "path": original.to_string_lossy(), "conflict": "overwrite", "background": true, "longEdge": 16}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()})).unwrap();
+    assert_eq!(h.app.export_queue.len(), 1, "the waiting export outlives the switch");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
+        h.step();
+    }
+    assert!(h.app.export.is_none() && h.app.export_queue.is_empty(), "both ended");
+    let w = written.lock().unwrap().clone();
+    let target = original.to_string_lossy().to_string();
+    assert!(w.iter().any(|p| p.starts_with("/lc-switch-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&original).unwrap(), bytes, "the original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #236: the Export dialog's Add to Apple Photos is there on macOS only; there the
 /// background export hands the files it wrote to Photos (a fake runner: tests never start
 /// osascript or Photos) and the toast says how it went.

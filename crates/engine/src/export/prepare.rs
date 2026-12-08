@@ -232,14 +232,26 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
-impl PreparedExport {
-    /// Check what it writes against `guard`, built now, instead of the library as it was when it was
-    /// prepared: an export that waited its turn (issue #2965) may write after more photos were catalogued,
-    /// and must not write over their originals either.
-    pub fn use_guard(&mut self, guard: std::sync::Arc<crate::originals::OriginalGuard>) {
-        self.guard = guard;
+/// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
+/// then: more photos may have been catalogued while they waited) and still against the library they were
+/// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
+pub fn refresh_guards(items: &mut [PreparedExport], mut now: crate::originals::OriginalGuard) {
+    let mut before: Vec<&std::sync::Arc<crate::originals::OriginalGuard>> = Vec::new();
+    for item in items.iter() {
+        if !before.iter().any(|g| std::sync::Arc::ptr_eq(g, &item.guard)) {
+            before.push(&item.guard);
+        }
     }
+    for g in before {
+        now.include(g);
+    }
+    let now = std::sync::Arc::new(now);
+    for item in items {
+        item.guard = now.clone();
+    }
+}
 
+impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {

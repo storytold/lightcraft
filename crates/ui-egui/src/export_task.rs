@@ -97,7 +97,8 @@ fn photos_busy(app: &LightcraftApp) -> bool {
 
 /// The next queued export that hasn't been dropped, started now. One that adds to Apple Photos waits while
 /// another import holds Photos (its row says so; [`poll`] tries again). The library may have grown while it
-/// waited, so what it writes is checked against the originals as they are now. One that can't start says why,
+/// waited, so what it writes is checked against the originals as they are now, and still against those of the
+/// library it was asked for in (another may be open by now). One that can't start says why,
 /// on screen for longer, and the one after it is tried.
 fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
@@ -108,10 +109,7 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
             return;
         }
         let Some(Queued { mut items, opts, to, after, .. }) = app.export_queue.pop_front() else { return };
-        let guard = Arc::new(app.session.original_guard());
-        for item in &mut items {
-            item.use_guard(guard.clone());
-        }
+        lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
         match start_now(app, items, opts, to, after) {
             Ok(_) => return,
             Err(e) => app.toast_for(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e), 15.0),

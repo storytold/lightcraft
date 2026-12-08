@@ -138,6 +138,20 @@ impl OriginalGuard {
         }
     }
 
+    /// Also protect everything `other` protects: an export that waited its turn keeps the originals of
+    /// the library it was asked for in, which may not be the one open when it starts (issue #2965).
+    pub fn include(&mut self, other: &OriginalGuard) {
+        for (name, files) in &other.by_name {
+            let mine = self.by_name.entry(name.clone()).or_default();
+            for f in files {
+                if !mine.contains(f) {
+                    mine.push(f.clone());
+                }
+            }
+        }
+        self.others = std::sync::OnceLock::new();
+    }
+
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
     /// create a protected sidecar that isn't there yet.
     pub fn check(&self, target: &Path) -> Result<(), String> {

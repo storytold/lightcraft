@@ -42,6 +42,7 @@ use place::Placer;
 pub use place::{clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, export_batch, export_photo, output_size, prepare_batch, prepare_export,
+    refresh_guards,
 };
 #[cfg(test)]
 use prepare::{render_weight, too_big_for_memory};

@@ -701,12 +701,33 @@ fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
     let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
     // …which is imported while the export waits
     s.execute("library.import", &json!({"paths": [later.to_string_lossy()]})).unwrap();
-    waiting.use_guard(std::sync::Arc::new(s.original_guard()));
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), s.original_guard());
     let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
     let files = run_batch(vec![waiting], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), false, &mut |_, _| true).unwrap();
     assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
     assert_eq!(std::fs::read(&later).unwrap(), theirs, "the photo catalogued while the export waited is untouched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965 (review of #4191): a waiting export keeps the protection of the library it was asked for in when
+/// another library is open by the time it starts. Its own photo's original stays untouched.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_across_a_library_switch() {
+    use crate::export::{Conflict, Destination, prepare_export, run_batch};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-waited-switch");
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    // asked to write over its own original: refused at the start
+    let to = Destination { dir: String::new(), exact: Some(src.to_string_lossy().to_string()) };
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    // while it waits, another library is opened: nothing of the first one is in it
+    let (other, _, other_dir, _, _) = library_with_jpeg("export-waited-switch-other");
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), other.original_guard());
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
+    let files = run_batch(vec![waiting], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), false, &mut |_, _| true).unwrap();
+    assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), original, "the original of the library it was asked in is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
 }
 
 /// Issue #93: the XMP sidecar of an "Original" export ignored the conflict policy.
