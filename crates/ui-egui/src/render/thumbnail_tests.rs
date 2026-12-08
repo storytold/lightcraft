@@ -343,6 +343,32 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
     assert!(r.thumb_current(&p, 256, 10), "the recorded key's larger texture serves the smaller bucket");
 }
 
+/// Print asks for a photo's thumbnail at the size it already has (#4849), but not behind a
+/// request that failed: that size would stay failed, so the print cell asks at its own.
+#[test]
+fn a_failed_thumbnail_gives_no_size_to_ask_at() {
+    let p = photo();
+    let quick = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 512, 77, 10);
+    r.pending.insert(quick, (77, 11));
+    assert_eq!(r.thumb_bucket(p.id), Some(512), "on its way");
+    r.pending.remove(&quick);
+    r.failed.insert(quick, (77, "unrecognised image format".into(), r.catalog_rev, p.id));
+    assert_eq!(r.thumb_bucket(p.id), None, "failed");
+}
+
+/// Another library reuses photo ids: what the camera previews of the last one were asked at
+/// is forgotten with the rest.
+#[test]
+fn another_library_forgets_the_embedded_thumbnail_sizes() {
+    let p = photo();
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 128, 77, 10);
+    r.forget_all();
+    assert!(r.embedded_thumbs.is_empty());
+}
+
 /// Issue #2682: writes to other photos in the background (faces found, metadata read) moved
 /// the catalog revision on and sent every undecodable file back to the decoder, 37 times each
 /// in 154 s of idle. A failure is tried again only when its own photo changes, when the
@@ -390,6 +416,45 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     catalog.apply(Op::SetRating { id: other, rating: 1 }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(r.request_needed(slot, 77, 10), "a missing file is tried again");
+}
+
+/// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
+/// only the regular thumbnail slot; another photo's change leaves it.
+#[test]
+fn a_library_change_asks_again_for_an_online_only_quick_thumbnail() {
+    let mut catalog = Catalog::default();
+    let p = photo();
+    let other = PhotoId(2);
+    catalog.apply(Op::AddPhoto { photo: Box::new((*p).clone()) }).unwrap();
+    let other_photo = Photo::new(other, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 60, 40, "2026-01-01");
+    catalog.apply(Op::AddPhoto { photo: Box::new(other_photo) }).unwrap();
+    // the files are there (a missing file is tried at every change)
+    let mut files = lightcraft_engine::availability::Availability::default();
+    files.set_probe(Arc::new(|_| true));
+    let slot = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.follow_catalog(&catalog, &files);
+    r.failed.insert(slot, (77, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, p.id));
+    r.quick_tried.insert(slot, 77);
+    catalog.apply(Op::SetRating { id: other, rating: 3 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(r.quick_tried.contains_key(&slot), "another photo's change retries nothing");
+    catalog.apply(Op::SetRating { id: p.id, rating: 2 }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.quick_tried.contains_key(&slot), "its own photo changed");
+    assert!(r.failed.contains_key(&slot), "the cloud stays until the new answer");
+}
+
+/// Cells of unedited raws request only the quick thumbnail, so retrying a regular thumbnail's online-only answer
+/// also frees the quick one to be asked for again.
+#[test]
+fn retrying_online_only_also_frees_the_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    r.quick_tried.insert(Slot::ThumbQuick(id), 7);
+    r.retry_online_only(Some(id));
+    assert!(!r.quick_tried.contains_key(&Slot::ThumbQuick(id)));
 }
 
 #[test]
@@ -490,22 +555,44 @@ impl ScreenTextures for TestScreen {
 /// from the GPU has its pixels. Before, a mid-drag `ui.screenshot {"headless": true}` showed the
 /// photo as a white rectangle: the GPU-resident draft left no CPU copy (review of PR #1065).
 /// The test fixture with a small GPU texture (5 × 3 known texels) and a [`TestScreen`] that
-/// records the ids it frees; `None` without a GPU adapter.
+/// records the ids it frees; `Err` (why the test is skipped) without a GPU adapter, or when the
+/// process is ending.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::type_complexity)]
 fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
-) -> Option<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame)> {
+) -> Result<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame), &'static str> {
     use lightcraft_engine::gpu::wgpu;
-    let device = (|| {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = lightcraft_engine::gpu::backend::window_backends();
-        desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
-    })();
-    let (device, queue) = device?;
+    // The render device (created if need be, also while another test has turned GPU rendering
+    // off), or, only when no render device can exist in this process (the environment switches the
+    // GPU off, or creating it failed), one device of our own for the whole process, never dropped.
+    // A Vulkan instance created while other tests render on the render device on other threads
+    // crashed Vulkan loaders before 1.4.345 with SIGSEGV (Vulkan-Loader#1863:
+    // `vkEnumeratePhysicalDevices` unloads drivers that another thread's device call is walking).
+    static OWN: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
+    let (device, queue) = match lightcraft_gpu::shared_device() {
+        Some(shared) => shared,
+        // (`gpu::begin_shutdown`: a device of our own would be created during teardown)
+        None if lightcraft_gpu::shutting_down() => return Err("the process is ending: no device is created any more"),
+        None => OWN
+            .get_or_init(|| {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = lightcraft_engine::gpu::backend::window_backends();
+                desc.backend_options = lightcraft_engine::gpu::backend::backend_options();
+                let instance = wgpu::Instance::new(desc);
+                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("test window"), ..Default::default() })).ok()
+            })
+            .clone()
+            .ok_or("no GPU adapter")?,
+    };
+    // (an error outside a scope on the render device stops GPU rendering for every test in the
+    // process: this one's are caught here, on this thread)
+    let scopes = [
+        device.push_error_scope(wgpu::ErrorFilter::Validation),
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+        device.push_error_scope(wgpu::ErrorFilter::Internal),
+    ];
     let (w, h) = (5usize, 3usize);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -524,9 +611,14 @@ fn gpu_drawn_fixture(
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w as u32 * 4), rows_per_image: Some(h as u32) },
         wgpu::Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
     );
+    for scope in scopes.into_iter().rev() {
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            panic!("the test texture: {e}");
+        }
+    }
     let (mut app, work, ctx) = fixture();
     app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed)));
-    Some((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
+    Ok((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
 }
 
 /// A headless screenshot (driven by the control channel: `keep_pixels`) of a view drawn straight
@@ -535,9 +627,12 @@ fn gpu_drawn_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(Default::default()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let (w, h) = (frame.width, frame.height);
     assert!(app.renderer.keep_pixels);
@@ -563,9 +658,12 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
 #[test]
 fn releasing_a_slot_frees_its_gpu_texture() {
     let freed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let Some((mut app, work, ctx, frame)) = gpu_drawn_fixture(freed.clone()) else {
-        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-        return;
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
     };
     let job = app.session.render_job(PhotoId(1), 64, 64, false, true).unwrap().draft();
     app.renderer.request(Slot::Main, job, 100);
@@ -1543,6 +1641,232 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
     assert!(!app.renderer.is_pending(full_slot));
 }
 
+#[test]
+fn curve_input_rejects_late_edits_photos_channels_and_library_results() {
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    let (mut app, work, ctx) = fixture();
+    let mut other = (*photo()).clone();
+    other.id = PhotoId(2);
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    let slot = Slot::CurveHistogram;
+    let mut jobs = Vec::new();
+    for (id, exposure, input) in [
+        (PhotoId(1), 0.0, CurveInput::Master),
+        (PhotoId(1), 1.0, CurveInput::Master),
+        (PhotoId(2), 1.0, CurveInput::Master),
+        (PhotoId(2), 1.0, CurveInput::Red),
+    ] {
+        let mut settings = lightcraft_develop::DevelopSettings::default();
+        settings.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(settings), label: "input".into(), edited: None }).unwrap();
+        let job = app.session.thumb_job(id, 32).unwrap().with_curve_input(input);
+        app.renderer.request(slot, job, 90);
+        jobs.push(take_job(&work).1);
+    }
+    let last = jobs.pop().unwrap();
+    let key = last.key;
+    let oldest = jobs.remove(0);
+    finish(&mut app, &work, &ctx, slot, oldest.run());
+    assert!(app.renderer.curve_histogram.is_none(), "even a newer-than-shown result must match the current request");
+    finish(&mut app, &work, &ctx, slot, last.run());
+    let current = app.renderer.curve_histogram.clone().unwrap();
+    assert_eq!((current.0, current.1), (PhotoId(2), key));
+    for late in jobs {
+        finish(&mut app, &work, &ctx, slot, late.run());
+    }
+    assert_eq!(app.renderer.curve_histogram.as_ref(), Some(&current));
+    assert!(!app.renderer.textures.contains_key(&slot), "diagnostics never replace a photo texture");
+    let job = app.session.thumb_job(PhotoId(1), 32).unwrap().with_curve_input(CurveInput::Blue);
+    app.renderer.request(slot, job, 90);
+    let old_library = take_job(&work).1;
+    app.renderer.forget_all();
+    finish(&mut app, &work, &ctx, slot, old_library.run());
+    assert!(app.renderer.curve_histogram.is_none());
+    assert!(app.renderer.curve_input_request.is_none());
+}
+
+#[test]
+fn curve_input_cache_generation_discards_pending_work_and_recovers() {
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    let (mut app, work, ctx) = fixture();
+    let slot = Slot::CurveHistogram;
+    let job = app.session.thumb_job(PhotoId(1), 32).unwrap();
+    let job = app.renderer.curve_input_job(job, CurveInput::Master);
+    app.renderer.request(slot, job, 90);
+    let (_, obsolete) = take_job(&work);
+    app.session.media.rendered.clear();
+    app.renderer.poll(&ctx, &mut app.session);
+    assert!(app.renderer.curve_input_request.is_none());
+    assert!(!app.renderer.requests.contains_key(&slot));
+    finish(&mut app, &work, &ctx, slot, obsolete.run());
+    assert!(app.renderer.curve_histogram.is_none());
+    let job = app.session.thumb_job(PhotoId(1), 32).unwrap();
+    let job = app.renderer.curve_input_job(job, CurveInput::Master);
+    let key = job.key;
+    app.renderer.request(slot, job, 90);
+    let (_, current) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, current.run());
+    assert_eq!(app.renderer.curve_histogram.as_ref().map(|h| (h.0, h.1)), Some((PhotoId(1), key)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn curve_input_native_worker_keeps_request_identity_through_failure_and_recovery() {
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    let (mut app, _, ctx) = fixture();
+    app.renderer.offload = None;
+    app.renderer.pool = JobPool::new(1);
+    let slot = Slot::CurveHistogram;
+    let timeout = Duration::from_secs(10);
+    let (entered, started) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    app.session.media.file_loader = Some(Arc::new(move |path, _, _| {
+        entered.send(path.to_string()).unwrap();
+        held.lock().unwrap().recv_timeout(timeout).unwrap();
+        Err("controlled curve input failure".into())
+    }));
+    let ask = |app: &mut crate::LightcraftApp| {
+        let job = app.session.thumb_job(PhotoId(1), 32).unwrap().with_curve_input(CurveInput::Master);
+        let key = job.key;
+        app.renderer.request(slot, job, 90);
+        key
+    };
+    ask(&mut app);
+    assert_eq!(started.recv_timeout(timeout).unwrap(), "audit.jpg");
+    let replacement = relink_destination();
+    app.session.execute("photo.relink", &serde_json::json!({"id": 1, "path": replacement})).unwrap();
+    ask(&mut app);
+    let current_id = app.renderer.requests[&slot].id;
+    release.send(()).unwrap();
+    assert!(app.renderer.pool.wait(timeout));
+    app.renderer.poll(&ctx, &mut app.session);
+    assert!(app.renderer.failure_messages.is_empty(), "obsolete failures cannot take the current request's identity");
+    assert_eq!(app.renderer.requests[&slot].id, current_id);
+    assert!(app.renderer.curve_histogram.is_none());
+    assert_eq!(started.recv_timeout(timeout).unwrap(), replacement.to_str().unwrap());
+    let later = relink_destination();
+    app.session.execute("photo.relink", &serde_json::json!({"id": 1, "path": later})).unwrap();
+    release.send(()).unwrap();
+    assert!(app.renderer.pool.wait(timeout));
+    app.renderer.poll(&ctx, &mut app.session);
+    let message = app.renderer.failure_messages.last().unwrap();
+    assert!(message.contains(&format!("{:?}", replacement.to_str().unwrap())), "{message}");
+    assert!(!message.contains(&format!("{:?}", later.to_str().unwrap())), "the catalog changed after submission: {message}");
+    assert!(!app.renderer.requests.contains_key(&slot));
+    assert!(!app.renderer.is_pending(slot));
+    app.session.media.file_loader =
+        Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::from_fn(32, 16, |x, _| [0.02 + x as f32 / 100.0; 3]), Default::default()))));
+    let key = ask(&mut app);
+    assert!(app.renderer.pool.wait(timeout));
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(app.renderer.curve_histogram.as_ref().map(|h| (h.0, h.1)), Some((PhotoId(1), key)));
+    assert!(app.renderer.failure_of(slot, PhotoId(1)).is_none());
+    assert!(app.renderer.live_workers() > 0);
+    assert!(!app.renderer.textures.contains_key(&slot));
+    std::fs::remove_file(replacement).unwrap();
+    std::fs::remove_file(later).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn curve_input_relink_retries_current_file_with_retained_content_hash() {
+    use lightcraft_engine::media::SourceRef;
+    use lightcraft_engine::pipeline::curve_input::CurveInput;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("lc-curve-relink-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    std::fs::create_dir(&dir).unwrap();
+    let original = dir.join("original.png");
+    let replacement = dir.join("moved.png");
+    let pixels = lightcraft_raster::Rgba8 { width: 8, height: 4, data: vec![[90, 120, 160, 255]; 32] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&pixels), &Default::default()).unwrap();
+    std::fs::write(&original, bytes).unwrap();
+    let mut session = Session::new().with_fs();
+    let imported = session.execute("library.import", &serde_json::json!({"paths": [original]})).unwrap();
+    let id = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let hash = session.catalog.photo(id).unwrap().content_hash.clone();
+    assert!(hash.is_some(), "the real file probe must record content identity");
+    std::fs::rename(&original, &replacement).unwrap();
+
+    // Record the actual filesystem loader path, including failed attempts. Keep the same
+    // loader across relinking so recovery depends on the new job's source.
+    let (loaded, paths) = std::sync::mpsc::channel();
+    let loader = session.media.file_loader.clone().unwrap();
+    session.media.file_loader = Some(Arc::new(move |path, edge, profile| {
+        loaded.send(path.to_owned()).unwrap();
+        loader(path, edge, profile)
+    }));
+    session.media.reduced_loader = None;
+    let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+    app.renderer.pool = JobPool::new(1);
+    let ctx = egui::Context::default();
+    let slot = Slot::CurveHistogram;
+    let timeout = Duration::from_secs(10);
+    app.renderer.poll(&ctx, &mut app.session);
+    let incoming = app.session.thumb_job(id, 256).unwrap();
+    let old = incoming.clone();
+    let job = app.renderer.curve_input_job(incoming, CurveInput::Master);
+    let key = job.key;
+    app.renderer.request(slot, job, 90);
+    assert!(app.renderer.pool.wait(timeout));
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(paths.recv_timeout(timeout).unwrap(), original.to_str().unwrap());
+    assert!(app.renderer.failure_of(slot, id).is_some());
+    assert!(app.renderer.failure_messages.last().unwrap().contains(&format!("{:?}", original.to_str().unwrap())));
+    assert!(app.renderer.curve_histogram.is_none());
+
+    app.session.execute("photo.relink", &serde_json::json!({"id": id.0, "path": replacement})).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(app.session.catalog.photo(id).unwrap().content_hash, hash);
+    let incoming = app.session.thumb_job(id, 256).unwrap();
+    assert_eq!(incoming.key, old.key, "same content retains the render key");
+    assert_eq!(incoming.source_key, old.source_key);
+    assert_ne!(incoming.origin, old.origin, "the command changed the source location");
+    let current = incoming.clone();
+    let job = app.renderer.curve_input_job(incoming, CurveInput::Master);
+    let prepared = job.clone();
+    app.renderer.request(slot, job, 90);
+    assert!(app.renderer.pool.wait(timeout));
+    app.renderer.poll(&ctx, &mut app.session);
+    let retried_path = paths.recv_timeout(timeout).unwrap();
+    eprintln!(
+        "relink: incoming keys equal={}, origin changed={}, loader={retried_path:?}, failure={:?}, histogram={}",
+        current.key == old.key,
+        current.origin != old.origin,
+        app.renderer.failure_of(slot, id),
+        app.renderer.curve_histogram.is_some()
+    );
+    assert_eq!(retried_path, replacement.to_str().unwrap(), "the retry must load the relinked file");
+    assert_eq!(prepared.origin, current.origin);
+    assert_eq!(prepared.source_key, current.source_key);
+    assert_eq!(prepared.info, current.info);
+    assert!(matches!(&prepared.source, SourceRef::File { path, .. } if path == replacement.to_str().unwrap()));
+    assert_eq!(app.renderer.curve_histogram.as_ref().map(|h| (h.0, h.1)), Some((id, key)));
+    assert!(app.renderer.failure_of(slot, id).is_none());
+    assert!(app.session.media.has_source(id, current.level), "the current decoded source was accepted");
+    assert!(!app.renderer.textures.contains_key(&slot));
+
+    // Moving identical content again needs a new prepared source, but a completed
+    // histogram remains valid and must not trigger another decode.
+    let completed = app.renderer.completed;
+    let histogram = app.renderer.curve_histogram.clone();
+    std::fs::rename(&replacement, &original).unwrap();
+    app.session.execute("photo.relink", &serde_json::json!({"id": id.0, "path": original})).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    let incoming = app.session.thumb_job(id, 256).unwrap();
+    let job = app.renderer.curve_input_job(incoming, CurveInput::Master);
+    assert_eq!(job.origin, old.origin);
+    app.renderer.request(slot, job, 90);
+    assert!(!app.renderer.is_pending(slot));
+    assert_eq!(app.renderer.completed, completed);
+    assert_eq!(app.renderer.curve_histogram, histogram);
+    assert!(paths.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// PERF-CULL-2: the loupe's stand-ins made ahead are taken over at the step (no job, the texture
 /// at once), a photo still wanted keeps its slot as the photos shift, and a step to a photo whose
 /// stand-in is still being made shows it when it arrives.
@@ -1945,4 +2269,85 @@ fn stepping_fast_drops_the_queued_before_render() {
     for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore] {
         assert!(!app.renderer.is_pending(slot), "{slot:?} still queued");
     }
+}
+
+/// A cell that failed only because its original is online only is asked again after a build of previews (which fills
+/// the thumbnail cache without touching the catalog); a cell that failed for another reason is not.
+#[test]
+fn only_an_online_only_failure_is_asked_again() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    r.failed.insert(cloud, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(1)));
+    r.failed.insert(broken, (8, "bad header".into(), r.catalog_rev, PhotoId(2)));
+    r.quick_tried.insert(cloud, 7);
+    assert!(!r.request_needed(cloud, 7, 5));
+    r.retry_online_only(None);
+    assert!(r.request_needed(cloud, 7, 5), "asked again");
+    assert!(!r.quick_tried.contains_key(&cloud));
+    assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
+}
+
+/// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.
+#[test]
+fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {
+    let mut r = Renderer::default();
+    let (opened, other) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    for (slot, id) in [(opened, 1), (other, 2)] {
+        r.failed.insert(slot, (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, PhotoId(id)));
+    }
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.request_needed(opened, 7, 5), "asked again");
+    assert!(!r.request_needed(other, 7, 5), "another photo's cell stays");
+}
+
+/// A quick thumbnail's online-only answer still in flight when its photo opens (and downloads it) is stale, even
+/// though no failure was remembered yet to retry; another photo's answer is not.
+#[test]
+fn a_late_online_only_answer_before_the_photo_opened_is_stale() {
+    let mut r = Renderer::default();
+    let asked = lightcraft_preview::next_tick();
+    r.retry_online_only(Some(PhotoId(1)));
+    assert!(r.online_only_is_stale(PhotoId(1), asked), "asked before the photo opened");
+    assert!(!r.online_only_is_stale(PhotoId(2), asked), "another photo's request is unaffected");
+    assert!(!r.online_only_is_stale(PhotoId(1), lightcraft_preview::next_tick()), "asked after it opened");
+}
+
+/// A current online-only answer of the quick thumbnail shows the cloud even when the regular thumbnail's older
+/// error is still remembered.
+#[test]
+fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
+    let mut r = Renderer::default();
+    let id = PhotoId(1);
+    r.failed.insert(Slot::Thumb(id), (6, "bad header".into(), r.catalog_rev, id));
+    r.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, id));
+    assert_eq!(r.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+}
+
+/// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
+/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+#[test]
+fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
+    let mut r = Renderer::default();
+    let (cloud, broken) = (PhotoId(1), PhotoId(2));
+    r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
+    r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
+    assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
+    assert_eq!(r.thumb_failure(broken), None);
+}
+
+/// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the
+/// original became local, then the render failed): the cell shows it, not the cloud.
+#[test]
+fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let catalog_rev = app.renderer.catalog_rev;
+    app.renderer.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), catalog_rev, id));
+    assert_eq!(app.renderer.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
+    let mut result = job.run();
+    result.rendered = Err("bad header".into());
+    finish(&mut app, &work, &ctx, slot, result);
+    assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
 }

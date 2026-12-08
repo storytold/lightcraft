@@ -1278,14 +1278,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
             missing.push(src.path.clone());
         }
         // A refused path must not become a library record the app would look at later; its
-        // virtual copies go with it.
-        if refused.contains(&src.source_id) || refused.contains(&master) {
+        // virtual copies go with it. (`masterImage` is 0 for a master, so a refused id of 0, from
+        // a malformed catalog, must not refuse every master.)
+        if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
             continue;
         }
         let indexed = index
@@ -1411,8 +1413,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             _ => Flag::None,
         };
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
-        if !text(&src.image, "captureTime").is_empty() {
-            p.captured = Some(text(&src.image, "captureTime").into());
+        let capture_time = text(&src.image, "captureTime");
+        if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
+            p.captured = Some(capture_time.into());
+        } else if !capture_time.is_empty() {
+            warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
         }
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
@@ -1439,11 +1444,21 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
         }
+        s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
         let was_local = p.local;
         p.local = false;
         let photo_id = p.id;
+        // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
+        // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
+        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first.
+        if s.catalog.photo(p.id).is_some()
+            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none())
+        {
+            warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
+            p.captured = None;
+        }
         // Only virtual-copy masters need a second owned photo while operations are staged.
         // Keeping every photo here doubled the new-record working set on large catalogs.
         if copy_masters.contains(&src.source_id) {
@@ -1504,4 +1519,4 @@ fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
