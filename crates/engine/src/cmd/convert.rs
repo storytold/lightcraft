@@ -613,9 +613,11 @@ mod tests {
     }
 
     #[test]
-    fn reload_changes_the_source_key_when_white_balance_mode_changes_without_a_measurement() {
+    fn reload_changes_the_offline_render_key_when_white_balance_mode_changes_without_a_measurement() {
         let id = PhotoId(1);
         let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
         let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
         photo.kind = lightcraft_catalog::MediaKind::Raw;
         photo.meta.camera = "SONY ILCE-7M2".into();
@@ -630,17 +632,19 @@ mod tests {
         assert_eq!(p.meta.camera, "SONY ILCE-7M2");
         assert!(p.as_shot_wb.is_none() && !p.relative_wb());
         let updated = s.render_job(id, 32, 32, false, true).unwrap();
-        assert_ne!(old.source_key, updated.source_key);
+        assert_eq!(old.source_key, updated.source_key, "the original decode supplies its own white balance");
         assert_ne!(old.key, updated.key);
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.catalog.photo(id).unwrap().relative_wb());
-        assert_eq!(old.source_key, s.render_job(id, 32, 32, false, true).unwrap().source_key);
+        assert_eq!(old.key, s.render_job(id, 32, 32, false, true).unwrap().key);
     }
 
     #[test]
-    fn reclassification_changes_the_render_identity_for_legacy_white_balance() {
+    fn reclassification_changes_the_offline_render_identity_for_legacy_white_balance() {
         let id = PhotoId(1);
         let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.dng"));
         let source = Source::File { path: "/source.dng".into() };
         let mut photo = Photo::new(id, source.clone(), "source.dng", "ARW", 8, 8, "");
         photo.kind = lightcraft_catalog::MediaKind::Raw;
@@ -653,7 +657,7 @@ mod tests {
         s.catalog.apply(Op::Relink { id, file_name: "source.dng".into(), source, format: Some("DNG".into()), kind: None }).unwrap();
         let after = s.render_job(id, 32, 32, false, true).unwrap();
         assert!(!crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
-        assert_ne!(before.source_key, after.source_key);
+        assert_eq!(before.source_key, after.source_key, "the original decode supplies its own white balance");
         assert_ne!(before.key, after.key);
     }
 
