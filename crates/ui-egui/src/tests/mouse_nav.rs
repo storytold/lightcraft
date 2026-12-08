@@ -112,14 +112,13 @@ fn whatever_keeps_the_arrow_keys_keeps_the_buttons() {
     // a text field with the keyboard: the search field
     h.app.ui.focus_search = true;
     h.settle(SETTLE);
-    let search = crate::text_field::id("field:search");
-    assert!(h.view.ctx.memory(|m| m.has_focus(search)), "the search field has the keyboard");
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "the search field has the keyboard");
     for button in [egui::PointerButton::Extra2, egui::PointerButton::Extra1] {
         press(&mut h, button);
         assert_eq!(h.app.session.active(), Some(first), "a focused text field keeps {button:?}");
-        assert!(h.view.ctx.memory(|m| m.has_focus(search)), "{button:?} leaves the search field focused");
+        assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "{button:?} leaves the search field focused");
     }
-    h.view.ctx.memory_mut(|m| m.surrender_focus(search));
+    crate::text_field::blur(&h.view.ctx, "field:search");
     h.settle(SETTLE);
     steps_again(&mut h, "text field");
 }

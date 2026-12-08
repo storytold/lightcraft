@@ -39,9 +39,11 @@ fn commit_keywords(s: &mut Session, label: &str, op: lightcraft_catalog::Op, fol
         && let Some(k) = f.keyword.clone()
     {
         f.keyword = follow(&k);
-        // the keyword was deleted: if that emptied the filter, nothing is left to bring back. The rating
-        // operator filters nothing without stars, so it alone does not count as something to bring back.
-        gone_from_put_aside = f.keyword.is_none() && (Filter { rating_op: Default::default(), ..f.clone() }) == Filter::default();
+        // the keyword was deleted: if that emptied the filter, nothing is left to bring back. "At least
+        // no stars" filters nothing, so that operator alone does not count; "exactly" or "at most" no
+        // stars shows the unrated photos (#3417), so it is still something to bring back.
+        gone_from_put_aside =
+            f.keyword.is_none() && !f.rating_filters() && (Filter { rating_op: Default::default(), ..f.clone() }) == Filter::default();
     }
     if gone_from_put_aside {
         s.shelved_filter = None;
@@ -239,7 +241,7 @@ fn step_set(s: &mut Session, step: isize) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "keyword.sets", "Keyword Sets", [], None, "{} → {sets: [{name, keywords}], current, keywords: the nine ⌥1–⌥9 apply}", always, |s, _| Ok(keyword_sets_json(s))),
+        cmd!(read "keyword.sets", "Keyword Sets", [], None, "{} → {sets: [{name, keywords}], current, keywords: the nine ⌥1–⌥9 apply}", always, |s, _| Ok(keyword_sets_json(s))),
         cmd!("keyword.useSet", "Use Keyword Set", [], None, "{name} (\"Recent Keywords\" = the recently added ones)", always, |s, p| {
             let name = str_param(p, "name").map(str::trim).unwrap_or(RECENT);
             s.keyword_set = if same_set(name, RECENT) || name.is_empty() {
@@ -429,7 +431,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(r)
             }
         ),
-        cmd!(query "keyword.list", "Keywords", [], None, "{} → [{name, path, count, children}] keyword tree (`a|b|c` keywords are hierarchical)", always, |s, _| {
+        cmd!(read "keyword.list", "Keywords", [], None, "{} → [{name, path, count, children}] keyword tree (`a|b|c` keywords are hierarchical)", always, |s, _| {
             Ok(serde_json::to_value(s.catalog.keyword_tree()).unwrap_or_default())
         }),
         cmd!(

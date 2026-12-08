@@ -1,5 +1,12 @@
 # What's new in LightCraft
 
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
+
 ## Unreleased
 
 ### The mouse's Back and Forward buttons go to the previous and next photo
@@ -8,8 +15,165 @@
   nothing while a dialog or a text field has the keyboard. Pressed over a slider or another control, they only
   change the photo: the control under the pointer is left as it was.
 
+### Delete in Recently Deleted deletes permanently
+- In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.
+  It used to ask to move them to Recently Deleted, where they already were, and then do nothing. The files stay on
+  disk, and Undo brings the photos back (issue #4425).
+
+### Albums sort by capture date again
+- An album sorted by Capture Date, with no filter on, listed its photos in the order they were added to the album, and
+  descending only reversed that. It now lists them by capture date, as All Photos, folders and smart albums do
+  (issues #4411 and #5143).
+
+### AI agents in the open window
+- While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
+  port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
+  and `lightcraft-cli mcp --connect PORT` reaches it as before. LightCraft Nightly takes no agents in its window
+  this way. The new Settings ▸ AI Agents page shows the connection and sets the port, the folders the agent is told
+  to use and what happens while LightCraft is closed (issue #5139).
+
+### Local folders forget untouched raws again
+- Raws you only browsed under Local with LightCraft 0.2.0 or older, and never changed, are forgotten again once their
+  folder hasn't been browsed for the days set in Settings ▸ Performance ▸ Forget unchanged photos (issue #4255):
+  since Remove Hot Pixels existed, each of them counted as changed and was kept. This is for raws whose white
+  balance isn't shown in Kelvin; raws whose white balance is shown in Kelvin, DNGs among them, are still kept. Files
+  and sidecars are never touched.
+
+### No more flat grey in some unedited raws
+- A raw whose camera JPEG is darker toward the frame's edges than in its middle could open posterised, before any
+  edit: a white sheet filling the frame came out as a flat grey with contour bands, a dark ring around the subject and
+  pale colours turned into orange blobs. On those frames the starting look learned the JPEG's darker edges as a tone
+  curve that held over a stop of the scene at one grey. Such a curve is no longer used, and those frames start the way
+  other photos whose camera JPEG can't be followed do: a partial look when it fits, else the camera's measured colour,
+  or a neutral starting colour for a camera without one. The ILCE-7M3 frames that showed it now render smooth, though
+  darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
+
+### Skip the update check at startup
+- In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
+  `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
+
+### Filter for originals or virtual copies
+- The filter bar has an Originals and copies menu next to Edited or not: Virtual copies shows only the virtual copies,
+  Originals only the photos they were made from and the others, and it combines with the type and the other filters,
+  so you can find the alternate edits of a shoot quickly (issue #5029).
+
+### Filter for photos without a colour label
+- The filter bar's Label group has a No label button after the colour swatches: on its own it shows the photos without
+  a colour label, and with colours on it shows those photos too, so you can find what you haven't labelled yet while
+  culling (issue #5028).
+
+### Apple ProRAW tone chain fitted to Lightroom (process 17)
+- On Apple ProRAW files with a profile tone curve, the Light sliders now run through a tone chain fitted to
+  Lightroom Classic exports of an iPhone 12 Pro ProRAW, applying the profile curve to colour as well as brightness
+  (issue #4195, #613). New photos (and Reset) get it; photos you already edited keep their look until
+  Photo ▸ Update to Current Process.
+- A source without the curve, including an older offline smart preview, keeps V16 rendering.
+
+### Brush Feather works on strokes (process 16)
+- A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
+  almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
+  now 50 %, as one dab is. Below Flow 100 a soft brush's centre builds up as a hard one's does, and Feather shapes only
+  the edge. Auto Mask strokes, whose edge follows the photo's, are unchanged. New photos (and Reset) get it;
+  photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
+### Brush Flow as in Lightroom (process 15)
+- Flow now builds up the way it does in Lightroom: one stroke at Flow 25 covers a little under half, at Flow 50 about
+  three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
+  New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
+
+### The White Balance Selector picks the spot you click on a corrected photo
+- With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
+  one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
+  strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+## 2026-12-01
+
+### A new preset no longer takes another preset's place
+- Create Preset could give a new preset the id of one already in the list once a preset had been deleted. The two
+  then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
+  of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
+  second under a new id (#4903).
+
+## 2026-10-31
+
+### Filter for unrated photos
+- In the filter bar, Rating "= exactly" or "≤ at most" with no stars now shows the photos without a rating, as in
+  Lightroom. Before, it switched the rating rule off and showed every photo. "≥ at least" with no stars still shows
+  everything, and the chip above the grid reads "Unrated" (issue #3417).
+
+## 2026-10-29
+
+### Select by a single star rating
+- Edit ▸ Select by now lists each rating on its own (★ only through ★★★★★ only) below the “and higher” rows,
+  next to Unrated. Choosing ★★★ only selects the photos in view rated exactly three stars, where before the menu
+  could only select three stars and up (#3311).
+
+## 0.22.0 (2026-11-28)
+
+### Brush Density
+- The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
+  many times you paint over it (issue #4005). Effect presets carry it with the other brush settings.
+
+### Scripted imports say what they skipped
+- `library.import` now reports what its folder walk left out, `skipped: {unreadable, unsupported}`, as
+  `library.importPreview` already did, so a script or MCP client can tell a skipped file from a missing one (#4319).
+
+### The crop shows its size in pixels
+- The Crop panel shows the size the crop leaves, in pixels (as a full-size export makes it, such as 2160 × 2700 px),
+  and dragging a crop handle shows it beside the pointer as it changes, so you can keep a minimum resolution while
+  you crop (issue #4106).
+
+### Shift+Tab hides all the panels
+- Window ▸ Hide All Panels (Shift+Tab, Lightroom Classic's Toggle All Panels) hides the left sidebar, the right panel,
+  the Presets column and the filmstrip; the next press brings back exactly what was shown, so a panel that was already
+  hidden stays hidden. Showing a panel by hand in between starts over, and with no panel shown and nothing to bring
+  back it shows the usual panels. A keymap that gives Shift+Tab to another command
+  keeps it, and in a text field Shift+Tab still moves the keyboard focus (carries #1195).
+
+### AI Defringe
+- Optics ▸ Defringe has an AI Defringe switch with an Amount. It removes colour fringes of every hue (purple,
+  blue-violet and green edges from the lens) with a trained model and leaves real colours alone. Install a model of your
+  own in Settings ▸ AI Defringe: LightCraft comes with none. Each photo's correction is made once in the background and
+  kept, so switching it off and on or moving Amount is instant, and an export makes it if it is missing. See
+  [AI Defringe](ai-defringe.md).
+
+### Space opens a photo from the grid
+- In the Grid and the Square Grid, Space opens the active photo in Detail, fitted to the window, as in Lightroom
+  Classic (issue #4417). There, Space toggles the zoom as before.
+
+### Face suggestions match the same person more often
+- Each face is now read both as it is and mirrored, and the two are averaged before it is compared with the faces you
+  have named. On the LFW benchmark with AuraFace, about 1 in 6 of a person's photos that used to miss the match bar now
+  reach it, and more for small faces in group photos, with no more strangers matched (issue #1920). Recognising a face takes about
+  twice as long, and the faces already scanned are scanned once more, in the background.
+
+### Pressing at the search box's edge no longer moves the window
+- On macOS the top bar is the window's title bar, and the search box's padding around its text still belonged to
+  it: a press there, where a text selection often starts, dragged the whole window instead. The whole box is now
+  the search field's. A click anywhere in it puts the cursor in the field, and only the bar's empty space moves the
+  window (#2807).
+
+### One capture time for several photos
+- Edit Capture Time with several photos selected moves them all by the same amount, as before; tick "Give every
+  selected photo this time" under Set date & time to give each of them exactly the time you type instead
+  (issue #4205).
+
+### Import several Lightroom catalogs at once
+- File ▸ Import Lightroom Catalog… now takes several catalogs. The first asks where it goes, as before; the others are
+  imported after it, one by one, into the same library, so two catalogs end up in one library without starting each
+  import by hand. Each catalog's result is shown in turn. If an import is cancelled or fails, the rest of the batch is
+  not imported, and closing the destination window without importing drops it.
+
 ### Export subfolder variables
 - The Export dialog's Subfolder field now supports `{album}` (active album name sanitized for filesystem safety, empty outside an album view), `{date}` (batch export date in `YYYYMMDD`, local time), and `{hour}` (batch export time in `HHMM`, local time). An **Insert…** dropdown next to the field inserts tokens at the cursor. Tokens are stored in presets and expanded at export time, so the same preset produces dated subfolders on every use.
+
+### Edit in Other Editor works again on a photo whose copy was never changed
+- Running Edit in Other Editor a second time on a photo, with its first copy left as LightCraft rendered it (the editor
+  didn't open, or was closed without saving), failed with "invalid parameters for `photo.editExternal`", never opened
+  the editor, and left another full-size `-Edit-N.tif` on disk each time. The render is the same bytes as the existing
+  copy, so the library skipped it as a duplicate. The editor now opens that existing copy, and the file just written
+  is removed.
+
 ### Heal meets its surroundings (process 14)
 - A healed spot is now pinned to the photo around its edge: on a gradient (a sky, a shaded wall, a cheek) it no
   longer leaves a faint disc or ring, and a dark line a few pixels or more beyond the spot's edge no longer smudges
@@ -35,6 +199,14 @@
   is offline keep theirs until Build Smart Previews runs with it online. Exports and 1:1 views of photos you have already
   edited change along such edges and in fine detail. Even areas change by about 0.5 ΔE on average (their noise grain is
   rendered slightly differently), with no shift in colour.
+
+### Synchronize Folder finds new photos in folders beside the catalog
+- When a library was made inside a folder of photos (the catalog files next to folders such as `misc/` or `2026/`),
+  Synchronize Folder on one of those folders said the library was up to date however many photos had been added: the
+  scan never looked inside the library's folder, only at the photos already imported from it. It now walks those
+  folders like any other, and so do importing a folder and browsing it in Local. LightCraft's own folders there
+  (`thumbs/`, `Originals/`, `Smart Previews/`, `Profiles/`, `Interop/`, `denoise/`) are still never read as photos,
+  nor is the library reached through a link to it.
 
 ### Flatpak updates
 - Help ▸ Check for Updates can now reach the release service and update standalone Flatpak bundles.
@@ -127,9 +299,20 @@
   dots that noise reduction only makes fainter. They are now replaced before the raw is developed. A point of light
   spread over neighbouring photosites, such as a star, is kept; untick the box for star fields that need every
   single-photosite point. Photos edited earlier keep their look: the box is off for them.
+- Raws you haven't edited that were imported before the box existed show their camera's preview again, as their
+  thumbnail and as the loupe's first picture, instead of being developed from the raw for the thumbnail
+  (issue #4255). The box doesn't count either way: a raw whose only change is Remove Hot Pixels switched on or
+  off keeps its camera preview too.
 - A raw that would have more than 0.2 % of its photosites replaced is left unchanged: such a photo doesn't look like
   hot pixels on a sensor. Stars and other points of light that are kept don't count, so a dense star field still
   loses its hot pixels. Settings ▸ Performance ▸ Hot pixel limit sets the share (0.05 % to 1 %).
+- Raws you haven't edited that were imported before the box existed no longer count as edited (issue #4255): they
+  lose the edited badge in the grid and filmstrip, the Edited filter and smart albums with a Has Edits rule leave
+  them out, leaving one no longer saves an automatic version, and lens data read later (Reload from Disk, a lens
+  database update) turns their lens correction on, as for other unedited raws. The box doesn't count either way:
+  switching only Remove Hot Pixels on or off isn't an edit, unless the raw has a recorded import look (a default
+  preset records one only when it changes the settings, so a raw imported with a preset that leaves the camera
+  defaults has none).
 
 ### Raising Exposure keeps raw highlights (process 5)
 - Raising Exposure on a raw no longer turns the brightest tones the sensor recorded white (issue #1632). The tone
@@ -141,6 +324,12 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### The targeted-adjustment button is a plain ring with a dot
+- The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance
+  tabs) drew a ring with a pair of arrows jammed against it, which looked like one blob and sat off-centre in its
+  button. It is now a ring with a dot, centred, as the tool looks in Lightroom Classic. The tooltip and the message
+  shown when the tool is on still say to drag up or down on the photo.
+
 ## 2026-11-02
 
 ### The Windows title bar is readable from the moment the window opens
@@ -149,6 +338,13 @@
   another window. It now takes LightCraft's colours as soon as the window has focus.
 
 ## 2026-11-01
+
+### Moving photos to a network share is about nine times faster
+- Moving photos to a folder on another disk or a network share (dropping them on a folder in Folders, Move to
+  Folder…) and importing with Copy or Move to another disk now write each file in 1 MiB pieces instead of 8 KiB ones.
+  On a network share every write waits for the server: a 24 MB raw took about 13 s to copy over gigabit Ethernet to an
+  SMB share, and now takes about 1.4 s (issue #3561). Each copy is still synced to disk and compared with the original,
+  and a move removes the original only after that.
 
 ### Korean and Vietnamese text in exports draws whole
 - macOS often stores Korean file names decomposed (NFD), each syllable as its jamo. Contact-sheet captions, export
@@ -190,6 +386,20 @@
   the selected image in Detail after the asynchronous import completes. Grid and Last continue to open launch files in
   Photo Grid. Populated-library launches without image arguments keep their saved view. (#3028)
 ## 2026-10-30
+
+### The pointer stays visible in the Flatpak on GNOME Wayland when its cursor theme loads by name
+- In the Flatpak on a Wayland desktop without the cursor-shape protocol (GNOME 46, for one), the mouse pointer could
+  vanish for good after Crop & Rotate or a brush hid it: the sandbox couldn't see any cursor theme. The Flatpak now
+  points at the host's cursor themes, as VectorCraft's does (issue #1657). Where the host's default theme is a
+  symlink the sandbox can't follow (Ubuntu's `/etc/alternatives`), name a theme once:
+  `flatpak override --user --env=XCURSOR_THEME=Adwaita ai.storyteller.lightcraft`, with in place of `Adwaita` any
+  cursor theme installed in `/usr/share/icons` or `~/.local/share/icons` (a theme in `~/.icons` also needs
+  `flatpak override --user --filesystem=~/.icons:ro ai.storyteller.lightcraft`).
+
+### ↑ and ↓ keep the Survey together
+- In Survey (N) and Compare (C), ↑ and ↓ now step through the photos on screen, as → and ← do. Before, they ran the
+  grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
+  (issue #3640).
 
 ### Lightroom catalogs with a print inside a collection import their collections
 - Lightroom Classic can keep a saved print, book, slideshow or web gallery inside a plain collection, but a
@@ -934,6 +1144,16 @@
 
 ## 2026-10-22
 
+### The crash log moved to the settings folder
+- The desktop app keeps `lightcraft-panics.log` in its settings folder now, next to `logs/`, instead of the system
+  temp folder (issue #2572). On Linux and FreeBSD every user shares that folder, so someone else could create the
+  file first to read what LightCraft wrote there, or plant a link that made it write into another file. A `--memory`
+  session, `LIGHTCRAFT_NO_PREFS` and an empty `LIGHTCRAFT_CONFIG_DIR` keep no crash log; panics still go to standard
+  error.
+- An empty or relative `HOME`, `APPDATA` or `XDG_CONFIG_HOME` no longer puts the settings folder (and the crash log
+  and logs in it) under the folder LightCraft was started from: it is ignored (`XDG_CONFIG_HOME` then gives way to
+  `HOME`), and with no usable one there is no settings folder: panics then go to standard error only.
+
 ### Exports don't create a photo's sidecar
 - Saving an export, a preset or any other file as `IMG_1.xmp` or `IMG_1.jpg.xmp` in the folder of the library photo
   `IMG_1.jpg` is now refused when no sidecar is there yet, as writing over an existing one already was. The library
@@ -1241,6 +1461,13 @@
   could make it allocate gigabytes.
 
 ## 2026-10-16
+
+### Nikon D750, D780 and D90 colour profiles from one library
+- Raws from the Nikon D750, D780 and D90 now start from a built-in colour profile, made with
+  `lightcraft-cli calibrate` from about 300 photos per camera (about 100 for the D90, all shot with the Standard
+  Picture Control), with the camera's tone curve. Colours that one photo
+  shows only a little of, and shadows you push up, keep the camera's colour instead of whatever that photo's own fit
+  learned.
 
 ### Dark raws keep their camera's colour and tone
 - A raw whose camera JPEG is too dark (or too colourless) to fit a look to no longer drops its camera profile's

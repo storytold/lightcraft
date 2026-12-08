@@ -65,8 +65,9 @@ pub fn accept_list() -> String {
     out
 }
 
-/// Expand files and folders (recursively) into supported files. `skip` (e.g. the library folder)
-/// is never descended into. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
+/// Expand files and folders (recursively) into supported files. `skip` is the library's folder:
+/// its data folders are never descended into ([`crate::walk::keeps_out`]); folders of photos in it
+/// are. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
 /// walk that stops at a bound is logged.
 pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
     expand_within(paths, skip, crate::walk::Limits::default()).0
@@ -122,6 +123,7 @@ fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::wa
 /// disk (a review hands over thousands of them, and telling a file from a folder is a round trip
 /// each on a network share). With `timed`, each folder's modification time goes to `note` too
 /// ([`crate::walk::files_in_noting_timed`]).
+#[cfg(test)]
 pub(super) fn expand_knowing(
     paths: &[String],
     skip: Option<&Path>,
@@ -146,9 +148,7 @@ pub(super) fn expand_report_knowing(
     let mut out = Expansion::default();
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
-            continue;
-        }
+        // (the library's folder itself is walked too: the walk stays out of its data folders)
         if !known_file(p) && p.is_dir() {
             // XMP sidecars are read with their photos, not skipped: they are left out of the count
             let mut sidecars = 0usize;
@@ -662,10 +662,12 @@ mod prepared_tests {
             info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
             sidecar: None,
             placed: None,
+            backup: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
+            ..Default::default()
         };
         prepared.revalidate_add(&s);
         assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));

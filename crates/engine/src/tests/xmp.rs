@@ -1609,6 +1609,134 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #3617: a second Edit In on a photo whose first copy is unchanged renders the same bytes. Import skips
+/// them as a duplicate; the command used to fail with "invalid parameters" and leave the new file behind.
+#[test]
+fn external_edit_again_on_an_unchanged_copy_still_works() {
+    let dir = temp_dir("extedit-again");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    // the editor was closed without saving: same photo, same settings
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let again = s.execute("photo.editExternal", &json!({})).expect("a second Edit In works");
+    let again_path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(again_path).exists(), "{again}");
+    assert_eq!(std::fs::read(again_path).unwrap(), std::fs::read(&first_path).unwrap(), "the same render");
+    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+    assert!(s.catalog.photo(id).is_some(), "the copy it hands to the editor is in the library: {again}");
+    assert!(files() <= before, "no orphan copy is left on disk ({} files before, {} after)", before, files());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
+/// restores that photo by pointing it at the file just rendered, so that file must be kept.
+#[test]
+fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_copy_uses() {
+    let dir = temp_dir("extedit-trashed");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let copy = first["id"].as_u64().unwrap();
+    s.execute("photo.delete", &json!({"ids": [copy]})).unwrap();
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
+    let path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).exists(), "the copy handed to the editor has its file: {again}");
+    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+    let photo = s.catalog.photo(id).expect("in the library");
+    assert!(!photo.deleted, "restored from Recently Deleted");
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: path.to_string() }, "and its file is there");
+    // it left the stack when it was deleted: it is stacked on the original again
+    let st = s.catalog.stack_of(id).expect("restacked");
+    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,
+/// the copy is put on top and the stack opened, so the editor's file shows in the grid.
+#[test]
+fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
+    let dir = temp_dir("extedit-hidden");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+    // the original on top, the stack collapsed: the copy is hidden under it
+    s.execute("stack.group", &json!({"ids": [orig.0, copy.0], "top": orig.0, "collapsed": true})).unwrap();
+    let hidden = s.catalog.stack_of(copy).expect("stacked");
+    assert_eq!((hidden.top(), hidden.collapsed), (orig, true));
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let again = s.execute("photo.editExternal", &json!({})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(copy.0), "the same copy");
+    let st = s.catalog.stack_of(copy).expect("still stacked");
+    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (copy, false, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: same bytes alone don't make another photo this photo's edit copy. An unrelated photo that holds the
+/// render is not handed to the editor or stacked; the command fails and leaves no stray file.
+#[test]
+fn external_edit_again_does_not_reuse_an_unrelated_photo_with_the_same_bytes() {
+    let dir = temp_dir("extedit-unrelated");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    // the render's bytes now belong to a photo that is not the original's copy
+    let unrelated = dir.join("holiday.tif");
+    std::fs::copy(&first_path, &unrelated).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+    let _ = std::fs::remove_file(&first_path);
+    let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
+    let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    assert!(s.execute("photo.editExternal", &json!({})).is_err(), "not reused");
+    assert!(s.catalog.stack_of(other).is_none(), "the unrelated photo is not stacked on the original");
+    assert!(files() <= before, "no stray file left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #3628: the catalog still has the copy but its file was removed outside the app. The editor is handed a file
+/// that exists (import adds the new render as a copy), never a path to the missing one, and nothing is orphaned.
+#[test]
+fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone() {
+    let dir = temp_dir("extedit-gone");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works when the copy's file is gone");
+    let path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).is_file(), "the editor gets a file that exists: {again}");
+    assert_eq!(files(), before + 1, "one new copy, nothing orphaned");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #920: with several photos selected, each gets its own `-Edit` copy stacked on its
 /// original, the copies end up selected and are all reported; `ids` picks photos explicitly.
 #[test]
@@ -1791,6 +1919,116 @@ fn gps_typed_in_is_saved_to_xmp() {
     assert!(s.execute("photo.setMeta", &json!({"gps": "north pole-ish"})).is_err());
     s.execute("photo.setMeta", &json!({"gps": null})).unwrap();
     assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+}
+
+/// Geotagging from the map (`photo.setGps`, `photo.removeGps`) writes the position to the sidecar
+/// as EXIF GPS in XMP; removing it, or undoing the geotag, removes it from the sidecar (before,
+/// the old position stayed there: GPS was replaced only by a new value). Ported from PR #810.
+#[test]
+fn map_geotag_writes_gps_to_the_sidecar_and_removing_or_undoing_takes_it_out() {
+    let src = temp_dir("geotag");
+    let lib = temp_dir("geotag-lib");
+    write_png(&src.join("g.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": -33.8568, "lon": 151.2153})).unwrap();
+    let g = gps_in(&sidecar).expect("GPS written to the sidecar");
+    assert!((g.latitude + 33.8568).abs() < 1e-5 && (g.longitude - 151.2153).abs() < 1e-5, "{g:?}");
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(sidecar.is_file());
+    assert!(gps_in(&sidecar).is_none(), "removed from the sidecar");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(gps_in(&sidecar).is_some_and(|g| (g.latitude + 33.8568).abs() < 1e-5), "undo writes it back");
+    // undoing the geotag itself takes the position out of the sidecar again
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
+    assert!(gps_in(&sidecar).is_none(), "an undone geotag leaves no GPS in the sidecar");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A position cleared with automatic writing off still leaves the sidecar when it is saved after
+/// the library was closed and opened again: which photos' GPS is LightCraft's is kept with the
+/// library (`prefs.json` `gpsOwned`), not only for the session.
+#[test]
+fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
+    let src = temp_dir("geotag-reopen");
+    let lib = temp_dir("geotag-reopen-lib");
+    write_png(&src.join("g.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let sidecar = src.join("g.xmp");
+    let gps_in = |p: &Path| std::fs::read_to_string(p).ok().and_then(|x| lightcraft_meta::parse_xmp(&x).ok()).and_then(|m| m.metadata.gps);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 45.0, "lon": 6.0})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some());
+    // cleared, not written (automatic writing is off), and the library closed
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_some(), "not written yet");
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.gps_edited.contains(&id), "kept with the library");
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(gps_in(&sidecar).is_none(), "the cleared position leaves the sidecar");
+    drop(s);
+    // a damaged entry costs only itself
+    let prefs = lib.join("prefs.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    v["gpsOwned"] = json!(["x", -1, 1e300, id.0, 987_654_321]);
+    std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.gps_edited.iter().copied().collect::<Vec<_>>(), vec![id], "only this library's photos");
+    assert!(s.take_library_warnings().is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
+/// sidecar is rewritten; and photo ids are per library, so a geotag in one library doesn't make
+/// the same id's photo in the next one claim its sidecar's GPS. Ported from PR #810.
+#[test]
+fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
+    let src_a = temp_dir("geotag-a");
+    let src_b = temp_dir("geotag-b");
+    let (lib_a, lib_b) = (temp_dir("geotag-lib-a"), temp_dir("geotag-lib-b"));
+    write_png(&src_a.join("a.png"), 3);
+    write_png(&src_b.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib_a, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_a.to_string_lossy()]})).unwrap();
+    let id_a = only(&s);
+    s.execute("photo.setGps", &json!({"ids": [id_a.0], "lat": 10.0, "lon": 20.0})).unwrap();
+    s.open_library(&lib_b, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src_b.to_string_lossy()]})).unwrap();
+    let id_b = only(&s);
+    assert_eq!(id_a, id_b, "the test needs the same id in both libraries");
+    assert!(s.catalog.photo(id_b).unwrap().meta.gps.is_none());
+    // another app put a position in the new photo's sidecar
+    let foreign = lightcraft_meta::Metadata {
+        gps: Some(lightcraft_meta::Gps { latitude: -33.8568, longitude: 151.2153, altitude: None }),
+        ..Default::default()
+    };
+    let sidecar = src_b.join("b.xmp");
+    std::fs::write(&sidecar, lightcraft_meta::write_xmp(&foreign, None)).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id_b.0], "rating": 3})).unwrap();
+    let back = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(back.metadata.rating, Some(3), "the sidecar was written");
+    let g = back.metadata.gps.expect("the other app's GPS stays");
+    assert!((g.latitude + 33.8568).abs() < 1e-5, "{g:?}");
+    for d in [src_a, src_b, lib_a, lib_b] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// DNG export compression: lossless, zip and none all decode; none is the biggest.
