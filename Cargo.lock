@@ -6110,6 +6110,7 @@ dependencies = [
  "craft-image-codecs",
  "lightcraft-raster",
  "log",
+ "sha2 0.11.3",
  "siphasher",
 ]
 

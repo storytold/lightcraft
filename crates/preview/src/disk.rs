@@ -234,6 +234,48 @@ impl DiskCache {
         None
     }
 
+    /// Give the picture kept under `from` the key `to` too (`keep`), or instead: for a picture whose key is made
+    /// another way than when it was rendered, and is still that picture. Nothing is decoded. Returns whether `to`
+    /// has it now (`false`: there was none under `from`, or the folder can't be written).
+    pub fn rename(&self, from: Hash128, to: Hash128, keep: bool) -> bool {
+        let (old, new) = (self.path(from), self.path(to));
+        // (a link planted in the cache is not a picture of the cache's: nothing is read or moved through it)
+        let is_real_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        if from == to || !self.writable() || !old.parent().is_some_and(is_real_dir) || !is_real_file(&old) {
+            return false;
+        }
+        let Some(parent) = new.parent() else { return false };
+        if std::fs::create_dir_all(parent).is_err() || !is_real_dir(parent) {
+            return false;
+        }
+        // (the size accounting follows: a copy is another entry, a picture that replaces one frees that one's bytes)
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let replaced = std::fs::metadata(&new).map_or(0, |m| m.len());
+        let moved = if keep {
+            // a copy through a new temp file, as `put` writes: an entry already under a name is replaced, never opened
+            let tmp = new.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
+            let _ = std::fs::remove_file(&tmp);
+            let copied = (|| {
+                let mut src = std::fs::File::open(&old)?;
+                let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                let n = std::io::copy(&mut src, &mut dst)?;
+                drop(dst);
+                std::fs::rename(&tmp, &new).map(|()| n)
+            })();
+            if copied.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            copied.ok()
+        } else {
+            std::fs::rename(&old, &new).ok().map(|()| 0)
+        };
+        let Some(added) = moved else { return false };
+        if let Some(used) = total.as_mut() {
+            *used = used.saturating_sub(replaced).saturating_add(added);
+        }
+        true
+    }
+
     /// Write `img` under `key`. Returns whether the file was written (a full or unwritable cache folder,
     /// or one the gate keeps closed, gives `false`; the cache is unchanged then).
     pub fn put(&self, key: Hash128, img: &Rgba8) -> bool {
