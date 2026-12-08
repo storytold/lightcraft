@@ -1042,46 +1042,35 @@ fn grip_gestures(
             }
         }
     }
-    if resp.dragged()
+    // (the frame of the release moves it too: the pointer can move on before it lets go, in that same frame)
+    let stopped = resp.drag_stopped() && matches!(app.gesture, Some(Gesture::MaskHandle { .. }));
+    if (resp.dragged() || stopped)
         && let (Some(Gesture::MaskHandle { mask, comp, handle, original_shape }), Some(q)) = (app.gesture.clone(), resp.interact_pointer_pos())
     {
         // (the live flag: the drag's first frame began the interaction, which put an old mask on the photo)
         let map = &current_on_photo(app, mask).map_or_else(|| map.for_mask_id(d, Some(mask)), |on| map.for_mask(on));
         let n = map.norm(q);
-        let press_origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(q);
+        // (egui forgets the press in the frame of its release: the one kept from the press frame)
+        let press_origin = ui.input(|i| i.pointer.press_origin()).or(press).unwrap_or(q);
         let n0 = map.norm(press_origin);
         let dn = Point::new(n.x - n0.x, n.y - n0.y);
         let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
         let new_shape = moved_shape(&original_shape, handle, dn, n, map, alt, shift);
         let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
     }
-    if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::MaskHandle { .. })) {
+    if stopped {
         app.gesture = None;
         let _ = app.run("develop.endInteraction", json!({}));
     }
 }
 
-/// The Linear or Radial Gradient tool, picked and not drawn yet (#2311): over the photo the pointer
-/// is a crosshair, and a drag makes the gradient once the pointer has moved, as [`drawn_linear`] and
-/// [`drawn_radial`] place it, with ⇧ and ⌥ / Alt as in Lightroom Classic. The rest of the drag goes
-/// on drawing it, all one undo step, and the tool is put down. `op` makes it a component of the
-/// selected mask. For the keyboard, a stand-in at the photo's centre: Return places the gradient
-/// where `mask.add` puts one by default.
-/// A primary press inside `rect` and its release, both among this frame's events (a drag faster than a frame, which
-/// egui reports as neither a click nor a drag): where each happened.
-fn flick(ui: &egui::Ui, rect: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+/// Where a primary release among this frame's events let go.
+fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
     ui.input(|i| {
-        let mut down = None;
-        for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = e {
-                if *pressed {
-                    down = rect.contains(*pos).then_some(*pos);
-                } else if let Some(a) = down {
-                    return Some((a, *pos));
-                }
-            }
-        }
-        None
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
     })
 }
 
@@ -1090,6 +1079,35 @@ pub(crate) fn gradient_wait_release() -> egui::Id {
     egui::Id::unique("lc-gradient-wait-release")
 }
 
+/// Memory key: where the press the photo took began while a gradient tool is picked, kept for the frame of its
+/// release, where egui no longer has it. Picking the tool forgets an older one.
+pub(crate) fn gradient_press() -> egui::Id {
+    egui::Id::unique("lc-gradient-press")
+}
+
+/// The press [`gradient_press`] keeps: a primary press on the photo itself is kept, and any other press (on a menu
+/// or a popup over the photo, or off it) forgets it. Called every frame the tool is picked.
+fn photo_press(ui: &egui::Ui, resp: &egui::Response) -> Option<egui::Pos2> {
+    let key = gradient_press();
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        let at = ui.input(|i| i.pointer.press_origin()).filter(|_| resp.is_pointer_button_down_on());
+        ui.data_mut(|d| {
+            if let Some(p) = at {
+                d.insert_temp(key, p);
+            } else {
+                d.remove::<egui::Pos2>(key);
+            }
+        });
+    }
+    ui.data(|d| d.get_temp::<egui::Pos2>(key))
+}
+
+/// The Linear or Radial Gradient tool, picked and not drawn yet (#2311): over the photo the pointer
+/// is a crosshair, and a drag makes the gradient once the pointer has moved, as [`drawn_linear`] and
+/// [`drawn_radial`] place it, with ⇧ and ⌥ / Alt as in Lightroom Classic. The rest of the drag goes
+/// on drawing it, all one undo step, and the tool is put down. `op` makes it a component of the
+/// selected mask. For the keyboard, a stand-in at the photo's centre: Return places the gradient
+/// where `mask.add` puts one by default.
 fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, kind: &str, op: Option<&str>) {
     let name = if kind == "linear" { "New linear gradient (Return adds it)" } else { "New radial gradient (Return adds it)" };
     let keys = crate::canvas_keys::handle(
@@ -1105,6 +1123,9 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         params.insert("op".into(), json!(op));
     }
     let command = if op.is_some() { "mask.addComponent" } else { "mask.add" };
+    let press = photo_press(ui, resp);
+    // (and the one the drag goes on from once it has drawn the gradient, for the frame of its release)
+    let _ = click_press_origin(ui, resp.id);
     if keys.activated {
         app.ui.tool.clear();
         if let Err(e) = app.run(command, params.into()) {
@@ -1129,9 +1150,14 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         app.toast(ui.ctx(), crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels"));
         return;
     }
-    // a press held still makes nothing until the pointer moves. A drag can also begin and end within one host
-    // frame (a fast flick): it is drawn whole, from the press to the release, and ends there
-    let (a, b, stopped) = match flick(ui, resp.rect) {
+    // a press held still makes nothing until the pointer moves. A drag that moves only in the frame of its release
+    // (a fast flick: the framework never hands a press and its release to one frame) is drawn whole, from the
+    // press to the release, and ends there
+    let let_go = released_at(ui).and_then(|b| {
+        ui.data_mut(|d| d.remove::<egui::Pos2>(gradient_press()));
+        Some((press?, b))
+    });
+    let (a, b, stopped) = match let_go {
         Some((a, b)) => (a, b, true),
         None => {
             let (Some(a), Some(b)) = (ui.input(|i| i.pointer.press_origin()), resp.interact_pointer_pos()) else { return };

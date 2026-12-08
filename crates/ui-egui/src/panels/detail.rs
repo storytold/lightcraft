@@ -23,7 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
-pub(crate) use masks::{gradient_tool, gradient_wait_release};
+pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod window;
 

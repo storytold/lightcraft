@@ -3257,7 +3257,7 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
 }
 
 /// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the
-/// press to the release.
+/// press to the release. (The framework hands the press to one frame and the move and release to the next.)
 #[test]
 fn a_gradient_drag_within_one_host_frame_draws_it() {
     let mut h = detail("panel.masking");
@@ -3274,6 +3274,63 @@ fn a_gradient_drag_within_one_host_frame_draws_it() {
     let MaskShape::Linear { start, end } = d.masks[0].components[0].shape.clone() else { panic!("linear") };
     assert!(start.x < end.x && start.y < end.y, "from the press towards the release: {start:?} {end:?}");
     assert!((end.x - 0.7).abs() < 0.02 && (end.y - 0.7).abs() < 0.02, "it ends at the release: {end:?}");
+}
+
+/// Review of #3988: a gradient drawn over several frames, whose last frame moves the pointer on and releases it
+/// there, ends where the button is let go, not where the drag's previous frame left it. Linear and radial both.
+#[test]
+fn a_drawn_gradient_ends_at_the_release_when_the_last_frame_moves() {
+    let mut h = detail("panel.masking");
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let (rel, prev) = ((0.75, 0.65), (0.45, 0.4));
+    for (i, kind) in ["linear", "radial"].into_iter().enumerate() {
+        click(&mut h, &format!("maskNew:{kind}"));
+        h.events.extend([egui::Event::PointerMoved(at(0.3, 0.3)), button(at(0.3, 0.3), true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(0.4, 0.35)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(prev.0, prev.1)));
+        h.step();
+        // the last frame moves on and lets go
+        h.events.extend([egui::Event::PointerMoved(at(rel.0, rel.1)), button(at(rel.0, rel.1), false)]);
+        h.step();
+        h.step();
+        let d = develop(&h);
+        assert_eq!(d.masks.len(), i + 1, "the drag drew a {kind} gradient");
+        let reach = match d.masks[i].components[0].shape.clone() {
+            MaskShape::Linear { end, .. } => (end.x, end.y),
+            MaskShape::Radial { center, rx, ry, .. } => {
+                // the corner of its box the drag reached; the radii are in long-edge units
+                let long = img.width().max(img.height()) as f64;
+                (center.x + rx * long / img.width() as f64, center.y + ry * long / img.height() as f64)
+            }
+            other => panic!("{other:?}"),
+        };
+        let dist = |p: (f32, f32)| (reach.0 - f64::from(p.0)).hypot(reach.1 - f64::from(p.1));
+        assert!(dist(rel) < dist(prev), "{kind} reaches the release {rel:?}, not the last drag frame {prev:?}: {reach:?}");
+        assert!(h.app.gesture.is_none() && h.app.ui.tool.is_empty(), "the drawing ended");
+    }
+}
+
+/// Review of #3988: with a gradient picked, a press the photo did not take (here on the panel beside it) that is
+/// dragged onto the photo and let go there draws nothing.
+#[test]
+fn a_press_off_the_photo_released_on_it_draws_no_gradient() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:linear");
+    let img = h.app.image_rect.unwrap();
+    let canvas = h.app.canvas_rect.unwrap();
+    let off = egui::pos2(canvas.right() + 40.0, canvas.bottom() - 40.0);
+    assert!(!img.contains(off), "{off:?} is off the photo {img:?}");
+    let on = egui::pos2(img.left() + 0.6 * img.width(), img.top() + 0.6 * img.height());
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(off), button(off, true), egui::Event::PointerMoved(on), button(on, false)]);
+    h.step();
+    h.step();
+    h.step();
+    assert!(develop(&h).masks.is_empty(), "nothing was drawn");
 }
 
 /// Review of #3988: a gradient picked with the pointer and then left for another new mask (Luminance, from the same

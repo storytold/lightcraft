@@ -1348,6 +1348,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));
+                    ctx.data_mut(|d| d.remove::<egui::Pos2>(crate::panels::detail::gradient_press()));
                     // a press already down (a gradient's key in the middle of a Brush stroke) draws nothing:
                     // the drag that draws starts with a press after the pick
                     if ctx.input(|i| i.pointer.any_down()) {

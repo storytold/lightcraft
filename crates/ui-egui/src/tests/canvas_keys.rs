@@ -193,6 +193,22 @@ fn gradients_are_placed_by_keyboard() {
     let MaskShape::Radial { center, rx, ry, .. } = d.masks[1].components[0].shape.clone() else { panic!("radial") };
     assert_eq!((center.x, center.y, rx, ry), (0.5, 0.5, 0.22, 0.16));
     assert!(h.app.ui.tool.is_empty());
+    // Return on the + menu's Linear Gradient row places a component at once, and puts down a gradient picked before
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    let r = h.request("ui.clickWidget", json!({"id": format!("button:maskPlus:{mid}")}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let row = crate::control::widget_hit(&h.app, "maskComp:add:linear").expect("the menu's Linear Gradient row").id;
+    assert!(craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(row)), "the row is a focus stop");
+    h.step();
+    let before = develop(&h).masks[1].components.len();
+    key(&mut h, "enter", false);
+    h.step();
+    assert!(develop(&h).masks[1].components.len() > before, "Return on the row places a component");
+    assert!(h.app.ui.tool.is_empty(), "no gradient left waiting for a drag: {}", h.app.ui.tool);
 }
 
 /// Arrow presses that move a gradient's end off the pane keep it the focused control: it is no
