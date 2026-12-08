@@ -1537,8 +1537,8 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
         let _ = app.run("dialog.export", json!({}));
     }
     crate::widgets::menu_button(ui, crate::i18n::tr("Export with Preset"), |ui| {
-        for (p, _) in app.session.all_export_presets() {
-            let r = ui.button(&p.name);
+        for (p, builtin) in app.session.all_export_presets() {
+            let r = ui.button(crate::i18n::builtin_label(&p.name, builtin));
             let r = match crate::dialogs::preset_lzw_note(&p.params) {
                 Some(note) => r.on_hover_text(crate::i18n::tr(note)),
                 None => r,
