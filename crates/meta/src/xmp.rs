@@ -44,6 +44,15 @@ pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
     parse_xmp_with(s, LC_NAMESPACES).map(xmp_from_craft)
 }
 
+/// Parse a packet's full inventory, for callers that must prove something about every property
+/// rather than read the interchange fields: the packet's own namespaces only, plus
+/// [`craft_metadata::XmpData::properties_truncated`] and
+/// [`craft_metadata::XmpData::has_location_metadata`]. A caller proving absence checks
+/// `properties_truncated` first.
+pub fn parse_xmp_inventory(s: &str) -> Result<craft_metadata::XmpData, XmpError> {
+    parse_xmp_with(s, &[])
+}
+
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     let settings = lc_settings.map(|s| [("settings", s)]);
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))
