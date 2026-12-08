@@ -800,6 +800,12 @@ impl Session {
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
+        }
         // the current library may be these same files: let its background snapshot land first, and
         // what its log's thread was handed reach the file before the new journal reads it. When
         // that can't be written, the open fails and the current library stays open with what its
