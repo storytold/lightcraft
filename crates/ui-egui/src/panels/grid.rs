@@ -414,8 +414,10 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
     egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF).show_viewport(ui, |ui, viewport| {
-        if wheel != egui::Vec2::ZERO {
-            ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
+        let pages = ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
+        let delta = wheel + vec2(0.0, pages * viewport.height());
+        if delta != egui::Vec2::ZERO {
+            ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
         }
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
         let origin = area.min;

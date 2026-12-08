@@ -47,6 +47,22 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
 }
 
 #[test]
+fn grid_pages_scroll_without_changing_the_selection() {
+    let mut h = demo("photoGrid");
+    let selection = h.app.session.selection.clone();
+    let height = widget(&h, "grid:scroll").height();
+    for (key, expected) in [("PageDown", height), ("PageUp", 0.0)] {
+        let result = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(result["ok"], true, "{result}");
+        h.step();
+        h.step();
+        assert!((grid_y(&h) - expected).abs() < 1.0, "{key}: {}", grid_y(&h));
+        assert_eq!(h.app.session.selection.ids, selection.ids);
+        assert_eq!(h.app.session.selection.active, selection.active);
+    }
+}
+
+#[test]
 fn grid_keeps_the_users_scroll_position() {
     let mut h = demo("photoGrid");
     assert_eq!(grid_y(&h), 0.0);

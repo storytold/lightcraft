@@ -733,8 +733,7 @@ fn fixed_photo_keys(i: &egui::InputState, native: &dyn Fn(&str) -> bool, taken: 
     if !grid_navigation {
         return;
     }
-    // Home / End: the first / last photo of the view
-    for (key, id) in [(Key::Home, "grid:first"), (Key::End, "grid:last")] {
+    for (key, id) in [(Key::Home, "grid:first"), (Key::End, "grid:last"), (Key::PageUp, "grid:pageUp"), (Key::PageDown, "grid:pageDown")] {
         if matches(i, Modifiers::NONE, key) && !taken.contains(&(Modifiers::NONE, key)) {
             fire.push(id.to_string());
         }
@@ -892,6 +891,9 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
         let _ = app.run("stack.toggle", json!({}));
+    } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
+        let pages = if f == "grid:pageUp" { 1.0_f32 } else { -1.0 };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("grid-page-scroll"), pages));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
         let vis = app.session.visible_cloned();
