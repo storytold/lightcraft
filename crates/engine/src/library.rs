@@ -1102,10 +1102,29 @@ impl Session {
     pub fn persist(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            let saved = if self.interaction.is_none() && lib.journal.needs_snapshot_for(&self.pending_log) {
+            let saved = if lib.journal.needs_snapshot_for(&self.pending_log) {
                 let unlogged = self.pending_log.len() as u64;
                 let before = lib.journal.seq();
-                let result = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
+                let result = match &self.interaction {
+                    Some(interaction) if self.catalog.photo(interaction.photo).is_some() => {
+                        // The format upgrade must save the queued changes even during a drag.
+                        // Only the active photo's uncommitted settings differ in the snapshot.
+                        let mut catalog = self.catalog.clone();
+                        let (settings, edited) = interaction
+                            .superseded
+                            .as_ref()
+                            .map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
+                        catalog
+                            .apply(lightcraft_catalog::Op::SetDevelop {
+                                id: interaction.photo,
+                                settings: settings.clone(),
+                                label: interaction.label.clone(),
+                                edited: edited.clone(),
+                            })
+                            .and_then(|_| lib.journal.snapshot_with_unlogged(&catalog, unlogged))
+                    }
+                    _ => lib.journal.snapshot_with_unlogged(&self.catalog, unlogged),
+                };
                 match result {
                     Err(e) if lib.journal.seq() > before => {
                         log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");

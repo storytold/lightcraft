@@ -835,17 +835,8 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        // A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
-        // it leaves is where the interaction comes back to, and the drag's own previews from then
-        // on are drawn on top of it (CodeRabbit #4750).
         let changed = if failure.is_some() { &inv } else { &fwd };
-        if let Some(id) = self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo)).map(|i| i.photo) {
-            let after = self.develop_of(id);
-            let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
-            if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
-                i.superseded = Some((after, edited));
-            }
-        }
+        self.remember_committed_develop(changed);
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -864,6 +855,15 @@ impl Session {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Keep the latest committed settings as the base for any later previews during the drag.
+    fn remember_committed_develop(&mut self, op: &Op) {
+        if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
+            && let Some(photo) = self.catalog.photo(interaction.photo)
+        {
+            interaction.superseded = Some((photo.develop.clone(), photo.edited.clone()));
+        }
     }
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
@@ -1341,6 +1341,7 @@ impl Session {
         }
         match self.apply_catalog(op.clone()) {
             Ok(inv) => {
+                self.remember_committed_develop(op);
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -1358,8 +1359,9 @@ impl Session {
                 }
             }
             Err(e) => {
-                if matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
+                if let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = &e {
                     // the step changed the catalog in part: the journal has to say so
+                    self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
