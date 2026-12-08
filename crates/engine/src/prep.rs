@@ -224,6 +224,7 @@ pub struct PrepState {
     pub(crate) fail_starts: usize,
     /// The view the steps were counted in, the photo last seen, and the steps.
     steps_in: Option<u64>,
+    signature_cache: Option<((u64, usize, Scope, u64), u64)>,
     last_at: Option<PhotoId>,
     steps: usize,
 }
@@ -334,6 +335,19 @@ pub fn marked(s: &Session, id: PhotoId) -> bool {
 }
 
 impl Session {
+    fn prep_signature(&mut self, generation: u64, ids: &[PhotoId], scope: Scope) -> u64 {
+        let revision = if scope == Scope::Marked { self.catalog.revision } else { 0 };
+        let key = (generation, self.catalog.len(), scope, revision);
+        if let Some((cached, value)) = self.prep.signature_cache
+            && cached == key
+        {
+            return value;
+        }
+        let value = signature(ids, self, scope);
+        self.prep.signature_cache = Some((key, value));
+        value
+    }
+
     /// How long until a view whose build couldn't start tries again ([`RETRY_AFTER`]), while one
     /// waits: the app asks for a frame then, so the retry doesn't wait for the next input
     /// (CodeRabbit on #3077/#3080). `None` once the time has come.
@@ -363,7 +377,10 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
-                } else if self.prep.started_for.is_some_and(|sig| sig != signature(&self.visible_cloned(), self, want.scope)) {
+                } else if self.prep.started_for.is_some_and(|sig| {
+                    let (generation, ids) = self.visible_shared();
+                    sig != self.prep_signature(generation, &ids, want.scope)
+                }) {
                     // another view (a folder, a filter, another library): this build's photos are
                     // not the ones shown; stopped, and the view now shown is prepared in its place
                     // (not counted as stopped by the user)
@@ -390,8 +407,8 @@ impl Session {
             return;
         }
         let Some(at) = at else { return };
-        let ids = self.visible_cloned();
-        let sig = signature(&ids, self, want.scope);
+        let (generation, ids) = self.visible_shared();
+        let sig = self.prep_signature(generation, &ids, want.scope);
         if self.prep.steps_in != Some(sig) {
             self.prep.steps_in = Some(sig);
             self.prep.steps = 0;
@@ -412,8 +429,8 @@ impl Session {
             return;
         }
         let ids: Vec<u64> = match want.scope {
-            Scope::Marked => ids.into_iter().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
-            _ => ids.into_iter().map(|id| id.0).collect(),
+            Scope::Marked => ids.iter().copied().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
+            _ => ids.iter().map(|id| id.0).collect(),
         };
         self.prep.started_for = Some(sig);
         if ids.is_empty() {
