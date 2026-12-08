@@ -21,6 +21,9 @@ The GeoNames city list provides a nearby populated place, not an address or admi
 lookup. The nearest city may be approximate, especially in rural or border areas. Precise Location
 (street, neighbourhood or landmark) is left blank because this dataset does not provide it.
 
-Automation clients use `metadata.fillLocations` (optional `ids`, otherwise the current view) and
-`metadata.pumpLocations`. The desktop advances the job automatically in bounded batches; it is
-listed/cancellable through the existing `activity.list` / `activity.cancel` commands.
+Automation clients use `metadata.fillLocations` (optional `ids`, otherwise the current view),
+`metadata.pumpLocations` and `metadata.applyLocations`. `metadata.pumpLocations` runs the next bounded
+batch of lookups, changes no photo and is not journaled; it answers `ready` once every lookup is done.
+`metadata.applyLocations` saves the places as one undo step (finishing any lookups still to do) and is
+the step recorded in the command journal. The desktop pumps the job automatically and saves it when it
+is ready; it is listed/cancellable through the existing `activity.list` / `activity.cancel` commands.

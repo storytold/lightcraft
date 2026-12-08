@@ -3,18 +3,24 @@ use crate::LightcraftApp;
 use crate::widgets::{register, text_button};
 use serde_json::json;
 
-/// Advance a running Fill view (`metadata.pumpLocations`): every 0.1 s while it runs, else every 5 s.
+/// Advance a running Fill view (`metadata.pumpLocations`), and save it (`metadata.applyLocations`) once every
+/// lookup is done: every 0.1 s while it runs, else every 5 s.
 /// Background work: `now` is the host's clock, not the frame's input.
 pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     let key = egui::Id::unique("location-fill-next-pump");
     if ctx.data(|d| d.get_temp::<f64>(key)).is_some_and(|next| now < next) {
         return;
     }
+    // the lookups are a query (not journaled); once they are done the save is its own command
     let result = app.session.execute("metadata.pumpLocations", &json!({}));
-    let active = result.as_ref().is_ok_and(|v| v["active"] == true);
+    let mut active = result.as_ref().is_ok_and(|v| v["active"] == true);
     match result {
-        Ok(v) if v["complete"] == true => {
-            app.toast(ctx, format!("{}: {}", crate::i18n::tr("Locations saved to catalog"), v["changed"].as_u64().unwrap_or(0)))
+        Ok(v) if v["ready"] == true => {
+            active = false;
+            match app.run("metadata.applyLocations", json!({})) {
+                Ok(v) => app.toast(ctx, format!("{}: {}", crate::i18n::tr("Locations saved to catalog"), v["changed"].as_u64().unwrap_or(0))),
+                Err(e) => app.toast_error(ctx, e),
+            }
         }
         Err(e) => app.toast_error(ctx, e.to_string()),
         _ => {}
