@@ -364,3 +364,12 @@ fn given_straightened_photo_when_a_free_corner_moves_inside_then_it_follows_and_
         crossed.rect
     );
 }
+
+#[test]
+fn given_off_center_locked_crop_when_bottom_dragged_to_image_edge_then_it_fills_the_image() {
+    let size = 1024.0;
+    let start = geo(132.0 / size, 0.0, 644.0 / size, 0.5);
+    let x = start.rect.center().x;
+    let r = drag_crop(start, Bottom, p(x, 0.5), p(x, 1.0), size, size, Some(1.0)).rect;
+    assert!(near(r.x0, 0.0) && near(r.y0, 0.0) && near(r.x1, 1.0) && near(r.y1, 1.0), "expected the crop to fill the image: {r:?}");
+}

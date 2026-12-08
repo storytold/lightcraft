@@ -5,6 +5,13 @@
 //! commands: dragging a cell is `print.cell.move`, its corner handle `print.cell.resize`, with
 //! the guides' snapping done by the command. Widgets register under `print:*`, `button:print*`
 //! and `drag:print*` ids for the control channel and the headless tests.
+use std::ops::RangeInclusive;
+
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::pickers::Select;
+use craft::ui::text::NumberField;
+
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::ExportOptions;
@@ -49,11 +56,10 @@ pub struct PrintUi {
     drag: Option<Drag>,
     /// The name typed for Save Template.
     pub template_name: String,
-    /// The folder Save and Import… put a template in; `None`: User Templates.
-    pub save_folder: Option<String>,
-    /// Whether a folder was picked in the Folder selector or made with New Folder…. Until then Save
-    /// over an existing name leaves that template in its folder.
-    pub save_folder_chosen: bool,
+    /// The folder Save and Import… put a template in, as the user last chose it: `Unpicked` until the Folder selector is
+    /// used (Save over an existing name then leaves that template in its folder), `User` for User Templates (an explicit
+    /// choice, which moves an overwritten template out of its folder), `Named` for one of the user's folders.
+    pub save_folder: SaveFolder,
     /// A folder name being typed in the Template Browser.
     pub folder_edit: Option<FolderEdit>,
     /// The folder whose Delete Folder waits for a confirmation.
@@ -115,25 +121,69 @@ fn fmt_len(inches: f64, unit: Unit) -> String {
     format!("{:.*} {}", decimals(unit), unit.from_inches(inches), unit.label())
 }
 
+fn measuring(ui: &Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// One number row: the id it registers for automation, the label it shows, and the field's own
+/// range, scrub step, displayed decimals and unit.
+struct NumberSpec<'a> {
+    id: &'a str,
+    label: &'a str,
+    range: RangeInclusive<f64>,
+    step: f64,
+    decimals: usize,
+    unit: &'a str,
+}
+
+/// Mount fields in the native settings rows, not an inherited SDK column width.
+/// The engine owns inches; only the displayed value and scrub step use the ruler unit.
+fn number(ui: &mut Ui, spec: NumberSpec<'_>, value: f64) -> Option<f64> {
+    let NumberSpec { id, label, range, step, decimals, unit } = spec;
+    let mut typed = Some(value);
+    let (rect, _) = ui.allocate_exact_size(vec2(76.0, 24.0), Sense::hover());
+    let shown = NumberField::new(crate::i18n::tr(label).to_owned(), Bind::bound(&mut typed))
+        .id_salt(("print-number", id))
+        .range(range)
+        .step(step)
+        .commit_decimals(decimals)
+        .fixed_decimals(decimals)
+        .unit(unit.to_owned())
+        .show_at(ui, rect);
+    if measuring(ui) {
+        return None;
+    }
+    // Return applies the value and gives up the keyboard, as the app's fields do: a focused number field keeps
+    // taking the wheel, so the settings column would not scroll.
+    let returned = ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })));
+    if returned && crate::text_field::has_focus_id(ui.ctx(), shown.response.id) {
+        crate::text_field::blur_id(ui.ctx(), shown.response.id);
+    }
+    // (the rect it was laid out at: below the column's visible part too)
+    crate::widgets::register_response(format!("drag:{id}"), rect, &shown.response);
+    typed.filter(|v| ui.is_enabled() && v.is_finite() && *v != value)
+}
+
 /// A length field in the ruler's unit; the new value in inches when it changed.
 fn length(ui: &mut Ui, id: &str, inches: f64, unit: Unit, min_in: f64, max_in: f64) -> Option<f64> {
-    let mut v = unit.from_inches(inches);
-    let r = ui.add(
-        egui::DragValue::new(&mut v)
-            .range(unit.from_inches(min_in)..=unit.from_inches(max_in))
-            .speed(unit.per_inch() * 0.01)
-            .max_decimals(decimals(unit))
-            .suffix(format!(" {}", unit.label())),
-    );
-    register(ui, format!("drag:{id}"), r.rect);
-    r.changed().then(|| unit.to_inches(v))
+    let spec = NumberSpec {
+        id,
+        label: id,
+        range: unit.from_inches(min_in)..=unit.from_inches(max_in),
+        step: unit.per_inch() * 0.01,
+        decimals: decimals(unit),
+        unit: unit.label(),
+    };
+    number(ui, spec, unit.from_inches(inches)).map(|v| unit.to_inches(v))
 }
 
 fn check(ui: &mut Ui, id: &str, label: &str, value: bool) -> Option<bool> {
-    let mut v = value;
-    let r = ui.checkbox(&mut v, crate::i18n::tr(label));
-    register(ui, format!("check:{id}"), r.rect);
-    r.changed().then_some(v)
+    let shown = Checkbox::new(Bind::given(value)).id_salt(("print-check", id)).label(crate::i18n::tr(label).to_owned()).show(ui);
+    if measuring(ui) {
+        return None;
+    }
+    crate::widgets::register_response(format!("check:{id}"), shown.response.rect, &shown.response);
+    shown.events.committed().copied().filter(|v| ui.is_enabled() && *v != value)
 }
 
 fn choice<V: PartialEq + Copy>(ui: &mut Ui, id: &str, options: &[(V, &str)], current: V) -> Option<V> {
@@ -181,12 +231,13 @@ fn current_paper(paper: &str) -> &str {
 }
 
 /// The dialog's body: the settings column and the page preview side by side.
-pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
+pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) -> bool {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
     let width = (screen.width() - 80.0).clamp(640.0, 1180.0);
     let height = (screen.height() - 190.0).clamp(280.0, 780.0);
     let mut pu = std::mem::take(&mut app.ui.print);
+    let mut close = false;
     let st = app.session.print.clone();
     // (no `id`/`ids` given: the selection, which never fails to parse)
     let ids = app.session.targets(&json!({})).unwrap_or_default();
@@ -201,7 +252,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
             ui.set_min_size(vec2(SETTINGS_W, height));
             egui::ScrollArea::vertical().id_salt("print-settings").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(SETTINGS_W - 14.0);
-                settings(app, ui, t, &mut pu, &st, ids.len());
+                close = settings(app, ui, t, &mut pu, &st, ids.len());
             });
         });
         // (a `separator` would take the dialog's whole free height)
@@ -214,6 +265,31 @@ pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
         });
     });
     app.ui.print = pu;
+    close
+}
+
+/// The folder the Folder selector was set to, and whether it was set at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaveFolder {
+    /// Nothing picked yet: Save over an existing name keeps that template's folder.
+    #[default]
+    Unpicked,
+    /// User Templates, picked: the template has no folder of its own.
+    User,
+    /// One of the user's folders, picked.
+    Named(String),
+}
+
+impl SaveFolder {
+    /// The folder a Save sends: `None` when nothing was picked (the engine then keeps a replaced template's folder, or
+    /// makes a new one with none), a name when one was, and `Some(None)` for User Templates — the explicit clear.
+    fn sent(&self) -> Option<Option<&str>> {
+        match self {
+            SaveFolder::Unpicked => None,
+            SaveFolder::User => Some(None),
+            SaveFolder::Named(name) => Some(Some(name.as_str())),
+        }
+    }
 }
 
 /// The folder a command names for `folder` (`None`: User Templates).
@@ -236,34 +312,46 @@ fn folder_label(folder: Option<&str>) -> String {
 /// The folder the Folder selector shows, where Save puts the template: the one picked, or until a
 /// folder is picked, the folder of the saved template with the typed name (any ASCII case).
 fn shown_save_folder(app: &LightcraftApp, pu: &PrintUi) -> Option<String> {
-    if pu.save_folder_chosen {
-        return pu.save_folder.clone();
+    match &pu.save_folder {
+        SaveFolder::Named(name) => return Some(name.clone()),
+        SaveFolder::User => return None,
+        SaveFolder::Unpicked => {}
     }
     let name = pu.template_name.trim();
-    app.session.print_templates.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map_or_else(|| pu.save_folder.clone(), |x| x.folder.clone())
+    app.session.print_templates.iter().find(|x| x.name.eq_ignore_ascii_case(name)).and_then(|x| x.folder.clone())
 }
 
 /// The print templates: save the settings as one into a folder, import, and the Template Browser:
 /// its folders (New Folder…, Rename Folder…, Delete Folder) and in each the saved templates to
 /// apply, export, delete, and drag onto another folder or move there from their menu.
-fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi) {
+fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi) -> bool {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Templates");
     // a folder deleted or renamed by a command is no longer the one Save uses
-    if pu.save_folder.as_ref().is_some_and(|f| !app.session.print_template_folders.contains(f)) {
-        pu.save_folder = None;
-        pu.save_folder_chosen = false;
+    if let SaveFolder::Named(name) = &pu.save_folder
+        && !app.session.print_template_folders.contains(name)
+    {
+        pu.save_folder = SaveFolder::Unpicked;
     }
     ui.horizontal(|ui| {
-        crate::text_field::TextField::singleline("field:printTemplateName", &mut pu.template_name)
+        let name = crate::text_field::TextField::singleline("field:printTemplateName", &mut pu.template_name)
             .hint(crate::i18n::tr("Template name"))
             .width(140.0)
             .show(ui);
+        // The field resets its draft on Escape; the same key also dismisses uncovered Print.
+        if name.cancelled() {
+            crate::dialogs::field_escape_closes(ui);
+        }
         let folder = folder_param(shown_save_folder(app, pu).as_deref()).to_string();
+        let sent = pu.save_folder.sent().map(|f| f.map(str::to_string));
         if text_button(ui, "printSaveTemplate", "Save", false).clicked() && !pu.template_name.trim().is_empty() {
             let mut params = json!({"name": pu.template_name});
-            if pu.save_folder_chosen {
-                params["folder"] = json!(folder);
+            // The engine names User Templates by its label and reads that as "no folder" (`find_folder`), so an
+            // explicit User Templates is sent as the label: that is the clear. A null is refused there.
+            match &sent {
+                Some(Some(name)) => params["folder"] = json!(name),
+                Some(None) => params["folder"] = json!(crate::dialogs::print_view::DEFAULT_FOLDER),
+                None => {}
             }
             run(app, &ctx, "print.template.save", params);
         }
@@ -278,20 +366,31 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
     });
     let folders: Vec<Option<String>> = std::iter::once(None).chain(app.session.print_template_folders.iter().cloned().map(Some)).collect();
     let shown = shown_save_folder(app, pu);
+    // (a framework dropdown opens a menu, and a menu opened twice in one pass is two open stages with the same id: the
+    // measuring and sizing passes draw this column too, so only the real pass opens it)
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Folder")).color(t.text_label));
-        let c = craft_ui::ComboBox::from_id_salt("printSaveFolder").width(120.0).selected_text(folder_label(shown.as_deref())).show_ui(ui, |ui| {
+        if !real {
+            // (the face only, painted whole: a label here would be squeezed and cut to "User Tem…")
+            let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), egui::Sense::hover());
+            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, folder_label(shown.as_deref()), t.font(12.0), t.text);
+            return;
+        }
+        // A folder pick closes its popup before Save can receive the next click. Take the picked value only after
+        // the menu body has returned; measuring the menu does not commit a pick.
+        let picked: std::cell::Cell<Option<Option<String>>> = std::cell::Cell::new(None);
+        crate::widgets::dropdown_menu(ui, "combo:printSaveFolder", crate::i18n::tr("Folder"), &folder_label(shown.as_deref()), Some(160.0), |ui| {
             for (j, f) in folders.iter().enumerate() {
-                let r = ui.selectable_label(shown == *f, folder_label(f.as_deref()));
-                register(ui, format!("item:printSaveFolder-{j}"), r.rect);
-                if r.clicked() {
-                    pu.save_folder.clone_from(f);
-                    pu.save_folder_chosen = true;
+                let id = format!("item:printSaveFolder-{j}");
+                if crate::widgets::menu_row(ui, j, Some(&id), &folder_label(f.as_deref()), None, shown == *f, true) {
+                    picked.set(Some(f.clone()));
                 }
             }
         });
-        crate::widgets::name_combo(&c.response, crate::i18n::tr("Folder"));
-        register(ui, "combo:printSaveFolder", c.response.rect);
+        if let Some(folder) = picked.into_inner() {
+            pu.save_folder = folder.map_or(SaveFolder::User, SaveFolder::Named);
+        }
         if text_button(ui, "printTemplateNewFolder", "New Folder…", false).clicked() {
             pu.folder_edit = Some(FolderEdit::default());
             pu.delete_folder = None;
@@ -299,10 +398,21 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
     });
     folder_editor(app, ui, &ctx, pu);
     folder_delete_confirmation(app, ui, t, &ctx, pu);
-    for (j, folder) in folders.iter().enumerate() {
-        folder_rows(app, ui, t, pu, j, folder.as_deref(), &folders);
+    // Moving or deleting a template during the loop would change later rows' indices or draw a moved row twice.
+    let mut change = None;
+    for (j, _) in folders.iter().enumerate() {
+        folder_rows(app, ui, t, pu, j, &folders, &mut change);
+    }
+    match change {
+        Some(TemplateChange::Move { name, folder }) => move_template(app, &ctx, &name, folder.as_deref()),
+        Some(TemplateChange::Delete { name }) => {
+            run(app, &ctx, "print.template.delete", json!({"name": name}));
+        }
+        None => {}
     }
     template_drag_feedback(&ctx, t, pu);
+    // nothing in the Templates column closes the dialog
+    false
 }
 
 /// The New Folder… / Rename Folder… field under the Save row, while one is open: Return or its
@@ -339,11 +449,11 @@ fn folder_editor(app: &mut LightcraftApp, ui: &mut Ui, ctx: &egui::Context, pu: 
         if let Some(r) = run(app, ctx, id, params) {
             let made = r["name"].as_str().map(str::to_string);
             // a new folder is where the next Save goes; a renamed one keeps its place there and its closed state
-            if edit.from.is_none() || pu.save_folder == edit.from {
-                pu.save_folder.clone_from(&made);
+            if edit.from.is_none() || pu.save_folder == SaveFolder::Named(edit.from.clone().unwrap_or_default()) {
+                pu.save_folder = made.as_deref().map_or(SaveFolder::User, |n| SaveFolder::Named(n.to_string()));
             }
             if edit.from.is_none() {
-                pu.save_folder_chosen = true;
+                // (a new folder is where the next Save goes)
             }
             if let (Some(from), Some(to)) = (&edit.from, &made) {
                 for c in &mut pu.closed_folders {
@@ -386,10 +496,24 @@ fn move_template(app: &mut LightcraftApp, ctx: &egui::Context, name: &str, folde
     }
 }
 
+enum TemplateChange {
+    Move { name: String, folder: Option<String> },
+    Delete { name: String },
+}
+
 /// One Template Browser folder: its row (a click opens or closes it, a template dropped on it moves
 /// there, its menu has New Folder… and, for the user's folders, Rename Folder… and Delete Folder),
 /// then, while it is open, its templates.
-fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, j: usize, folder: Option<&str>, folders: &[Option<String>]) {
+fn folder_rows(
+    app: &mut LightcraftApp,
+    ui: &mut Ui,
+    t: &Tokens,
+    pu: &mut PrintUi,
+    j: usize,
+    folders: &[Option<String>],
+    change: &mut Option<TemplateChange>,
+) {
+    let folder = folders[j].as_deref();
     let ctx = ui.ctx().clone();
     let label = folder_label(folder);
     let key = folder_key(folder_param(folder));
@@ -420,29 +544,28 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
             pu.closed_folders.retain(|c| *c != key);
         }
     }
-    if under_drag
+    if !measuring(ui)
+        && under_drag
         && ui.input(|i| i.pointer.primary_released())
         && let Some(name) = pu.dragging_template.take()
     {
-        move_template(app, &ctx, &name, folder);
+        *change = Some(TemplateChange::Move { name, folder: folder.map(str::to_owned) });
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        let new = ui.button(crate::i18n::tr("New Folder…"));
-        register(ui, format!("item:printFolderNew-{j}"), new.rect);
-        if new.clicked() {
+    crate::panels::detail::host::context_menu(ui, &resp, &label, |ui| {
+        use crate::widgets::menu_row;
+        let new = format!("item:printFolderNew-{j}");
+        if menu_row(ui, "new", Some(&new), crate::i18n::tr("New Folder…"), None, false, true) {
             pu.folder_edit = Some(FolderEdit::default());
             pu.delete_folder = None;
         }
         if let Some(f) = folder {
-            let rename = ui.button(crate::i18n::tr("Rename Folder…"));
-            register(ui, format!("item:printFolderRename-{j}"), rename.rect);
-            if rename.clicked() {
+            let rename = format!("item:printFolderRename-{j}");
+            if menu_row(ui, "rename", Some(&rename), crate::i18n::tr("Rename Folder…"), None, false, true) {
                 pu.folder_edit = Some(FolderEdit { from: Some(f.to_string()), name: f.to_string() });
                 pu.delete_folder = None;
             }
-            let delete = ui.button(crate::i18n::tr("Delete Folder"));
-            register(ui, format!("item:printFolderDelete-{j}"), delete.rect);
-            if delete.clicked() {
+            let delete = format!("item:printFolderDelete-{j}");
+            if menu_row(ui, "delete", Some(&delete), crate::i18n::tr("Delete Folder"), None, false, true) {
                 pu.delete_folder = Some(f.to_string());
                 pu.folder_edit = None;
             }
@@ -462,21 +585,21 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
             if resp.drag_started() {
                 pu.dragging_template = Some(name.to_string());
             }
-            crate::widgets::context_menu(&resp, |ui| {
-                let sub = crate::widgets::menu_button(ui, crate::i18n::tr("Move to Folder"), |ui| {
-                    for (k, f) in folders.iter().enumerate().filter(|(_, f)| f.as_deref() != folder) {
-                        let item = ui.button(folder_label(f.as_deref()));
-                        register(ui, format!("item:printTemplateMove-{i}-{k}"), item.rect);
-                        if item.clicked() {
-                            move_template(app, &ctx, name, f.as_deref());
-                        }
+            crate::panels::detail::host::context_menu(ui, &resp, name, |ui| {
+                let header = ui.label(crate::i18n::tr("Move to Folder"));
+                if !measuring(ui) {
+                    register(ui, format!("item:printTemplateMoveMenu-{i}"), header.rect);
+                }
+                for (k, f) in folders.iter().enumerate().filter(|(_, f)| f.as_deref() != folder) {
+                    let item = format!("item:printTemplateMove-{i}-{k}");
+                    if crate::widgets::menu_row(ui, k, Some(&item), &folder_label(f.as_deref()), None, false, true) {
+                        *change = Some(TemplateChange::Move { name: name.to_owned(), folder: f.clone() });
                     }
-                });
-                register(ui, format!("item:printTemplateMoveMenu-{i}"), sub.response.rect);
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, &format!("printTemplateDelete-{i}"), "Delete", false).clicked() {
-                    run(app, &ctx, "print.template.delete", json!({"name": name}));
+                    *change = Some(TemplateChange::Delete { name: name.to_owned() });
                 }
                 if app.services.save_print_template.is_some() && text_button(ui, &format!("printTemplateExport-{i}"), "Export…", false).clicked() {
                     let stem = lightcraft_engine::slide_template::file_stem(name).unwrap_or_else(|| "Print Template".into());
@@ -549,10 +672,8 @@ fn image_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, st: &PrintSet
         if let Some(v) = check(ui, "printStroke", "Inner Stroke", im.stroke_enabled) {
             patch(app, &ctx, json!({"image": {"strokeEnabled": v}}));
         }
-        let mut pt = im.stroke_width_pt;
-        let r = ui.add(egui::DragValue::new(&mut pt).range(0.0..=36.0).speed(0.05).max_decimals(2).suffix(" pt"));
-        register(ui, "drag:printStrokeWidth", r.rect);
-        if r.changed() {
+        let width = NumberSpec { id: "printStrokeWidth", label: "Inner stroke width", range: 0.0..=36.0, step: 0.05, decimals: 2, unit: "pt" };
+        if let Some(pt) = number(ui, width, im.stroke_width_pt) {
             patch(app, &ctx, json!({"image": {"strokeWidthPt": pt}}));
         }
         if let Some(c) = colour(ui, "printStrokeColor", im.stroke_color) {
@@ -587,14 +708,16 @@ fn page_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, st: &PrintSett
     }
 }
 
-fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings, photos: usize) {
+fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings, photos: usize) -> bool {
     let ctx = ui.ctx().clone();
     let l = &st.layout;
     let unit = st.guides.units;
-    ui.spacing_mut().item_spacing.y = 5.0;
+    // main's density: the SDK rows are a little taller than the old native ones, so a 5 pt gap pushed the last
+    // margin row (Bottom) out of the column
+    ui.spacing_mut().item_spacing.y = 3.0;
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if photos == 1 { "" } else { "s" }, n = photos)).color(t.text_dim));
 
-    templates_section(app, ui, t, pu);
+    let close = templates_section(app, ui, t, pu);
 
     heading(ui, t, "Layout Style");
     let styles =
@@ -616,13 +739,17 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
         Style::ContactSheet => {
             let g = &l.grid;
             row(ui, t, "Grid", |ui| {
-                let (mut c, mut r) = (g.columns, g.rows);
-                let a = ui.add(egui::DragValue::new(&mut c).range(1..=layout::MAX_GRID).suffix(" cols"));
-                register(ui, "drag:printColumns", a.rect);
-                let b = ui.add(egui::DragValue::new(&mut r).range(1..=layout::MAX_GRID).suffix(" rows"));
-                register(ui, "drag:printRows", b.rect);
-                if a.changed() || b.changed() {
-                    patch(app, &ctx, json!({"layout": {"grid": {"columns": c, "rows": r}}}));
+                let cells = 1.0..=layout::MAX_GRID as f64;
+                let columns = NumberSpec { id: "printColumns", label: "Columns", range: cells.clone(), step: 1.0, decimals: 0, unit: "cols" };
+                let rows = NumberSpec { id: "printRows", label: "Rows", range: cells, step: 1.0, decimals: 0, unit: "rows" };
+                let c = number(ui, columns, g.columns as f64);
+                let r = number(ui, rows, g.rows as f64);
+                if c.is_some() || r.is_some() {
+                    patch(
+                        app,
+                        &ctx,
+                        json!({"layout": {"grid": {"columns": c.unwrap_or(g.columns as f64) as usize, "rows": r.unwrap_or(g.rows as f64) as usize}}}),
+                    );
                 }
             });
             row(ui, t, "Spacing", |ui| {
@@ -721,16 +848,17 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
 
     heading(ui, t, "Page Setup");
     row(ui, t, "Paper", |ui| {
-        let current = current_paper(&l.page.paper);
-        let c = craft_ui::ComboBox::from_id_salt("printPaper").selected_text(paper_label(current)).show_ui(ui, |ui| {
-            for name in layout::paper_names().chain(std::iter::once("custom")) {
-                if ui.selectable_label(current == name, paper_label(name)).clicked() {
-                    patch(app, &ctx, json!({"layout": {"page": {"paper": name}}}));
-                }
+        let current = current_paper(&l.page.paper).to_owned();
+        let entries: Vec<_> =
+            layout::paper_names().chain(std::iter::once("custom")).map(|name| Entry::new(name.to_owned(), paper_label(name))).collect();
+        let (rect, _) = ui.allocate_exact_size(vec2(170.0, 24.0), Sense::hover());
+        let shown = Select::new(crate::i18n::tr("Paper"), Bind::given(current.clone()), &entries).id_salt("printPaper").show_at(ui, rect);
+        if !measuring(ui) {
+            crate::widgets::register_response("combo:printPaper", shown.response.rect, &shown.response);
+            if let Some(name) = shown.events.committed().filter(|name| **name != current) {
+                patch(app, &ctx, json!({"layout": {"page": {"paper": name}}}));
             }
-        });
-        crate::widgets::name_combo(&c.response, crate::i18n::tr("Paper"));
-        register(ui, "combo:printPaper", c.response.rect);
+        }
     });
     if l.page.paper.eq_ignore_ascii_case("custom") {
         row(ui, t, "Size", |ui| {
@@ -766,14 +894,13 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
 
     heading(ui, t, "Print Job");
     row(ui, t, "Resolution", |ui| {
-        let mut ppi = st.job.ppi;
-        let r = ui.add(egui::DragValue::new(&mut ppi).range(72.0..=720.0).speed(1.0).max_decimals(0).suffix(" ppi"));
-        register(ui, "drag:printPpi", r.rect);
-        if r.changed() {
+        let spec = NumberSpec { id: "printPpi", label: "Resolution", range: 72.0..=720.0, step: 1.0, decimals: 0, unit: "ppi" };
+        if let Some(ppi) = number(ui, spec, f64::from(st.job.ppi)) {
             patch(app, &ctx, json!({"job": {"ppi": ppi}}));
         }
     });
     print_job_color(app, ui, t, &st.job.color);
+    close
 }
 
 /// Send one colour setting of the print job (the rest stay as they are).
@@ -796,25 +923,29 @@ fn print_job_color(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, color: &Pri
     };
     let mut pick = false;
     row(ui, t, "Profile", |ui| {
-        let c = craft_ui::ComboBox::from_id_salt("print-profile").width(190.0).selected_text(shown.clone()).show_ui(ui, |ui| {
+        crate::widgets::dropdown_menu(ui, "combo:printProfile", crate::i18n::tr("Profile"), &shown, Some(190.0), |ui| {
             for (space, label) in [(ManagedSpace::Srgb, "Managed by Printer (sRGB)"), (ManagedSpace::AdobeRgb, "Managed by Printer (Adobe RGB)")] {
-                let r = ui.selectable_label(color.profile == managed(space), crate::i18n::tr(label));
-                register(ui, format!("item:printProfile-{}", to_value(space).as_str().unwrap_or_default()), r.rect);
-                if r.clicked() && color.profile != managed(space) {
+                let name = format!("item:printProfile-{}", to_value(space).as_str().unwrap_or_default());
+                let current = color.profile == managed(space);
+                if crate::widgets::menu_row(ui, ("printProfile", label), Some(&name), crate::i18n::tr(label), None, current, true) && !current {
                     patch_color(app, &ctx, "profile", to_value(managed(space)));
                 }
             }
             if let PrintProfile::Icc { .. } = &color.profile {
-                let _ = ui.selectable_label(true, shown.as_str());
+                let _ = crate::widgets::menu_row(ui, ("printProfile", "icc"), None, &shown, None, true, true);
             }
             if app.services.pick_display_profile.is_some() {
-                let r = ui.selectable_label(false, crate::i18n::tr("Other…"));
-                register(ui, "item:printProfile-other", r.rect);
-                pick |= r.clicked();
+                pick |= crate::widgets::menu_row(
+                    ui,
+                    ("printProfile", "other"),
+                    Some("item:printProfile-other"),
+                    crate::i18n::tr("Other…"),
+                    None,
+                    false,
+                    true,
+                );
             }
         });
-        crate::widgets::name_combo(&c.response, crate::i18n::tr("Profile"));
-        register(ui, "combo:printProfile", c.response.rect);
     });
     if pick && let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next()) {
         patch_color(app, &ctx, "profile", json!({"kind": "icc", "path": path}));
@@ -831,10 +962,9 @@ fn print_job_color(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, color: &Pri
     });
     for (key, label, value) in [("brightness", "Brightness", color.brightness), ("contrast", "Contrast", color.contrast)] {
         row(ui, t, label, |ui| {
-            let mut v = value;
-            let r = ui.add(egui::DragValue::new(&mut v).range(-100.0..=100.0).speed(0.5).max_decimals(0));
-            register(ui, format!("drag:print{label}"), r.rect);
-            if r.changed() {
+            let id = format!("print{label}");
+            let spec = NumberSpec { id: &id, label, range: -100.0..=100.0, step: 0.5, decimals: 0, unit: "" };
+            if let Some(v) = number(ui, spec, f64::from(value)) {
                 patch_color(app, &ctx, key, json!(v));
             }
         });
@@ -1009,9 +1139,20 @@ fn package_cells(
         let rect = sheet.rect(&c.rect);
         paint_cell(app, painter, t, st, rect, photo, sheet, &c.rect);
         shown.push(rect);
-        let resp = ui.interact(rect, egui::Id::unique(("print-cell", c.id)), Sense::click_and_drag());
-        register(ui, format!("print:cell:{}", c.id), rect);
-        if resp.clicked() || resp.drag_started() {
+        // A cell is host-painted; the framework senses it (click, drag, its accessible node), as the raw cell did, no Tab stop.
+        if !crate::panels::detail::host::live(ui) {
+            continue;
+        }
+        let label = format!("{} {}", crate::i18n::tr("Cell"), c.id);
+        let out = crate::panels::detail::host::target(
+            ui,
+            ("print-cell", c.id),
+            rect,
+            crate::panels::detail::host::Target::new(label).drag().selected(pu.selected == Some(c.id)).pointer_only(),
+        );
+        let resp = out.response.clone();
+        crate::widgets::register_response(format!("print:cell:{}", c.id), rect, &resp);
+        if out.clicked() || resp.drag_started() {
             pu.selected = Some(c.id);
         }
         if resp.drag_started() {
@@ -1029,19 +1170,19 @@ fn package_cells(
             pu.drag = None;
         }
         let id = c.id;
-        crate::widgets::context_menu(&resp, |ui| {
+        crate::panels::detail::host::context_menu(ui, &resp, crate::i18n::tr("Cell"), |ui| {
+            use craft::ui::contract::{Props as _, Show as _};
+            use craft::ui::menu::MenuItem;
             for (how, label) in
                 [("toFront", "Bring to Front"), ("forward", "Bring Forward"), ("backward", "Send Backward"), ("toBack", "Send to Back")]
             {
-                if ui.button(crate::i18n::tr(label)).clicked() {
+                if MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(("print-cell-order", id, how)).show(ui).ran {
                     run(app, &ctx, "print.cell.stack", json!({"id": id, "order": how}));
-                    ui.close();
                 }
             }
-            ui.separator();
-            if ui.button(crate::i18n::tr("Delete Cell")).clicked() {
+            craft::ui::display::Divider::horizontal().show(ui);
+            if MenuItem::new(crate::i18n::tr("Delete Cell").to_owned()).id_salt(("print-cell-delete", id)).show(ui).ran {
                 run(app, &ctx, "print.cell.delete", json!({"id": id}));
-                ui.close();
             }
         });
     }
@@ -1052,8 +1193,17 @@ fn package_cells(
     painter.rect_stroke(rect, 0.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
     let handle = Rect::from_center_size(rect.right_bottom(), Vec2::splat(HANDLE));
     painter.rect_filled(handle, 2.0, t.accent);
-    let resp = ui.interact(handle, egui::Id::unique(("print-resize", sel.id)), Sense::drag());
-    register(ui, format!("print:resize:{}", sel.id), handle);
+    if !crate::panels::detail::host::live(ui) {
+        return;
+    }
+    let out = crate::panels::detail::host::target(
+        ui,
+        ("print-resize", sel.id),
+        handle,
+        crate::panels::detail::host::Target::new(crate::i18n::tr("Resize Cell")).drag().pointer_only(),
+    );
+    let resp = out.response.clone();
+    crate::widgets::register_response(format!("print:resize:{}", sel.id), handle, &resp);
     if resp.drag_started() {
         pu.drag = Some(Drag { cell: sel.id, origin: sel.rect, resize: true, press: press_origin(ui, &resp), total: Vec2::ZERO });
     }
@@ -1308,11 +1458,12 @@ mod tests {
         assert_eq!(paper_label(current_paper("はがき")), "はがき (100 × 148 mm)");
         assert_eq!(paper_label(current_paper("a4")), "A4");
     }
-
-    #[test]
-    fn folders_that_differ_only_in_non_ascii_case_keep_their_own_open_state() {
-        assert_eq!(folder_key("Work"), folder_key("work"));
-        assert_eq!(folder_key(folder_param(None)), folder_key("user templates"));
-        assert_ne!(folder_key("Été"), folder_key("été"));
-    }
 }
+
+#[cfg(test)]
+#[path = "print_view_wave110_tests.rs"]
+mod wave110_tests;
+
+#[cfg(test)]
+#[path = "print_template_flow_tests.rs"]
+mod print_template_flow_tests;
