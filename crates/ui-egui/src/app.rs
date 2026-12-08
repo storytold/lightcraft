@@ -830,7 +830,7 @@ impl LightcraftApp {
         });
         for url in urls {
             if let Err(e) = crate::links::open(self, &url) {
-                self.toast_error(ctx, format!("{url}: {e}"));
+                self.toast_error(ctx, crate::i18n::tr_format!("Couldn't open {url}: {e}", url = url, e = e));
             }
         }
     }
