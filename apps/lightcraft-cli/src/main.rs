@@ -1007,19 +1007,18 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         for (n, line) in script_lines(&text) {
             let msg: Value = serde_json::from_str(line).map_err(|e| format!("{script}:{}: {e}", n + 1))?;
             let id = msg.get("id").cloned().unwrap_or(json!(n + 1));
-            let method = msg
-                .get("method")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{script}:{}: snapshot needs a control-protocol `method`; use `engine.execute` for a catalog command", n + 1))?
-                .to_string();
+            let method = msg.get("method").and_then(Value::as_str);
             let mut params = msg.get("params").cloned().unwrap_or(json!({}));
             let ts = Instant::now();
-            let mut reply = match method.as_str() {
-                "ui.settle" => {
+            let mut reply = match method {
+                None => {
+                    json!({"ok": false, "error": format!("{script}:{}: snapshot needs a control-protocol `method`; use `engine.execute` for a catalog command", n + 1)})
+                }
+                Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
-                "ui.screenshot" => {
+                Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
                         match next_path(&mut shots) {
                             Some(p) => {
@@ -1039,9 +1038,9 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                             None => return Err(format!("{script}:{}: ui.screenshot needs a `path` (or give -o)", n + 1)),
                         }
                     }
-                    h.request(&method, params, timeout)
+                    h.request(method, params, timeout)
                 }
-                _ => h.request(&method, params, timeout),
+                Some(method) => h.request(method, params, timeout),
             };
             if reply["ok"] != true {
                 failed += 1;
@@ -1053,7 +1052,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 o.insert("t".into(), json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0));
             }
             writeln!(out, "{reply}").map_err(|e| e.to_string())?;
-            if method == "ui.screenshot" {
+            if method == Some("ui.screenshot") {
                 eprintln!(
                     "lightcraft-cli snapshot: {} ({:.0} ms)",
                     reply["result"]["path"].as_str().unwrap_or("?"),
