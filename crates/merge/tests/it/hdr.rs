@@ -367,3 +367,21 @@ fn a_cancel_while_a_jpeg_bracket_is_linearised_stops_before_the_ratio_pass() {
     let last = calls.lock().map(|c| c.last().copied()).ok().flatten();
     assert!(last.is_some_and(|f| f < 0.55), "cancel seen at {last:?}, before the deghost stage (0.55)");
 }
+
+/// An HDR AVIF (PQ or HLG) is integer-coded like a JPEG, but its decode is linear light with highlights above 1.0. It is
+/// not taken for a display encoding, so its bracket keeps the linear path and its highlights instead of having them
+/// clipped to the top level of a recovered curve (wanikhawar on #4854).
+#[test]
+fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
+    let (w, h) = (32u32, 32u32);
+    let ramp: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / 8.0; 3]).collect();
+    for transfer in [lightcraft_codecs::HdrTransfer::Pq, lightcraft_codecs::HdrTransfer::Hlg] {
+        let hdr = lightcraft_codecs::encode_avif_hdr(w, h, &ramp, 95, 10, &Default::default(), transfer).unwrap();
+        let f = lightcraft_merge::load_frame(&hdr, None, false).unwrap();
+        assert!(f.image.data.iter().any(|p| p[0] > 1.0), "the {transfer:?} decode keeps its highlights");
+        assert!(!f.display_referred, "{transfer:?} is not a display encoding");
+    }
+    let bytes: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 8) as u8; 3]).collect();
+    let sdr = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default()).unwrap();
+    assert!(lightcraft_merge::load_frame(&sdr, None, false).unwrap().display_referred, "an 8-bit PNG is");
+}

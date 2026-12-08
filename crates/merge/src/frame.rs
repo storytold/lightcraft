@@ -181,6 +181,10 @@ pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colo
         None => lightcraft_codecs::DecodeOptions::default(),
     };
     let d = lightcraft_codecs::decode(bytes, opts).map_err(|e| MergeError::Decode(e.to_string()))?;
+    // Integer-coded and no brighter than white: a display encoding, which may carry a tone curve. An HDR transfer (PQ or
+    // HLG, in AVIF or PNG) is integer-coded too, but its decode is linear light with highlights above 1.0. Measured
+    // before any downscale, so a preview and the full-size merge agree.
+    let display_referred = !d.float && d.image.data.iter().all(|p| p.iter().all(|v| *v <= 1.0 + 1e-3));
     let mut image = d.image;
     if let Some(m) = max_edge
         && image.width.max(image.height) > m
@@ -193,7 +197,7 @@ pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colo
         clip,
         exposure,
         raw: false,
-        display_referred: !d.float,
+        display_referred,
         color: FrameColor::Linear { to_xyz_d50: d.space.to_xyz_d50 },
         orientation: Orientation::from_exif(d.orientation),
         metadata,
