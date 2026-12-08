@@ -112,6 +112,10 @@ An import ranks the files it is adding the same way, before they are catalogued:
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).
 
+Files share a stem whatever the case of their paths and whichever separator spells them: a Windows library can
+hold `S:\Photos\2025\P6650.DNG` beside `S:/Photos\2025\P6650.JPG` (one from an import, one from a folder
+synchronization), and the two are still a pair, so the JPEG writes `P6650.JPG.xmp` (issue #4466).
+
 ## Face regions (MWG)
 
 LightCraft reads face, pet, focus and barcode regions in the Metadata Working Group's region schema
@@ -144,7 +148,10 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
 Many raw developers store edits as `crs:` properties (`http://ns.adobe.com/camera-raw-settings/1.0/`) in sidecars, in
 DNG files and in XMP presets. LightCraft reads the common ones and maps them to its own controls. We implemented this
 from the public XMP specification and by observing what each field does; no third-party code or preset files were used.
-Our pipeline renders differently, so **values carry over but the look is approximate**.
+Our pipeline renders differently, so **values carry over but the look is approximate**. One exception: on Apple
+ProRAW from process V17 the Light sliders (Exposure, Contrast, Highlights, Shadows, Whites, Blacks) run Lightroom
+Classic's own tone chain, fitted to its renders of a CC0 iPhone 12 Pro file ([process versions](process-versions.md)),
+so there their values give Lightroom's look closely.
 
 We read these fields; we never write them. Only fields in the packet are applied: the result is a partial settings
 object that gets merged like a preset, so everything else keeps its current or default value. Packets marked

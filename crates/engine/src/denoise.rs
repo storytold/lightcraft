@@ -26,7 +26,7 @@ use lightcraft_denoise::bayer::Layout;
 use lightcraft_denoise::manifest::DenoiserManifest;
 use lightcraft_denoise::run::{Control, Params, TileRunner, denoise_bayer};
 use lightcraft_denoise::{Error as RunError, product};
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DenoiseModelPin, DevelopSettings};
 use lightcraft_preview::Hasher128;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,7 +60,10 @@ pub(crate) use products::eligible;
 #[cfg(test)]
 pub(crate) use products::{JobSpec, MakeError, Progress, make_product};
 pub use settings::{DEFAULT_CACHE_GB, DIR, EXT};
-pub(crate) use settings::{Settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic, write_settings};
+pub(crate) use settings::{
+    Settings, capture_legacy_pin, ensure_legacy_settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic,
+    write_settings,
+};
 pub(crate) use state::State;
 pub use state::{Pace, PhotoState};
 
