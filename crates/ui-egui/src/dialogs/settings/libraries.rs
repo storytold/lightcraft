@@ -114,6 +114,11 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
         remember_library(&mut app.ui.settings.recent_libraries, &prev);
     }
     remember_library(&mut app.ui.settings.recent_libraries, &path);
+    // this open is newer than one a menu or the Open Library dialog left waiting for its message
+    // (#2718): that one must not replace it a frame later (a failed open above leaves it waiting)
+    if !app.opening_library.as_ref().is_some_and(|p| p.opened) {
+        app.opening_library = None;
+    }
     Ok(json!({"path": path, "name": library_name(&dir), "photos": app.session.catalog.len()}))
 }
 

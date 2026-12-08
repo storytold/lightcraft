@@ -388,7 +388,8 @@ fn page_title_names_the_active_photo_and_unsaved_changes() {
 fn the_opening_message_is_announced_to_screen_readers() {
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
     let message = crate::i18n::tr_format!("Opening library “{name}”…", name = "second");
-    app.opening_library = Some(crate::library_open::Pending { params: json!({"path": "/nowhere/second"}), message: message.clone(), painted: 0 });
+    app.opening_library =
+        Some(crate::library_open::Pending { params: json!({"path": "/nowhere/second"}), message: message.clone(), painted: 0, opened: false });
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
     ctx.enable_accesskit();
@@ -406,4 +407,105 @@ fn the_opening_message_is_announced_to_screen_readers() {
         }
     }
     assert_eq!(status, Some((message, Some(egui::accesskit::Live::Polite))));
+}
+
+fn rating(h: &crate::headless::Headless, photo: lightcraft_catalog::PhotoId) -> u8 {
+    h.app.session.catalog.photo(photo).expect("the selected photo").rating
+}
+
+fn press(h: &mut crate::headless::Headless, key: egui::Key) {
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+}
+
+/// #2718: while a library waits to open, its message owns the keyboard too. A rating key pressed
+/// then must not rate the photo of the library being left, nor, in the frame that opens the new
+/// library, act there; once the library is open the same key works again.
+#[test]
+fn shortcuts_wait_while_a_library_is_opening() {
+    let dir = temp("open-pending-keys");
+    let second = dir.join("second");
+    lightcraft_engine::Session::new().with_fs().open_library(&second, false).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    // a library with photos to rate (as in the first test: created with them, reopened from disk)
+    session.open_library(dir.join("first"), true).unwrap();
+    session.close_library().unwrap();
+    session.open_library(dir.join("first"), false).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = crate::headless::Headless::new(app, [1200.0, 760.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    h.settle(t);
+    let photo = h.app.session.visible_cloned()[0];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let before = rating(&h, photo);
+    let r = crate::menus::menubar::run_item(&mut h.app, "app.openLibrary", json!({"path": second.to_string_lossy()}));
+    assert_eq!(r, Ok(serde_json::Value::Null), "the open waits");
+    let first_open = |h: &crate::headless::Headless| h.app.session.library.as_ref().is_some_and(|l| l.dir.ends_with("first"));
+    let mut frames = 0;
+    while first_open(&h) {
+        assert!(h.app.opening_library.is_some(), "the open is still waiting");
+        press(&mut h, egui::Key::Num5);
+        h.step();
+        frames += 1;
+        assert!(frames < 10, "the library never opened");
+    }
+    // the last of those keys came in the frame that opened the new library
+    assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
+    assert!(h.app.opening_library.is_none());
+    assert!(h.app.session.catalog.photo(photo).is_none_or(|p| p.rating == 0), "no key acted on the new library");
+    h.app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
+    assert_eq!(rating(&h, photo), before, "no key acted on the old library");
+    // positive control: with nothing waiting, the same key rates the photo
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    press(&mut h, egui::Key::Num5);
+    h.step();
+    assert_ne!(rating(&h, photo), before, "the key rates once nothing is waiting");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2718: `app.openLibrary` from the control channel opens its library before it answers. If that
+/// succeeds, an older open still waiting for its message must not replace it a frame later; if it
+/// fails, the waiting open still goes ahead.
+#[test]
+fn a_successful_command_open_wins_over_an_older_waiting_one() {
+    let dir = temp("open-pending-order");
+    let (a, b, locked) = (dir.join("a"), dir.join("b"), dir.join("locked"));
+    for lib in [&a, &b, &locked] {
+        lightcraft_engine::Session::new().with_fs().open_library(lib, false).unwrap();
+    }
+    let mut h = crate::headless::Headless::new(app_in(&dir), [1200.0, 760.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    h.settle(t);
+    let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().and_then(|l| l.dir.canonicalize().ok());
+    let wait_for = |h: &mut crate::headless::Headless, lib: &std::path::Path| {
+        crate::menus::menubar::run_item(&mut h.app, "app.openLibrary", json!({"path": lib.to_string_lossy()})).unwrap();
+        assert!(h.app.opening_library.is_some(), "the menu's open waits");
+    };
+
+    // a newer command that opens B wins over A, still waiting
+    wait_for(&mut h, &a);
+    let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": b.to_string_lossy()}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(open(&h), b.canonicalize().ok());
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(open(&h), b.canonicalize().ok(), "the older open did not replace B");
+    assert!(h.app.opening_library.is_none());
+
+    // a command that fails leaves A waiting, and A opens
+    wait_for(&mut h, &a);
+    let held = lightcraft_catalog::LibraryLock::acquire(&locked, "someone else").unwrap();
+    let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": locked.to_string_lossy()}}), t);
+    assert_ne!(r["ok"], true, "the locked library is refused: {r}");
+    assert!(h.app.opening_library.is_some(), "the refusal keeps the waiting open");
+    assert!(h.step_until(t, |h| h.app.opening_library.is_none()));
+    assert_eq!(open(&h), a.canonicalize().ok(), "{:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
 }

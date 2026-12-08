@@ -1104,7 +1104,8 @@ pub enum NativeCommand {
     Run,
     /// Quit stays available: the host still runs the existing tasks/unsaved-changes confirmation.
     Quit,
-    /// A quit/settings notice or the blocking library window owns input: drop the command.
+    /// A quit/settings notice, the blocking library window or a library waiting to open owns
+    /// input: drop the command.
     Blocked,
 }
 
@@ -1119,7 +1120,8 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    {
         return NativeCommand::Blocked;
     }
     NativeCommand::Run

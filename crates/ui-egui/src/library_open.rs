@@ -3,7 +3,9 @@
 //! with no word of what was happening, as if the app had hung. From those places the open waits:
 //! the window first shows "Opening library “…”…" over everything, with the menu closed, and the
 //! library opens at the start of a later frame. `app.openLibrary` itself (CLI, MCP, the control
-//! channel) still opens the library before it answers.
+//! channel) still opens the library before it answers, and a library it opens replaces any open
+//! still waiting here. While an open waits, its message owns the keyboard as well as the pointer:
+//! app shortcuts and native menu commands wait (see [`blocks_input`]).
 
 use serde_json::Value;
 
@@ -17,6 +19,9 @@ pub struct Pending {
     pub message: String,
     /// Frames drawn with the message.
     pub(crate) painted: u8,
+    /// Opened at the start of this frame: the frame's keys were pressed while the message was up,
+    /// so they still wait; the next draw drops the message.
+    pub(crate) opened: bool,
 }
 
 /// Frames the message is drawn before the library opens: the frame of the click still draws the
@@ -34,18 +39,30 @@ pub fn later(app: &mut LightcraftApp, id: &str, params: &Value) -> Option<Result
     let path = params.get("path").and_then(Value::as_str).filter(|_| id == "app.openLibrary")?;
     let name = crate::panels::settings::library_name(std::path::Path::new(path));
     let message = crate::i18n::tr_format!("Opening library “{name}”…", name = name);
-    app.opening_library = Some(Pending { params: params.clone(), message, painted: 0 });
+    app.opening_library = Some(Pending { params: params.clone(), message, painted: 0, opened: false });
     Some(Ok(Value::Null))
+}
+
+/// Whether a library waiting to open owns input: its message covers the window, so a shortcut or
+/// native menu command must not act on the library being left (nor, in the frame that opens it,
+/// on the new one with keys pressed while the message was up).
+pub fn blocks_input(app: &LightcraftApp) -> bool {
+    app.opening_library.is_some()
 }
 
 /// At the start of a frame: open the waiting library once its message has been shown; a refusal
 /// or failure is a toast (the current library stays open).
 pub fn run_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
-    if !app.opening_library.as_ref().is_some_and(|p| p.painted >= FRAMES_SHOWN) {
+    if !app.opening_library.as_ref().is_some_and(|p| p.painted >= FRAMES_SHOWN && !p.opened) {
         return;
     }
-    let Some(pending) = app.opening_library.take() else { return };
-    if let Err(e) = app.run("app.openLibrary", pending.params) {
+    let Some(params) = app.opening_library.as_mut().map(|p| {
+        p.opened = true;
+        p.params.clone()
+    }) else {
+        return;
+    };
+    if let Err(e) = app.run("app.openLibrary", params) {
         app.toast_error(ctx, e);
     }
     ctx.request_repaint();
@@ -53,6 +70,11 @@ pub fn run_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// Draw the message of a waiting open over the whole window (which takes no input meanwhile).
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if app.opening_library.as_ref().is_some_and(|p| p.opened) {
+        app.opening_library = None;
+        ctx.request_repaint();
+        return;
+    }
     let Some(pending) = app.opening_library.as_mut() else { return };
     let t = crate::theme::Tokens::get(ctx);
     let screen = ctx.content_rect();
