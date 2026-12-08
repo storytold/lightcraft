@@ -135,16 +135,19 @@ pub(crate) fn decode(bytes: &[u8], format: Format, opts: &DecodeOptions) -> Resu
         },
         keep_orientation: true,
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Bmp, bytes, &ic_opts).map_err(|e| match e {
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Bmp, bytes, &ic_opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(_) => Error::TooLarge(w as u64, h as u64),
         other => Error::Malformed(format, other.to_string()),
     })?;
     let (w, h) = (img.width(), img.height());
     let alpha = img.layout().has_alpha();
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
-    let buf = img.as_u8().ok_or_else(|| Error::Malformed(format, "expected 8-bit BMP samples".into()))?.to_vec();
-    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf: Buf::U8(buf), bit_depth: 8 };
-    finish(format, raw, Meta { icc: img.icc, ..Default::default() }, (w, h), opts)
+    if img.sample_type() != craft_image_codecs::SampleType::U8 {
+        return Err(Error::Malformed(format, "expected 8-bit BMP samples".into()));
+    }
+    let meta = Meta { icc: img.icc.take(), ..Default::default() };
+    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf: Buf::U8(img.into_data()), bit_depth: 8 };
+    finish(format, raw, meta, (w, h), opts)
 }
 
 fn decode_gif(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
