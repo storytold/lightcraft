@@ -186,6 +186,9 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// How the step's file moves treated each stem sidecar ([`rename::StemShares`]), reused by
+    /// its undo and redo (issue #4713).
+    pub(crate) stem_shares: rename::StemShares,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -839,7 +842,14 @@ impl Session {
             }
         }
         self.pending_log.push(fwd);
-        self.undo.push(UndoEntry { label: label.to_string(), op: inv, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() });
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: rename::StemShares::new(),
+        });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
@@ -965,14 +975,16 @@ impl Session {
         }
     }
 
-    /// Fold the last `n` undo steps into one (commands that commit step by step because each op
-    /// depends on the state the previous one left).
     /// How many undo steps were committed in this session so far: what a command that commits
     /// several steps compares before and after to merge them ([`Session::merge_undo`]).
     pub fn commits(&self) -> u64 {
         self.commits
     }
 
+    /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
+    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
+    /// ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
@@ -982,6 +994,7 @@ impl Session {
         if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
             return;
         }
+        let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
@@ -990,7 +1003,56 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares,
         });
+    }
+
+    /// The stem shares of the undo steps `steps` (oldest first) merged into one (issue #4713), or `None` when one step
+    /// can't stand for them. The merged step moves each photo once, between its path now and its path before the first
+    /// of the steps that moved it. That move must treat the photo's sidecars as the steps did one after the other, each
+    /// with the decision it took for that photo (read from that step alone: another photo's step can have moved between
+    /// the same two paths): which packet it owned where it started, and where each went ([`rename::chain_share`], which
+    /// also looks at the sidecars on `fs` now). A photo whose moves no single move can stand for, or whose moves were
+    /// decided by some of the steps and not by others, keeps the steps apart. A photo none of the steps decided for
+    /// is decided by the library when the merged step is undone, as before.
+    fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[UndoEntry]) -> Option<rename::StemShares> {
+        // per photo: its path before each step that sets it, in order
+        let mut paths: std::collections::HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
+        for (i, step) in steps.iter().enumerate() {
+            for (id, before) in rename::file_sources(&step.op) {
+                paths.entry(id).or_default().push((i, before));
+            }
+        }
+        let mut shares = rename::StemShares::new();
+        for (id, befores) in paths {
+            let Some(lightcraft_catalog::Source::File { path: now }) = self.catalog.photo(id).map(|p| p.source.clone()) else { continue };
+            let Some((_, start)) = befores.first() else { continue };
+            // The moves of the photo, in order, each with where it took the photo and its decision (a step that left the
+            // photo where it was, a merged a → b → a, moved nothing).
+            let afters = befores.iter().skip(1).map(|(_, path)| path).chain(std::iter::once(&now));
+            let mut chain: Vec<(String, rename::StemShare)> = Vec::new();
+            let mut undecided = false;
+            for ((i, before), after) in befores.iter().zip(afters) {
+                if before == after {
+                    continue;
+                }
+                match steps.get(*i).and_then(|step| rename::share_of(&step.stem_shares, before, after)) {
+                    Some(share) => chain.push((after.clone(), share)),
+                    None => undecided = true,
+                }
+            }
+            if undecided {
+                if chain.is_empty() {
+                    continue;
+                }
+                return None;
+            }
+            if let Some(share) = rename::chain_share(fs, start, &chain)? {
+                // (the merged step's move is the first rename's: from where the photo started to where it is now)
+                shares.insert((start.clone(), now), share);
+            }
+        }
+        Some(shares)
     }
 
     /// Where things stand before a command commits a step it may have to take back if it then fails
@@ -1115,6 +1177,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1134,7 +1197,14 @@ impl Session {
             }
             op => Op::Batch { ops: std::iter::once(op).chain(std::mem::take(&mut e.retry_inverse)).collect() },
         };
-        Some(UndoEntry { label: e.label.clone(), op, folder: None, retry_inverse: Vec::new(), retry_sidecars: Vec::new() })
+        Some(UndoEntry {
+            label: e.label.clone(),
+            op,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            stem_shares: e.stem_shares.clone(),
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1161,6 +1231,7 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            stem_shares: std::mem::take(&mut e.stem_shares),
         });
         Ok(e.label)
     }
@@ -1210,7 +1281,11 @@ impl Session {
             }
         };
         let moves = self.file_moves(op);
-        if let Err(mut e) = rename::move_all(fs, &moves) {
+        // The step's own decisions first; a move it has none for (an older step, or one merged
+        // from several renames of a photo) is decided by the library as it is now.
+        let mut shares = self.stem_shares(fs, &moves);
+        rename::overlay_shares(&mut shares, &entry.stem_shares);
+        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1246,7 +1321,7 @@ impl Session {
                     self.pending_log.push(entry.op.clone());
                 }
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all(fs, &back);
+                let moved_back = rename::move_all_shared(fs, &back, &shares);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {

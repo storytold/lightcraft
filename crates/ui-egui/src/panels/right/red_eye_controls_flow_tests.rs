@@ -803,7 +803,7 @@ fn red_eye_actual_parent_post_selection_immediate_enter_belongs_to_observed_catc
         expected_undo.push_str(", ");
     }
     expected_undo.push_str(&format!(
-        "UndoEntry {{ label: {:?}, op: {:?}, folder: None, retry_inverse: [], retry_sidecars: [] }}",
+        "UndoEntry {{ label: {:?}, op: {:?}, folder: None, retry_inverse: [], retry_sidecars: [], stem_shares: {{}} }}",
         "Catchlight", expected_inverse
     ));
     expected_undo.push(']');

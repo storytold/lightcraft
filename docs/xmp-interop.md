@@ -116,6 +116,18 @@ Files share a stem whatever the case of their paths and whichever separator spel
 hold `S:\Photos\2025\P6650.DNG` beside `S:/Photos\2025\P6650.JPG` (one from an import, one from a folder
 synchronization), and the two are still a pair, so the JPEG writes `P6650.JPG.xmp` (issue #4466).
 
+Rename Photos, Move to Folder and their undo and redo follow the same ownership. The file that owns the stem sidecar
+takes it along; the other file takes only its own `<file>.xmp` and leaves the stem sidecar where it is, so no copy of
+its sibling's packet appears under its new name, and the file left behind never finds a copy of the owner's packet
+beside it either (issue #4713). Only a file that is the one file of its stem in the library copies a stem sidecar
+that another file on disk (not in the library) still shares, rather than taking it from that file (issue #92).
+A file that owns its stem sidecar, or is the one file of its stem in the library, renamed or moved to a name where
+another library file ranks first for the stem sidecar (by the same order: a raw first, otherwise the first by file
+name, so a TIFF renamed `IMG_0002.tif` beside `IMG_0002.jpg` as much as beside `IMG_0002.CR3`) takes its packet
+under its own `<file>.xmp` name instead, so it neither lands in that file's sidecar nor is left behind when the photo
+is renamed again (copied, not taken, when another file on disk still shares it); undo moves it back to the stem
+sidecar.
+
 ## Face regions (MWG)
 
 LightCraft reads face, pet, focus and barcode regions in the Metadata Working Group's region schema
