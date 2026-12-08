@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app does this in the background when a library opens; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and refresh their source facts; virtual-copy metadata, develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
+        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app does this in the background when a library opens; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata, develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
         always,
         recheck
     )]
