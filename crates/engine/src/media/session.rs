@@ -615,9 +615,7 @@ impl crate::Session {
             if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
                 return;
             }
-            if !src.from_proxy
-                && let Some(info) = &src.info
-            {
+            if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
             }
             self.media.insert_source(r.photo, r.level, src.clone());
