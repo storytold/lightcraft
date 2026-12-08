@@ -1694,7 +1694,7 @@
   "Left": "Kairė",
   "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.": "Kairėje – standartinis (SDR) diapazonas iki SDR baltos spalvos. Dešinėje – HDR diapazonas; kiekviena juosta žymi vieną ekspozicijos žingsnį virš SDR baltos spalvos (oranžinė linija rodo HDR šviesumo rezervą). Įjungus HDR diapazono vizualizavimą, juostoms priskiriamos jo spalvos.",
   "Lens": "Objektyvas",
-  "Lens Blur": "Objektyvo suliejimas",
+  "Lens Blur": "Objektyvo neryškumas",
   "Lens Blur Brush Stroke": "Objektyvo suliejimo potėpis",
   "Lens Corrections": "Objektyvo korekcijos",
   "Lens Database Status": "Objektyvų duomenų bazės būsena",
