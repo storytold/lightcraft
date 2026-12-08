@@ -97,7 +97,7 @@
   "{n} photos opened for editing; each is stacked with its original": "Redaguoti atidaryta nuotraukų: {n}; kiekviena sugrupuota rietuvėje su originalu",
   "{n} preset{}": "Išankstinių nuostatų: {n}{0:.0}",
   "{n} raws can now be developed from their raw data": "Dabar galima ryškinti {n} RAW nuotraukų iš jų RAW duomenų",
-  "{n} selected photo{} · {pages} page{}": "Pasirinkta nuotraukų: {n} · puslapių: {pages}",
+  "{n} selected photo{} · {pages} page{}": "Pasirinkta nuotraukų: {n}{0:.0} · puslapių: {pages}{1:.0}",
   "{n} selected photos · {pages} pages": "Pasirinkta nuotraukų: {n} · puslapių: {pages}",
   "{n} similar photo{} · View ▸ Clear Filters to see all": "Panašių nuotraukų: {n}{0:.0} · norėdami matyti visas, pasirinkite Rodinys → Išvalyti filtrus",
   "{n} tasks are still running: {names}. Quitting stops them.": "Dar vykdomos {n} užduotys: {names}. Užvėrus programą jos bus sustabdytos.",
