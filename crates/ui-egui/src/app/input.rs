@@ -126,7 +126,22 @@ impl LightcraftApp {
     /// keeps that batch in flight until a completed UI pass consumed it. It never injects while
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.synthetic_frame = false;
+        self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
+        self.prepare_raw_input(ctx, raw);
+        // The framework routes Escape to its captured press or focused control and removes it
+        // from egui input. The app's drop targets must see that cancellation too, before a
+        // primary release in the same pass can commit a drop. Keep the key for the framework.
+        self.drop_cancel_requested |= self.ui.drag_active()
+            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
+        // retain clipboard events on the actual input egui gets for the shortcut pass.
+        crate::shortcuts::reserve_panel_tab(ctx, raw);
+        crate::shortcuts::note_clipboard(ctx, raw);
+    }
+
+    /// [`Self::raw_input_hook`] up to the clipboard events the shortcuts keep.
+    fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        super::shell::prepare(self, ctx);
         let file = |p: &String| (!p.is_empty()).then(|| std::path::PathBuf::from(p));
         if !self.drop_pending.is_empty() {
             raw.dropped_files = std::mem::take(&mut self.drop_pending)
@@ -184,10 +199,30 @@ impl LightcraftApp {
             self.synthetic_mods = egui::Modifiers::NONE;
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
-        if self.synthetic.is_empty() {
+        // What a synthetic pass changes in the fields naming a program Edit In starts is taken
+        // back (#2551), so the user's own typing there never shares a pass with a batch: the
+        // batch waits for the next one.
+        let user_edits_a_program = || {
+            crate::dialogs::settings::program_field_focused(ctx)
+                && raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+        };
+        if self.synthetic.is_empty() || user_edits_a_program() {
+            if !self.synthetic.is_empty() {
+                ctx.request_repaint();
+            }
+            crate::panels::edit::prepare_light_keys(self, ctx, raw);
+            crate::panels::edit::prepare_color_keys(self, ctx, raw);
             return;
         }
-        self.synthetic_frame = true;
         let pointer =
             |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. });
         let n = if pointer(&self.synthetic[0]) {
@@ -265,6 +300,8 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
+        crate::panels::edit::prepare_light_keys(self, ctx, raw);
+        crate::panels::edit::prepare_color_keys(self, ctx, raw);
     }
 }
 
