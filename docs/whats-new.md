@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Rights metadata per export
+- Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
+  terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
+  library (issue #5067). An Original export leaves the copied file's embedded metadata as it is and writes the
+  override only to its XMP sidecar. The creator also feeds the `{creator}` file-name token, and a TIFF
+  carries the override in its XMP only, not in the Artist and Copyright tags.
+
 ### A second 6, 7, 8 or 9 takes the colour label off
 - Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
   ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo

@@ -724,12 +724,19 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false)
+    sidecar_packet_with(p, cat, false, None)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info").
-pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool) -> String {
+/// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
+/// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
+/// copied original's own embedded metadata is unchanged.
+pub fn sidecar_packet_with(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -757,6 +764,9 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
         ..Default::default()
     };
     let mut meta = meta;
+    if let Some(r) = rights {
+        r.apply(&mut meta);
+    }
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
@@ -1862,6 +1872,18 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn export_rights_override_reaches_the_packet_only_when_given() {
+        let p = photo();
+        let cat = lightcraft_catalog::Catalog::new();
+        let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
+        let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
+        let plain = artist(&sidecar_packet(&p, &cat));
+        assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
     }
 
     #[test]
