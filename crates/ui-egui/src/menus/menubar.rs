@@ -666,7 +666,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                     "library.clearPreviews",
                     Value::Null,
                     "Discard Preview Cache",
-                    crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "library.clearPreviews"),
+                    crate::shortcuts::shortcut_of(app.ui.settings.profile(), &app.ui.settings.keymap, "library.clearPreviews"),
                     true,
                     None,
                 ),
@@ -809,7 +809,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 "view.maskOverlayMode",
                 Value::Null,
                 "Cycle Mask Overlay Mode",
-                crate::shortcuts::shortcut_of(keymap, "view.maskOverlayMode"),
+                crate::shortcuts::shortcut_of(app.ui.settings.profile(), keymap, "view.maskOverlayMode"),
                 true,
                 None,
             ));
@@ -823,7 +823,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 "view.maskOverlayColor",
                 Value::Null,
                 "Cycle Mask Overlay Color",
-                crate::shortcuts::shortcut_of(keymap, "view.maskOverlayColor"),
+                crate::shortcuts::shortcut_of(app.ui.settings.profile(), keymap, "view.maskOverlayColor"),
                 true,
                 None,
             ));

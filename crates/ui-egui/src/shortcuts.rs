@@ -325,13 +325,14 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// The framework's own window keys LightCraft's keymap gives to its commands: Classic's F6 hides the filmstrip, so
 /// the framework's pane move (F6 / Shift+F6) and menu-bar key (F10) are unbound wherever a LightCraft binding or
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
-pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
+pub(crate) fn framework_commands(profile: KeyProfile, keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
     use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand};
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
-            && (bindable().iter().any(|b| binding(keymap, b.id, b.default).and_then(parse) == chord)
-                || ALIASES.iter().any(|(alias, _, _)| parse(alias) == chord))
+            && (bindable().iter().any(|b| binding(profile, keymap, b.id, b.default).and_then(parse) == chord)
+                || ALIASES.iter().any(|(alias, _, _)| parse(alias) == chord)
+                || (profile == KeyProfile::Classic && CLASSIC_ALIASES.iter().any(|(alias, _, _)| parse(alias) == chord)))
     };
     let unbound: Vec<&'static str> = [(NavCommand::NextPane, "F6"), (NavCommand::PreviousPane, "Shift+F6"), (NavCommand::FocusMenuBar, "F10")]
         .into_iter()
