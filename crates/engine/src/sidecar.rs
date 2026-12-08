@@ -724,12 +724,19 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false)
+    sidecar_packet_with(p, cat, false, None)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info").
-pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool) -> String {
+/// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
+/// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
+/// copied original's own embedded metadata is unchanged.
+pub fn sidecar_packet_with(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -757,6 +764,9 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
         ..Default::default()
     };
     let mut meta = meta;
+    if let Some(r) = rights {
+        r.apply(&mut meta);
+    }
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
@@ -886,9 +896,31 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) ->
     Ok((fresh, false, Some(b)))
 }
 
-/// Key of the stem sidecar a file maps to (case-insensitive).
+/// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
+/// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
+/// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
+/// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
 fn stem_key(original: &str) -> String {
-    sidecar_path(original, SidecarNaming::Stem).to_string_lossy().to_lowercase()
+    sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
+}
+
+/// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
+/// somewhere, as a synchronization can write the root of a share with `/` and the rest with `\`). Only there is `\` a
+/// separator; a `//`-rooted path with no `\` has nothing to fold either way.
+fn windows_style(path: &str) -> bool {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) || (b.len() >= 2 && sep(b[0]) && sep(b[1]) && path.contains('\\'))
+}
+
+/// `path` with its separators written `/` when it is a Windows path ([`windows_style`]); as it is otherwise.
+fn separators_folded(path: &str) -> std::borrow::Cow<'_, str> {
+    if windows_style(path) && path.contains('\\') { path.replace('\\', "/").into() } else { path.into() }
+}
+
+/// Whether files `a` and `b` map to the same stem sidecar.
+pub(crate) fn same_stem(a: &str, b: &str) -> bool {
+    stem_key(a) == stem_key(b)
 }
 
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
@@ -905,16 +937,20 @@ fn plain_cut(original: &str) -> Option<usize> {
 }
 
 /// [`stem_key`] written into `key`, which is reused: nothing is allocated for a plain path
-/// ([`plain_cut`]). Any other shape goes the long way.
+/// ([`plain_cut`], of the path with its separators made `/`). Any other shape goes the long way.
 fn stem_key_into(key: &mut String, original: &str) {
     key.clear();
-    match plain_cut(original) {
+    key.push_str(&separators_folded(original));
+    match plain_cut(key) {
         Some(cut) => {
-            key.push_str(original.get(..cut).unwrap_or_default());
+            key.truncate(cut);
             key.make_ascii_lowercase();
             key.push_str(".xmp");
         }
-        None => key.push_str(&stem_key(original)),
+        None => {
+            key.clear();
+            key.push_str(&stem_key(original));
+        }
     }
 }
 
@@ -1027,7 +1063,18 @@ type Rank = (bool, String, u64);
 
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
-    (kind != MediaKind::Raw, path.to_lowercase(), id)
+    // folded as the stem key is, so a file ranks the same whichever way its path is spelled
+    (kind != MediaKind::Raw, separators_folded(path).to_lowercase(), id)
+}
+
+/// A file's identity for telling an arriving file from its own record: the path with its separators folded, and in a
+/// Windows path ([`windows_style`]) its drive letter's case too, as `C:` and `c:` are one drive there.
+fn identity_of(path: &str) -> String {
+    let mut id = separators_folded(path).into_owned();
+    if windows_style(&id) {
+        id[..1].make_ascii_lowercase();
+    }
+    id
 }
 
 /// Which photo owns each stem sidecar that several catalogued files map to (see
@@ -1091,6 +1138,12 @@ impl StemOwners {
         file_path(p).is_none_or(|path| self.0.get(&stem_key(path)).is_none_or(|owner| *owner == p.id))
     }
 
+    /// For photo `p` whose stem another catalogued file shares: whether `p` owns the stem sidecar.
+    /// `None` when no other catalogued file has its stem.
+    pub(crate) fn owns_shared(&self, p: &Photo) -> Option<bool> {
+        file_path(p).and_then(|path| self.0.get(&stem_key(path))).map(|owner| *owner == p.id)
+    }
+
     /// `naming` for photo `p`, except that a stem sidecar another file owns becomes Full.
     fn naming(&self, p: &Photo, naming: SidecarNaming) -> SidecarNaming {
         match (naming, file_path(p)) {
@@ -1119,11 +1172,22 @@ impl ImportStems {
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        ImportStems::for_moves(cat, incoming, &HashSet::new())
+    }
+
+    /// [`ImportStems::for_import`] for files that move: the library's files at the paths in `leaving`
+    /// (they move away in the same batch) are no rivals at the stems the files `incoming` arrive at.
+    pub(crate) fn for_moves<'a>(
+        cat: Option<&lightcraft_catalog::Catalog>,
+        incoming: impl Iterator<Item = (&'a str, MediaKind)>,
+        leaving: &HashSet<&str>,
+    ) -> ImportStems {
         // per stem: the best of the library's files, and the best arriving file with its path
         let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        let mut arriving_paths = HashSet::new();
+        // (the arriving paths as [`identity_of`]: a file's own record may spell them otherwise)
+        let mut arriving_paths: HashSet<String> = HashSet::new();
         for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(path);
+            arriving_paths.insert(identity_of(path));
             let e = best.entry(stem_key(path)).or_default();
             let rank = rank_of(path, kind, arriving as u64);
             if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
@@ -1133,10 +1197,15 @@ impl ImportStems {
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
-                // the arriving file's own record (a trashed photo imported again) is not a rival
-                let Some(path) = file_path(p).filter(|path| !arriving_paths.contains(*path)) else { continue };
+                // (a file that leaves the stem in the same batch is not a rival either)
+                let Some(path) = file_path(p).filter(|path| !leaving.contains(*path)) else { continue };
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
+                // the arriving file's own record (a trashed photo imported again) is not a rival,
+                // whichever separators and drive-letter case the record and the arriving path are spelled with
+                if arriving_paths.contains(&identity_of(path)) {
+                    continue;
+                }
                 let rank = rank_of(path, p.kind, p.id.0);
                 if e.0.as_ref().is_none_or(|b| rank < *b) {
                     e.0 = Some(rank);
@@ -1825,6 +1894,18 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn export_rights_override_reaches_the_packet_only_when_given() {
+        let p = photo();
+        let cat = lightcraft_catalog::Catalog::new();
+        let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
+        let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
+        let plain = artist(&sidecar_packet(&p, &cat));
+        assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
     }
 
     #[test]

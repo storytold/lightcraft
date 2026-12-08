@@ -5,7 +5,7 @@
 //! app, CLI, MCP and the web build share it; writing the file is the caller's job.
 
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, JxlOptions, NamedSpace, Samples, encode, icc};
-pub use lightcraft_codecs::{JxlEffort, TiffCompression};
+pub use lightcraft_codecs::{JxlEffort, PngCompression, TiffCompression};
 use lightcraft_meta::{DateTime, Gps, Metadata};
 pub use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -30,11 +30,11 @@ pub use encoding::{
     output_sharpen_deep, removes_location, srgb8_in,
 };
 pub use options::{
-    Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, SharpenAmount,
-    SharpenFor, builtin_presets,
+    Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
+    SharpenAmount, SharpenFor, builtin_presets,
 };
 pub use params::{
-    OPTION_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
+    OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
     apple_photos_unsupported,
 };
 #[cfg(test)]
@@ -83,11 +83,16 @@ pub struct ExportOptions {
     pub conflict: Conflict,
     /// TIFF compression.
     pub tiff_compression: TiffCompression,
+    /// PNG compression (zlib effort).
+    pub png_compression: PngCompression,
     /// DNG export: how the raw data is stored.
     pub dng_compression: DngCompression,
     pub metadata: MetadataPolicy,
     /// Strip GPS / location even when the policy would include it.
     pub remove_location: bool,
+    /// Rights metadata written into the exported files in place of the photo's own (issue #5067); the
+    /// catalogue and the sidecar are not changed. The creator also feeds `{creator}` in file names. `None` = the photo's values.
+    pub rights: Option<Box<RightsOverride>>,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL

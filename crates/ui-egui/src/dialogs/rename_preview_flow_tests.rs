@@ -163,41 +163,54 @@ impl Review {
         assert!(hit.interact_rect.contains(rect.center()), "{id} is clipped, not a click target");
         rect
     }
+    // Use the rendered frame: the worker can publish after this pass has already laid out the pending row.
+    fn painted_preview(&self) -> &'static str {
+        if self.painted.iter().any(|text| text == "Checking names…") {
+            "pending"
+        } else if self.ids.iter().all(|&photo| self.painted.iter().any(|text| text == self.originals(photo).0)) {
+            "rows painted"
+        } else {
+            "not visible"
+        }
+    }
     fn settle_target(&mut self, id: &str) {
+        self.settle_target_when(id, |review| review.painted_preview() != "pending");
+    }
+    fn settle_target_when(&mut self, id: &str, ready: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
         let mut previous = None;
         let mut stable = 0;
-        for _ in 0..32 {
+        while Instant::now() < deadline {
             self.frame(vec![]);
             let rect = self.visible(id);
             let hit = self.hits.iter().find(|(name, _)| name == id).unwrap().1.interact_rect;
             let geometry = (rect, hit);
-            if previous == Some(geometry) {
-                stable += 1;
-            } else {
+            if !ready(self) {
+                previous = None;
                 stable = 0;
+            } else {
+                stable = if previous == Some(geometry) { stable + 1 } else { 0 };
+                previous = Some(geometry);
+                if stable >= 2 {
+                    return;
+                }
             }
-            previous = Some(geometry);
-            if stable >= 2 {
-                return;
-            }
+            std::thread::yield_now();
         }
-        panic!("Rename target did not settle: {id}");
+        panic!(
+            "Rename target did not settle within 3 seconds: {id}, frame={}, pass={}, painted preview={}, stable comparisons={stable}, last settled candidate (rect, hit)={previous:?}",
+            self.tick,
+            self.pass_index,
+            self.painted_preview(),
+        );
     }
     fn click(&mut self, id: &str) {
         self.settle_target(id);
         let rect = self.visible(id);
         let at = rect.center();
-        // Observe what actually painted in this pass, not whether the planner published after it.
         let readback = |review: &Self, rect| {
             let hit = review.hits.iter().find(|(name, _)| name == id).unwrap().1;
-            let preview = if review.painted.iter().any(|text| text == "Checking names…") {
-                "pending"
-            } else if review.ids.iter().all(|&photo| review.painted.iter().any(|text| text == review.originals(photo).0)) {
-                "rows painted"
-            } else {
-                "not visible"
-            };
-            (review.tick, review.pass_index, rect, hit, review.rect("dialog:window"), preview, review.ctx.memory(|m| m.focused()))
+            (review.tick, review.pass_index, rect, hit, review.rect("dialog:window"), review.painted_preview(), review.ctx.memory(|m| m.focused()))
         };
         let mut previous = readback(self, rect);
         self.frame(vec![Event::PointerMoved(at)]);
@@ -372,7 +385,8 @@ fn rename_preview_arriving_during_a_template_click_keeps_the_target_under_the_po
     assert!(!crate::text_field::has_focus_id(&r.ctx, egui::Id::unique("rename-template")));
     let held: Rows = Arc::default();
     r.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rename-preview-rows"), (key, held.clone())));
-    r.settle_target(TEMPLATE);
+    // The test itself will publish after the press; wait for stable pending geometry, not rows.
+    r.settle_target_when(TEMPLATE, |review| review.painted_preview() == "pending");
     assert!(r.painted.iter().any(|text| text == "Checking names…"));
     let at = r.visible(TEMPLATE).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
