@@ -448,6 +448,26 @@ fn hostile_entries_are_never_dropped_without_a_copy() {
     assert_eq!(listed(&mut s).len(), 1, "nothing lives only in memory");
 }
 
+/// Given a library whose locations.json can't be read (which locations are private isn't known),
+/// When a placed photo is exported, Then it goes out without its location.
+#[test]
+fn exports_leave_out_the_location_while_private_locations_are_unknown() {
+    let files = ReadsTwice { reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2)), ..Default::default() };
+    files.files.set("locations.json", br#"{"version": 1, "locations": []}"#.to_vec());
+    let mut s = Session::new();
+    let stores = crate::library::LibraryStores {
+        dir: "locations-unknown".into(),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(files),
+        on_disk: false,
+    };
+    s.open_library_in(stores, true).unwrap();
+    let id = ids(&s, 1)[0];
+    place(&mut s, id, 48.86, 2.33);
+    let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 64, "height": 64}));
+    assert!(exported_gps(&mut s, id, &o).0.is_none(), "no location while private locations are unknown");
+}
+
 /// prefs.json unreadable at open is never written; a change that needs it (which photos' GPS is
 /// LightCraft's) is reported as unsaved rather than dropped silently, and closing still works
 /// (retrying can't help, so it doesn't hold the library open).
