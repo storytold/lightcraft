@@ -32,12 +32,17 @@ default = []
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime"]
 # SAM 3's vision backbone on the GPU (`sam3`); the engine's `sam` feature turns it on
 sam = ["dep:lightcraft-segment"]
+# `shared_device`, for other crates' tests: only ever turned on from [dev-dependencies] (it overrides
+# the switch that keeps the GPU off, so the app must not have it)
+test-support = []
 
 [dev-dependencies]
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 lightcraft-scenes = { workspace = true }
 lightcraft-raw = { workspace = true }
+# this crate's integration tests use `shared_device` too (tests/shared_device.rs)
+lightcraft-gpu = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # the SAM 3 backbone test and benchmark compare against the candle backbone

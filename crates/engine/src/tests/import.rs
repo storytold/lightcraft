@@ -750,30 +750,38 @@ fn a_cancelled_browse_stops_ordering_and_keeps_earlier_probes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Browsing a folder with its subfolders lists nothing inside the library's own folder (the
-/// import that follows would read it as photos), as the import's scan skips it.
+/// Browsing a folder with its subfolders lists nothing in the library's data folders (the import
+/// that follows would read its thumbnail cache as photos), as the import's scan skips them, and
+/// nothing of the library reached through a link. Photos kept in the library's folder itself (a
+/// library made in a folder of photos) are listed like any other folder's.
 #[test]
-fn browsing_with_subfolders_skips_the_librarys_own_folder() {
+fn browsing_with_subfolders_skips_the_librarys_data_folders() {
     let dir = temp_dir("browse-skip-lib");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
     write_png(&dir.join("a.png"), 1);
     write_png(&dir.join("lib").join("inside.png"), 2);
+    write_png(&dir.join("lib").join("thumbs").join("cached.png"), 4);
     let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
     let root = dir.to_string_lossy().to_string();
     let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
-    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
     assert_eq!(names(crate::import::browse_files(&input, &root, false).unwrap()), ["a.png"]);
-    // the library's folder chosen itself, with or without its subfolders
+    // the library's folder chosen itself, with or without its subfolders: its photos, not its data
     let lib = dir.join("lib").to_string_lossy().to_string();
-    assert!(crate::import::browse_files(&input, &lib, false).unwrap().is_empty());
-    assert!(crate::import::browse_files(&input, &lib, true).unwrap().is_empty());
-    // the library's folder by another name: through `..`, or a symlink to it
+    assert_eq!(names(crate::import::browse_files(&input, &lib, false).unwrap()), ["inside.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    // a data folder chosen itself
+    let thumbs = dir.join("lib").join("thumbs").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &thumbs, false).unwrap().is_empty(), "{thumbs}");
+    assert!(crate::import::browse_files(&input, &thumbs, true).unwrap().is_empty(), "{thumbs}");
+    // the library's folder through `..` is the same folder under its one spelling
     std::fs::create_dir_all(dir.join("other")).unwrap();
     let around = dir.join("other").join("..").join("lib").to_string_lossy().to_string();
-    assert!(crate::import::browse_files(&input, &around, false).unwrap().is_empty(), "{around}");
-    assert!(crate::import::browse_files(&input, &around, true).unwrap().is_empty(), "{around}");
+    assert_eq!(names(crate::import::browse_files(&input, &around, false).unwrap()), ["inside.png"], "{around}");
+    assert_eq!(names(crate::import::browse_files(&input, &around, true).unwrap()), ["inside.png"], "{around}");
+    // the library's folder through a symlink to it: another name for photos it knows by their own
     #[cfg(unix)]
     {
         let alias = dir.join("alias");
@@ -801,6 +809,58 @@ fn browsing_with_subfolders_skips_the_librarys_own_folder() {
     let missing = dir.join("not-there").to_string_lossy().to_string();
     assert!(crate::import::browse_files(&input, &missing, false).is_err());
     assert!(crate::import::browse_files(&input, &missing, true).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library opened under another spelling than the browsed folder's (through `..`, as a relative
+/// library folder is too): browsing with subfolders still lists the photos in the library's folder
+/// and still leaves out its data folders.
+#[test]
+fn browsing_with_subfolders_matches_a_library_named_through_dots() {
+    let dir = temp_dir("browse-lib-dots");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("other").join("..").join("lib"), false).unwrap();
+    write_png(&dir.join("a.png"), 1);
+    write_png(&dir.join("lib").join("inside.png"), 2);
+    write_png(&dir.join("lib").join("thumbs").join("cached.png"), 4);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let root = dir.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "inside.png"]);
+    let lib = dir.join("lib").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &lib, true).unwrap()), ["inside.png"]);
+    // a folder in a data folder that is not there is an error, not an empty listing
+    let gone = dir.join("lib").join("thumbs").join("gone").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &gone, false).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library made in a folder of photos (the Pictures folder itself): each folder of photos inside
+/// it lists its photos in Local, with and without subfolders, and its data folders stay empty
+/// (issue #4569).
+#[test]
+fn browsing_a_folder_of_photos_inside_the_library_lists_its_photos() {
+    let dir = temp_dir("browse-in-lib");
+    let pictures = dir.join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(pictures.clone(), false).unwrap();
+    write_png(&pictures.join("trip").join("a.png"), 1);
+    write_png(&pictures.join("trip").join("day 2").join("b.png"), 2);
+    write_png(&pictures.join("thumbs").join("cached.png"), 3);
+    let (input, _) = crate::import::ScanInput::new(&mut s, &[]);
+    let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+    let trip = pictures.join("trip").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &trip, false).unwrap()), ["a.png"]);
+    assert_eq!(names(crate::import::browse_files(&input, &trip, true).unwrap()), ["a.png", "b.png"]);
+    let day = pictures.join("trip").join("day 2").to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &day, false).unwrap()), ["b.png"]);
+    let root = pictures.to_string_lossy().to_string();
+    assert_eq!(names(crate::import::browse_files(&input, &root, true).unwrap()), ["a.png", "b.png"]);
+    let thumbs = pictures.join("thumbs").to_string_lossy().to_string();
+    assert!(crate::import::browse_files(&input, &thumbs, false).unwrap().is_empty(), "{thumbs}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4504,6 +4564,42 @@ fn session_with_raw_probe() -> Session {
     s
 }
 
+#[test]
+fn importing_denoise_settings_pins_the_default_and_keeps_an_explicit_sidecar_model() {
+    use lightcraft_catalog::{Photo, Source};
+    use lightcraft_develop::DenoiseModelPin;
+
+    let src = temp_dir("denoise-import-pins");
+    let mut s = session_with_raw_probe();
+    let default = s.denoise_assignment_pin();
+    let custom = DenoiseModelPin { id: "sidecar-model".into(), version: "2".into(), sha256: Some("a".repeat(64)) };
+    let preset = s.execute("preset.saveRecipe", &json!({"name":"RAW denoise","recipe":[{"id":"enhance.denoise","value":25}]})).unwrap();
+    s.import_defaults.raw_preset = Some(preset["id"].as_str().unwrap().to_string());
+
+    for (seed, saved) in [(1, None), (2, Some(custom.clone()))] {
+        let name = format!("raw-{seed}.png");
+        let path = src.join(&name);
+        write_png(&path, seed);
+        let mut source = Photo::new(PhotoId(1), Source::File { path: name.clone() }, &name, "DNG", 48, 32, CLOCK);
+        let edit = std::sync::Arc::make_mut(&mut source.develop);
+        edit.enhance.denoise = 65.0;
+        edit.enhance.denoise_on = Some(false);
+        edit.enhance.denoise_model = saved.clone();
+        std::fs::write(path.with_extension("xmp"), crate::sidecar::sidecar_packet(&source, &s.catalog)).unwrap();
+
+        let result = s.execute("library.import", &json!({"paths":[path],"local":true,"recipe":[{"id":"light.exposure","value":0.5}]})).unwrap();
+        assert_eq!(result["sidecars"], 1);
+        let p = s.catalog.photo(PhotoId(result["imported"][0].as_u64().unwrap())).unwrap();
+        let expected = saved.as_ref().unwrap_or(&default);
+        assert_eq!(p.develop.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.develop.enhance.denoise_on, Some(false));
+        assert_eq!(p.history.last().unwrap().settings.enhance.denoise_model.as_ref(), Some(expected));
+        assert_eq!(p.import_look.as_ref().unwrap().enhance.denoise_model.as_ref(), Some(&default));
+        assert!(p.untouched_local(), "the browse baseline must include the imported selections");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
 fn import_one(s: &mut Session, path: &Path, recipe: Value) -> lightcraft_catalog::PhotoId {
     let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()], "recipe": recipe})).unwrap();
     lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{path:?} not imported: {r}")))
@@ -4668,7 +4764,7 @@ fn saved_recipe_presets_get_distinct_ids_and_survive_reopening() {
 }
 
 /// Both commands are in the command list with their parameters documented, which is where the
-/// control channel, the CLI and MCP's `list_commands` read them.
+/// control channel, the CLI and MCP's `command_list` read them.
 #[test]
 fn the_recipe_commands_are_listed_with_their_parameters() {
     let s = Session::new();
