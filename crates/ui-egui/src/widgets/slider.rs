@@ -151,7 +151,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
             |set| {
                 set.wheel = Some(WheelScope::Directional);
                 // Lightroom's dense rows: the caption line and the track at the small control size
-                set.size = Some(craft::theme::ControlSize::Sm);
+                set.size = Some(craft::theme::ControlSize::Md);
             },
             |ui| {
                 egui::Frame::NONE
