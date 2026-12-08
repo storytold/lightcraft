@@ -5583,3 +5583,41 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_host_does_not_register_os_fallback_fonts() {
+    use craft::ui::fonts::{FontCandidates as _, SystemCandidates, on_demand_registered};
+    if SystemCandidates.files("Deva", None).is_empty() {
+        lightcraft_testkit::skip!(System, "no Devanagari system font installed on this host");
+        return;
+    }
+    let mut h = demo([1200.0, 760.0]);
+    assert!(h.app.headless_host);
+    h.app.ui.search = "नमस्ते दुनिया".into();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("नमस्ते")), "Hindi search text was painted");
+    assert!(on_demand_registered(&h.view.ctx).is_empty(), "headless hosts must not load OS fallback fonts");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_host_registers_os_fallback_font_for_hindi() {
+    use craft::ui::fonts::{FontCandidates as _, SystemCandidates, on_demand_registered};
+    if SystemCandidates.files("Deva", None).is_empty() {
+        lightcraft_testkit::skip!(System, "no Devanagari system font installed on this host");
+        return;
+    }
+    let mut h = demo([1200.0, 760.0]);
+    h.app.headless_host = false;
+    h.app.ui.search = "नमस्ते दुनिया".into();
+    for _ in 0..10 {
+        h.step();
+        if !on_demand_registered(&h.view.ctx).is_empty() {
+            break;
+        }
+    }
+    assert!(!on_demand_registered(&h.view.ctx).is_empty(), "desktop host registered an OS fallback face for Hindi");
+}
