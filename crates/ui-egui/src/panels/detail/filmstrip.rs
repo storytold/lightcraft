@@ -99,8 +99,14 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     continue;
                 }
                 let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
-                let failed = app.renderer.thumb(*id).is_none() && app.renderer.failure(Slot::Thumb(*id)).is_some();
-                crate::widgets::announce(&resp, film_spoken(app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str()), failed));
+                let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
+                let name = app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str());
+                let spoken = match failure {
+                    // not a failure: opening the photo downloads it
+                    Some(e) if crate::thumb::online_only(e) => film_spoken_online_only(name),
+                    other => film_spoken(name, other.is_some()),
+                };
+                crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
                 let state = app.session.selection.state_of(*id);
                 let p = ui.painter();
@@ -135,7 +141,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                         let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                         crate::thumb::paint_placeholder(p, ph, &t);
                         crate::panels::grid::selection_ring(p, &t, ph, state);
-                        (ph, app.renderer.failure(crate::render::Slot::Thumb(*id)).map(str::to_owned))
+                        (ph, app.renderer.thumb_failure(*id).map(str::to_owned))
                     };
                     let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                     let overlay = crate::thumb::Thumb {
@@ -191,6 +197,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
         },
     );
+}
+
+/// What a screen reader says for a filmstrip thumbnail whose original is online only (the cloud mark).
+pub(crate) fn film_spoken_online_only(file_name: &str) -> String {
+    let hint = crate::i18n::tr("Online only · no preview kept");
+    if file_name.is_empty() { hint.to_string() } else { format!("{file_name}, {hint}") }
 }
 
 /// What a screen reader says for a filmstrip thumbnail: the file, and why there is no picture
