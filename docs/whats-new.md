@@ -82,6 +82,12 @@
 
 ## 2026-12-01
 
+### LUT profiles move with their library
+- A library moved or restored to another folder lost its imported LUT profiles without a word: they were still listed
+  and set on their photos, but every render came out as if no profile were set. They are now found in the moved
+  library's Profiles folder, as camera profiles already were. A LUT profile whose file is gone stays in the list, and
+  choosing it says the file is missing instead of quietly rendering with no profile (#4902).
+
 ### A new preset no longer takes another preset's place
 - Create Preset could give a new preset the id of one already in the list once a preset had been deleted. The two
   then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
