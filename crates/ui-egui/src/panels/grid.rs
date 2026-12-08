@@ -372,7 +372,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let group_key = match app.session.source {
         lightcraft_engine::LibrarySource::RecentlyDeleted => None,
         lightcraft_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ => Some(app.session.sort.key),
+        // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
+        _ => Some(app.session.view_sort().key),
     };
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
@@ -990,10 +991,7 @@ struct CellView {
 
 /// The regular album the library shows: the one whose photos can be put in Custom Order.
 pub fn custom_order_album(app: &LightcraftApp) -> Option<lightcraft_catalog::AlbumId> {
-    match app.session.source {
-        lightcraft_engine::LibrarySource::Album(a) if app.session.catalog.has_custom_order(a) => Some(a),
-        _ => None,
-    }
+    app.session.custom_order_album()
 }
 
 /// Photos dragged over a thumbnail of a regular album: a line on the side they would land

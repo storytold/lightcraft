@@ -254,11 +254,15 @@ impl Review {
             ("IMG_0099.JPG", "JPG")
         }
     }
-    fn expected(&self, stems: Option<[&str; 2]>) -> Vec<RenamePlan> {
+    fn expected(&mut self, stems: Option<[&str; 2]>) -> Vec<RenamePlan> {
         // This references only fixture literals and the real selected ordering, never the production expander/planner.
-        self.app
-            .session
-            .selected()
+        // The selection is numbered in the grid's order, as `photo.rename` writes it, not the order it was picked in.
+        let selected = self.app.session.selected();
+        let shown = self.app.session.visible_cloned();
+        let mut ordered: Vec<PhotoId> = shown.into_iter().filter(|id| selected.contains(id)).collect();
+        let rest: Vec<PhotoId> = selected.iter().copied().filter(|id| !ordered.contains(id)).collect();
+        ordered.extend(rest);
+        ordered
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
@@ -316,19 +320,28 @@ impl Drop for Review {
 #[test]
 fn rename_actual_sdk_preset_start_preview_and_cancel_leave_catalog_sources_and_history_unchanged() {
     let mut r = Review::new();
-    let initial = r.preview(&r.expected(None), "initial-name");
+    let initial = {
+        let expected = r.expected(None);
+        r.preview(&expected, "initial-name")
+    };
     r.quiet_reuses(&initial);
     r.sdk("button:renamePreset-3", "ToggleButton");
     r.click("button:renamePreset-3");
     r.draft("Photo-{seq:3}", 5);
-    let preset = r.preview(&r.expected(Some(["Photo-005", "Photo-006"])), "custom-preset");
+    let preset = {
+        let expected = r.expected(Some(["Photo-005", "Photo-006"]));
+        r.preview(&expected, "custom-preset")
+    };
     assert_ne!(preset.0, initial.0);
     assert!(!Arc::ptr_eq(&preset.1, &initial.1));
     r.sdk("field:renameStart", "NumberField");
     r.replace("field:renameStart", "42");
     r.key(Key::Enter, Modifiers::NONE);
     r.draft("Photo-{seq:3}", 42); // Return commits Start, never confirms Rename.
-    let numbered = r.preview(&r.expected(Some(["Photo-042", "Photo-043"])), "typed-start");
+    let numbered = {
+        let expected = r.expected(Some(["Photo-042", "Photo-043"]));
+        r.preview(&expected, "typed-start")
+    };
     assert_ne!(numbered.0, preset.0);
     assert!(!Arc::ptr_eq(&numbered.1, &preset.1));
     r.quiet_reuses(&numbered);
@@ -340,7 +353,10 @@ fn rename_actual_native_selection_tag_warning_preview_and_cancel_never_apply_a_r
     let mut r = Review::new();
     r.replace(TEMPLATE, "Trip-{bogus}-{seq:3}");
     r.draft("Trip-{bogus}-{seq:3}", 5);
-    r.preview(&r.expected(Some(["Trip-{bogus}-005", "Trip-{bogus}-006"])), "unknown-tag-literal");
+    {
+        let expected = r.expected(Some(["Trip-{bogus}-005", "Trip-{bogus}-006"]));
+        r.preview(&expected, "unknown-tag-literal")
+    };
     let warning = "Unknown tag {bogus} stays as typed (see Tags)";
     assert!(r.painted.iter().any(|text| text == warning), "the actual unknown-tag warning was painted: {:?}", r.painted);
     r.sdk("button:renameTemplateTags", "Button");
@@ -352,7 +368,10 @@ fn rename_actual_native_selection_tag_warning_preview_and_cancel_never_apply_a_r
     r.select_all();
     r.click("button:renameTemplateTag-0");
     r.draft("{name}", 5);
-    let named = r.preview(&r.expected(None), "real-tag-selection-replacement");
+    let named = {
+        let expected = r.expected(None);
+        r.preview(&expected, "real-tag-selection-replacement")
+    };
     assert!(!r.painted.iter().any(|text| text == warning), "replacing the unknown template removes its real warning");
     r.quiet_reuses(&named);
     r.cancel();

@@ -351,3 +351,102 @@ fn a_drop_inside_an_expanded_stack_lands_after_it() {
     s.execute("album.orderPhotos", &json!({"ids": [o[0]], "before": o[1]})).unwrap();
     assert_eq!(shown(&mut s), o, "on its first photo, before it");
 }
+
+#[test]
+fn a_drop_named_on_an_album_not_shown_lands_before_the_photo() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    let o = shown(&mut s);
+    s.execute("stack.group", &json!({"ids": [o[1], o[2], o[3]], "top": o[1], "collapsed": false})).unwrap();
+    // another album shown, without the stack: the grid has no line to go by, so `before` is before that photo
+    let other = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": other, "ids": [o[4]]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": other})).unwrap();
+    let r = s.execute("album.orderPhotos", &json!({"album": a, "ids": [o[4]], "before": o[1]})).unwrap();
+    assert_eq!(order(&r), vec![o[0], o[4], o[1], o[2], o[3]]);
+}
+
+#[test]
+fn a_custom_order_left_over_groups_by_date_where_it_sorts_by_date() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "custom", "group": "day"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let left_over = s.execute("library.groups", &json!({})).unwrap();
+    assert!(left_over.as_array().is_some_and(|g| !g.is_empty()), "the capture-date order it falls back to has its day headers");
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({})).unwrap(), left_over);
+}
+
+#[test]
+fn a_custom_order_left_over_sorts_an_album_filter_by_date() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    // an order no date sort gives, either way
+    let mixed = vec![ids[2], ids[0], ids[4], ids[1], ids[3]];
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": mixed})).unwrap();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    // the album asked for through the filter bar, not opened: the menus say capture date, and so does the grid
+    s.execute("library.filter", &json!({"album": a})).unwrap();
+    let left_over = shown(&mut s);
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    assert_eq!(left_over, shown(&mut s));
+    assert_ne!(left_over, mixed);
+}
+
+#[test]
+fn a_collapsed_stack_stays_put_when_custom_order_starts_from_the_album_order() {
+    let mut s = Session::with_demo();
+    let mut p: Vec<u64> = s.visible_cloned().iter().take(5).map(|p| p.0).collect();
+    p.sort_by_key(|id| s.catalog.photo(PhotoId(*id)).and_then(|x| x.captured.clone()));
+    let a = s.execute("album.create", &json!({"name": "Story"})).unwrap()["id"].as_u64().unwrap();
+    // added out of date order: unfiltered by capture date, the album shows the order they were added in
+    let added = vec![p[3], p[1], p[4], p[0], p[2]];
+    for id in &added {
+        s.execute("album.addPhotos", &json!({"id": a, "ids": [id]})).unwrap();
+    }
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    s.execute("library.sort", &json!({"key": "captureDate", "ascending": true})).unwrap();
+    assert_eq!(shown(&mut s), added);
+    // a collapsed stack of the last two added; by date its hidden member p[0] comes just before p[1]
+    s.execute("stack.group", &json!({"ids": [p[0], p[2]], "top": p[2]})).unwrap();
+    let before = shown(&mut s);
+    assert_eq!(before, vec![p[3], p[1], p[4], p[2]]);
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(shown(&mut s), before, "the hidden photo is placed by the album's order, as the grid had it");
+}
+
+#[test]
+fn saving_the_order_an_album_already_has_is_no_undo_step() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    // no Custom Order saved yet: its order is the order the photos were added in
+    let o: Vec<u64> = s.catalog.album_photo_order(AlbumId(a)).iter().map(|p| p.0).collect();
+    let steps = s.undo.len();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": o})).unwrap();
+    assert_eq!(s.undo.len(), steps, "the order it has");
+    let empty = s.execute("album.create", &json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": empty})).unwrap();
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    let steps = s.undo.len();
+    s.execute("library.sort", &json!({"key": "custom"})).unwrap();
+    assert_eq!(s.undo.len(), steps, "an empty album has no order to save");
+}
+
+#[test]
+fn a_duplicate_goes_right_after_its_album_in_a_folder_ordered_by_hand() {
+    let mut s = Session::with_demo();
+    let f = s.execute("album.create", &json!({"name": "F", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let mk = |s: &mut Session, name: &str| s.execute("album.create", &json!({"name": name, "parent": f})).unwrap()["id"].as_u64().unwrap();
+    let (x, y, z) = (mk(&mut s, "X"), mk(&mut s, "Y"), mk(&mut s, "Z"));
+    // ordered by hand: Z, X, Y
+    s.execute("album.reorder", &json!({"id": z, "before": x})).unwrap();
+    let kids = |s: &Session| -> Vec<u64> { s.catalog.album_children(Some(AlbumId(f))).iter().map(|a| a.id.0).collect() };
+    assert_eq!(kids(&s), vec![z, x, y]);
+    let copy = s.execute("album.duplicate", &json!({"id": z})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(kids(&s), vec![z, copy, x, y]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s), vec![z, x, y], "one undo step");
+}

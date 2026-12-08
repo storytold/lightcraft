@@ -424,7 +424,7 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
     // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
     let in_album = crate::panels::grid::custom_order_album(app).is_some();
-    let shown_key = if cur.key == Custom && !in_album { CaptureDate } else { cur.key };
+    let shown_key = app.session.view_sort().key;
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),

@@ -378,9 +378,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     if s.sort.key != SortKey::Custom {
                         // no order of its own yet: it starts from what is shown now
+                        // (nothing to save when that is the order it has anyway, an empty album too)
                         if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
                             let order = shown_order(s, a);
-                            s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                            if order != s.catalog.album_photo_order(a) {
+                                s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                            }
                         }
                         ascending = bool_or(p, "ascending", true);
                     }
@@ -462,7 +465,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => s.sort.group,
                 };
                 let vis = s.visible_cloned();
-                Ok(serde_json::to_value(s.catalog.date_runs(&vis, s.sort.key, by)).unwrap_or_default())
+                Ok(serde_json::to_value(s.catalog.date_runs(&vis, s.view_sort().key, by)).unwrap_or_default())
             }
         ),
         // ---- selection
@@ -959,12 +962,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let folder = bool_or(p, "folder", false);
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
-                let (mut photos, skipped) = if !folder && bool_or(p, "addSelected", false) { album_targets(s, s.selected()) } else { (vec![], 0) };
+                let (photos, skipped) = if !folder && bool_or(p, "addSelected", false) { album_targets(s, s.selected()) } else { (vec![], 0) };
                 // in the order they are shown (a Custom Order or sort carries over), not selection order
-                if photos.len() > 1 {
-                    let pos: std::collections::HashMap<PhotoId, usize> = s.visible().iter().enumerate().map(|(i, p)| (*p, i)).collect();
-                    photos.sort_by_key(|p| pos.get(p).copied().unwrap_or(usize::MAX));
-                }
+                let photos = s.in_shown_order(photos);
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
                 // a descending Custom Order is shown reversed: the new album keeps the shown order by saving it forward
@@ -985,7 +985,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Album",
             [],
             None,
-            "{id, name?} — a new regular album beside it with the same photos and Custom Order (a second order of the same photos) → {id}",
+            "{id, name?} — a new regular album with the same photos and Custom Order (a second order of the same photos), in the same folder: right after it when the folder is ordered by hand, else where its name sorts → {id}",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
@@ -998,6 +998,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{} copy", a.name));
                 let new = s.catalog.alloc_album_id();
                 let photo_order = s.catalog.album_photo_order(id);
+                // in a folder ordered by hand the copy takes the place right after the album, the later ones
+                // moving down one (listed by name, it goes where its name sorts)
+                let mut places = Vec::new();
+                let mut order = None;
+                if s.catalog.album_children_are_ordered(a.parent) {
+                    let mut siblings: Vec<AlbumId> = s.catalog.album_children(a.parent).iter().map(|x| x.id).collect();
+                    let at = siblings.iter().position(|x| *x == id).map_or(siblings.len(), |i| i + 1);
+                    siblings.insert(at, new);
+                    for (i, sib) in siblings.iter().enumerate() {
+                        let want = u32::try_from(i).ok();
+                        if *sib == new {
+                            order = want;
+                        } else if s.catalog.album(*sib).and_then(|x| x.order) != want {
+                            places.push(Op::SetAlbumOrder { id: *sib, order: want });
+                        }
+                    }
+                }
                 let album = Album {
                     id: new,
                     name,
@@ -1007,10 +1024,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     cover: a.cover,
                     smart: None,
                     quick: false,
-                    order: None,
+                    order,
                     photo_order,
                 };
-                s.commit("Duplicate Album", Op::AddAlbum { album })?;
+                let op = if places.is_empty() {
+                    Op::AddAlbum { album }
+                } else {
+                    Op::Batch { ops: std::iter::once(Op::AddAlbum { album }).chain(places).collect() }
+                };
+                s.commit("Duplicate Album", op)?;
                 Ok(json!({"id": new.0}))
             }
         ),
@@ -1296,7 +1318,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "album.moveEarlier",
                 "Move Earlier in Album",
                 ["View", "Sort"],
-                Some("Cmd+Alt+Left"),
+                Some("Cmd+Shift+Left"),
                 "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
                 in_custom_album,
                 |s, p| move_step(s, p, false)
@@ -1308,7 +1330,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "album.moveLater",
                 "Move Later in Album",
                 ["View", "Sort"],
-                Some("Cmd+Alt+Right"),
+                Some("Cmd+Shift+Right"),
                 "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
                 in_custom_album,
                 |s, p| move_step(s, p, true)
