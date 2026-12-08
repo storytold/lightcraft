@@ -508,7 +508,9 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
     // editing: the next photos are decoded and kept, ready for their edits (their view render is not
     // what is wanted, and a cached one would leave the photo undecoded)
     let develop = mode == lightcraft_engine::prep::Mode::Develop;
-    if ahead == 0 { return; }
+    if ahead == 0 {
+        return;
+    }
     let (_, ids) = app.session.visible_shared();
     let Some(i) = ids.iter().position(|p| *p == id) else { return };
     let mut targets = app.look_ahead.targets_n(&ids, i, ahead, BEHIND);
