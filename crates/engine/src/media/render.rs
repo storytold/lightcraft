@@ -530,13 +530,17 @@ impl RenderJob {
                 let missing_denoise = self.settings.denoise_amount() > 0.0
                     && source.denoised.is_none()
                     && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                // A Smart Preview used after a failed original read can use different
+                // color facts. The job's keys were reserved for the original.
+                let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
+                let can_keep = !missing_denoise && !proxy_fallback;
                 if let Some((cache, key)) = &self.cache
-                    && !missing_denoise
+                    && can_keep
                 {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
-                    && !missing_denoise
+                    && can_keep
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {

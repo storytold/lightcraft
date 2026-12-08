@@ -189,6 +189,36 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+    let path = dir.join("sample.lcsp");
+    let image = Rgb32f::new(64, 64);
+    std::fs::write(&path, crate::smart::encode(&image, None).unwrap()).unwrap();
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let mut job = s.loupe_job(id, 64, 64, true).unwrap();
+    job.cache = s.thumb_job(id, 64).unwrap().cache;
+    job.source = SourceRef::File {
+        path: dir.join("offline.raw").to_string_lossy().into(),
+        max_edge: 64,
+        loader: None,
+        fallback: Some(path),
+        denoise: None,
+        camera_profile: None,
+        outliers: false,
+        reduced: None,
+    };
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    let result = job.run();
+    assert!(result.rendered.is_ok());
+    assert!(result.loaded.unwrap().from_proxy);
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
+}
+
 #[test]
 fn budget_evicts_least_recently_used_across_caches() {
     let img = |w: usize| Arc::new(Rgb32f::new(w, w));
