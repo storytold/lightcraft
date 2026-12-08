@@ -1189,6 +1189,34 @@ fn dng_profile_look_is_applied() {
     assert!((mean(&dim) / mean(&before) - 0.5).abs() < 0.02, "{} vs {}", mean(&dim), mean(&before));
 }
 
+/// Process V17 takes Lightroom's tone chain for Apple ProRAW only: an Apple DNG with a profile
+/// curve carries it as `proraw` (besides the camera tone earlier processes use); any other
+/// camera's DNG, or an Apple one without the curve, has none and renders as before.
+#[test]
+fn only_apple_proraw_takes_lightrooms_tone() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_raw::profile::{ProfileLook, ToneCurve};
+    let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.color.profile = ProfileLook { tone_curve: ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.3, 1.0, 1.0]), ..Default::default() };
+    let load = |raw: &lightcraft_raw::RawImage, make: &str| {
+        let mut raw = raw.clone();
+        raw.metadata.make = Some(make.into());
+        load_bytes(&lightcraft_raw::write_dng(&raw, &Default::default()).unwrap(), 64).unwrap().1
+    };
+    let at = |p: Process| DevelopSettings { process: p.version(), ..DevelopSettings::for_raw(5200.0, 4.0) };
+    let apple = load(&raw, " Apple ");
+    let tone = apple.proraw.as_deref().expect("an Apple DNG's profile curve feeds Lightroom's chain");
+    assert!((tone.apply(0.18) - 0.3).abs() < 0.01, "{}", tone.apply(0.18));
+    assert!(apple.camera_tone.is_some(), "earlier processes keep the camera curve");
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V17), &apple).is_some());
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V8), &apple).is_none());
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V16), &apple).is_none());
+    let other = load(&raw, "Canon");
+    assert!(other.proraw.is_none() && other.camera_tone.is_some());
+    raw.color.profile = ProfileLook::default();
+    assert!(load(&raw, "Apple").proraw.is_none(), "no profile curve, no chain");
+}
+
 /// Corrections used while fitting a DNG's preview must not be baked into its editable source.
 /// The pipeline applies them once from SourceInfo, and a file-defined tone stays authoritative.
 #[test]
@@ -1861,6 +1889,7 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+    assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
@@ -2276,4 +2305,15 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     assert_eq!(at(Process::V4, 1.0), 255.0, "V4 is frozen");
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
+}
+
+/// `std::time::Instant::now()` panics on wasm32-unknown-unknown ("time not implemented on this platform"), and the
+/// web build develops every raw through these loaders: the hot-pixel timer in `load.rs` (on for newly imported raws)
+/// made raws fail there with `RuntimeError: unreachable`, after showing the camera preview. No CI job runs tests on
+/// wasm32, so this reads the sources instead.
+#[test]
+fn raw_loaders_read_the_clock_through_web_time() {
+    for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
+        assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
+    }
 }
