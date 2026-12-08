@@ -82,7 +82,7 @@ USAGE:
       Options:
         --demo            the procedural demo library (default unless --library or FILES)
         --library DIR     open (or create) a LightCraft library
-        --script FILE     JSON-lines control-protocol requests (docs/control-protocol.md), one
+        --script FILE|-   JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
                           OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
@@ -609,6 +609,23 @@ fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, String> {
     if direct { b.call(&s.id, s.params.clone()) } else { b.call("engine.execute", json!({"command": s.id, "params": s.params})) }
 }
 
+fn read_script(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+fn script_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.trim_start_matches('\u{feff}').lines().enumerate().filter_map(|(n, line)| {
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#') && !line.starts_with("//")).then_some((n, line))
+    })
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut connect: Option<String> = None;
     let mut demo = false;
@@ -642,16 +659,8 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let mut steps = parse_steps(&args[i..])?;
     if let Some(path) = &script {
-        let text = if path == "-" {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
-            s
-        } else {
-            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
-        };
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
+        let text = read_script(path)?;
+        for (n, line) in script_lines(&text) {
             let v: Value = serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", n + 1))?;
             // `{"command": id, "params": …}` or a control request `{"method": m, "params": …}`
             let id = v
@@ -993,18 +1002,16 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     // on (like `run --keep-going`), but the exit status reports it — CI judges by exit status.
     let mut failed = 0usize;
     if let Some(script) = &script {
-        let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let text = read_script(script)?;
         let mut out = std::io::stdout().lock();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                continue;
-            }
+        for (n, line) in script_lines(&text) {
             let msg: Value = serde_json::from_str(line).map_err(|e| format!("{script}:{}: {e}", n + 1))?;
             let id = msg.get("id").cloned().unwrap_or(json!(n + 1));
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let method = msg
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{script}:{}: snapshot needs a control-protocol `method`; use `engine.execute` for a catalog command", n + 1))?
+                .to_string();
             let mut params = msg.get("params").cloned().unwrap_or(json!({}));
             let ts = Instant::now();
             let mut reply = match method.as_str() {
