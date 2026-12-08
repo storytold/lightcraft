@@ -834,13 +834,12 @@ fn main() -> eframe::Result {
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         #[cfg(all(unix, not(target_os = "macos")))]
-        if display == hdr_display::UnixDisplay::WaylandWithX11Fallback
-            && matches!(e, eframe::Error::WinitEventLoop(winit::error::EventLoopError::Os(_)))
+        if display.retry_on_x11(e)
             && let Ok(exe) = std::env::current_exe()
         {
             use std::os::unix::process::CommandExt as _;
             // winit permits only one event loop per process. Keep the renderer and arguments for the X11 attempt.
-            log::warn!("Wayland could not open the event loop ({e}). Retrying on X11.");
+            log::warn!("Wayland could not start the window ({e}). Retrying on X11.");
             win_files.clear_start_marker();
             finish();
             let error = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("LIGHTCRAFT_WAYLAND", "0").exec();

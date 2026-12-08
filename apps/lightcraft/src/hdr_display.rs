@@ -62,6 +62,32 @@ pub fn unix_display(x11: bool, wayland: bool, preference: Option<&str>, renderer
     }
 }
 
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+impl UnixDisplay {
+    pub fn retry_on_x11(self, error: &eframe::Error) -> bool {
+        use eframe::egui_wgpu::WgpuError;
+        if self != Self::WaylandWithX11Fallback {
+            return false;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if matches!(error, eframe::Error::WinitEventLoop(winit::error::EventLoopError::Os(_))) {
+            return true;
+        }
+        matches!(
+            error,
+            eframe::Error::Winit(_)
+                | eframe::Error::Wgpu(
+                    WgpuError::RequestAdapterError(_)
+                        | WgpuError::CustomNativeAdapterSelectionError(_)
+                        | WgpuError::NoSurfaceFormatsAvailable
+                        | WgpuError::CreateSurfaceError(_)
+                        | WgpuError::ConfigureSurface(_)
+                        | WgpuError::HandleError(_)
+                )
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +140,19 @@ mod tests {
         assert_eq!(unix_display(true, true, Some("1"), Glow, false), Wayland);
         assert_eq!(unix_display(true, true, Some("0"), vulkan, true), X11);
         assert_eq!(unix_display(false, true, Some("0"), vulkan, true), Default);
+    }
+
+    #[test]
+    fn automatic_wayland_retries_surface_failures_on_x11() {
+        use eframe::egui_wgpu::WgpuError;
+        let no_surface = eframe::Error::Wgpu(WgpuError::NoSurfaceFormatsAvailable);
+        assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_surface));
+        let no_adapter = eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError("no compatible adapter".into()));
+        assert!(UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&no_adapter));
+        for display in [UnixDisplay::Wayland, UnixDisplay::X11, UnixDisplay::Default] {
+            assert!(!display.retry_on_x11(&no_surface));
+        }
+        assert!(!UnixDisplay::WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into())));
     }
 
     #[test]
