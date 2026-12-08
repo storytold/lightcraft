@@ -208,6 +208,8 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) if v.as_str() == Some("view") => {
             let f = s.people_filter();
+            // "in the last…" rules count back from the session clock, as the view's do
+            lightcraft_catalog::rules::set_now(Some((s.clock)()));
             // the default filter lets the whole library through, as no scope does
             (f != lightcraft_catalog::Filter::default()).then(|| s.catalog.query(&f, &lightcraft_catalog::Sort::default()).into_iter().collect())
         }

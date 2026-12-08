@@ -181,3 +181,29 @@ fn a_selection_out_of_the_new_scope_is_not_named() {
     assert!(regions.iter().all(|r| r.name.is_none()), "the face out of scope was not named: {regions:?}");
     assert!(h.app.ui.unnamed_selected.is_empty(), "and it is no longer selected");
 }
+
+/// Review of #2640: with an "in the last N days" filter the People view moves on with the clock as the grid does. A
+/// photo that falls out of the span takes its person's card and its unnamed face with it, with no edit to the library
+/// (the cards and the unnamed list were kept by the scope alone, which said nothing of the minute).
+#[test]
+fn an_in_the_last_filter_follows_the_clock_in_the_people_view() {
+    let mut h = demo();
+    let id = h.app.session.catalog.photos().map(|p| p.id).next().unwrap();
+    set_faces(&mut h, id, vec![face(0.1, Some("Jane Doe")), face(0.5, None)]);
+    let captured = h.app.session.catalog.photo(id).unwrap().captured.clone().unwrap();
+    let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+    let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+    let clock = now.clone();
+    h.app.session.clock = Box::new(move || clock.lock().unwrap().clone());
+    exec(&mut h, "library.filter", json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}}));
+    exec(&mut h, "view.people", json!({}));
+    let unnamed = format!("unnamed-face:{}:1", id.0);
+    assert!(shows(&mut h, "person:Jane Doe") && shows(&mut h, &unnamed), "the photo is within the day");
+    let revision = h.app.session.catalog.revision;
+    *now.lock().unwrap() = at(25);
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.revision, revision, "only the clock moved");
+    assert!(!shows(&mut h, "person:Jane Doe"), "the person's card left with the photo");
+    assert!(!shows(&mut h, &unnamed), "and so did the unnamed face");
+}

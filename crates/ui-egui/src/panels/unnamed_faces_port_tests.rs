@@ -47,7 +47,7 @@ impl Panel {
                 })
                 .collect(),
         };
-        let scope = crate::people_scope(&app.session);
+        let scope = app.caches.people_scope(&app.session);
         app.caches.unnamed = Some((app.session.catalog.revision, scope, app.caches.faces_indexed, 0.0, Arc::new(list.clone())));
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);

@@ -64,7 +64,7 @@ pub fn parse(v: &Value) -> Unnamed {
 /// the view changed, or (while the scan runs and learns more faces) at most every few seconds, since putting look-alikes
 /// together looks at every pair.
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
-    let (rev, scope, indexed) = (app.session.catalog.revision, crate::people_scope(&app.session), app.caches.faces_indexed);
+    let (rev, scope, indexed) = (app.session.catalog.revision, app.caches.people_scope(&app.session), app.caches.faces_indexed);
     if let Some((r, k, i, at, list)) = &app.caches.unnamed
         && *r == rev
         && *k == scope

@@ -49,13 +49,6 @@ pub struct RulesView {
     pub albums: Vec<album_picker::AlbumEntry>,
 }
 
-/// What the People view lists people and unnamed faces from, as a cache key: the source, the folder it shows and the
-/// filter bar (its person aside), read from the session without looking through the library.
-pub(crate) fn people_scope(s: &lightcraft_engine::Session) -> String {
-    let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
-    format!("{:?}|{:?}|{:?}|{filter:?}", s.source, s.browse, s.library_folder)
-}
-
 pub(crate) fn key_of(parts: impl std::hash::Hash) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     BuildHasherDefault::<DefaultHasher>::default().hash_one(parts)
@@ -186,15 +179,35 @@ impl Caches {
             }
         }
     }
+    /// What the People view lists people and unnamed faces from, as a cache key: the source, the folder it shows, the
+    /// filter bar (its person aside) and, when an "in the last…" rule is among them, the session clock's minute. Whether
+    /// such a rule is there is worked out again only when the rest of the key or the library changes.
+    pub(crate) fn people_scope(&mut self, s: &lightcraft_engine::Session) -> String {
+        let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
+        let base = format!("{:?}|{:?}|{:?}|{filter:?}", s.source, s.browse, s.library_folder);
+        let clocked = match &self.people_clocked {
+            Some((r, b, c)) if *r == s.catalog.revision && *b == base => *c,
+            _ => {
+                let c = s.people_depends_on_clock();
+                self.people_clocked = Some((s.catalog.revision, base.clone(), c));
+                c
+            }
+        };
+        if !clocked {
+            return base;
+        }
+        let now = (s.clock)();
+        format!("{base}|{}", now.get(..16).unwrap_or(&now))
+    }
     /// The people named on faces among the photos the view shows (its source and filter bar, the
     /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
     pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = people_scope(s);
+        let key = self.people_scope(s);
         match &self.people {
             Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
             _ => {
                 // (asked only when something changed: Recently Added looks through the library for its start)
-                let t = std::sync::Arc::new(s.catalog.people_in(&s.people_filter()));
+                let t = std::sync::Arc::new(s.people_in_view());
                 self.people = Some((s.catalog.revision, key, t.clone()));
                 t
             }
