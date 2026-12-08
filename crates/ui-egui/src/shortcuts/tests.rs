@@ -361,6 +361,65 @@ fn color_label_actions_show_feedback_only_after_success() {
     assert!(h.app.ui.toast.is_none(), "failed actions must not announce success");
 }
 
+/// A second press of a colour label key takes the label off, as in Lightroom and as the Info panel's
+/// colour circles do (#3081), and so does Photo ▸ Set Color Label's item for the colour the photo has.
+/// The active photo decides, and the selection follows it. Shift+6-9 (label and go on) still sets.
+#[test]
+fn a_second_press_of_a_label_key_takes_the_label_off() {
+    use lightcraft_catalog::{ColorLabel, PhotoId};
+    let label = |h: &crate::headless::Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().label;
+    let mut h = library();
+    key(&mut h, "6", false);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    key(&mut h, "6", false);
+    assert_eq!(label(&h, 1), None, "the second press takes it off");
+    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Color label cleared"));
+    key(&mut h, "6", false);
+    key(&mut h, "7", false);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Yellow), "another colour replaces it");
+
+    // several photos: the active photo's label decides for all of them
+    h.app.session.execute("photo.label", &json!({"ids": [1], "label": "red"})).unwrap();
+    h.app.session.execute("photo.label", &json!({"ids": [2], "label": "blue"})).unwrap();
+    h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    key(&mut h, "6", false);
+    assert_eq!((label(&h, 1), label(&h, 2)), (Some(ColorLabel::Red), Some(ColorLabel::Red)), "the active photo wasn't red: both are");
+    key(&mut h, "6", false);
+    assert_eq!((label(&h, 1), label(&h, 2)), (None, None), "the active photo was red: both lose it");
+
+    // the menu's Red item, as a click or (on macOS) the 6 key runs it
+    h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
+    fn red(h: &crate::headless::Headless) -> serde_json::Value {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let mut stack: Vec<crate::menubar::MenuNode> = bar.into_iter().flat_map(|(_, v)| v).collect();
+        while let Some(n) = stack.pop() {
+            match n {
+                crate::menubar::MenuNode::Item { id, params, shortcut, .. } if id == "photo.label" && shortcut.as_deref() == Some("6") => {
+                    return params;
+                }
+                crate::menubar::MenuNode::Submenu { children, .. } => stack.extend(children),
+                _ => {}
+            }
+        }
+        panic!("Photo ▸ Set Color Label ▸ Red")
+    }
+    let params = red(&h);
+    crate::menubar::run_item(&mut h.app, "photo.label", params).unwrap();
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    let params = red(&h);
+    crate::menubar::run_item(&mut h.app, "photo.label", params).unwrap();
+    assert_eq!(label(&h, 1), None, "the menu's Red takes red off");
+    // the command itself still sets, whatever the photo has
+    h.app.run("photo.label", json!({"label": "red"})).unwrap();
+    h.app.run("photo.label", json!({"label": "red"})).unwrap();
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+
+    // Shift+6 labels and goes on, without taking the label off
+    key(&mut h, "6", true);
+    assert_eq!(label(&h, 1), Some(ColorLabel::Red));
+    assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+}
+
 #[test]
 fn shifted_number_punctuation_rates_and_advances() {
     use lightcraft_catalog::PhotoId;
