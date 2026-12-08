@@ -5,6 +5,7 @@
 //! `edit.*` (undo/redo), and queries (`catalog.query`, `photo.inspect`, `develop.get`…).
 
 mod activity;
+mod aidefringe;
 mod before;
 pub(crate) mod browse;
 mod color;
@@ -28,6 +29,7 @@ pub mod lens_refresh;
 pub mod library;
 pub mod lut_profiles;
 pub mod manage;
+pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
 mod masks;
@@ -72,6 +74,11 @@ pub struct CommandSpec {
     /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
+    /// The command itself makes no edit to the catalog, settings, files, or clipboard and does not
+    /// start or change a background task. Internal caches may refresh (the view cache, the device
+    /// list). Calling it can still advance work already queued by the app, such as retrying an
+    /// earlier save. Set by `cmd!(read …)`; `journal: false` alone does not imply it.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,6 +89,8 @@ pub struct CommandInfo {
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
     pub enabled: bool,
+    /// See [`CommandSpec::read_only`].
+    pub read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
 }
@@ -96,6 +105,7 @@ impl CommandSpec {
             shortcut: self.shortcut,
             params: self.params,
             enabled: e.is_ok(),
+            read_only: self.read_only,
             disabled_reason: e.err(),
         }
     }
@@ -133,10 +143,13 @@ pub fn has_clipboard(s: &Session) -> std::result::Result<(), String> {
 
 macro_rules! cmd {
     ($id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
-        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: true, explicit_targets: false }
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: true, explicit_targets: false, read_only: false }
     };
     (query $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
-        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: false, explicit_targets: false }
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: false, explicit_targets: false, read_only: false }
+    };
+    (read $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
+        $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: false, explicit_targets: false, read_only: true }
     };
 }
 pub(crate) use cmd;
@@ -175,10 +188,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());
         v.extend(sync::specs());
+        v.extend(map::specs());
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
         v.extend(denoise::specs());
+        v.extend(aidefringe::specs());
         v.extend(face_models::specs());
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
