@@ -1007,12 +1007,17 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
 /// between photos, and the full render replaces them in place). Returns what it drew.
 fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot: Slot, r: Rect, clip: Rect) -> &'static str {
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
-    let stand_in = stand_in_shows(app, id, slot);
     let (tex, what) = if let Some(t) = mine(slot) {
         (t, "render")
-    } else if let Some(t) = mine(Slot::Preview).filter(|_| stand_in) {
+    } else if slot == Slot::Before {
+        // (only once there is no Before render: the loaded path compares no settings)
+        match before_stand_in(app, id) {
+            Some(t) => (t, "thumb"),
+            None => return "none",
+        }
+    } else if let Some(t) = mine(Slot::Preview) {
         (t, t.quick.map(quick_name).unwrap_or("preview"))
-    } else if let Some(t) = app.renderer.thumb(id).filter(|_| stand_in) {
+    } else if let Some(t) = app.renderer.thumb(id) {
         (t, "thumb")
     } else {
         return "none";
@@ -1022,11 +1027,14 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot
     what
 }
 
-/// Whether the preview or thumbnail may stand in for `slot` until its own render arrives. They show the
-/// photo's current settings, so for the Before view only while those are its before settings: an
-/// edited photo would otherwise flash its edits before the Before render replaces them (#2248).
-pub(crate) fn stand_in_shows(app: &LightcraftApp, id: PhotoId, slot: Slot) -> bool {
-    slot != Slot::Before || app.session.catalog.photo(id).is_some_and(|ph| *ph.develop == app.session.before_settings(ph))
+/// What may stand in for the Before view of `id` until its own render arrives: only a thumbnail whose pixels are a
+/// render of the photo's current settings ([`crate::render::Renderer::thumb_of_current`]), and only while those are its
+/// before settings. The loupe preview and quick or embedded stand-ins can't be traced to the settings they show, and an
+/// edited photo would flash its edits before the Before render replaces them (#2248), so the view stays empty instead.
+pub(crate) fn before_stand_in(app: &LightcraftApp, id: PhotoId) -> Option<&crate::render::Tex> {
+    let ph = app.session.catalog.photo(id)?;
+    // (the settings comparison clones a custom Before state: only once a candidate exists)
+    app.renderer.thumb_of_current(ph).filter(|_| *ph.develop == app.session.before_settings(ph))
 }
 
 /// The hovered look's render over the photo, with its label.
