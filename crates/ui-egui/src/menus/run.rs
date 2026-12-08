@@ -33,13 +33,14 @@ const NO_FOLDER_DIALOG: &str = "no folder dialog on this platform; supply the fo
 /// Ask for a folder for command `id` (its answer arrives as `key`): the folder chosen now, `None`
 /// when the dialog answers later or was cancelled, and an error on a host with no folder dialog.
 fn ask_folder(app: &mut LightcraftApp, id: &str, p: &Value, key: &'static str, title: &str) -> Result<Option<String>, String> {
+    // a folder dialog that opened and was cancelled answers an empty list: quiet, even after the background one failed
     match crate::pick::ask(app, id, p, key, PickRequest::folder(crate::i18n::tr(title)), |s| {
-        s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
+        s.pick_folder.as_mut().map(|f| f().into_iter().collect())
     }) {
         Picked::Now(v) => Ok(v.into_iter().next()),
         Picked::Failed(e) => Err(format!("the folder dialog couldn't open: {e}")),
-        Picked::Unavailable if app.services.pick_folder.is_none() => Err(NO_FOLDER_DIALOG.into()),
-        Picked::Later | Picked::Unavailable => Ok(None),
+        Picked::Unavailable => Err(NO_FOLDER_DIALOG.into()),
+        Picked::Later => Ok(None),
     }
 }
 
@@ -1645,12 +1646,13 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                         crate::i18n::tr("Lightroom Classic Catalog"),
                         &["lrcat", "zip"],
                     );
-                    // (the dialog's answer comes back under `paths`: a list)
-                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
+                    // (the dialog's answer comes back under `paths`: a list; a catalog dialog that opened and
+                    // was cancelled answers an empty list, so it stays quiet even after the background one failed)
+                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().map(|f| f().into_iter().collect())) {
                         Picked::Now(v) => v,
                         Picked::Failed(e) => return Some(Err(format!("the file dialog couldn't open: {e}"))),
-                        Picked::Unavailable if app.services.pick_lightroom_catalog.is_none() => return Some(Err(NO_FILE_DIALOG.into())),
-                        Picked::Later | Picked::Unavailable => Vec::new(),
+                        Picked::Unavailable => return Some(Err(NO_FILE_DIALOG.into())),
+                        Picked::Later => Vec::new(),
                     }
                 }
             };
@@ -2156,8 +2158,8 @@ fn photo_tag_from_tracklog_command(app: &mut LightcraftApp, _ctx: &egui::Context
             match crate::pick::ask(app, id, p, "path", req, |s| s.pick_tracklog.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Failed(e) => return Err(format!("the file dialog couldn't open: {e}")),
-                Picked::Unavailable if app.services.pick_tracklog.is_none() => return Err(NO_FILE_DIALOG.into()),
-                Picked::Later | Picked::Unavailable => None,
+                Picked::Unavailable => return Err(NO_FILE_DIALOG.into()),
+                Picked::Later => None,
             }
         }
     };

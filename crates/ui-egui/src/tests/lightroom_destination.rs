@@ -469,6 +469,18 @@ fn no_catalog_dialog_is_an_error_not_silence() {
         let err = app.run(command, json!({})).unwrap_err();
         assert!(err.contains("the portal is not running") && !err.contains("on this platform"), "{command}: {err}");
     }
+    // the background picker fails to start, the host's own dialog opens and is cancelled: quiet, as any
+    // cancel (second review of #3656)
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    app.services.pick_folder = Some(Box::new(|| None));
+    app.services.pick_tracklog = Some(Box::new(Vec::new));
+    for command in ["file.importLightroom", "file.addFolder", "file.findMissing", "photo.tagFromTracklog"] {
+        assert_eq!(app.run(command, json!({})), Ok(Value::Null), "{command}");
+    }
+    assert!(app.pending_picks.is_empty() && app.lightroom.is_none() && destination_of(&app).is_none());
+    app.services.pick_lightroom_catalog = None;
+    app.services.pick_folder = None;
+    app.services.pick_tracklog = None;
     app.services.picker = None;
     app.services.pick_lightroom_catalog = Some(Box::new(|| None));
     assert_eq!(app.run("file.importLightroom", json!({})).unwrap(), Value::Null);

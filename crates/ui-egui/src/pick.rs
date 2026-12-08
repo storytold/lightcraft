@@ -90,8 +90,9 @@ pub enum Picked {
 
 /// Ask for a path for `command`, which was run with `params` but without `key`. With a [`Picker`]
 /// the dialog runs off the UI thread and the command comes back through [`poll`] with `key` filled
-/// in; a dialog already up for the command is not opened twice. Without one, `now` asks the
-/// synchronous service.
+/// in; a dialog already up for the command is not opened twice. Without one (or when it couldn't
+/// start), `now` asks the synchronous service: `None` only when the host has none, an empty list
+/// when it opened and was cancelled, so a cancel stays a cancel after a background start error.
 pub fn ask(
     app: &mut LightcraftApp,
     command: &str,
