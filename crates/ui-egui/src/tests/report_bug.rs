@@ -157,3 +157,40 @@ fn a_report_that_cant_be_written_keeps_the_dialog() {
     assert!(opened.lock().unwrap().is_empty(), "no issue opened for a report that wasn't made");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// CodeRabbit on #3763: the report file is written before it is shown, so a file manager that can't show
+/// it doesn't stop the issue from opening, and the report is made once.
+#[test]
+fn a_file_manager_that_fails_still_opens_the_issue() {
+    let (dir, log) = log_dir("reveal");
+    let (mut h, _, opened) = app(Some(log));
+    h.app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".to_string())));
+    let r = h.request("engine.execute", json!({"command": "app.reportBug", "params": {"create": true, "what": "Export hangs"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let path = r["result"]["path"].as_str().expect("a report file");
+    assert!(std::fs::read_to_string(path).unwrap().contains("Export hangs"));
+    assert_eq!(opened.lock().unwrap().len(), 1, "the issue opened");
+    let reports =
+        std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("lightcraft-report-")).count();
+    assert_eq!(reports, 1, "one report file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CodeRabbit on #3763: when this run's log can't be read but the one before can, the dialog still offers
+/// it, unchecked.
+#[test]
+fn only_a_previous_log_is_still_offered() {
+    let (dir, log) = log_dir("previous-only");
+    std::fs::remove_file(&log).unwrap();
+    let (mut h, _, _) = app(Some(log));
+    let r = h.request("ui.menu.invoke", json!({"id": "app.reportBug"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(has(&h, "check:reportBugPrevious"), "the previous run's log is offered");
+    match &h.app.ui.dialog {
+        Some(crate::state::Dialog::ReportBug { opts, .. }) => assert!(!opts.previous_logs, "off until asked"),
+        other => panic!("no Report a Bug dialog: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

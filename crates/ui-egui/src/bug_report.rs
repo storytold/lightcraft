@@ -144,6 +144,8 @@ fn hide_photo_names(text: &str) -> String {
     let (mut after_path, mut after_space, mut hidden_end, mut copied) = (None::<usize>, 0usize, 0usize, 0usize);
     // after an opening `"` or `` ` `` while it is open: a quoted name without a folder is hidden whole
     let mut after_quote = None::<usize>;
+    // whether the path being read was written with `/`
+    let mut slash_path = false;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     for (i, &(at, c)) in chars.iter().enumerate() {
         let next = at + c.len_utf8();
@@ -155,7 +157,9 @@ fn hide_photo_names(text: &str) -> String {
             && i > 0
             && chars.get(i - 1).is_some_and(|(_, l)| l.is_alphanumeric())
             && chars.get(i + 1).is_some_and(|(_, r)| r.is_alphanumeric());
-        if c == '/' || c == '\\' {
+        // in a path written with `/`, a backslash is part of a name (Unix allows it there): the name is hidden whole
+        if c == '/' || (c == '\\' && !(slash_path && after_path.is_some())) {
+            slash_path = c == '/';
             after_path = Some(next);
             after_space = next;
         } else if separates(c)
@@ -385,8 +389,11 @@ pub fn create(app: &mut LightcraftApp, opts: &ReportOptions, rows: &[(String, St
             .collect();
         let text = file_text(rows, opts, &full, &when);
         let p = write_new_report(file, &stamp, text.as_bytes())?;
-        if let Some(reveal) = app.services.reveal.as_mut() {
-            reveal(&p)?;
+        // the file is written: a file manager that can't show it must not stop the issue from opening
+        if let Some(reveal) = app.services.reveal.as_mut()
+            && let Err(e) = reveal(&p)
+        {
+            log::warn!("bug report: could not show {p} in the file manager: {e}");
         }
         path = Some(p);
     }
@@ -431,7 +438,7 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
         .show(ui);
     let r = ui.checkbox(&mut opts.private, tr("Hide my home folder and photo file names"));
     crate::widgets::register(ui, "check:reportBugPrivate", r.rect);
-    if logs.len() > 1 {
+    if logs.iter().any(|l| !l.current) {
         let r = ui.checkbox(&mut opts.previous_logs, tr("Also attach the logs of the two previous runs"));
         crate::widgets::register(ui, "check:reportBugPrevious", r.rect);
     }
@@ -520,6 +527,16 @@ mod tests {
         assert_eq!(redact(r#"could not read "Ann birthday.CR2": truncated"#, None), r#"could not read "<photo>.CR2": truncated"#);
         // quotes, pipes and angle brackets inside a path's last name are part of it
         assert_eq!(redact("/Users/ann/a|b <c>.jpg", Some("/Users/ann")), "~/<photo>.jpg");
+    }
+
+    /// CodeRabbit on #3763: on Unix a backslash can be part of a file name, so in a path written with `/` it
+    /// doesn't start a new name and the whole name is hidden.
+    #[test]
+    fn a_backslash_in_a_unix_name_is_part_of_it() {
+        assert_eq!(redact(r"open /tmp/Private\Client.jpg failed", None), "open /tmp/<photo>.jpg failed");
+        assert_eq!(redact(r#"open "/tmp/Private\Client.jpg""#, None), r#"open "/tmp/<photo>.jpg""#);
+        // a path written with `\` still splits there
+        assert_eq!(redact(r"open C:\Photos\Client.jpg", None), r"open C:\Photos\<photo>.jpg");
     }
 
     #[test]
