@@ -1555,6 +1555,35 @@ impl Session {
         self.shelved_filter.is_some()
     }
 
+    /// The regular album shown, if any: the one a Custom Order sorts.
+    pub fn custom_order_album(&self) -> Option<lightcraft_catalog::AlbumId> {
+        match self.source {
+            LibrarySource::Album(a) if self.catalog.has_custom_order(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The sort the library is shown in: [`Session::sort`], except that a Custom Order left over from an
+    /// album is capture date in a view it doesn't sort (the grid, its date headers and the Sort menus all
+    /// go by this, so they agree).
+    pub fn view_sort(&self) -> lightcraft_catalog::Sort {
+        if self.sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
+            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..self.sort }
+        } else {
+            self.sort
+        }
+    }
+
+    /// `ids` in the order the grid shows them (any not shown last, in their given order): what a
+    /// command that numbers or orders the selection goes by, and what its preview shows.
+    pub fn in_shown_order(&mut self, mut ids: Vec<PhotoId>) -> Vec<PhotoId> {
+        if ids.len() > 1 {
+            let rank: std::collections::HashMap<PhotoId, usize> = self.visible().iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            ids.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+        }
+        ids
+    }
+
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
@@ -1632,6 +1661,7 @@ impl Session {
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
+            let sort = self.view_sort();
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
@@ -1639,7 +1669,7 @@ impl Session {
             let clocked = clocked || self.never_follow;
             let followed = base.as_ref().filter(|_| !whole && !clocked).and_then(|(_, revision, ids)| {
                 let touched = self.catalog.touched_since(*revision).filter(|touched| touched.len() <= MAX_FOLLOWED)?;
-                Some(self.catalog.follow(ids, &touched, &f, &self.sort, within.as_ref()))
+                Some(self.catalog.follow(ids, &touched, &f, &sort, within.as_ref()))
             });
             match followed {
                 Some(_) => self.view_followed += 1,
@@ -1649,9 +1679,9 @@ impl Session {
                 (Some(ids), _, _) => ids,
                 (None, Some((_, _, held)), Some(within)) => {
                     let keep: std::collections::HashSet<PhotoId> = held.iter().copied().collect();
-                    self.catalog.query_keeping(&f, &self.sort, &keep, within)
+                    self.catalog.query_keeping(&f, &sort, &keep, within)
                 }
-                _ => self.catalog.query(&f, &self.sort),
+                _ => self.catalog.query(&f, &sort),
             };
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)

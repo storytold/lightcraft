@@ -232,6 +232,20 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     if !a.folder && !a.is_smart() {
         add_selected_item(app, ui, a);
         import_menu(app, ui, a);
+        if !a.quick
+            && entry("album", crate::i18n::tr("Duplicate Album"))
+                .tip(crate::i18n::tr("Another album with the same photos, to arrange in its own order"))
+                .show(ui)
+        {
+            match app.run("album.duplicate", json!({"id": a.id.0})) {
+                Ok(r) => {
+                    if let Some(n) = r["id"].as_u64() {
+                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                    }
+                }
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
         let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
         if !is_target && entry("album", crate::i18n::tr("Set as Target Album (B adds to it)")).show(ui) {
             let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));

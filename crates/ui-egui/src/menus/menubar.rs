@@ -844,6 +844,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
             let cur = app.session.sort;
+            // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+            let in_album = crate::panels::grid::custom_order_album(app).is_some();
+            let shown_key = app.session.view_sort().key;
             let mut v: Vec<MenuNode> = [
                 ("Capture Date", CaptureDate, "captureDate"),
                 ("Import Date", ImportDate, "importDate"),
@@ -854,8 +857,17 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Random", Random, "random"),
             ]
             .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
+            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
             .collect();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
+            // the drag's keyboard alternative: the selection one place earlier or later in the album's order
+            // as the commands' own check (`in_custom_album`): an album shown and photos selected
+            let sel = &app.session.selection;
+            let can_move = in_album && !(sel.ids.is_empty() && sel.active.is_none());
+            let keymap = &app.ui.settings.keymap;
+            for (id, label) in [("album.moveEarlier", "Move Earlier in Album"), ("album.moveLater", "Move Later in Album")] {
+                v.push(item(id, json!({}), label, crate::shortcuts::shortcut_of(keymap, id), can_move, None));
+            }
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing

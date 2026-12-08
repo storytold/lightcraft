@@ -125,3 +125,27 @@ fn rename_wave110_keyword_escape_reverts_then_cancels() {
 fn rename_wave110_person_escape_reverts_then_cancels() {
     escape_reverts_then_cancels(Dialog::RenamePerson { from: "Jane".into(), to: "Jane".into(), merge: false });
 }
+
+#[test]
+fn the_rename_preview_numbers_the_selection_as_the_rename_does() {
+    let mut h = app();
+    let shown: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|id| id.0).collect();
+    // picked last to first: `photo.rename` numbers them in the grid's order, and so must the preview
+    let picked: Vec<u64> = shown.iter().rev().copied().collect();
+    ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": picked}}));
+    let renamed = h.app.session.execute("photo.renamePreview", &json!({"template": "Trip-{seq}"})).unwrap();
+    let renamed: Vec<(u64, String)> =
+        renamed.as_array().unwrap().iter().map(|p| (p["id"].as_u64().unwrap(), p["to"].as_str().unwrap().to_string())).collect();
+    let ctx = h.view.ctx.clone();
+    let deadline = std::time::Instant::now() + WAIT;
+    let rows = loop {
+        if let (Some(rows), _) = super::rename_preview(&mut h.app, &ctx, "Trip-{seq}", 1) {
+            break rows;
+        }
+        assert!(std::time::Instant::now() < deadline, "the preview was never planned");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let previewed: Vec<(u64, String)> = rows.into_iter().map(|r| (r.id, r.to)).collect();
+    assert_eq!(previewed, renamed);
+    assert_eq!(previewed.iter().map(|r| r.0).collect::<Vec<_>>(), shown, "in the grid's order, not the order they were picked");
+}

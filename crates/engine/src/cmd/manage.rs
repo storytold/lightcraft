@@ -7,10 +7,15 @@ use lightcraft_catalog::{ColorLabel, Op};
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_selection, str_param};
 use crate::Result;
 
-fn rename_args(s: &crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft_catalog::PhotoId>, String, usize)> {
+fn rename_args(s: &mut crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft_catalog::PhotoId>, String, usize)> {
     let template = str_param(p, "template").ok_or_else(|| bad(c, "missing `template`"))?.to_string();
     let start = p.get("start").and_then(Value::as_u64).unwrap_or(1);
-    let ids = s.targets(p)?;
+    let mut ids = s.targets(p)?;
+    if !super::names_photos(p) {
+        // the selection is numbered (`{seq}`) in the order the grid shows it (Custom Order too), as the
+        // Rename dialog's preview shows it
+        ids = s.in_shown_order(ids);
+    }
     // every number of the sequence `start..start + n` must fit
     let last = start.checked_add((ids.len() as u64).saturating_sub(1));
     let start = last.and_then(|l| usize::try_from(l).ok()).and_then(|_| usize::try_from(start).ok());

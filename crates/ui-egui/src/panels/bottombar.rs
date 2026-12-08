@@ -429,6 +429,9 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
     use lightcraft_catalog::SortKey::*;
     let cur = app.session.sort;
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
+    // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+    let in_album = crate::panels::grid::custom_order_album(app).is_some();
+    let shown_key = app.session.view_sort().key;
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
@@ -438,9 +441,13 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
     ] {
-        if sort_choice(ui, &format!("sort:key:{k}"), label, cur.key == key, enabled) {
+        if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
+    }
+    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
+    if sort_choice(ui, "sort:key:custom", "Custom Order", shown_key == Custom, enabled && in_album) {
+        *pick = Some(("library.sort", json!({"key": "custom"})));
     }
     if cur.key == Random {
         let row = MenuItem::new(crate::i18n::tr("Reshuffle")).id_salt("sort-reshuffle").enabled(enabled).show(ui);

@@ -372,7 +372,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let group_key = match app.session.source {
         lightcraft_engine::LibrarySource::RecentlyDeleted => None,
         lightcraft_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ => Some(app.session.sort.key),
+        // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
+        _ => Some(app.session.view_sort().key),
     };
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
@@ -956,6 +957,11 @@ fn cell_interaction(
     // only the primary button drags, so a right-button drag leaves the selection alone
     if resp.drag_started_by(egui::PointerButton::Primary) {
         begin_photo_drag(app, id);
+    } else if ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p))
+        && let Some(dragged) = app.ui.dragging_photos.clone()
+    {
+        // only the cell under the pointer copies the dragged ids
+        reorder_drop(app, ui, id, resp.rect, &dragged);
     }
     // a right-click on a photo outside the selection selects it first; the menu then acts on the selection
     if resp.secondary_clicked() && !crate::widgets::carrying(ui.ctx()) && !app.session.selection.contains(id) {
@@ -981,6 +987,44 @@ struct CellView {
     onscreen: bool,
     ppp: f32,
     stack: Option<(lightcraft_catalog::StackId, usize)>,
+}
+
+/// The regular album the library shows: the one whose photos can be put in Custom Order.
+pub fn custom_order_album(app: &LightcraftApp) -> Option<lightcraft_catalog::AlbumId> {
+    app.session.custom_order_album()
+}
+
+/// Photos dragged over a thumbnail of a regular album: a line on the side they would land
+/// (before this photo, or after it), and on release they move there in Custom Order (switching the
+/// sort to it, as Lightroom Classic does).
+fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
+    let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
+    // the primary button carries the drag (`drag_feedback` ends it on that button's release)
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
+    let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
+    let t = Tokens::get(ui.ctx());
+    let left = pos.x < r.center().x;
+    let x = if left { r.left() - 2.0 } else { r.right() + 2.0 };
+    ui.painter().line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], Stroke::new(3.0, t.accent));
+    if !released {
+        return;
+    }
+    let before = if left {
+        Some(id)
+    } else {
+        let vis = app.session.visible_cloned();
+        vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
+    };
+    app.ui.dragging_photos = None;
+    // a stale selection can hold photos that are not in the album; the command rejects those
+    let members: Vec<u64> =
+        app.session.catalog.album(album).map(|a| dragged.iter().copied().filter(|d| a.photos.contains(&PhotoId(*d))).collect()).unwrap_or_default();
+    if members.is_empty() {
+        return;
+    }
+    if let Err(e) = app.run("album.orderPhotos", json!({"album": album.0, "ids": members, "before": before.map(|b| b.0)})) {
+        app.toast(ui.ctx(), e);
+    }
 }
 
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and

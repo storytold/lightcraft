@@ -280,7 +280,8 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
         true
     };
     match sort.key {
-        SortKey::CaptureDate => by_key(files, &|f| {
+        // files on disk have no Custom Order: like the catalog, it falls back to capture date
+        SortKey::CaptureDate | SortKey::Custom => by_key(files, &|f| {
             let t = std::fs::metadata(f).and_then(|m| m.modified()).ok()?;
             // (nanoseconds since the epoch fit a u64 until 2554; earlier times count as the epoch)
             Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))

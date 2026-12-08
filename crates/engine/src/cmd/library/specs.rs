@@ -2,8 +2,9 @@ use super::filters::{covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
 use super::import::{import_batch_done, import_params, list_auto_import_folder};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, flip, for_targets, has_library, mark_deleted,
-    opt_album_param, rotate, row_step, select_after_deletion, select_by, step, strs,
+    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
+    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
+    set_custom_order, shown_order, step, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -355,7 +356,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random, ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -368,11 +369,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
+                let mut ascending = bool_or(p, "ascending", s.sort.ascending);
+                // asked for by name, Custom Order needs a regular album shown, whatever the sort was
+                // (a direction change alone keeps a Custom Order left over from an album, as capture date)
+                if key == SortKey::Custom && p.get("key").is_some() {
+                    let Some(a) = custom_album(s) else {
+                        return Err(bad("library.sort", "Custom Order sorts a regular album: open one first"));
+                    };
+                    if s.sort.key != SortKey::Custom {
+                        // no order of its own yet: it starts from what is shown now
+                        // (nothing to save when that is the order it has anyway, an empty album too)
+                        if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
+                            let order = shown_order(s, a);
+                            if order != s.catalog.album_photo_order(a) {
+                                s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                            }
+                        }
+                        ascending = bool_or(p, "ascending", true);
+                    }
+                }
                 if key == SortKey::Random && s.sort.key != SortKey::Random && !explicit {
                     // switching to Random is a fresh shuffle, not whatever seed was left behind
                     seed = next_seed(seed, &(s.clock)());
                 }
-                s.sort = Sort { key, ascending: bool_or(p, "ascending", s.sort.ascending), group, seed };
+                s.sort = Sort { key, ascending, group, seed };
                 ok()
             }
         ),
@@ -442,7 +462,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => s.sort.group,
                 };
                 let vis = s.visible_cloned();
-                Ok(serde_json::to_value(s.catalog.date_runs(&vis, s.sort.key, by)).unwrap_or_default())
+                Ok(serde_json::to_value(s.catalog.date_runs(&vis, s.view_sort().key, by)).unwrap_or_default())
             }
         ),
         // ---- selection
@@ -945,13 +965,77 @@ pub fn specs() -> Vec<CommandSpec> {
                 let folder = bool_or(p, "folder", false);
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let (photos, skipped) = if !folder && bool_or(p, "addSelected", false) { album_targets(s, s.selected()) } else { (vec![], 0) };
+                // in the order they are shown (a Custom Order or sort carries over), not selection order
+                let photos = s.in_shown_order(photos);
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
+                // a descending Custom Order is shown reversed: the new album keeps the shown order by saving it forward
+                let photo_order = if s.sort.key == SortKey::Custom && !s.sort.ascending && photos.len() > 1 {
+                    photos.iter().rev().copied().collect()
+                } else {
+                    vec![]
+                };
                 s.commit(
                     if folder { "New Folder" } else { "New Album" },
-                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None } },
+                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None, photo_order } },
                 )?;
                 Ok(json!({"id": id.0, "skipped": skipped}))
+            }
+        ),
+        cmd!(
+            "album.duplicate",
+            "Duplicate Album",
+            [],
+            None,
+            "{id, name?} — a new regular album with the same photos and Custom Order (a second order of the same photos), in the same folder: right after it when the folder is ordered by hand, else where its name sorts → {id}",
+            always,
+            |s, p| {
+                const C: &str = "album.duplicate";
+                let id = p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(C, "missing `id`"))?;
+                let a = s.catalog.album(id).cloned().ok_or_else(|| bad(C, format!("no album {}", id.0)))?;
+                if a.folder || a.smart.is_some() || a.quick {
+                    return Err(bad(C, "only a regular album can be duplicated"));
+                }
+                let name =
+                    str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{} copy", a.name));
+                let new = s.catalog.alloc_album_id();
+                let photo_order = s.catalog.album_photo_order(id);
+                // in a folder ordered by hand the copy takes the place right after the album, the later ones
+                // moving down one (listed by name, it goes where its name sorts)
+                let mut places = Vec::new();
+                let mut order = None;
+                if s.catalog.album_children_are_ordered(a.parent) {
+                    let mut siblings: Vec<AlbumId> = s.catalog.album_children(a.parent).iter().map(|x| x.id).collect();
+                    let at = siblings.iter().position(|x| *x == id).map_or(siblings.len(), |i| i + 1);
+                    siblings.insert(at, new);
+                    for (i, sib) in siblings.iter().enumerate() {
+                        let want = u32::try_from(i).ok();
+                        if *sib == new {
+                            order = want;
+                        } else if s.catalog.album(*sib).and_then(|x| x.order) != want {
+                            places.push(Op::SetAlbumOrder { id: *sib, order: want });
+                        }
+                    }
+                }
+                let album = Album {
+                    id: new,
+                    name,
+                    parent: a.parent,
+                    folder: false,
+                    photos: a.photos.clone(),
+                    cover: a.cover,
+                    smart: None,
+                    quick: false,
+                    order,
+                    photo_order,
+                };
+                let op = if places.is_empty() {
+                    Op::AddAlbum { album }
+                } else {
+                    Op::Batch { ops: std::iter::once(Op::AddAlbum { album }).chain(places).collect() }
+                };
+                s.commit("Duplicate Album", op)?;
+                Ok(json!({"id": new.0}))
             }
         ),
         cmd!(
@@ -1196,6 +1280,83 @@ pub fn specs() -> Vec<CommandSpec> {
                 let changed = ops.len();
                 s.commit("Reorder Album", Op::Batch { ops })?;
                 Ok(json!({"changed": changed}))
+            }
+        ),
+        cmd!(
+            "album.orderPhotos",
+            "Move in Custom Order",
+            [],
+            None,
+            "{album?: albumId (default: the album shown), ids: [photoIds], before?: photoId (default: to the end)} — moves the photos, in their current order, before `before`; sorts the view by Custom Order → {order}",
+            always,
+            |s, p| {
+                const C: &str = "album.orderPhotos";
+                let a = match opt_album_param(p, "album", C)? {
+                    Some(a) => a,
+                    None => custom_album(s).ok_or_else(|| bad(C, "missing `album` (no album is shown)"))?,
+                };
+                if !s.catalog.has_custom_order(a) {
+                    return Err(bad(C, "only regular albums have a custom order"));
+                }
+                let moved = order_ids(s, a, p, C)?;
+                if moved.is_empty() {
+                    return Err(bad(C, "missing `ids`"));
+                }
+                let before = match p.get("before") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let b = v.as_u64().map(PhotoId).ok_or_else(|| bad(C, "`before` must be a photo id or null"))?;
+                        if !s.catalog.album(a).is_some_and(|al| al.photos.contains(&b)) {
+                            return Err(bad(C, format!("photo {} is not in the album", b.0)));
+                        }
+                        Some(b)
+                    }
+                };
+                // `before` means "left of it in the grid" (see `move_before`)
+                move_before(s, a, &moved, before, "Move in Custom Order")
+            }
+        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveEarlier",
+                "Move Earlier in Album",
+                ["View", "Sort"],
+                Some("Cmd+Shift+Left"),
+                "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
+                in_custom_album,
+                |s, p| move_step(s, p, false)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveLater",
+                "Move Later in Album",
+                ["View", "Sort"],
+                Some("Cmd+Shift+Right"),
+                "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
+                in_custom_album,
+                |s, p| move_step(s, p, true)
+            )
+        },
+        cmd!(
+            "album.setPhotoOrder",
+            "Set Custom Order",
+            [],
+            None,
+            "{album: albumId, ids: [photoIds]} — the album's Custom Order (repeats ignored; members not listed follow in their current order) → {order}",
+            always,
+            |s, p| {
+                const C: &str = "album.setPhotoOrder";
+                let a = album_param(p, "album", C)?;
+                if !s.catalog.has_custom_order(a) {
+                    return Err(bad(C, "only regular albums have a custom order"));
+                }
+                let mut order = order_ids(s, a, p, C)?;
+                let listed: std::collections::HashSet<PhotoId> = order.iter().copied().collect();
+                order.extend(s.catalog.album_photo_order(a).into_iter().filter(|x| !listed.contains(x)));
+                set_custom_order(s, a, order, "Set Custom Order")
             }
         ),
         cmd!(

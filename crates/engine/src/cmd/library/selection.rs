@@ -262,3 +262,192 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn has_library(s: &Session) -> std::result::Result<(), String> {
     if s.library.is_some() { Ok(()) } else { Err("no library is open (in-memory session)".into()) }
 }
+
+/// The regular album the library shows, if any (the one Custom Order sorts).
+pub(super) fn custom_album(s: &Session) -> Option<AlbumId> {
+    s.custom_order_album()
+}
+
+/// The album's photos in the order the user sees them: its Custom Order, or — while the album is
+/// shown in another sort — the shown photos in the grid's order, with each photo a filter hides kept by
+/// the sort before the shown photo that follows it (so clearing the filter later finds it where it was).
+pub(super) fn shown_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
+    let saved = s.catalog.album_photo_order(a);
+    if custom_album(s) != Some(a) || s.sort.key == lightcraft_catalog::SortKey::Custom {
+        return saved;
+    }
+    let members: std::collections::HashSet<PhotoId> = saved.iter().copied().collect();
+    let mut seen = std::collections::HashSet::new();
+    let visible: Vec<PhotoId> = s.visible().iter().copied().filter(|x| members.contains(x) && seen.insert(*x)).collect();
+    // every member in the sort, the filter left out: where the hidden ones go
+    let all = s.catalog.query(&s.view_filter(s.source, &lightcraft_catalog::Filter::default()), &s.sort);
+    let mut hidden_before: std::collections::HashMap<Option<PhotoId>, Vec<PhotoId>> = std::collections::HashMap::new();
+    let mut waiting = Vec::new();
+    for x in all.into_iter().filter(|x| members.contains(x)) {
+        if seen.contains(&x) {
+            hidden_before.entry(Some(x)).or_default().append(&mut waiting);
+        } else {
+            seen.insert(x);
+            waiting.push(x);
+        }
+    }
+    hidden_before.entry(None).or_default().append(&mut waiting);
+    let mut out = Vec::with_capacity(saved.len());
+    for v in visible {
+        out.extend(hidden_before.remove(&Some(v)).unwrap_or_default());
+        out.push(v);
+    }
+    out.extend(hidden_before.remove(&None).unwrap_or_default());
+    // (a member the query left out, whatever the reason, keeps its saved place at the end)
+    out.extend(saved.into_iter().filter(|x| seen.insert(*x)));
+    out
+}
+
+/// `ids` for an ordering command: album members, repeats dropped; an id not in the album is an error.
+pub(super) fn order_ids(s: &Session, a: AlbumId, p: &Value, c: &str) -> Result<Vec<PhotoId>> {
+    let Some(raw) = p.get("ids").and_then(Value::as_array) else { return Err(bad(c, "missing `ids` (an array of photo ids)")) };
+    let al = s.catalog.album(a).ok_or_else(|| bad(c, "no such album"))?;
+    let members: std::collections::HashSet<PhotoId> = al.photos.iter().copied().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for v in raw {
+        let id = v.as_u64().map(PhotoId).ok_or_else(|| bad(c, "`ids` must be photo ids"))?;
+        if !members.contains(&id) {
+            return Err(bad(c, format!("photo {} is not in the album", id.0)));
+        }
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Saves the album's Custom Order (one undo step) and sorts the view by it when it's shown.
+pub(super) fn set_custom_order(s: &mut Session, a: AlbumId, order: Vec<PhotoId>, label: &str) -> Result<Value> {
+    // (compared with the whole order the album has now, so saving the order it already shows is no undo step)
+    if s.catalog.album(a).is_some() && s.catalog.album_photo_order(a) != order {
+        s.commit(label, Op::SetAlbumPhotoOrder { id: a, order: order.clone() })?;
+    }
+    if custom_album(s) == Some(a) && s.sort.key != lightcraft_catalog::SortKey::Custom {
+        s.sort = lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::Custom, ascending: true, ..s.sort };
+    }
+    Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>()}))
+}
+
+/// The album's photos left to right as the grid shows them: [`shown_order`], reversed while the album
+/// is shown in a descending Custom Order.
+pub(super) fn grid_order(s: &mut Session, a: AlbumId) -> Vec<PhotoId> {
+    let reversed = custom_album(s) == Some(a) && s.sort.key == lightcraft_catalog::SortKey::Custom && !s.sort.ascending;
+    let mut order = shown_order(s, a);
+    if reversed {
+        order.reverse();
+    }
+    order
+}
+
+/// Moves `moved` (album members), in their grid order, to just left of `before` in the grid (to the end
+/// with `None`), and saves that as the album's Custom Order. A descending Custom Order shows the saved
+/// order reversed, so the move is worked out on the grid and saved back in forward order.
+pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before: Option<PhotoId>, label: &str) -> Result<Value> {
+    let reversed = custom_album(s) == Some(a) && s.sort.key == lightcraft_catalog::SortKey::Custom && !s.sort.ascending;
+    let base = grid_order(s, a);
+    let shown = s.visible_cloned();
+    // a stack moves whole: the grid shows it where its first photo in the order is, so moving only the
+    // photo on top would leave it where it was
+    let unit = |p: PhotoId| s.catalog.stack_of(p).map_or(Unit::Photo(p), |st| Unit::Stack(st.id));
+    let moved_units: std::collections::HashSet<Unit> = moved.iter().map(|p| unit(*p)).collect();
+    let moving: std::collections::HashSet<PhotoId> = base.iter().copied().filter(|x| moved_units.contains(&unit(*x))).collect();
+    // the moved photos keep their order among themselves
+    let in_order: Vec<PhotoId> = base.iter().copied().filter(|x| moving.contains(x)).collect();
+    // dropping on a stack: before it, where the grid shows it (a collapsed stack is one cell, whichever photo
+    // stands for it); aimed at a photo of an expanded stack other than the first the grid shows (the right
+    // half of one points at the next), after it, as the line drawn there says
+    // (only when the album is the one shown and the grid shows that stack: otherwise there is no line to go by,
+    // and `before` means before that photo, as the command says)
+    let inside = before.is_some_and(|b| {
+        custom_album(s) == Some(a)
+            && s.catalog.stack_of(b).is_some_and(|st| !st.collapsed)
+            && shown.iter().find(|x| unit(**x) == unit(b)).is_some_and(|first| *first != b)
+    });
+    let before = before.and_then(|b| {
+        let first = base.iter().position(|x| unit(*x) == unit(b))?;
+        if inside { base.iter().skip(first).copied().find(|x| unit(*x) != unit(b)) } else { base.get(first).copied() }
+    });
+    // dropping before one of the moved photos: before the first photo after it that stays
+    let anchor = before.and_then(|b| base.iter().skip_while(|x| **x != b).find(|x| !moving.contains(x)).copied());
+    let mut order: Vec<PhotoId> = base.iter().copied().filter(|x| !moving.contains(x)).collect();
+    let at = anchor.and_then(|b| order.iter().position(|x| *x == b)).unwrap_or(order.len());
+    order.splice(at..at, in_order);
+    if reversed {
+        order.reverse();
+    }
+    set_custom_order(s, a, order, label)
+}
+
+/// One place in a Custom Order: a photo, or a stack with all its photos.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Unit {
+    Photo(PhotoId),
+    Stack(lightcraft_catalog::StackId),
+}
+
+/// The photos a keyboard move takes: `ids`, else the selection, kept to members of the album shown.
+fn move_targets(s: &Session, p: &Value, c: &str) -> Result<(AlbumId, Vec<PhotoId>)> {
+    let a = custom_album(s).ok_or_else(|| bad(c, "open a regular album to change its Custom Order"))?;
+    let targets = s.targets(p)?;
+    let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
+    let moved: Vec<PhotoId> = targets.into_iter().filter(|id| members.contains(id)).collect();
+    if moved.is_empty() {
+        return Err(bad(c, "none of these photos is in the album"));
+    }
+    Ok((a, moved))
+}
+
+/// Moves the photos one place earlier (`later` false) or later in the album's Custom Order, as the grid
+/// shows it: before the photo left of the first one, or after the photo right of the last one (photos a
+/// filter hides keep their place among the others). Photos
+/// that weren't side by side end up together. → {order, moved}; `moved` is false when they were already
+/// first (or last), and nothing changes.
+pub(super) fn move_step(s: &mut Session, p: &Value, later: bool) -> Result<Value> {
+    let c = if later { "album.moveLater" } else { "album.moveEarlier" };
+    let (a, moved) = move_targets(s, p, c)?;
+    // the neighbours are the photos the grid shows: one a filter hides is stepped over, not swapped with
+    let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
+    let grid: Vec<PhotoId> = s.visible_cloned().into_iter().filter(|x| members.contains(x)).collect();
+    // a stack is one place in the grid, whether it shows one photo or all of them
+    let unit = |p: PhotoId| s.catalog.stack_of(p).map_or(Unit::Photo(p), |st| Unit::Stack(st.id));
+    let mut grid: Vec<PhotoId> = grid;
+    grid.dedup_by(|x, y| unit(*x) == unit(*y));
+    let moved_units: std::collections::HashSet<Unit> = moved.iter().map(|p| unit(*p)).collect();
+    let moving: std::collections::HashSet<PhotoId> = grid.iter().copied().filter(|x| moved_units.contains(&unit(*x))).collect();
+    let first = grid.iter().position(|x| moving.contains(x));
+    let last = grid.iter().rposition(|x| moving.contains(x));
+    let (Some(first), Some(last)) = (first, last) else { return Err(bad(c, "none of these photos is shown in the album")) };
+    // already at that end, side by side: nothing to move (a target a filter hides isn't in the grid to count)
+    let shown = moving.len();
+    let together = last - first + 1 == shown;
+    let at_end = if later { last + 1 == grid.len() } else { first == 0 };
+    if together && at_end {
+        let order = s.catalog.album_photo_order(a);
+        return Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>(), "moved": false}));
+    }
+    let before = if later {
+        // after the photo right of the last one: before the photo after that (the end when there is none)
+        grid.get(last + 1).and_then(|_| grid.get(last + 2)).copied()
+    } else {
+        // gathered at the start when they were spread out from the first place
+        if first == 0 { grid.first().copied() } else { grid.get(first - 1).copied() }
+    };
+    let label = if later { "Move Later in Album" } else { "Move Earlier in Album" };
+    let mut r = move_before(s, a, &moved, before, label)?;
+    if let Some(o) = r.as_object_mut() {
+        o.insert("moved".into(), json!(true));
+    }
+    Ok(r)
+}
+
+/// Enabled while a regular album is shown and photos are selected.
+pub(super) fn in_custom_album(s: &Session) -> std::result::Result<(), String> {
+    crate::cmd::has_selection(s)?;
+    custom_album(s).map(|_| ()).ok_or_else(|| "open a regular album to change its Custom Order".into())
+}

@@ -16,6 +16,7 @@ mod color;
 mod constrain_crop;
 mod crop_angle;
 mod crop_aspect;
+mod custom_order;
 mod dcp;
 mod dcp_corpus;
 mod denoise;
