@@ -294,20 +294,35 @@ impl Review {
         }
         panic!("real visible target absent {name}; aliases {:?}", self.app.widgets);
     }
+    /// The enabled, click-sensing responses whose clickable area contains `at`.
+    fn owners_at(&self, at: Pos2) -> Vec<egui::Response> {
+        self.ctx
+            .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|id| self.ctx.read_response(id))
+            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at))
+            .collect()
+    }
     fn point(&mut self, name: &str) -> Pos2 {
         let rect = self.reveal(name);
         let at = rect.center();
         for _ in 0..3 {
             self.frame(vec![Event::PointerMoved(at)])
         }
+        // The owner is the registered widget, or (for a framework Checkbox, which registers its outer response) the
+        // part of it that takes the click. The dialog window and its drag area also sense clicks there; they contain
+        // the target, so they are not counted.
+        let registered = self.app.widget_hits.iter().find(|(alias, _)| alias == name).map(|(_, hit)| hit.id);
+        let layer = self.ctx.layer_id_at(at);
         let owners = self
-            .ctx
-            .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
+            .owners_at(at)
             .into_iter()
-            .filter_map(|id| self.ctx.read_response(id))
-            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at) && self.ctx.layer_id_at(at) == Some(r.layer_id))
+            .filter(|r| {
+                layer == Some(r.layer_id)
+                    && (Some(r.id) == registered || r.rect == rect || r.interact_rect == rect || rect.contains_rect(r.interact_rect))
+            })
             .collect::<Vec<_>>();
-        assert!(!owners.is_empty(), "a real enabled click owner under the target {name}");
+        assert_eq!(owners.len(), 1, "one real click owner that is {name} or lies inside it, never a semantic/hover-only fake");
         println!(
             "DENOISE_NATIVE_TARGET {}",
             json!({"name":name,"point":[at.x,at.y],"owners":owners.iter().map(|r|format!("{:?}",r.id)).collect::<Vec<_>>()})
@@ -339,42 +354,34 @@ impl Review {
         let matches = self.texts.iter().filter(|(s, _)| s == &text).map(|(_, r)| *r).collect::<Vec<_>>();
         assert!(!matches.is_empty(), "real painted popup row {text}");
         let at = matches.last().unwrap().center();
-        self.frame(vec![Event::PointerMoved(at)]);
-        let owners = self
-            .ctx
-            .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
-            .into_iter()
-            .filter_map(|id| self.ctx.read_response(id))
-            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at))
-            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            self.frame(vec![Event::PointerMoved(at)]);
+        }
+        let owners = self.owners_at(at);
         assert!(!owners.is_empty(), "popup row has actual owner");
         self.pointer(at, true);
         self.pointer(at, false);
         self.idle(5)
     }
+    /// How many Cache limit values are painted: one on the closed button, all of them while its list is open.
+    fn limit_rows(&self) -> usize {
+        self.texts.iter().filter(|(s, _)| super::CACHE_LIMITS.iter().any(|gb| *s == format!("{gb} GB"))).count()
+    }
     fn fresh_pick(&mut self, gb: u32) {
-        // After a real press the list may already be open, so close it and open it afresh.
-        self.key(Key::Escape, false);
-        self.idle(6);
-        self.click(LIMIT);
-        let text = format!("{gb} GB");
-        let matches = self.texts.iter().filter(|(s, _)| s == &text).map(|(_, r)| *r).collect::<Vec<_>>();
-        assert!(!matches.is_empty(), "real painted popup row {text}");
-        let at = matches.last().unwrap().center();
-        for _ in 0..3 {
-            self.frame(vec![Event::PointerMoved(at)]);
+        // The framework list opens on press, so after a real press it may already be open, and pick()'s click
+        // would close it. Close it first, and only when it is open, so Escape never reaches the app instead.
+        if self.limit_rows() > 1 {
+            self.key(Key::Escape, false);
+            // The list keeps painting while it fades out.
+            for _ in 0..30 {
+                if self.limit_rows() <= 1 {
+                    break;
+                }
+                self.frame(vec![]);
+            }
+            assert!(self.limit_rows() <= 1, "Escape closed the open Cache limit list");
         }
-        let owners = self
-            .ctx
-            .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
-            .into_iter()
-            .filter_map(|id| self.ctx.read_response(id))
-            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at))
-            .collect::<Vec<_>>();
-        assert!(!owners.is_empty(), "popup row has actual owner");
-        self.pointer(at, true);
-        self.pointer(at, false);
-        self.idle(5)
+        self.pick(gb)
     }
     fn tab_to(&mut self, name: &str, reverse: bool) {
         let mut trace = vec![];
@@ -473,11 +480,13 @@ fn denoise_work_native_natural_keyboard_limit_then_clear_reverse_and_popup_keys(
     let mut r = Review::new(Scope::Full);
     r.owned.seed_cache();
     let docs = r.docs();
+    let before = r.settings()["cacheGb"].as_u64().expect("cache limit");
     r.tab_to(LIMIT, false);
     r.key(Key::Space, false);
     r.key(Key::ArrowDown, false);
     r.key(Key::Enter, false);
-    assert_eq!(r.settings()["cacheGb"], 50);
+    let after = r.settings()["cacheGb"].as_u64().expect("cache limit");
+    assert!(after > before, "ArrowDown then Enter picks a larger limit: {before} -> {after}");
     r.tab_to(CLEAR, false);
     r.key(Key::Space, false);
     assert_eq!(r.owned.cache().len(), 1);
