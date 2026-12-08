@@ -54,3 +54,33 @@ fn a_wrapped_note_keeps_its_line_by_line_translation() {
     assert!(lines.iter().all(|l| !note.iter().any(|n| n.contains(l.as_str()))), "every line has a German translation: {lines:?}");
     assert_eq!(text, &lines.join(" "), "the German lines, joined");
 }
+
+/// Review of #4385: a star that is text (a product `3*2`, the `L*` of Lab, `a*, b*`, an unquoted `*.xmp`) stays, and
+/// only a run that a matching run closes is emphasis, here across the lines of a note.
+#[test]
+fn a_star_without_its_closing_partner_stays() {
+    let notes = [
+        ("Scale by 3*2.", "Scale by 3*2."),
+        ("About 6 L* darker.", "About 6 L* darker."),
+        ("Warmer (+2.8 a*, +2.2 b*).", "Warmer (+2.8 a*, +2.2 b*)."),
+        ("Match *.xmp files and *these*.", "Match *.xmp files and these."),
+        ("A **bold\n  note** and *it*.", "A bold note and it."),
+    ];
+    for (source, shown) in notes {
+        assert_eq!(whats_new_blocks(&format!("- {source}\n")), vec![WhatsNewBlock::Bullet(shown.into())], "{source:?}");
+    }
+}
+
+/// Review of #4385: a note joined from its lines is shown with the symbol swaps of a single line (▸ as →, ✕ as ×,
+/// the full-width ＋ as +), as main's line-by-line rendering showed it.
+#[test]
+fn a_joined_note_keeps_the_symbol_swaps() {
+    use crate::dialogs::{whats_new_line, whats_new_shown};
+    let src = "## Help ▸ Notes\n- Help ▸ What's New shows the ✕ of a task and\n  the sidebar's ＋ in one paragraph.\n";
+    let blocks = whats_new_shown(src);
+    let [WhatsNewBlock::Section(section), WhatsNewBlock::Bullet(note)] = blocks.as_slice() else { panic!("a section and a note: {blocks:?}") };
+    assert_eq!(section, &whats_new_line("Help ▸ Notes"));
+    let lines = src.lines().skip(1).map(|l| whats_new_line(l.trim().trim_start_matches("- "))).collect::<Vec<_>>();
+    assert_eq!(note, &lines.join(" "), "the note's lines as a single line shows them, joined");
+    assert!(!note.contains(['▸', '✕', '＋']), "{note}");
+}

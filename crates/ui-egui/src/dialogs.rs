@@ -53,9 +53,17 @@ pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
 /// A line of What's New as the dialog shows it, in the UI language. The notes are written like the
 /// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
 /// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
-/// faces have, as +.
+/// faces have, as +. The dialog joins a note's translated lines first ([`whats_new_shown`]); the
+/// catalog tests check the notes a line at a time with this.
+#[cfg(test)]
 pub(crate) fn whats_new_line(source: &str) -> String {
-    crate::i18n::tr(source).replace('`', "").replace('▸', "→").replace('✕', "×").replace('＋', "+")
+    whats_new_symbols(crate::i18n::tr(source))
+}
+
+/// What's New text with the symbols Inter lacks swapped as `whats_new_line` does, for text already translated
+/// (a note joined from its translated lines, [`whats_new_shown`]).
+fn whats_new_symbols(text: &str) -> String {
+    text.replace('`', "").replace('▸', "→").replace('✕', "×").replace('＋', "+")
 }
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
@@ -1258,9 +1266,24 @@ pub fn whats_new_blocks_in(src: &str, translate: &dyn Fn(&str) -> String) -> Vec
     out
 }
 
+/// The notes in `src` as the dialog shows them in the UI language: each source line translated as the catalog
+/// holds it ([`whats_new_blocks_in`]), and each block with the symbol swaps of `whats_new_line`.
+pub(crate) fn whats_new_shown(src: &str) -> Vec<WhatsNewBlock> {
+    whats_new_blocks_in(src, &|line| crate::i18n::tr(line).to_string())
+        .into_iter()
+        .map(|block| match block {
+            WhatsNewBlock::Section(s) => WhatsNewBlock::Section(whats_new_symbols(&s)),
+            WhatsNewBlock::Heading(s) => WhatsNewBlock::Heading(whats_new_symbols(&s)),
+            WhatsNewBlock::Bullet(s) => WhatsNewBlock::Bullet(whats_new_symbols(&s)),
+            WhatsNewBlock::Paragraph(s) => WhatsNewBlock::Paragraph(whats_new_symbols(&s)),
+        })
+        .collect()
+}
+
 /// `s` with its inline Markdown shown as text: a link `[text](target)` is its text (itself made plain), the `**` and
-/// `*` around bold and italic are dropped, and a code span is its content as written, without its backticks. A `*`
-/// that doesn't open or close emphasis (`3 * 2`) stays.
+/// `*` around bold and italic are dropped, and a code span is its content as written, without its backticks. A run
+/// of stars goes only with a matching run that closes it, by Markdown's flanking rules, so a star that is text
+/// (`3*2`, `L*`, `a*, b*`) stays.
 fn plain_markdown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -1276,29 +1299,82 @@ fn plain_markdown(s: &str) -> String {
         }
         // a code span is shown as written (`*.xmp` keeps its star); only its backticks go
         if c == '`' {
-            let (code, after) = match rest[1..].find('`') {
-                Some(end) => (&rest[1..1 + end], &rest[end + 2..]),
-                None => (&rest[1..], ""),
-            };
+            let (code, after) = code_span(rest);
             out.push_str(code);
             rest = after;
             continue;
         }
         if c == '*' {
-            let run = rest.len() - rest.trim_start_matches('*').len();
-            let before = out.chars().next_back();
-            let after = rest[run..].chars().next();
-            let opens = after.is_some_and(|a| !a.is_whitespace());
-            let closes = before.is_some_and(|b| !b.is_whitespace());
-            if opens || closes {
-                rest = &rest[run..];
-                continue;
+            let run = star_run(rest);
+            let before = s[..s.len() - rest.len()].chars().next_back();
+            let inner = &rest[run..];
+            if flanking(before, inner.chars().next()).0
+                && let Some(end) = emphasis_close(inner, run)
+            {
+                out.push_str(&plain_markdown(&inner[..end]));
+                rest = &inner[end + run..];
+            } else {
+                out.push_str(&rest[..run]);
+                rest = inner;
             }
+            continue;
         }
         out.push(c);
         rest = &rest[c.len_utf8()..];
     }
     out
+}
+
+/// The content of the code span `s` starts with and the text after it (an unclosed span runs to the end).
+fn code_span(s: &str) -> (&str, &str) {
+    match s[1..].find('`') {
+        Some(end) => (&s[1..1 + end], &s[end + 2..]),
+        None => (&s[1..], ""),
+    }
+}
+
+/// How many `*` `s` starts with.
+fn star_run(s: &str) -> usize {
+    s.len() - s.trim_start_matches('*').len()
+}
+
+/// Whether a star run between `before` and `after` can open and can close emphasis (Markdown's left- and
+/// right-flanking runs): it opens before a word, and closes after one.
+fn flanking(before: Option<char>, after: Option<char>) -> (bool, bool) {
+    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let punct = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace());
+    let opens = !space(after) && (!punct(after) || space(before) || punct(before));
+    let closes = !space(before) && (!punct(before) || space(after) || punct(after));
+    (opens, closes)
+}
+
+/// Where in `s` (the text after an opening run of `run` stars) a run of as many stars closes it. A closer goes with
+/// the nearest opener before it, so one that closes a later opener is passed over (`*.xmp and *it*`); code spans are
+/// skipped, as their stars are text.
+fn emphasis_close(s: &str, run: usize) -> Option<usize> {
+    let mut i = 0;
+    let mut nested = 0;
+    while let Some(c) = s[i..].chars().next() {
+        if c == '`' {
+            let (_, after) = code_span(&s[i..]);
+            i = s.len() - after.len();
+        } else if c == '*' {
+            let n = star_run(&s[i..]);
+            let (opens, closes) = flanking(s[..i].chars().next_back(), s[i + n..].chars().next());
+            if n == run && i > 0 && closes {
+                if nested == 0 {
+                    return Some(i);
+                }
+                nested -= 1;
+            } else if n == run && opens {
+                nested += 1;
+            }
+            i += n;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    None
 }
 
 /// The body of the WhatsNew dialog.
@@ -1313,7 +1389,7 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             match cached.as_ref() {
                 Some((l, b)) if *l == language => b.clone(),
                 _ => {
-                    let b = std::sync::Arc::new(whats_new_blocks_in(WHATS_NEW, &|l| crate::i18n::tr(l).to_string()));
+                    let b = std::sync::Arc::new(whats_new_shown(WHATS_NEW));
                     *cached = Some((language, b.clone()));
                     b
                 }
@@ -1323,17 +1399,17 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             match block {
                 WhatsNewBlock::Heading(h) => {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(12.5)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(12.5)).color(t.text));
                 }
                 WhatsNewBlock::Section(h) => {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(14.0)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(14.0)).color(t.text));
                 }
                 WhatsNewBlock::Bullet(b) => {
-                    ui.label(egui::RichText::new(format!("•  {}", whats_new_line(b))).color(t.text_label));
+                    ui.label(egui::RichText::new(format!("•  {b}")).color(t.text_label));
                 }
                 WhatsNewBlock::Paragraph(p) => {
-                    ui.label(egui::RichText::new(whats_new_line(p)).color(t.text_label));
+                    ui.label(egui::RichText::new(p.as_str()).color(t.text_label));
                 }
             }
         }
