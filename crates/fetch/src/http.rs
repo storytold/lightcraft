@@ -30,7 +30,9 @@ pub enum HttpError {
     TooSlow,
     /// The cancel flag was raised.
     Cancelled,
-    /// TLS failed (certificate, handshake).
+    /// TLS certificate validation failed (untrusted, expired, wrong name…).
+    TlsCertificate(String),
+    /// Any other TLS failure (protocol, handshake, framing).
     Tls(String),
     /// The server's response could not be understood.
     Protocol(String),
@@ -46,7 +48,7 @@ impl std::fmt::Display for HttpError {
             HttpError::Stalled => write!(f, "the server stopped sending data"),
             HttpError::TooSlow => write!(f, "the server took too long to answer"),
             HttpError::Cancelled => write!(f, "cancelled"),
-            HttpError::Tls(e) => write!(f, "secure connection failed: {e}"),
+            HttpError::TlsCertificate(e) | HttpError::Tls(e) => write!(f, "secure connection failed: {e}"),
             HttpError::Protocol(e) => write!(f, "unexpected response: {e}"),
             HttpError::Io(e) => write!(f, "{e}"),
         }
@@ -112,6 +114,10 @@ impl Limits<'_> {
 const TICK: Duration = Duration::from_millis(250);
 /// Longest status line + headers accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// Most interim (1xx) responses skipped before the final response.
+const MAX_INTERIM: usize = 8;
+/// Total bytes of interim status lines and headers accepted before the final response.
+const MAX_INTERIM_BYTES: usize = 64 * 1024;
 
 enum Stream {
     Plain(TcpStream),
@@ -126,10 +132,20 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
-        .map_err(|e| HttpError::Tls(e.to_string()))?
+        .map_err(tls_error)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Keep a certificate-validation failure distinguishable from a protocol failure: the caller may
+/// have useful certificate-specific advice, which must not be attached to every TLS error.
+fn tls_error(e: rustls::Error) -> HttpError {
+    let why = e.to_string();
+    match e {
+        rustls::Error::InvalidCertificate(_) => HttpError::TlsCertificate(why),
+        _ => HttpError::Tls(why),
+    }
 }
 
 /// Resolve a host name within `deadline`, checking the cancel flag while it runs. The system resolver blocks with no
@@ -203,7 +219,7 @@ impl Stream {
             return Ok(Stream::Plain(sock));
         }
         let name = rustls::pki_types::ServerName::try_from(url.host.clone()).map_err(|e| HttpError::Tls(format!("{}: {e}", url.host)))?;
-        let conn = rustls::ClientConnection::new(tls_config()?, name).map_err(|e| HttpError::Tls(e.to_string()))?;
+        let conn = rustls::ClientConnection::new(tls_config()?, name).map_err(tls_error)?;
         let mut s = Stream::Tls(Box::new(conn), sock);
         s.handshake(limits)?;
         Ok(s)
@@ -244,7 +260,7 @@ impl Stream {
                 if Self::retry(limits, || conn.read_tls(sock))? == 0 {
                     return Err(HttpError::Tls("connection closed during the handshake".into()));
                 }
-                conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
+                conn.process_new_packets().map_err(tls_error)?;
             }
         }
         while conn.wants_write() {
@@ -309,7 +325,7 @@ impl Stream {
                     match conn.read_tls(sock) {
                         Ok(0) => return Err(HttpError::Protocol(TRUNCATED.into())),
                         Ok(_) => {
-                            conn.process_new_packets().map_err(|e| HttpError::Tls(e.to_string()))?;
+                            conn.process_new_packets().map_err(tls_error)?;
                             while conn.wants_write() {
                                 Self::retry(limits, || conn.write_tls(sock))?;
                             }
@@ -488,11 +504,42 @@ impl Response {
 
 const TRUNCATED: &str = "the connection closed without a TLS close_notify: the response may be truncated";
 
+/// Read one status line and its headers (bounded by [`MAX_HEAD`]). Returns the status, the
+/// headers, and the head's size in bytes including its line endings.
+fn read_head(conn: &mut Conn, limits: &Limits) -> Result<(u16, Vec<(String, String)>, usize), HttpError> {
+    let status_line = conn.line(MAX_HEAD, limits)?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpError::Protocol(format!("not an HTTP/1.x response: {}", status_line.chars().take(60).collect::<String>())));
+    }
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
+    let mut headers = Vec::new();
+    let mut total = status_line.len();
+    let mut bytes = status_line.len().saturating_add(2);
+    loop {
+        let line = conn.line(MAX_HEAD, limits)?;
+        if line.is_empty() {
+            break;
+        }
+        total = total.saturating_add(line.len());
+        bytes = bytes.saturating_add(line.len()).saturating_add(2);
+        if total > MAX_HEAD || headers.len() > 200 {
+            return Err(HttpError::Protocol("response headers too large".into()));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Ok((status, headers, bytes.saturating_add(2)))
+}
+
 /// Send one request with extra `headers` and an optional fixed-length `body`, then read the status
 /// line and headers. `method` must be a plain token, and a body is announced with
 /// `Content-Length`, so what the caller caps is what a server gets. A `User-Agent` among
 /// `headers` replaces the default `LightCraft/<version>` (it is sent once either way: the OSM tile
-/// policy asks for one distinct User-Agent).
+/// policy asks for one distinct User-Agent). `Content-Length` and `Transfer-Encoding` are the
+/// request builder's alone: a caller supplying either is refused.
 pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, HttpError> {
     if method.is_empty()
         || !method.bytes().all(|b| {
@@ -506,6 +553,13 @@ pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option
     let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
     if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
         return Err(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into()));
+    }
+    // framing is the builder's: a caller's own length or transfer coding would make the request
+    // two messages to a server that reads them differently
+    if let Some(name) =
+        headers.iter().map(|(k, _)| k.trim()).find(|k| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err(HttpError::BadUrl(format!("the `{name}` header is set by the request itself")));
     }
     let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
@@ -529,31 +583,26 @@ pub fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option
         stream.write_all(b, limits)?;
     }
     let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
-    let status_line = conn.line(MAX_HEAD, limits)?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or_default();
-    if !version.starts_with("HTTP/1.") {
-        return Err(HttpError::Protocol(format!("not an HTTP/1.x response: {}", status_line.chars().take(60).collect::<String>())));
-    }
-    let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| HttpError::Protocol("bad status line".into()))?;
-    let mut headers = Vec::new();
-    let mut total = status_line.len();
-    loop {
-        let line = conn.line(MAX_HEAD, limits)?;
-        if line.is_empty() {
-            break;
+    // A server may send interim 1xx responses (100 Continue, 103 Early Hints, …) before the final
+    // one. Skip a bounded number and byte total; 101 switches protocols and is itself the final
+    // answer.
+    let mut interim = 0;
+    let mut interim_bytes = 0usize;
+    let (status, headers) = loop {
+        let (status, headers, head_bytes) = read_head(&mut conn, limits)?;
+        if status == 101 || !(100..200).contains(&status) {
+            break (status, headers);
         }
-        total = total.saturating_add(line.len());
-        if total > MAX_HEAD || headers.len() > 200 {
-            return Err(HttpError::Protocol("response headers too large".into()));
+        interim += 1;
+        interim_bytes = interim_bytes.saturating_add(head_bytes);
+        if interim > MAX_INTERIM || interim_bytes > MAX_INTERIM_BYTES {
+            return Err(HttpError::Protocol("too many interim responses".into()));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
+    };
     let find = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-    let body = if status == 204 || status == 304 || (100..200).contains(&status) || method == "HEAD" {
-        // HEAD answers carry no body, whatever a Content-Length says (RFC 9110 §9.3.2).
+    let body = if status == 204 || status == 304 || status == 101 || method == "HEAD" {
+        // HEAD answers carry no body, whatever a Content-Length says (RFC 9110 §9.3.2); 101 has
+        // switched to another protocol, so there is no HTTP body to read either.
         BodyMode::Done
     } else if find("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
         BodyMode::Chunked { left: 0, done: false }
@@ -596,6 +645,257 @@ pub fn read_all(resp: &mut Response, max: u64, limits: &Limits) -> Result<Vec<u8
 #[cfg(test)]
 mod tests_connect {
     use super::*;
+
+    #[test]
+    fn certificate_failures_are_distinct_from_protocol_failures() {
+        let cert = tls_error(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        assert!(matches!(cert, HttpError::TlsCertificate(_)), "{cert:?}");
+        let protocol = tls_error(rustls::Error::DecryptError);
+        assert!(matches!(protocol, HttpError::Tls(_)), "{protocol:?}");
+    }
+
+    /// 100 Continue is interim: the caller sees the final response only.
+    #[test]
+    fn continue_then_final_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ =
+                s.write_all(b"HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Final: yes\r\n\r\nhello");
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("x-final"), Some("yes"));
+        assert_eq!(read_all(&mut resp, 16, &limits(&cancel)).unwrap(), b"hello");
+        server.join().unwrap();
+    }
+
+    /// 103 Early Hints is interim: its headers do not leak into the final response.
+    #[test]
+    fn early_hints_then_final_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Final: yes\r\n\r\nhello",
+            );
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("link"), None, "an interim header leaked into the final response");
+        assert_eq!(resp.header("x-final"), Some("yes"));
+        assert_eq!(read_all(&mut resp, 16, &limits(&cancel)).unwrap(), b"hello");
+        server.join().unwrap();
+    }
+
+    /// 101 switches protocols: it is the terminal answer, never an ordinary HTTP success, and
+    /// there is no HTTP body after it.
+    #[test]
+    fn switching_protocols_is_terminal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nnot an HTTP body");
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.status, 101);
+        assert_eq!(resp.header("upgrade"), Some("websocket"));
+        assert_eq!(read_all(&mut resp, 64, &limits(&cancel)).unwrap(), b"");
+        server.join().unwrap();
+    }
+
+    /// The skip is bounded: a server cannot keep a request alive with interim responses forever.
+    #[test]
+    fn too_many_interim_responses_are_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let mut head = String::new();
+            for _ in 0..9 {
+                head.push_str("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n");
+            }
+            head.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = s.write_all(head.as_bytes());
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let r = get(&url, &[], &limits(&cancel));
+        assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{:?}", r.err());
+        server.join().unwrap();
+    }
+
+    /// The skip is bounded in bytes as well as count: two legal-sized interim heads together
+    /// cannot make the client buffer without limit.
+    #[test]
+    fn interim_responses_have_a_total_byte_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let link = "x".repeat(40_000);
+            let mut head = String::new();
+            for _ in 0..2 {
+                head.push_str(&format!("HTTP/1.1 103 Early Hints\r\nLink: {link}\r\n\r\n"));
+            }
+            head.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = s.write_all(head.as_bytes());
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let r = get(&url, &[], &limits(&cancel));
+        assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{:?}", r.err());
+        server.join().unwrap();
+    }
+
+    /// Framing headers belong to the request builder: a caller cannot smuggle a second length or
+    /// transfer coding, and the refusal happens before any connection is attempted.
+    #[test]
+    fn caller_supplied_framing_headers_are_refused_before_connecting() {
+        let cancel = AtomicBool::new(false);
+        let limits = Limits { connect: Duration::from_millis(200), stall: Duration::from_millis(200), cancel: &cancel, deadline: None };
+        for name in ["Content-Length", "content-length", "CONTENT-LENGTH", "Transfer-Encoding", "transfer-encoding"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = Url::parse(&format!("http://{}/upload", listener.local_addr().unwrap())).unwrap();
+            let r = request("POST", &url, &[(name, "1".into())], Some(b"x"), &limits);
+            assert!(matches!(&r, Err(HttpError::BadUrl(_))), "{name}: {:?}", r.err());
+            assert!(matches!(listener.accept(), Err(ref e) if e.kind() == ErrorKind::WouldBlock), "{name}: a connection was attempted");
+        }
+    }
+
+    /// Ordinary caller headers still go out as given, and the builder adds the framing once.
+    #[test]
+    fn valid_caller_headers_keep_builder_framing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut text = String::new();
+            let mut buf = [0u8; 1024];
+            while !text.contains("\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                text.push_str(&String::from_utf8_lossy(buf.get(..n).unwrap_or_default()));
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            text
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/upload")).unwrap();
+        let headers = [("Content-Type", "text/plain".to_string()), ("X-Test", "yes".to_string())];
+        let mut resp = request("POST", &url, &headers, Some(b"hi"), &limits(&cancel)).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(read_all(&mut resp, 16, &limits(&cancel)).unwrap(), b"ok");
+        let text = server.join().unwrap();
+        let lower = text.to_ascii_lowercase();
+        assert_eq!(lower.matches("content-length:").count(), 1, "{text}");
+        assert!(lower.contains("content-length: 2\r\n"), "{text}");
+        assert!(!lower.contains("transfer-encoding:"), "{text}");
+        assert!(lower.contains("content-type: text/plain\r\n"), "{text}");
+        assert!(lower.contains("x-test: yes\r\n"), "{text}");
+    }
+
+    /// A chunked body has no announced length, so the limit is enforced as the chunks arrive.
+    #[test]
+    fn a_chunked_body_over_the_read_limit_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1\r\n!\r\n0\r\n\r\n");
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.content_length(), None);
+        let r = read_all(&mut resp, 5, &limits(&cancel));
+        assert!(matches!(r, Err(HttpError::Protocol(ref m)) if m.contains("larger than the limit")), "{r:?}");
+        server.join().unwrap();
+    }
+
+    /// The cap is enforced as bytes arrive: a chunk that announces far more than the cap is
+    /// refused as soon as the cap is passed, without waiting for the announced chunk.
+    #[test]
+    fn read_all_stops_at_the_cap_before_a_huge_chunk_arrives() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let _ = s.write_all(b"800000\r\n"); // 8 MiB announced, only 4 KiB sent
+            let _ = s.write_all(&[b'x'; 4096]);
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.content_length(), None);
+        let t = Instant::now();
+        let r = read_all(&mut resp, 1000, &limits(&cancel));
+        assert!(matches!(r, Err(HttpError::Protocol(ref m)) if m.contains("larger than the limit")), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(2), "waited for the announced chunk: {:?}", t.elapsed());
+        drop(server);
+    }
+
+    /// A chunk larger than the caller's buffer is handed over in buffer-sized pieces: the
+    /// response reader never buffers the whole chunk for the caller.
+    #[test]
+    fn a_large_chunk_is_read_in_bounded_pieces() {
+        const BODY: usize = 256 * 1024;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let _ = s.write_all(format!("{BODY:x}\r\n").as_bytes());
+            let _ = s.write_all(&vec![b'x'; BODY]);
+            let _ = s.write_all(b"\r\n0\r\n\r\n");
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/f")).unwrap();
+        let mut resp = get(&url, &[], &limits(&cancel)).unwrap();
+        assert_eq!(resp.content_length(), None);
+        let mut buf = [0u8; 1024];
+        let mut total = 0;
+        loop {
+            let n = resp.read(&mut buf, &limits(&cancel)).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(n <= buf.len(), "a read returned more than the caller's buffer: {n}");
+            total += n;
+        }
+        assert_eq!(total, BODY);
+        server.join().unwrap();
+    }
 
     fn limits(cancel: &AtomicBool) -> Limits<'_> {
         Limits { connect: Duration::from_millis(300), stall: Duration::from_secs(1), cancel, deadline: None }

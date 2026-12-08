@@ -2,12 +2,50 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use super::{ImportClaim, Prepared, PreparedItem, ReadyFile};
 use crate::Session;
 use crate::import::ImportCandidate;
-use crate::media::QuickSource;
+use crate::media::{ProbeInfo, QuickSource};
+
+#[test]
+fn cleanup_holds_the_claims_lock_from_its_final_check_through_unlink() {
+    let dir = std::env::temp_dir().join(format!("lc-import-cleanup-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("copy.jpg");
+    std::fs::write(&path, b"copy").unwrap();
+    let session = Session::new();
+    let claims = session.import_claims.clone();
+    let observed = Arc::new(AtomicBool::new(false));
+    let (seen, probe) = (observed.clone(), claims.clone());
+    super::on_before_unlink(move |_| {
+        seen.store(matches!(probe.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)), Ordering::SeqCst);
+    });
+    let batch = Prepared {
+        scanned: 1,
+        items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+            path: path.to_string_lossy().into_owned(),
+            stored: path.to_string_lossy().into_owned(),
+            info: ProbeInfo::default(),
+            sidecar: None,
+            placed: None,
+            copied: true,
+            backup: None,
+            created_backups: Vec::new(),
+        }))],
+        claims: Some(ImportClaim::new(claims)),
+        ..Default::default()
+    };
+    batch.discard_uncommitted(&session);
+    super::clear_before_unlink();
+
+    assert!(!path.exists(), "the unclaimed copy is removed");
+    assert!(observed.load(Ordering::SeqCst), "another import must not be able to claim the path between the final check and unlink");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.
 fn fixture(preview_edge: Option<usize>, renderable: bool, preview_only: bool) -> (Session, ImportCandidate, Arc<AtomicUsize>) {

@@ -662,7 +662,9 @@ mod prepared_tests {
             info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
             sidecar: None,
             placed: None,
+            copied: false,
             backup: None,
+            created_backups: Vec::new(),
         };
         let mut prepared = Prepared {
             scanned: 2,
@@ -672,6 +674,223 @@ mod prepared_tests {
         prepared.revalidate_add(&s);
         assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));
         assert!(matches!(prepared.items.get(1), Some(PreparedItem::Ready(_))));
+    }
+
+    #[test]
+    fn revalidation_keeps_a_preexisting_identical_backup() {
+        let dir = temp_dir("revalidate-backup");
+        let stored = dir.join("copy.jpg");
+        let backup = dir.join("backup.jpg");
+        let existing_path = dir.join("existing.jpg");
+        for p in [&stored, &backup, &existing_path] {
+            std::fs::write(p, b"same bytes").unwrap();
+        }
+        let mut s = Session::new();
+        let mut existing = Photo::new(PhotoId(1), Source::File { path: existing_path.to_string_lossy().into() }, "existing.jpg", "JPG", 1, 1, "now");
+        existing.content_hash = Some("same-hash".into());
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: dir.join("source.jpg").to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), content_hash: Some("same-hash".into()), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: None,
+                copied: true,
+                backup: Some(Ok(backup.to_string_lossy().into())),
+                created_backups: Vec::new(),
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "content", .. })));
+        assert!(!stored.exists(), "the copy this batch made is removed");
+        assert!(backup.is_file(), "a backup that was already there is not the batch's to remove");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revalidation_removes_a_copy_when_the_source_path_is_already_catalogued() {
+        let dir = temp_dir("revalidate-path-copy");
+        let source = dir.join("source.jpg");
+        let stored = dir.join("copy.jpg");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&stored, b"copy").unwrap();
+        let mut s = Session::new();
+        let existing = Photo::new(PhotoId(1), Source::File { path: source.to_string_lossy().into() }, "source.jpg", "JPG", 1, 1, "now");
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: source.to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: None,
+                copied: true,
+                backup: None,
+                created_backups: Vec::new(),
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));
+        assert!(!stored.exists(), "the copy this batch made is removed");
+        assert!(source.is_file(), "the catalogued source is not the batch's to remove");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revalidation_keeps_a_move_destination_another_import_cataloged() {
+        let dir = temp_dir("revalidate-placed-cataloged");
+        let source = dir.join("source.jpg");
+        let stored = dir.join("moved.jpg");
+        std::fs::write(&source, b"same bytes").unwrap();
+        std::fs::write(&stored, b"same bytes").unwrap();
+        let mut s = Session::new();
+        let existing = Photo::new(PhotoId(1), Source::File { path: stored.to_string_lossy().into() }, "moved.jpg", "JPG", 1, 1, "now");
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: source.to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: Some(crate::import_move::Placed { src: source.clone(), dst: stored.clone(), sidecars: Vec::new() }),
+                copied: false,
+                backup: None,
+                created_backups: Vec::new(),
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));
+        assert!(stored.is_file(), "the destination another import cataloged is not the batch's to remove");
+        assert!(source.is_file(), "the source is untouched until a move commits");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revalidation_keeps_a_cataloged_sidecar_of_a_move() {
+        let dir = temp_dir("revalidate-sidecar-cataloged");
+        let source = dir.join("source.jpg");
+        let stored = dir.join("moved.jpg");
+        let sidecar_src = dir.join("source.xmp");
+        let sidecar_dst = dir.join("moved.xmp");
+        for path in [&source, &stored, &sidecar_src, &sidecar_dst] {
+            std::fs::write(path, b"bytes").unwrap();
+        }
+        let mut s = Session::new();
+        let mut existing = Photo::new(PhotoId(1), Source::File { path: sidecar_dst.to_string_lossy().into() }, "moved.xmp", "XMP", 1, 1, "now");
+        existing.content_hash = Some("same-hash".into());
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: source.to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), content_hash: Some("same-hash".into()), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: Some(crate::import_move::Placed {
+                    src: source.clone(),
+                    dst: stored.clone(),
+                    sidecars: vec![crate::import_move::PlacedSidecar { src: sidecar_src, dst: sidecar_dst.clone(), created: true, stem: true }],
+                }),
+                copied: false,
+                backup: None,
+                created_backups: Vec::new(),
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "content", .. })));
+        assert!(!stored.exists(), "the unreferenced move destination is removed");
+        assert!(sidecar_dst.is_file(), "the sidecar another import cataloged is not the batch's to remove");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revalidation_keeps_move_paths_a_prepared_add_will_reference() {
+        let dir = temp_dir("revalidate-claimed-move-paths");
+        let source = dir.join("source.jpg");
+        let stored = dir.join("moved.jpg");
+        let sidecar_src = dir.join("source.xmp");
+        let sidecar_dst = dir.join("moved.xmp");
+        let backup = dir.join("backup.jpg");
+        for path in [&source, &stored, &sidecar_src, &sidecar_dst, &backup] {
+            std::fs::write(path, b"same bytes").unwrap();
+        }
+        let mut s = Session::new();
+        let mut existing =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("existing.jpg").to_string_lossy().into() }, "existing.jpg", "JPG", 1, 1, "now");
+        existing.content_hash = Some("same-hash".into());
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+
+        // Another import has readied the exact paths this batch would clean up, but its catalog
+        // commit has not happened yet.
+        let mut add = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, ..Default::default() }).unwrap();
+        let add_paths = [&stored, &sidecar_dst, &backup].map(|p| p.to_string_lossy().into_owned());
+        let add_batch = add.prepare_files(add_paths.to_vec(), &std::sync::atomic::AtomicBool::new(false));
+
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: source.to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), content_hash: Some("same-hash".into()), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: Some(crate::import_move::Placed {
+                    src: source.clone(),
+                    dst: stored.clone(),
+                    sidecars: vec![crate::import_move::PlacedSidecar { src: sidecar_src, dst: sidecar_dst.clone(), created: true, stem: true }],
+                }),
+                copied: false,
+                backup: Some(Ok(backup.to_string_lossy().into())),
+                created_backups: vec![backup.to_string_lossy().into()],
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "content", .. })));
+        assert!(stored.is_file(), "a prepared Add batch's Move destination is not this batch's to remove");
+        assert!(sidecar_dst.is_file(), "a prepared Add batch's sidecar is not this batch's to remove");
+        assert!(backup.is_file(), "a prepared Add batch's backup is not this batch's to remove");
+        drop(add_batch);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revalidation_keeps_a_created_backup_another_import_cataloged() {
+        let dir = temp_dir("revalidate-backup-cataloged");
+        let stored = dir.join("copy.jpg");
+        let backup = dir.join("backup.jpg");
+        std::fs::write(&stored, b"same bytes").unwrap();
+        std::fs::write(&backup, b"same bytes").unwrap();
+        let mut s = Session::new();
+        let mut existing = Photo::new(PhotoId(1), Source::File { path: backup.to_string_lossy().into() }, "backup.jpg", "JPG", 1, 1, "now");
+        existing.content_hash = Some("same-hash".into());
+        s.commit("existing", Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+        let mut prepared = Prepared {
+            scanned: 1,
+            items: vec![PreparedItem::Ready(Box::new(ReadyFile {
+                path: dir.join("source.jpg").to_string_lossy().into(),
+                stored: stored.to_string_lossy().into(),
+                info: ProbeInfo { format: "JPG".into(), content_hash: Some("same-hash".into()), ..ProbeInfo::default() },
+                sidecar: None,
+                placed: None,
+                copied: true,
+                backup: Some(Ok(backup.to_string_lossy().into())),
+                created_backups: vec![backup.to_string_lossy().into()],
+            }))],
+            ..Default::default()
+        };
+        prepared.revalidate_for_commit(&s);
+        assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "content", .. })));
+        assert!(!stored.exists(), "the unreferenced copy this batch made is removed");
+        assert!(backup.is_file(), "the backup another import cataloged is not the batch's to remove");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn unread_paths(n: usize) -> Vec<String> {

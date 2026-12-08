@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::api::{Client, Limits, SearchQuery};
 use crate::error::Error;
+use lightcraft_fetch::http::HttpError;
 
 pub struct Captured {
     pub method: String,
@@ -33,15 +34,22 @@ pub struct Reply {
     pub body: String,
     /// A `Location` header, for redirect replies.
     pub location: Option<String>,
+    /// Send the body with `Transfer-Encoding: chunked` (no announced length), in small pieces.
+    pub chunked: bool,
 }
 
 pub fn json(status: u16, body: &str) -> Reply {
-    Reply { status, content_type: "application/json", body: body.to_string(), location: None }
+    Reply { status, content_type: "application/json", body: body.to_string(), location: None, chunked: false }
+}
+
+/// A chunked answer: the client sees no `Content-Length`, so caps are exercised while streaming.
+pub fn chunked(status: u16, content_type: &'static str, body: &str) -> Reply {
+    Reply { status, content_type, body: body.to_string(), location: None, chunked: true }
 }
 
 /// A redirect answer pointing at `location`.
 pub fn redirect(status: u16, location: &str) -> Reply {
-    Reply { status, content_type: "text/plain", body: String::new(), location: Some(location.to_string()) }
+    Reply { status, content_type: "text/plain", body: String::new(), location: Some(location.to_string()), chunked: false }
 }
 
 /// Serve `replies`, one per connection, and capture what arrived. The thread exits after that many
@@ -114,18 +122,74 @@ fn read_request(stream: &mut TcpStream) -> Option<Captured> {
 
 fn write_reply(stream: &mut TcpStream, r: &Reply) {
     let location = r.location.as_ref().map(|l| format!("Location: {l}\r\n")).unwrap_or_default();
-    let _ = stream.write_all(
-        format!(
-            "HTTP/1.1 {} X\r\nContent-Type: {}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-            r.status,
-            r.content_type,
-            r.body.len(),
-            r.body
-        )
-        .as_bytes(),
-    );
-    let _ = stream.write_all(r.body.as_bytes());
+    if r.chunked {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {} X\r\nContent-Type: {}\r\n{location}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            r.status, r.content_type
+        );
+        // Small pieces: a cap must be enforced while the body streams, not from an announced length.
+        for piece in r.body.as_bytes().chunks(7) {
+            let _ = write!(stream, "{:X}\r\n", piece.len());
+            let _ = stream.write_all(piece);
+            let _ = stream.write_all(b"\r\n");
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
+    } else {
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                r.status,
+                r.content_type,
+                r.body.len(),
+                r.body
+            )
+            .as_bytes(),
+        );
+    }
     let _ = stream.flush();
+}
+
+/// Serve one raw response, for framing a `Reply` cannot express (bad headers, no length at all).
+fn serve_raw(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+    });
+    (base, handle)
+}
+
+/// Serve `first` bytes, then hold the connection open until the test releases it. A client that
+/// only enforces a cap at EOF cannot pass a test using this: no EOF arrives until after the call.
+fn serve_until_released(response: Vec<u8>, first: usize) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_request(&mut stream);
+            let (head, tail) = response.split_at(first);
+            let _ = stream.write_all(head);
+            let _ = stream.flush();
+            if wait.recv().is_ok() {
+                let _ = stream.write_all(tail);
+                let _ = stream.flush();
+            }
+        }
+    });
+    (base, release, handle)
+}
+
+/// A response with neither `Content-Length` nor chunked framing: the body ends at EOF.
+fn close_delimited(content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n").into_bytes();
+    response.extend_from_slice(body);
+    response
 }
 
 fn take(seen: &Arc<Mutex<Vec<Captured>>>) -> Vec<Captured> {
@@ -134,6 +198,21 @@ fn take(seen: &Arc<Mutex<Vec<Captured>>>) -> Vec<Captured> {
 
 fn limits(max_download: u64) -> Limits {
     Limits { max_download, ..Limits::default() }
+}
+
+#[test]
+fn the_mock_sends_the_response_body_exactly_once() {
+    let body = r#"{"res":"pong"}"#;
+    let (base, _seen, h) = start(vec![json(200, body)]);
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(b"GET /api/server/ping HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    h.join().unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let sent = text.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or_default();
+    assert_eq!(sent, body, "Content-Length is one copy, so the wire must carry one copy too: {text}");
 }
 
 #[test]
@@ -191,11 +270,15 @@ fn a_same_host_redirect_is_followed_with_the_key() {
 
 #[test]
 fn a_redirect_to_another_host_is_refused() {
-    // the key must never travel to a host the user did not name
-    let (base, seen, h) = start(vec![redirect(302, "https://elsewhere.example/api/server/ping")]);
-    let client = Client::new(&base, "s3cr3t", Limits::default()).unwrap();
+    // the key must never travel to a host the user did not name, or be echoed in the refusal when
+    // a proxy reflects it in the Location header
+    let key = "s3cr3t";
+    let location = format!("https://elsewhere.example/api/server/ping?key={key}");
+    let (base, seen, h) = start(vec![redirect(302, &location)]);
+    let client = Client::new(&base, key, Limits::default()).unwrap();
     let e = client.ping().unwrap_err().to_string();
     assert!(e.contains("different scheme, host or port") && e.contains("elsewhere.example"), "{e}");
+    assert!(!e.contains(key) && e.contains("[redacted]"), "{e}");
     let got = take(&seen);
     h.join().unwrap();
     assert_eq!(got.len(), 1, "nothing was sent to the other host");
@@ -236,6 +319,45 @@ fn a_server_error_that_reflects_the_key_is_redacted() {
 }
 
 #[test]
+fn a_tls_protocol_failure_does_not_get_certificate_advice() {
+    let e = Error::from(HttpError::Tls("received fatal alert: HandshakeFailure".into())).to_string();
+    assert!(e.contains("received fatal alert: HandshakeFailure"), "{e}");
+    assert!(!e.contains("certificate"), "{e}");
+}
+
+#[test]
+fn a_tls_certificate_failure_explains_the_bundled_roots() {
+    let e = Error::from(HttpError::TlsCertificate("invalid peer certificate: UnknownIssuer".into())).to_string();
+    assert!(e.contains("invalid peer certificate: UnknownIssuer"), "{e}");
+    assert!(e.contains("built-in webpki root certificates"), "{e}");
+}
+
+#[test]
+fn a_response_head_that_reflects_the_key_is_redacted() {
+    // Header parsing fails before a response exists; its error quotes the bad value.
+    let key = "s3cr3t-key";
+    let response = format!("HTTP/1.1 500 X\r\nContent-Length: {key}\r\nConnection: close\r\n\r\n").into_bytes();
+    let (base, h) = serve_raw(response);
+    let client = Client::new(&base, key, Limits::default()).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(!e.contains(key), "{e}");
+    assert!(e.contains("[redacted]"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_json_error_that_decodes_to_the_key_is_redacted() {
+    // JSON escapes are decoded after the raw body was redacted; the decoded message needs the
+    // same protection before it reaches dialog state or logs.
+    let (base, _seen, h) = start(vec![json(500, r#"{"message":"rejected \u006bey"}"#)]);
+    let client = Client::new(&base, "key", Limits::default()).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(!e.contains("rejected key"), "{e}");
+    assert!(e.contains("rejected [redacted]"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
 fn album_assets_uses_the_metadata_search() {
     // `GET /albums/{id}/assets` is gone in 3.x; the album's page comes from the search
     let (base, seen, h) = start(vec![json(
@@ -251,6 +373,17 @@ fn album_assets_uses_the_metadata_search() {
     assert_eq!(got.first().unwrap().path, "/api/search/metadata", "the album's assets come from the search");
     let sent: serde_json::Value = serde_json::from_slice(&got.first().unwrap().body).unwrap();
     assert_eq!(sent["albumIds"][0], "alb1");
+}
+
+#[test]
+fn album_assets_refuses_a_repeated_full_page() {
+    let items: Vec<_> = (0..1000).map(|i| serde_json::json!({"id": format!("a{i}"), "checksum": "beef", "originalFileName": "IMG.HEIC"})).collect();
+    let body = serde_json::json!({"assets": {"total": 1000, "count": 1000, "items": items, "nextPage": null}}).to_string();
+    let (base, _seen, h) = start(vec![json(200, &body), json(200, &body)]);
+    let client = Client::new(&base, "k", Limits::default()).unwrap();
+    let e = client.album_assets("alb1").unwrap_err().to_string();
+    h.join().unwrap();
+    assert!(e.contains("repeated"), "{e}");
 }
 
 #[test]
@@ -291,7 +424,7 @@ fn a_redirect_loop_stops() {
 
 #[test]
 fn a_redirect_without_a_location_says_so() {
-    let (base, _seen, h) = start(vec![Reply { status: 308, content_type: "text/plain", body: String::new(), location: None }]);
+    let (base, _seen, h) = start(vec![Reply { status: 308, content_type: "text/plain", body: String::new(), location: None, chunked: false }]);
     let client = Client::new(&base, "k", Limits::default()).unwrap();
     let e = client.ping().unwrap_err().to_string();
     assert!(e.contains("redirect without a Location"), "{e}");
@@ -346,13 +479,88 @@ fn a_next_page_cursor_means_more_pages() {
 }
 
 #[test]
+fn search_errors_map_like_other_calls() {
+    let (base, _seen, h) = start(vec![
+        json(500, r#"{"message":"search is wedged"}"#),
+        json(401, r#"{"message":"Invalid API key"}"#),
+        json(404, "nothing here"),
+        Reply { status: 200, content_type: "application/json", body: "this is not json".into(), location: None, chunked: false },
+    ]);
+    let client = Client::new(&base, "k", Limits::default()).unwrap();
+    assert_eq!(client.search(&SearchQuery::default()).unwrap_err(), Error::Api { status: 500, message: "search is wedged".into() });
+    assert_eq!(client.search(&SearchQuery::default()).unwrap_err(), Error::Unauthorized);
+    assert!(matches!(client.search(&SearchQuery::default()).unwrap_err(), Error::NotFound(_)));
+    assert!(matches!(client.search(&SearchQuery::default()).unwrap_err(), Error::Api { status: 0, .. }));
+    h.join().unwrap();
+}
+
+#[test]
+fn album_assets_follows_a_short_page_that_has_a_next_cursor() {
+    // Immich can answer a short page with a nextPage cursor: the album is not finished.
+    let (base, seen, h) = start(vec![
+        json(200, r#"{"assets":{"total":2,"count":1,"items":[{"id":"a1","checksum":"beef","originalFileName":"IMG_1.HEIC"}],"nextPage":2}}"#),
+        json(200, r#"{"assets":{"total":2,"count":1,"items":[{"id":"b2","checksum":"cafe","originalFileName":"IMG_2.HEIC"}],"nextPage":null}}"#),
+    ]);
+    let client = Client::new(&base, "k", Limits::default()).unwrap();
+    let assets = client.album_assets("alb1").unwrap();
+    let got = take(&seen);
+    assert_eq!(assets.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a1", "b2"]);
+    h.join().unwrap();
+    assert_eq!(got.len(), 2, "the short first page is not the end");
+    let sent: serde_json::Value = serde_json::from_slice(&got[1].body).unwrap();
+    assert_eq!(sent["page"], 2);
+}
+
+fn album_page(ids: &[&str], next_page: Option<u32>) -> String {
+    let items: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id, "checksum": "beef", "originalFileName": "IMG.HEIC"})).collect();
+    serde_json::json!({"assets": {"total": 99, "count": items.len(), "items": items, "nextPage": next_page}}).to_string()
+}
+
+#[test]
+fn album_assets_stops_at_the_page_budget() {
+    // Distinct short pages with a cursor can go on forever; the aggregate page cap stops them.
+    let (base, _seen, h) = start(vec![json(200, &album_page(&["a1"], Some(2))), json(200, &album_page(&["a2"], Some(3)))]);
+    let client = Client::new(&base, "k", Limits { max_album_pages: 2, ..Limits::default() }).unwrap();
+    let e = client.album_assets("alb1").unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(e.to_string().contains("page"), "{e}");
+}
+
+#[test]
+fn album_assets_stops_at_the_asset_budget() {
+    let (base, _seen, h) = start(vec![json(200, &album_page(&["a1", "a2"], Some(2))), json(200, &album_page(&["a3", "a4"], None))]);
+    let client = Client::new(&base, "k", Limits { max_album_assets: 3, ..Limits::default() }).unwrap();
+    let e = client.album_assets("alb1").unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(e.to_string().contains("asset"), "{e}");
+}
+
+#[test]
+fn album_assets_stops_at_the_retained_byte_budget() {
+    let (base, _seen, h) = start(vec![json(200, &album_page(&["a1"], None))]);
+    let client = Client::new(&base, "k", Limits { max_album_bytes: 1, ..Limits::default() }).unwrap();
+    let e = client.album_assets("alb1").unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(e.to_string().contains("byte"), "{e}");
+}
+
+#[test]
 fn server_errors_become_actionable_errors() {
     let (base, _seen, h) = start(vec![
         json(500, r#"{"message":"machine learning is wedged"}"#),
         json(401, r#"{"message":"Invalid API key"}"#),
         json(404, "nothing here"),
-        Reply { status: 200, content_type: "application/json", body: "this is not json".into(), location: None },
-        Reply { status: 503, content_type: "text/html", body: "<html><body><h1>502 Bad Gateway</h1></body></html>".into(), location: None },
+        Reply { status: 200, content_type: "application/json", body: "this is not json".into(), location: None, chunked: false },
+        Reply {
+            status: 503,
+            content_type: "text/html",
+            body: "<html><body><h1>502 Bad Gateway</h1></body></html>".into(),
+            location: None,
+            chunked: false,
+        },
     ]);
     let client = Client::new(&base, "k", Limits::default()).unwrap();
     let e = client.ping().unwrap_err();
@@ -369,6 +577,68 @@ fn server_errors_become_actionable_errors() {
 }
 
 #[test]
+fn an_array_of_immich_error_messages_is_joined() {
+    // Immich's validation errors put a list in `message`, not a single string.
+    let (base, _seen, h) =
+        start(vec![json(400, r#"{"message":["email must be an email","password is too short"],"error":"Bad Request","statusCode":400}"#)]);
+    let client = Client::new(&base, "k", Limits::default()).unwrap();
+    assert_eq!(client.ping().unwrap_err(), Error::Api { status: 400, message: "email must be an email; password is too short".into() });
+    h.join().unwrap();
+}
+
+#[test]
+fn an_unreadable_error_body_reports_the_read_failure() {
+    // A chunked error body over max_json cannot be read; the reason must not be swallowed.
+    let (base, _seen, h) = start(vec![chunked(500, "application/json", &"x".repeat(4000))]);
+    let client = Client::new(&base, "k", Limits { max_json: 100, ..Limits::default() }).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(e.contains("larger than the limit"), "{e}");
+    assert!(!e.contains("gave no explanation"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_truncated_error_body_reports_the_read_failure() {
+    // The announced length never arrives: the body read fails, and that is what the user hears.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 X\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"message\":\"short\"}",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let client = Client::new(&base, "k", Limits::default()).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(e.contains("closed before the end"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_read_failure_that_reflects_the_key_is_redacted() {
+    // The bytes that fail to parse (here a chunk size) come from the server too.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 X\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\ns3cr3t-key\r\n",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let client = Client::new(&base, "s3cr3t-key", Limits::default()).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(!e.contains("s3cr3t-key"), "{e}");
+    assert!(e.contains("[redacted]"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
 fn a_download_over_the_cap_is_refused_before_it_runs() {
     let (base, _seen, h) = start(vec![json(200, &"x".repeat(4000))]);
     let client = Client::new(&base, "k", limits(100)).unwrap();
@@ -376,6 +646,69 @@ fn a_download_over_the_cap_is_refused_before_it_runs() {
     let e = client.download_original("a1", &mut sink, |_, _| {}).unwrap_err();
     assert!(matches!(e, Error::Limit(_)), "{e:?}");
     assert!(sink.is_empty());
+    h.join().unwrap();
+}
+
+#[test]
+fn a_chunked_download_over_the_cap_is_stopped_mid_stream() {
+    // No Content-Length: the cap has to hold while the body streams.
+    let (base, _seen, h) = start(vec![chunked(200, "application/octet-stream", &"x".repeat(4000))]);
+    let client = Client::new(&base, "k", limits(100)).unwrap();
+    let mut sink = Vec::new();
+    let e = client.download_original("a1", &mut sink, |_, _| {}).unwrap_err();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(!sink.is_empty() && sink.len() <= 100, "only bytes under the cap were written: {}", sink.len());
+    h.join().unwrap();
+}
+
+#[test]
+fn a_chunked_json_answer_over_the_read_limit_is_refused() {
+    // read_all's cap applies to a body with no announced length too.
+    let body = format!(r#"{{"res":"{}"}}"#, "x".repeat(4000));
+    let (base, _seen, h) = start(vec![chunked(200, "application/json", &body)]);
+    let client = Client::new(&base, "k", Limits { max_json: 100, ..Limits::default() }).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(e.contains("larger than the limit"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_close_delimited_json_answer_over_the_read_limit_is_refused() {
+    let body = format!(r#"{{"res":"{}"}}"#, "x".repeat(4000));
+    let (base, h) = serve_raw(close_delimited("application/json", body.as_bytes()));
+    let client = Client::new(&base, "k", Limits { max_json: 100, ..Limits::default() }).unwrap();
+    let e = client.ping().unwrap_err().to_string();
+    assert!(e.contains("larger than the limit"), "{e}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_close_delimited_download_over_the_cap_is_stopped_mid_stream() {
+    let body = vec![b'x'; 4000];
+    let response = close_delimited("application/octet-stream", &body);
+    let first = response.len() - body.len() + 150;
+    let (base, release, h) = serve_until_released(response, first);
+    let client = Client::new(&base, "k", Limits { stall: std::time::Duration::from_millis(500), ..limits(100) }).unwrap();
+    let mut sink = Vec::new();
+    let e = client.download_original("a1", &mut sink, |_, _| {}).unwrap_err();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(sink.len() <= 100, "only bytes under the cap were written: {}", sink.len());
+    release.send(()).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn a_close_delimited_thumbnail_over_the_cap_is_stopped_mid_stream() {
+    let body = vec![b'j'; 4000];
+    let response = close_delimited("image/jpeg", &body);
+    let first = response.len() - body.len() + 150;
+    let (base, release, h) = serve_until_released(response, first);
+    let client = Client::new(&base, "k", Limits { stall: std::time::Duration::from_millis(500), max_thumb: 100, ..Limits::default() }).unwrap();
+    let mut sink = Vec::new();
+    let e = client.thumbnail("a1", "preview", &mut sink, |_| {}).unwrap_err();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(sink.len() <= 100, "only bytes under the cap were written: {}", sink.len());
+    release.send(()).unwrap();
     h.join().unwrap();
 }
 
@@ -430,7 +763,7 @@ fn the_extra_filters_travel_in_the_search_body() {
 fn an_asset_meta_and_a_thumbnail_use_the_asset_endpoints() {
     let (base, seen, h) = start(vec![
         json(200, r#"{"id":"a1","checksum":"beef","originalFileName":"IMG_2.HEIC","rating":3,"isFavorite":true}"#),
-        Reply { status: 200, content_type: "image/jpeg", body: "j".repeat(1000), location: None },
+        Reply { status: 200, content_type: "image/jpeg", body: "j".repeat(1000), location: None, chunked: false },
     ]);
     let client = Client::new(&base, "k", Limits::default()).unwrap();
     let a = client.asset("a1").unwrap();
@@ -447,11 +780,22 @@ fn an_asset_meta_and_a_thumbnail_use_the_asset_endpoints() {
 
 #[test]
 fn a_thumbnail_over_the_cap_is_refused() {
-    let (base, _seen, h) = start(vec![Reply { status: 200, content_type: "image/jpeg", body: "j".repeat(5000), location: None }]);
+    let (base, _seen, h) = start(vec![Reply { status: 200, content_type: "image/jpeg", body: "j".repeat(5000), location: None, chunked: false }]);
     let client = Client::new(&base, "k", Limits { max_thumb: 100, ..Limits::default() }).unwrap();
     let mut sink = Vec::new();
     let e = client.thumbnail("a1", "preview", &mut sink, |_| {}).unwrap_err();
     assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_chunked_thumbnail_over_the_cap_is_stopped_mid_stream() {
+    let (base, _seen, h) = start(vec![chunked(200, "image/jpeg", &"j".repeat(4000))]);
+    let client = Client::new(&base, "k", Limits { max_thumb: 100, ..Limits::default() }).unwrap();
+    let mut sink = Vec::new();
+    let e = client.thumbnail("a1", "preview", &mut sink, |_| {}).unwrap_err();
+    assert!(matches!(e, Error::Limit(_)), "{e:?}");
+    assert!(!sink.is_empty() && sink.len() <= 100, "only bytes under the cap were written: {}", sink.len());
     h.join().unwrap();
 }
 

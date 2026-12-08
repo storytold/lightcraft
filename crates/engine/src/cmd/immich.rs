@@ -169,6 +169,9 @@ struct CommitPhase {
     /// Files the worker has found and handled so far, for the activity row while it prepares.
     total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Stops preparation when the run is abandoned (the dialog closed); the worker's batch then
+    /// never reaches the session, and the session removes what it already copied.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the commit worker reports back: the readied files (with the probes a later import could
@@ -180,6 +183,18 @@ pub enum CommitMsg {
     Failed(String),
 }
 
+/// A commit worker whose import was abandoned. The session keeps the receiver and cleans the
+/// batch on its own thread, where the live catalog can say whether another import already
+/// cataloged one of the copies.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RetiredImmich {
+    pub(crate) rx: std::sync::mpsc::Receiver<CommitMsg>,
+    pub(crate) staging: std::path::PathBuf,
+    /// The library the worker prepared in. Its catalog is the only one that can prove a copy is
+    /// unreferenced; after a switch, the session leaves the old library's files alone.
+    pub(crate) library: u64,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 enum ImportMsg {
     /// A new file starts downloading: its staged name.
@@ -188,6 +203,8 @@ enum ImportMsg {
     Progress { done: u64, total: u64 },
     /// The run is over: the staged files that should join the library, and the fetch failures.
     Done { paths: Vec<String>, failed: Vec<Value> },
+    /// The worker panicked before it could finish: the run cannot continue.
+    WorkerFailed { error: String, failed: Vec<Value> },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,11 +217,24 @@ impl ImmichImportJob {
     }
 
     /// Drop the job because its owner went away (the dialog closed mid-import): stop the worker
-    /// and drop what never joined the library. Best effort — the worker may be mid-write.
-    pub fn abandon(&mut self) {
+    /// and hand its not-yet-committed batch to the session, which removes what never joined the
+    /// library. Cleanup runs on the session thread so a copy another import has already cataloged
+    /// is not unlinked. Best effort — the worker may be mid-write.
+    pub fn abandon(&mut self, s: &mut Session) {
         self.cancelled = true;
         self.client.set_cancelled(true);
-        let _ = std::fs::remove_dir_all(&self.staging);
+        let Some(phase) = self.commit.take() else {
+            // the download worker only writes here; its cancel flag stops it, and a failed
+            // final send removes whatever it was writing
+            let _ = std::fs::remove_dir_all(&self.staging);
+            return;
+        };
+        // The commit worker may still be reading the staged files: stop it, then let the
+        // session take its batch (if it finishes one) and remove the copies and staging. Removing
+        // staging here would race its reads.
+        let CommitPhase { rx, cancel, .. } = phase;
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        s.retired_immich.push(RetiredImmich { rx, staging: self.staging.clone(), library: self.library });
     }
 
     /// How much of the current file has arrived (1.0 when nothing is downloading).
@@ -250,35 +280,66 @@ impl ImmichImportJob {
         self.activity = None;
     }
 
+    /// End a run that cannot produce a batch: drop its downloads and report why.
+    fn fail(&mut self, error: String) {
+        self.rx = None;
+        self.current_file.clear();
+        let _ = std::fs::remove_dir_all(&self.staging);
+        self.finish(json!({ "failed": self.failed.clone(), "error": error }));
+    }
+
     /// Take in what the workers brought back. Returns the staged files exactly once (when the
     /// download worker is done — the failures are in `failed` by then); the session then starts
     /// the commit half and stores the run's outcome in `finished` once that lands.
     pub fn poll(&mut self) -> Option<Vec<String>> {
         let mut done = None;
+        let mut failed = None;
+        let mut disconnected = false;
         if let Some(rx) = self.rx.as_ref() {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    // the worker downloads one file at a time: a new start means the last one ended
-                    ImportMsg::Start { name } => {
-                        if !self.current_file.is_empty() {
-                            self.done += 1;
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => match msg {
+                        // the worker downloads one file at a time: a new start means the last one ended
+                        ImportMsg::Start { name } => {
+                            if !self.current_file.is_empty() {
+                                self.done += 1;
+                            }
+                            self.current_file = name;
+                            self.file_done = 0;
+                            self.file_total = 0;
                         }
-                        self.current_file = name;
-                        self.file_done = 0;
-                        self.file_total = 0;
-                    }
-                    ImportMsg::Progress { done, total } => {
-                        self.file_done = done;
-                        if total > 0 {
-                            self.file_total = total;
+                        ImportMsg::Progress { done, total } => {
+                            self.file_done = done;
+                            if total > 0 {
+                                self.file_total = total;
+                            }
                         }
-                    }
-                    ImportMsg::Done { paths, failed } => {
-                        self.failed = failed;
-                        done = Some(paths);
+                        ImportMsg::Done { paths, failed: f } => {
+                            self.failed = f;
+                            done = Some(paths);
+                        }
+                        ImportMsg::WorkerFailed { error, failed: f } => {
+                            failed = Some((error, f));
+                            break;
+                        }
+                    },
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if let Some((error, failed)) = failed {
+            self.failed = failed;
+            self.fail(error);
+            return None;
+        }
+        // A sender drops after Done too; only a disconnect with no outcome is a dead worker.
+        if disconnected && done.is_none() {
+            self.fail("the Immich download worker stopped unexpectedly".into());
+            return None;
         }
         // the activity row mirrors the run: files as progress, the current file (with its byte
         // progress) as detail — while the commit readies them, the files it has handled
@@ -320,7 +381,7 @@ impl ImmichImportJob {
         {
             Ok(job) => job,
             Err(e) => {
-                self.finish(json!({ "failed": self.failed.clone(), "error": e.to_string() }));
+                self.fail(e.to_string());
                 return;
             }
         };
@@ -331,17 +392,12 @@ impl ImmichImportJob {
         // documented promise). The download worker keeps checking the client's flag.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("lc-immich-commit".into())
-            .spawn({
-                let cancel = cancel.clone();
-                move || run_commit_worker(tx, job, paths, cancel)
-            })
+        let worker = spawn_commit_worker(tx, job, paths, cancel.clone(), self.staging.clone())
             .map_err(|e| format!("immich.import: could not start the commit worker: {e}"));
         match worker {
             // a dead worker simply never answers; the catch in `run_commit_worker` always does
-            Ok(_handle) => self.commit = Some(CommitPhase { rx, opts, now, total, done }),
-            Err(e) => self.finish(json!({ "failed": self.failed.clone(), "error": e })),
+            Ok(()) => self.commit = Some(CommitPhase { rx, opts, now, total, done, cancel }),
+            Err(e) => self.fail(e),
         }
     }
 }
@@ -423,9 +479,13 @@ fn current(s: &Session) -> Value {
 /// Read, add and remove servers. The key goes in and never comes back out.
 fn servers(s: &mut Session, p: &Value) -> Result<Value> {
     const CID: &str = "immich.servers";
-    // the list is changed in memory before it is persisted; a failed save restores what was so
-    // the session and the file never disagree
-    let before = (p.get("add").is_some() || p.get("remove").is_some()).then(|| s.immich_servers.clone());
+    // Both operations are applied to a copy and saved together: a failure in either leaves the
+    // session and the file exactly as they were.
+    if p.get("add").is_none() && p.get("remove").is_none() {
+        return Ok(current(s));
+    }
+    let before = s.immich_servers.clone();
+    let mut next = before.clone();
     if let Some(a) = p.get("add") {
         let url = str_param(a, "url").unwrap_or_default().trim().to_string();
         if !valid_url(&url) {
@@ -442,31 +502,25 @@ fn servers(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // a fresh entry is unverified — File ▸ Import from Immich unlocks only after a Test
         let entry = ImmichServer { name, url, api_key: key, verified: false };
-        let names = |skip: usize| s.immich_servers.iter().enumerate().any(|(j, x)| j != skip && x.name.eq_ignore_ascii_case(&entry.name));
-        match s.immich_servers.iter().position(|x| ImmichServer::normalise(&x.url) == ImmichServer::normalise(&entry.url)) {
+        let names = |skip: usize| next.iter().enumerate().any(|(j, x)| j != skip && x.name.eq_ignore_ascii_case(&entry.name));
+        match next.iter().position(|x| ImmichServer::normalise(&x.url) == ImmichServer::normalise(&entry.url)) {
             // an existing server with this address is replaced — but the name must not collide
             // with a *different* server's (a reversed proxy prefix means one host can be several)
             Some(i) => {
                 if names(i) {
                     return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
                 }
-                s.immich_servers[i] = entry;
+                next[i] = entry;
             }
             None => {
-                if s.immich_servers.len() >= MAX_SERVERS {
+                if next.len() >= MAX_SERVERS {
                     return Err(bad(CID, "too many servers configured (32)"));
                 }
                 if names(usize::MAX) {
                     return Err(bad(CID, format!("a server named `{}` already exists — remove it first", entry.name)));
                 }
-                s.immich_servers.push(entry);
+                next.push(entry);
             }
-        }
-        if let Err(e) = s.save_immich()
-            && let Some(kept) = &before
-        {
-            s.immich_servers = kept.clone();
-            return Err(e);
         }
     }
     if let Some(rm) = p.get("remove") {
@@ -474,17 +528,16 @@ fn servers(s: &mut Session, p: &Value) -> Result<Value> {
         if sel.trim().is_empty() {
             return Err(bad(CID, "`remove` needs a `name` or `url`"));
         }
-        let had = s.immich_servers.len();
-        s.immich_servers.retain(|x| !x.matches(sel.trim()));
-        if s.immich_servers.len() == had {
+        let had = next.len();
+        next.retain(|x| !x.matches(sel.trim()));
+        if next.len() == had {
             return Err(bad(CID, format!("no Immich server `{sel}`")));
         }
-        if let Err(e) = s.save_immich()
-            && let Some(kept) = &before
-        {
-            s.immich_servers = kept.clone();
-            return Err(e);
-        }
+    }
+    s.immich_servers = next;
+    if let Err(e) = s.save_immich() {
+        s.immich_servers = before;
+        return Err(e);
     }
     Ok(current(s))
 }
@@ -649,9 +702,26 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The most bytes a staged name may use: ext4 allows 255 per path component, and `staged_path`
+/// may append a `-999` collision suffix.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGED_NAME_BUDGET: usize = 255 - "-999".len();
+
+/// Cut `s` to at most `max` bytes without splitting a UTF-8 code point.
+#[cfg(not(target_arch = "wasm32"))]
+fn utf8_prefix(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Strip a server-supplied name down to one safe file name for the staging folder. The component
 /// limit of a file system is 255 *bytes*, so the result is bounded by UTF-8 bytes, cut at a char
-/// boundary, with room left for `staged_path`'s `-{n}` suffix and the extension.
+/// boundary, with room left for `staged_path`'s `-{n}` suffix. A long basename keeps its final
+/// extension when the stem can still hold at least one character; an extension too large to fit
+/// gets no special treatment.
 #[cfg(not(target_arch = "wasm32"))]
 fn safe_file_name(given: &str, id: &str) -> String {
     let base = given.rsplit(['/', '\\']).next().unwrap_or(given);
@@ -666,14 +736,30 @@ fn safe_file_name(given: &str, id: &str) -> String {
         }
         return format!("immich-{}", &id[..end]);
     }
-    if out.len() > 200 {
-        let mut end = 200;
-        while end > 0 && !out.is_char_boundary(end) {
-            end -= 1;
+    if out.len() > STAGED_NAME_BUDGET {
+        let mut kept = None;
+        if let Some((stem, _)) = out.rsplit_once('.') {
+            let extension = &out[stem.len()..]; // includes the dot
+            if !stem.is_empty()
+                && extension.len() < STAGED_NAME_BUDGET
+                && let Some(room) = STAGED_NAME_BUDGET.checked_sub(extension.len())
+            {
+                let stem = utf8_prefix(stem, room);
+                if !stem.is_empty() {
+                    kept = Some(format!("{stem}{extension}"));
+                }
+            }
         }
-        out = out[..end].to_string();
+        out = kept.unwrap_or_else(|| utf8_prefix(&out, STAGED_NAME_BUDGET).to_string());
     }
     out
+}
+
+/// Whether `path` is `dir` or lies below it, compared as the import pipeline compares paths
+/// (links followed, `..` folded, Windows case ignored).
+#[cfg(not(target_arch = "wasm32"))]
+fn path_within(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    crate::import_move::compare_key(path).starts_with(crate::import_move::compare_key(dir))
 }
 
 /// One fresh staging folder per import: a per-process sequence plus the clock make the name
@@ -683,13 +769,33 @@ fn safe_file_name(given: &str, id: &str) -> String {
 /// Not inside the library — the pipeline never copies a file that already sits inside the
 /// library folder (import.rs treats it as added-in-place), and `copy` is the point here.
 #[cfg(not(target_arch = "wasm32"))]
-fn staging_dir() -> Result<std::path::PathBuf> {
+fn staging_dir_for(library: Option<&std::path::Path>) -> Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    let temp = std::env::temp_dir();
+    let root = match library {
+        // A library can be the temp folder itself, or one of its ancestors: staging there would
+        // make every download an added-in-place file. Prefer the per-user cache, and fall back to
+        // a sibling of the temp folder when the library holds that too.
+        Some(library) if path_within(&temp, library) => {
+            let outside = |p: &std::path::Path| !path_within(p, library);
+            match crate::config::cache_dir().filter(|p| outside(p)) {
+                Some(cache) => cache,
+                None => {
+                    let parent = temp.parent().unwrap_or(&temp).to_path_buf();
+                    if !outside(&parent) {
+                        return Err(EngineError::Other("immich.import: no staging folder is available outside the library".into()));
+                    }
+                    parent
+                }
+            }
+        }
+        _ => temp,
+    };
+    std::fs::create_dir_all(&root).map_err(|e| EngineError::Other(format!("immich.import: could not create the staging folder: {e}")))?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("lightcraft-immich-{}-{nanos:x}-{:x}", std::process::id(), STAGING_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let dir = root.join(format!("lightcraft-immich-{}-{nanos:x}-{:x}", std::process::id(), STAGING_SEQ.fetch_add(1, Ordering::Relaxed)));
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
@@ -769,7 +875,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         // workers check between files and mid-transfer
         let activity = s.activity.start("import", "Importing from Immich", crate::activity::Cancel::Flag(client.cancel_flag()));
         activity.progress(0, ids.len() as u64);
-        let staging = staging_dir()?;
+        let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()))?;
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("lc-immich-import".into())
@@ -798,10 +904,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             commit: None,
             activity: Some(activity),
         });
-        let _ = worker; // a dead worker simply never answers; its sends fail and the job ends empty
+        let _ = worker; // the job polls the channel; a worker that dies is caught there (and by the guard)
         return Ok(json!({ "importing": ids.len() }));
     }
-    let staging = staging_dir()?;
+    let staging = staging_dir_for(s.library.as_ref().map(|l| l.dir.as_path()))?;
     let mut paths: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     for id in &ids {
@@ -854,26 +960,64 @@ fn run_download_worker(
 ) {
     let mut paths: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
-    for id in &ids {
-        if client.cancelled() {
-            break;
-        }
-        let name = name_of(client.as_ref(), id);
-        let _ = tx.send(ImportMsg::Start { name: name.clone() });
-        // one channel message per megabyte is plenty for a progress bar
-        let mut last_mb: u64 = u64::MAX;
-        match download_one(client.as_ref(), &staging, id, &name, |done, total| {
-            let mb = done / (1024 * 1024);
-            if mb != last_mb {
-                last_mb = mb;
-                let _ = tx.send(ImportMsg::Progress { done, total });
+    // A panic must still produce an outcome: `poll` sees a disconnect too, but the guard can say
+    // what happened instead of leaving the session with a generic dead worker.
+    let outcome = crate::guard::catch("immich download", || {
+        for id in &ids {
+            if client.cancelled() {
+                break;
             }
-        }) {
-            Ok(dest) => paths.push(dest.to_string_lossy().into_owned()),
-            Err(f) => failed.push(f),
+            let name = name_of(client.as_ref(), id);
+            let _ = tx.send(ImportMsg::Start { name: name.clone() });
+            // one channel message per megabyte is plenty for a progress bar
+            let mut last_mb: u64 = u64::MAX;
+            match download_one(client.as_ref(), &staging, id, &name, |done, total| {
+                let mb = done / (1024 * 1024);
+                if mb != last_mb {
+                    last_mb = mb;
+                    let _ = tx.send(ImportMsg::Progress { done, total });
+                }
+            }) {
+                Ok(dest) => paths.push(dest.to_string_lossy().into_owned()),
+                Err(f) => failed.push(f),
+            }
         }
+    });
+    let sent = match outcome {
+        Ok(()) => tx.send(ImportMsg::Done { paths, failed }),
+        Err(error) => tx.send(ImportMsg::WorkerFailed { error, failed }),
+    };
+    if sent.is_err() {
+        // the job was abandoned while this worker was finishing: no session will clean up
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    let _ = tx.send(ImportMsg::Done { paths, failed });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: make the next commit worker on this thread fail to start.
+    static FAIL_COMMIT_WORKER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_commit_worker_spawn() {
+    FAIL_COMMIT_WORKER_SPAWN.with(|f| f.set(true));
+}
+
+/// Start the commit worker; a test can make the spawn fail deterministically.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_commit_worker(
+    tx: std::sync::mpsc::Sender<CommitMsg>,
+    job: crate::import::ImportJob,
+    paths: Vec<String>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    staging: std::path::PathBuf,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_COMMIT_WORKER_SPAWN.with(std::cell::Cell::take) {
+        return Err(std::io::Error::other("injected commit worker spawn failure"));
+    }
+    std::thread::Builder::new().name("lc-immich-commit".into()).spawn(move || run_commit_worker(tx, job, paths, cancel, staging)).map(|_| ())
 }
 
 /// The commit worker: ready the staged files — expand, probe, hash, copy/place, the file-system
@@ -888,6 +1032,7 @@ fn run_commit_worker(
     mut job: crate::import::ImportJob,
     paths: Vec<String>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    staging: std::path::PathBuf,
 ) {
     // one batch: the commit is one undo step, like the synchronous path's
     let r = crate::guard::catch("immich import", move || {
@@ -896,17 +1041,18 @@ fn run_commit_worker(
         (batch, std::mem::take(&mut job.cache))
     });
     match r {
-        Ok((batch, cache)) => match tx.send(CommitMsg::Prepared { batch, cache }) {
-            Ok(()) => {}
-            // the session dropped the run meanwhile: take back what a Move placed (copies stay)
-            Err(unsent) => {
-                if let CommitMsg::Prepared { batch, .. } = unsent.0 {
-                    batch.rollback();
-                }
+        Ok((batch, cache)) => {
+            if tx.send(CommitMsg::Prepared { batch, cache }).is_err() {
+                // The session is gone, so its catalog cannot be consulted. Leave the copies:
+                // another import may already have cataloged one, and unlinking it would delete
+                // that import's photo. The staging folder is ours either way.
+                let _ = std::fs::remove_dir_all(&staging);
             }
-        },
+        }
         Err(e) => {
-            let _ = tx.send(CommitMsg::Failed(e));
+            if tx.send(CommitMsg::Failed(e)).is_err() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
         }
     }
 }
@@ -986,6 +1132,581 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
 
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lc-immich-job-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_job(
+        activity: &crate::activity::Activity,
+        staging: std::path::PathBuf,
+        library: u64,
+    ) -> (ImmichImportJob, std::sync::mpsc::Sender<ImportMsg>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = std::sync::Arc::new(lightcraft_immich::Client::new("http://127.0.0.1:1", "k", Default::default()).unwrap());
+        let guard = activity.start("import", "test import", crate::activity::Cancel::Flag(client.cancel_flag()));
+        let job = ImmichImportJob {
+            total: 1,
+            done: 0,
+            current_file: String::new(),
+            file_done: 0,
+            file_total: 0,
+            failed: Vec::new(),
+            finished: None,
+            cancelled: false,
+            rx: Some(rx),
+            client,
+            staging,
+            album: None,
+            album_name: None,
+            library,
+            commit: None,
+            activity: Some(guard),
+        };
+        (job, tx)
+    }
+
+    fn png(seed: u8) -> Vec<u8> {
+        let (w, h) = (48usize, 32usize);
+        let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
+        let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap()
+    }
+
+    #[test]
+    fn staging_is_created_outside_a_library_at_or_below_the_temp_folder() {
+        let temp = std::env::temp_dir();
+        let below = temp.join(format!("lc-immich-library-below-{}", std::process::id()));
+        std::fs::create_dir_all(&below).unwrap();
+        for library in [temp, below.clone()] {
+            let staging = staging_dir_for(Some(&library)).unwrap();
+            let (staging_key, library_key) = (crate::import_move::compare_key(&staging), crate::import_move::compare_key(&library));
+            assert!(!staging_key.starts_with(&library_key), "staging {staging:?} must be outside the library {library:?}");
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        let _ = std::fs::remove_dir_all(&below);
+    }
+
+    #[test]
+    fn a_download_worker_that_dies_without_a_message_finishes_the_job() {
+        let activity = crate::activity::Activity::default();
+        let staging = scratch("disconnect");
+        let (mut job, tx) = test_job(&activity, staging.clone(), 0);
+        drop(tx); // the worker panicked: its sender went away without a Done
+        assert!(job.poll().is_none(), "there are no downloaded paths to commit");
+        let finished = job.finished.as_ref().expect("a disconnected worker must not hang the job");
+        assert!(finished["error"].as_str().is_some_and(|e| e.contains("worker")), "{finished}");
+        assert!(activity.list().is_empty(), "the activity row is released: {:?}", activity.list());
+        assert!(!staging.exists(), "the dead run's staging folder is removed");
+    }
+
+    #[test]
+    fn a_failed_commit_setup_removes_the_staging_downloads() {
+        let activity = crate::activity::Activity::default();
+        let staging = scratch("commit-setup");
+        std::fs::write(staging.join("done.jpg"), b"downloaded").unwrap();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), 0);
+        // a session with no open library cannot prepare a Copy import
+        let mut session = Session::new();
+        job.start_commit(&mut session, vec![staging.join("done.jpg").to_string_lossy().into_owned()]);
+        let finished = job.finished.as_ref().expect("the failed setup ends the run");
+        assert!(finished["error"].as_str().is_some_and(|e| e.contains("destination") || e.contains("library")), "{finished}");
+        assert!(!staging.exists(), "the staged downloads are not leaked");
+    }
+
+    #[test]
+    fn a_failed_commit_worker_spawn_removes_the_staging_downloads() {
+        let lib = scratch("commit-spawn-lib");
+        let staging = scratch("commit-spawn-staging");
+        std::fs::write(staging.join("done.jpg"), b"downloaded").unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        fail_next_commit_worker_spawn();
+        job.start_commit(&mut session, vec![staging.join("done.jpg").to_string_lossy().into_owned()]);
+        let finished = job.finished.as_ref().expect("the failed worker spawn ends the run");
+        assert!(finished["error"].as_str().is_some_and(|e| e.contains("could not start the commit worker")), "{finished}");
+        assert!(!staging.exists(), "the staged downloads are not leaked");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_library_switch_while_the_commit_worker_prepares_is_rechecked_before_commit() {
+        let lib_a = scratch("switch-a");
+        let lib_b = scratch("switch-b");
+        let staging = scratch("switch-staging");
+        let source = staging.join("SWITCH.png");
+        std::fs::write(&source, png(21)).unwrap();
+
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib_a, false).unwrap();
+        let started_in = session.library_generation();
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(!batch.is_empty(), "the commit worker readied the downloaded photo");
+        let cache = std::mem::take(&mut preparing.cache);
+        let opts = preparing.opts.clone();
+        let now = preparing.now().to_string();
+        let (total, done) = (preparing.total.clone(), preparing.done.clone());
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, tx) = test_job(&activity, staging, started_in);
+        let (ctx, crx) = std::sync::mpsc::channel();
+        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        session.immich_import = Some(job);
+
+        session.open_library(&lib_b, false).unwrap();
+        session.poll_immich_import();
+        let finished = session.immich_import.as_ref().and_then(|j| j.finished.clone()).unwrap_or_default();
+        assert!(finished["error"].as_str().is_some_and(|e| e.contains("library was switched")), "{finished}");
+        assert_eq!(session.catalog.len(), 0, "nothing joined the library opened after the run");
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&lib_a);
+        let _ = std::fs::remove_dir_all(&lib_b);
+    }
+
+    #[test]
+    fn a_background_batch_rechecks_the_catalog_before_it_commits() {
+        let lib = scratch("late-lib");
+        let staging = scratch("late-staging");
+        let source = staging.join("LATE.png");
+        std::fs::write(&source, png(51)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+        let started_in = session.library_generation();
+
+        // The commit worker readies the download, then pauses before the session commits it.
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(!batch.is_empty(), "the commit worker readied the downloaded photo");
+        let cache = std::mem::take(&mut preparing.cache);
+        let opts = preparing.opts.clone();
+        let now = preparing.now().to_string();
+        let (total, done) = (preparing.total.clone(), preparing.done.clone());
+        let mut after_prepare = Vec::new();
+        files_under(&lib, &mut after_prepare);
+        let prepared_copies: Vec<_> = after_prepare.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(prepared_copies.len(), 1, "the worker's copy is in the library: {after_prepare:?}");
+
+        // Another import adds the same bytes before the readied batch reaches the catalog.
+        let other = session.execute("library.import", &json!({"paths": [source.to_string_lossy()], "mode": "copy"})).unwrap();
+        assert_eq!(other["imported"].as_array().map(Vec::len), Some(1), "{other}");
+        assert_eq!(session.catalog.len(), 1);
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging, started_in);
+        let (ctx, crx) = std::sync::mpsc::channel();
+        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        session.immich_import = Some(job);
+        session.poll_immich_import();
+
+        let finished = session.immich_import.as_ref().and_then(|j| j.finished.clone()).unwrap_or_default();
+        assert_eq!(session.catalog.len(), 1, "the late duplicate was not added again: {finished}");
+        assert_eq!(finished["report"]["duplicates"].as_array().map(Vec::len), Some(1), "{finished}");
+        assert!(prepared_copies.iter().all(|p| !p.exists()), "the conflicting prepared copy is removed: {prepared_copies:?}");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_stale_album_is_rejected_before_the_photo_batch_commits() {
+        let lib = scratch("stale-album-lib");
+        let staging = scratch("stale-album-staging");
+        let source = staging.join("ALBUM.png");
+        std::fs::write(&source, png(41)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let album = session.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        let started_in = session.library_generation();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(!batch.is_empty(), "the commit worker readied the downloaded photo");
+        let cache = std::mem::take(&mut preparing.cache);
+        let opts = preparing.opts.clone();
+        let now = preparing.now().to_string();
+        let (total, done) = (preparing.total.clone(), preparing.done.clone());
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the prepared copy is in the library: {after:?}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), started_in);
+        job.album = Some(album);
+        let (ctx, crx) = std::sync::mpsc::channel();
+        ctx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        job.commit = Some(CommitPhase { rx: crx, opts, now, total, done, cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+        session.immich_import = Some(job);
+
+        session.execute("album.delete", &json!({"id": album})).unwrap();
+        session.poll_immich_import();
+        let finished = session.immich_import.as_ref().and_then(|j| j.finished.clone()).unwrap_or_default();
+        assert!(finished["error"].as_str().is_some_and(|e| e.contains("album")), "{finished}");
+        assert!(finished.get("report").is_none(), "no import success is claimed: {finished}");
+        assert_eq!(session.catalog.len(), 0, "the photos must not commit before the stale album is noticed");
+        assert!(!staging.exists(), "the staging folder is removed");
+        for path in copied {
+            assert!(!path.exists(), "the uncommitted copy is removed: {path:?}");
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_worker_failure_message_finishes_the_job_with_its_error() {
+        let activity = crate::activity::Activity::default();
+        let staging = scratch("worker-failed");
+        let (mut job, tx) = test_job(&activity, staging.clone(), 0);
+        tx.send(ImportMsg::WorkerFailed {
+            error: "immich download failed unexpectedly: boom".into(),
+            failed: vec![json!({"id": "a1", "error": "gone"})],
+        })
+        .unwrap();
+        assert!(job.poll().is_none());
+        let finished = job.finished.as_ref().unwrap();
+        assert_eq!(finished["error"], "immich download failed unexpectedly: boom");
+        assert_eq!(finished["failed"][0]["id"], "a1");
+        assert!(!staging.exists());
+    }
+
+    fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn abandoning_during_commit_stops_the_worker_and_removes_its_copies() {
+        let lib = scratch("abandon-lib");
+        let staging = scratch("abandon-staging");
+        let source = staging.join("ABANDON.png");
+        std::fs::write(&source, png(31)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in the library: {after:?}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: cancel.clone(),
+        });
+        job.abandon(&mut session);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed), "the commit worker is told to stop");
+        assert!(staging.exists(), "staging is removed only after the worker's batch is handled");
+        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        drop(tx);
+        session.poll_immich_import();
+        assert!(!staging.exists(), "the session poll removed staging");
+        assert!(copied.iter().all(|p| !p.exists()), "the abandoned batch's copies are gone: {copied:?}");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_batch_queued_before_abandon_is_cleaned_by_the_session() {
+        let lib = scratch("abandon-queued-lib");
+        let staging = scratch("abandon-queued-staging");
+        let source = staging.join("ABANDON.png");
+        std::fs::write(&source, png(32)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in the library: {after:?}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: cancel.clone(),
+        });
+        // the worker finished and queued its batch just before the dialog went away
+        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        drop(tx);
+        job.abandon(&mut session);
+
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed), "the commit worker is told to stop");
+        assert!(staging.exists(), "staging is removed when the session drains the queued batch");
+        session.poll_immich_import();
+        assert!(!staging.exists(), "the session poll removes staging");
+        assert!(copied.iter().all(|p| !p.exists()), "the queued batch's copies are removed: {copied:?}");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn an_abandoned_batch_is_not_cleaned_against_a_different_library() {
+        let lib_a = scratch("abandon-switch-a");
+        let lib_b = scratch("abandon-switch-b");
+        let staging = scratch("abandon-switch-staging");
+        let source = staging.join("KEEP.png");
+        std::fs::write(&source, png(34)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib_a, false).unwrap();
+        let started_in = session.library_generation();
+        let mut before = Vec::new();
+        files_under(&lib_a, &mut before);
+
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib_a, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in the old library: {after:?}");
+        let other = session.execute("library.import", &json!({"paths": [copied[0].to_string_lossy()], "mode": "add"})).unwrap();
+        assert_eq!(other["imported"].as_array().map(Vec::len), Some(1), "{other}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), started_in);
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        drop(tx);
+        job.abandon(&mut session);
+
+        session.open_library(&lib_b, false).unwrap();
+        session.poll_immich_import();
+        assert!(!staging.exists(), "the abandoned run's staging folder is removed");
+        assert!(copied[0].is_file(), "a new library's catalog cannot prove an old library's copy is unreferenced");
+        session.open_library(&lib_a, false).unwrap();
+        assert_eq!(session.catalog.len(), 1, "the old library's catalog record survives");
+        assert!(
+            session.catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &copied[0].to_string_lossy()))
+        );
+        let _ = std::fs::remove_dir_all(&lib_a);
+        let _ = std::fs::remove_dir_all(&lib_b);
+    }
+
+    #[test]
+    fn an_abandoned_batch_keeps_a_copy_another_import_cataloged() {
+        let lib = scratch("abandon-cataloged-lib");
+        let staging = scratch("abandon-cataloged-staging");
+        let source = staging.join("KEEP.png");
+        std::fs::write(&source, png(33)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in the library: {after:?}");
+
+        // Auto Import can catalog the exact path the background batch just copied.
+        let other = session.execute("library.import", &json!({"paths": [copied[0].to_string_lossy()], "mode": "add"})).unwrap();
+        assert_eq!(other["imported"].as_array().map(Vec::len), Some(1), "{other}");
+        assert_eq!(session.catalog.len(), 1);
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        job.abandon(&mut session);
+        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        drop(tx);
+        session.poll_immich_import();
+        assert!(!staging.exists(), "the abandoned run's staging folder is removed");
+        assert!(copied[0].is_file(), "abandonment must not delete a file the catalog now points at");
+        assert!(
+            session.catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &copied[0].to_string_lossy())),
+            "the other import's catalog record still points at the file"
+        );
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn an_abandoned_batch_keeps_a_copy_a_prepared_add_will_reference() {
+        let lib = scratch("abandon-prepared-add-lib");
+        let staging = scratch("abandon-prepared-add-staging");
+        let source = staging.join("PENDING_ADD.png");
+        std::fs::write(&source, png(35)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+
+        let mut immich =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = immich.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut immich.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the Immich copy is in the library: {after:?}");
+
+        // Auto Import can ready the same path while the abandoned Immich batch is still waiting
+        // to be cleaned. Its batch is prepared, but its catalog commit has not happened yet.
+        let mut add =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() })
+                .unwrap();
+        let add_batch = add.prepare(&[copied[0].to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        assert!(!add_batch.is_empty(), "the Add batch readied the copied file");
+        let add_opts = add.opts.clone();
+        let add_now = add.now().to_string();
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        job.abandon(&mut session);
+        tx.send(CommitMsg::Prepared { batch, cache }).unwrap();
+        drop(tx);
+        session.poll_immich_import();
+
+        assert!(!staging.exists(), "the abandoned run's staging folder is removed");
+        assert!(copied[0].is_file(), "retired cleanup must not delete a file a prepared Add batch will reference");
+        let report = crate::import::commit_prepared(&mut session, &add_opts, &add_now, add_batch).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert!(copied[0].is_file(), "the Add batch's catalog record must reference a file that exists");
+        assert!(
+            session.catalog.photos().any(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == &copied[0].to_string_lossy())),
+            "the Add batch committed the path it prepared"
+        );
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn an_abandoned_batch_keeps_a_copy_an_add_claims_during_cleanup() {
+        let lib = scratch("abandon-race-lib");
+        let staging = scratch("abandon-race-staging");
+        let source = staging.join("RACE.png");
+        std::fs::write(&source, png(36)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+
+        let mut immich =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = immich.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the Immich copy is in the library: {after:?}");
+
+        // Auto Import claims and prepares the copy while the abandoned batch's cleanup is paused
+        // before its final claim check. The claim must keep the file the Add batch will reference.
+        let mut add =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() })
+                .unwrap();
+        let add_opts = add.opts.clone();
+        let add_now = add.now().to_string();
+        let add_path = copied[0].to_string_lossy().into_owned();
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let add_thread = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            let batch = add.prepare_files(vec![add_path], &std::sync::atomic::AtomicBool::new(false));
+            done_tx.send(()).unwrap();
+            batch
+        });
+        let done_rx = std::sync::Mutex::new(Some(done_rx));
+        let gate_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let add_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (gate_ran_in_cleanup, add_finished_in_cleanup) = (gate_ran.clone(), add_finished.clone());
+        crate::import::on_cleanup_pause(move |_| {
+            let Some(done) = done_rx.lock().unwrap().take() else { return };
+            gate_ran_in_cleanup.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = start_tx.send(());
+            let finished = done.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
+            add_finished_in_cleanup.store(finished, std::sync::atomic::Ordering::SeqCst);
+        });
+        batch.discard_uncommitted(&session);
+        crate::import::clear_cleanup_pause();
+        let add_batch = add_thread.join().unwrap();
+
+        assert!(gate_ran.load(std::sync::atomic::Ordering::SeqCst), "cleanup reached the interleaving point");
+        assert!(add_finished.load(std::sync::atomic::Ordering::SeqCst), "the Add preparation finished while cleanup was paused");
+        assert!(!add_batch.is_empty(), "the Add batch readied the copied file");
+        assert!(copied[0].is_file(), "cleanup must not unlink a path a prepared Add batch will reference");
+        let report = crate::import::commit_prepared(&mut session, &add_opts, &add_now, add_batch).unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert!(copied[0].is_file(), "the Add batch's catalog record must reference a file that exists");
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
     #[test]
     fn staged_names_stay_safe_and_unique() {
         let dir = std::env::temp_dir().join(format!("lc-immich-names-{}", std::process::id()));
@@ -1004,9 +1725,41 @@ mod tests {
     }
 
     #[test]
+    fn staged_names_keep_a_long_basenames_extension() {
+        // ext4 allows 255 bytes per component; staged_path may still append "-999".
+        let name = format!("{}.jpg", "a".repeat(199));
+        let safe = safe_file_name(&name, "id");
+        assert!(safe.ends_with(".jpg"), "the extension survives truncation: {safe}");
+        assert!(safe.len() <= 255 - "-999".len(), "{} bytes leaves no room for a collision suffix", safe.len());
+        let staged = staged_path(std::path::Path::new("/nonexistent"), &safe);
+        assert!(staged.file_name().unwrap().to_string_lossy().ends_with(".jpg"));
+    }
+
+    #[test]
+    fn staged_names_keep_extensions_at_utf8_boundaries() {
+        for name in [format!("{}.jpg", "€".repeat(100)), format!("{}.{}", "b".repeat(240), "€")] {
+            let safe = safe_file_name(&name, "id");
+            let extension = name.rsplit_once('.').map(|(_, e)| format!(".{e}")).unwrap();
+            assert!(safe.ends_with(&extension), "the extension survives truncation: {safe}");
+            assert!(safe.len() <= 255 - "-999".len(), "{} bytes leaves no room for a collision suffix", safe.len());
+            assert!(safe.is_char_boundary(safe.len()), "a String is always at a char boundary");
+        }
+    }
+
+    #[test]
+    fn staged_names_stay_bounded_for_an_unreasonable_extension() {
+        // A 300-byte extension cannot be kept whole inside the component budget; it must not
+        // push the name over ext4's limit or split UTF-8, but it does not deserve special casing.
+        let name = format!("{}.{}", "d".repeat(40), "x".repeat(300));
+        let safe = safe_file_name(&name, "id");
+        assert!(safe.len() <= 255 - "-999".len(), "{} bytes leaves no room for a collision suffix", safe.len());
+        assert!(safe.starts_with('d'), "the ordinary whole-name fallback still applies: {safe}");
+    }
+
+    #[test]
     fn staging_dir_is_fresh_private_and_called_beyond_the_pid() {
         // a fresh 0700 folder per import, named beyond the bare pid so a neighbour cannot guess it
-        let staging = staging_dir().unwrap();
+        let staging = staging_dir_for(None).unwrap();
         let name = staging.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(&format!("lightcraft-immich-{}", std::process::id())), "{name}");
         assert!(name.len() > format!("lightcraft-immich-{}", std::process::id()).len(), "the name carries more than the pid: {name}");

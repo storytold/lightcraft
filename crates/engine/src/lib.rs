@@ -485,6 +485,9 @@ pub struct Session {
     pub before: std::collections::HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// Paths prepared imports have readied but not committed yet. Cleanup of an abandoned
+    /// background import consults this so it cannot unlink a file another import is about to use.
+    pub(crate) import_claims: import::ImportClaims,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -504,6 +507,10 @@ pub struct Session {
     /// session commits. Poll with [`Session::poll_immich_import`].
     #[cfg(not(target_arch = "wasm32"))]
     pub immich_import: Option<cmd::immich::ImmichImportJob>,
+    /// Commit workers of abandoned Immich imports. The session drains them on its own thread,
+    /// where cleanup can check the live catalog before removing a prepared copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
     /// it runs ([`prep`]).
     pub prep: prep::PrepState,
@@ -663,6 +670,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            import_claims: Default::default(),
             folder_changes: None,
             activity: Default::default(),
             preview_build: None,
@@ -670,6 +678,8 @@ impl Session {
             immich_store: None,
             #[cfg(not(target_arch = "wasm32"))]
             immich_import: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_immich: Vec::new(),
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),

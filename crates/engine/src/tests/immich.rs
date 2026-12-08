@@ -45,10 +45,12 @@ fn start(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Captured>>>, std::thread
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             if let Some(c) = read_request(&mut stream) {
+                // captured before the reply is written: the client cannot finish the call
+                // before the capture is visible to the test (a large body may block the write)
+                s.lock().unwrap_or_else(|e| e.into_inner()).push(c);
                 if let Some(r) = q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
                     write_reply(&mut stream, &r);
                 }
-                s.lock().unwrap_or_else(|e| e.into_inner()).push(c);
             }
             done += 1;
             if done >= total {
@@ -126,6 +128,24 @@ fn add_server(s: &mut Session, base: &str) {
 }
 
 #[test]
+fn the_mock_captures_a_request_before_a_slow_response_can_block() {
+    // A client that never reads the body fills the server's send buffer: the reply write blocks.
+    // The capture must already be visible, because the real client can return as soon as it has
+    // the reply while a test immediately asserts on the captured request.
+    let (base, seen, h) = start(vec![reply_bytes(200, "application/octet-stream", vec![b'x'; 8 * 1024 * 1024])]);
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(b"GET /api/slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "the request was captured before the reply");
+    drop(stream);
+    h.join().unwrap();
+}
+
+#[test]
 fn servers_are_configured_without_ever_echoing_the_key() {
     let lib = temp_dir("srv");
     let mut s = Session::new().with_fs();
@@ -154,6 +174,31 @@ fn servers_are_configured_without_ever_echoing_the_key() {
     assert_eq!(r["servers"].as_array().map(Vec::len), Some(0), "{r}");
     let e = s.execute("immich.browse", &json!({"server": "Nope"})).unwrap_err().to_string();
     assert!(e.contains("no Immich server"), "{e}");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn combined_server_changes_are_saved_once_and_fail_together() {
+    let lib = temp_dir("serveratomic");
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    s.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:9", "apiKey": "k", "name": "Home"}})).unwrap();
+    let before = std::fs::read_to_string(lib.join("immich.json")).unwrap();
+    let e = s
+        .execute(
+            "immich.servers",
+            &json!({
+                "add": {"url": "http://127.0.0.1:10", "apiKey": "k2", "name": "Work"},
+                "remove": {"name": "does-not-exist"}
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no Immich server"), "{e}");
+    assert_eq!(s.immich_servers.len(), 1, "the failed removal also rolls back the add");
+    assert_eq!(s.immich_servers[0].name, "Home");
+    assert_eq!(std::fs::read_to_string(lib.join("immich.json")).unwrap(), before, "the file is unchanged");
     let _ = std::fs::remove_dir_all(&lib);
 }
 
@@ -226,6 +271,25 @@ fn adding_two_servers_with_one_name_is_refused() {
     let r = s.execute("immich.servers", &json!({"add": {"url": url1, "apiKey": "k", "name": "Cam"}})).unwrap();
     assert_eq!(r["servers"].as_array().map(Vec::len), Some(2), "{r}");
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_session_without_a_library_loads_the_saved_servers() {
+    let dir = temp_dir("nolibload");
+    let store = dir.join("immich.json");
+    let mut writer = Session::new().with_fs();
+    writer.immich_store = Some(store.clone());
+    writer.execute("immich.servers", &json!({"add": {"url": "http://127.0.0.1:9", "apiKey": "secret", "name": "Home"}})).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(store);
+    assert!(s.immich_servers.is_empty(), "a new session starts empty");
+    s.load_immich();
+    let listed = s.execute("immich.servers", &json!({})).unwrap();
+    assert_eq!(listed["servers"][0]["name"], "Home", "{listed}");
+    assert_eq!(s.immich_servers[0].api_key, "secret", "the key is loaded for requests");
+    assert!(listed["servers"][0].get("apiKey").is_none(), "the key is never echoed: {listed}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -348,20 +412,38 @@ fn a_cancelled_run_still_imports_what_was_downloaded() {
     s.immich_store = Some(lib.join("immich.json"));
     s.open_library(&lib, false).unwrap();
     add_server(&mut s, &base);
+    // Hold the commit worker inside its probe until after the cancel. The ordinary probe runs
+    // once released, so the test observes a cancel during preparation, not a finished race.
+    let probe = s.media.file_probe.clone().expect("the native file probe");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let gated = std::sync::atomic::AtomicBool::new(false);
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        if path.contains("CANCEL_ME_1.JPG") && !gated.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        }
+        probe(path)
+    }));
     let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
     assert_eq!(r["importing"], 1, "{r}");
-    // wait until the downloads are in and the commit worker has started, then cancel
-    let commit = (0..1000).find_map(|_| {
+    // Poll the download half while the gate holds the commit worker inside its probe.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut entered = false;
+    while std::time::Instant::now() < deadline {
         s.poll_immich_import();
-        if s.immich_import.as_ref().is_some_and(|j| j.commit_parts().is_ok()) {
-            Some(())
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            None
+        if entered_rx.try_recv().is_ok() {
+            entered = true;
+            break;
         }
-    });
-    assert!(commit.is_some(), "the commit worker is running");
+        std::thread::yield_now();
+    }
+    assert!(entered, "the commit worker reached its probe");
+    assert!(s.immich_import.as_ref().is_some_and(|j| j.commit_parts().is_ok()), "the commit worker is running");
     s.cancel_immich_import();
+    assert!(s.immich_import.as_ref().is_some_and(|j| j.cancelled), "the run observes the cancel");
+    release_tx.send(()).unwrap();
     let finished = wait_for_import(&mut s);
     assert_eq!(s.catalog.len(), 1, "the downloaded file joined despite the cancel: {finished}");
     assert_eq!(s.immich_import.as_ref().and_then(|j| j.finished.as_ref()).and_then(|f| f.get("error")), None, "{finished}");
@@ -425,6 +507,94 @@ fn a_background_import_joins_the_album_it_was_started_with() {
     let finished = wait_for_import(&mut s);
     assert_eq!(finished["report"]["album"].as_u64(), Some(album), "{finished}");
     assert_eq!(finished["report"]["imported"].as_array().map(Vec::len), Some(1), "{finished}");
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_background_import_creates_and_joins_the_album_named_at_start() {
+    let lib = temp_dir("impalbumname");
+    let (base, _seen, h) =
+        start(vec![reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"ALBUM_NAME_1.JPG"}"#), reply_bytes(200, "image/png", png(9))]);
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true, "albumName": "  Iceland  "})).unwrap();
+    assert_eq!(r["importing"], 1, "{r}");
+    let finished = wait_for_import(&mut s);
+    let album = finished["report"]["album"].as_u64().expect("the named album was created");
+    let photo = finished["report"]["imported"][0].as_u64().expect("the photo was imported");
+    let album = s.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap();
+    assert_eq!(album.name, "Iceland", "the name is trimmed");
+    assert_eq!(album.photos, vec![lightcraft_catalog::PhotoId(photo)], "the imported photo joined it");
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_background_import_is_not_blocked_by_a_local_only_twin() {
+    let lib = temp_dir("implocaltwin-lib");
+    let src = temp_dir("implocaltwin-src");
+    let bytes = png(9);
+    let local_path = src.join("browsed.png");
+    std::fs::write(&local_path, &bytes).unwrap();
+    let (base, _seen, h) =
+        start(vec![reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"LOCAL_TWIN.png"}"#), reply_bytes(200, "image/png", bytes)]);
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [local_path.to_string_lossy()], "local": true})).unwrap();
+    let local = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    let before = s.catalog.photo(local).unwrap().clone();
+    assert!(before.local, "the twin is only browsed in Local");
+    add_server(&mut s, &base);
+
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+    assert_eq!(r["importing"], 1, "{r}");
+    let finished = wait_for_import(&mut s);
+
+    assert_eq!(finished["report"]["imported"].as_array().map(Vec::len), Some(1), "{finished}");
+    assert_eq!(finished["report"]["duplicates"].as_array().map(Vec::len), Some(0), "{finished}");
+    let imported = lightcraft_catalog::PhotoId(finished["report"]["imported"][0].as_u64().unwrap());
+    assert_ne!(imported, local);
+    assert_eq!(s.catalog.photo(local).unwrap(), &before, "the Local browse record is unchanged");
+    let photo = s.catalog.photo(imported).unwrap();
+    assert!(photo.in_library(), "the Immich bytes joined the library");
+    match &photo.source {
+        lightcraft_catalog::Source::File { path } => {
+            assert_ne!(std::path::Path::new(path), local_path);
+            assert!(std::path::Path::new(path).is_file(), "the prepared library copy was cataloged");
+        }
+        other => panic!("unexpected source: {other:?}"),
+    }
+    assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 1);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn a_background_album_import_is_one_undo_step_when_history_is_full() {
+    let lib = temp_dir("impundocap");
+    let (base, _seen, h) =
+        start(vec![reply_json(200, r#"{"id":"a1","checksum":"c1","originalFileName":"UNDO_CAP_1.JPG"}"#), reply_bytes(200, "image/png", png(12))]);
+    let mut s = Session::new().with_fs();
+    s.immich_store = Some(lib.join("immich.json"));
+    s.open_library(&lib, false).unwrap();
+    add_server(&mut s, &base);
+    for i in 0..crate::UNDO_LIMIT {
+        s.execute("album.create", &json!({"name": format!("old {i}")})).unwrap();
+    }
+    let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.undo.len(), crate::UNDO_LIMIT, "the history is at its cap");
+    let r = s.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true, "album": album})).unwrap();
+    assert_eq!(r["importing"], 1, "{r}");
+    let finished = wait_for_import(&mut s);
+    assert_eq!(finished["report"]["album"].as_u64(), Some(album), "{finished}");
+    assert!(s.undo.len() <= crate::UNDO_LIMIT, "the history stays capped: {}", s.undo.len());
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.catalog.len(), 0, "one undo removes both album membership and the imported photo");
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&lib);
 }

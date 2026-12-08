@@ -885,7 +885,7 @@ impl Session {
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         // the Immich servers (with their API keys) are per-user settings, not library preferences
-        self.immich_servers = crate::cmd::immich::load(self);
+        self.load_immich();
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
@@ -1463,11 +1463,49 @@ impl Session {
         written.map_err(EngineError::Other)
     }
 
+    /// Load the Immich servers (with their API keys) from the per-user settings file. A session
+    /// with no library (the CLI and MCP) calls this at startup; opening a library loads them too.
+    pub fn load_immich(&mut self) {
+        self.immich_servers = crate::cmd::immich::load(self);
+    }
+
     /// Save the Immich servers (with their API keys) to the per-user settings file. Unlike
     /// [`save_prefs`], this is not tied to a library — the settings are per user, and there is no
     /// library to save into.
     pub fn save_immich(&self) -> Result<()> {
         crate::cmd::immich::save(self)
+    }
+
+    /// Clean up batches from abandoned Immich imports once their commit workers answer. This runs
+    /// on the session thread so it can consult the live catalog: a copy another import has already
+    /// cataloged is that import's photo and must survive.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_retired_immich(&mut self) {
+        if self.retired_immich.is_empty() {
+            return;
+        }
+        let retired = std::mem::take(&mut self.retired_immich);
+        let mut keep = Vec::with_capacity(retired.len());
+        for r in retired {
+            match r.rx.try_recv() {
+                Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => {
+                    if r.library == self.library_generation() {
+                        batch.discard_uncommitted(self);
+                    }
+                    // After a library switch the old catalog is unavailable: leave its files
+                    // rather than risk unlinking one another import cataloged.
+                    let _ = std::fs::remove_dir_all(&r.staging);
+                }
+                Ok(crate::cmd::immich::CommitMsg::Failed(_)) => {
+                    let _ = std::fs::remove_dir_all(&r.staging);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = std::fs::remove_dir_all(&r.staging);
+                }
+            }
+        }
+        self.retired_immich = keep;
     }
 
     /// Take in what the background Immich import's workers brought back: the engine's worker
@@ -1479,6 +1517,7 @@ impl Session {
     /// is open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn poll_immich_import(&mut self) {
+        self.poll_retired_immich();
         let Some(mut job) = self.immich_import.take() else { return };
         if let Some(paths) = job.poll() {
             if job.library() != self.library_generation() {
@@ -1507,16 +1546,30 @@ impl Session {
     /// removed on every ending — success, a dead commit worker, a missing commit — so a failed
     /// run leaves nothing behind in temp.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_immich_commit(&mut self, job: &mut crate::cmd::immich::ImmichImportJob, msg: crate::cmd::immich::CommitMsg) {
-        let batch = match msg {
+    fn finish_immich_commit(&mut self, job: &mut crate::cmd::immich::ImmichImportJob, mut msg: crate::cmd::immich::CommitMsg) {
+        let mut batch = match &mut msg {
             crate::cmd::immich::CommitMsg::Prepared { batch, cache } => {
+                // The worker prepared against the library the run started in. A library opened
+                // meanwhile must not receive its photos (photo ids and album ids are per library).
+                if job.library() != self.library_generation() {
+                    // The old library's catalog is no longer available to check: leave its files
+                    // rather than risk unlinking one another import cataloged there.
+                    let _ = std::mem::take(batch);
+                    let _ = std::fs::remove_dir_all(job.staging());
+                    job.finish(serde_json::json!({
+                        "failed": job.failed.clone(),
+                        "error": "the library was switched while the import ran; the downloads were dropped"
+                    }));
+                    return;
+                }
                 // probes the worker read that this import didn't use stay for a later one
-                self.import_probes.extend(cache);
-                batch
+                self.import_probes.extend(std::mem::take(cache));
+                // the message's drop is a no-op once the batch is out; `commit_prepared` owns it
+                std::mem::take(batch)
             }
             crate::cmd::immich::CommitMsg::Failed(e) => {
                 let _ = std::fs::remove_dir_all(job.staging());
-                job.finish(serde_json::json!({ "failed": job.failed.clone(), "error": e }));
+                job.finish(serde_json::json!({ "failed": job.failed.clone(), "error": e.clone() }));
                 return;
             }
         };
@@ -1528,11 +1581,29 @@ impl Session {
                 return;
             }
         };
-        let undo0 = self.undo.len();
+        // The album may have been deleted while the workers ran. Validate before the photo batch
+        // commits: `album.addPhotos` inside `import_batch_done` would otherwise fail after the
+        // photos are already in the catalog. The prepared copies have to go with it.
+        if let Some(a) = album
+            && self.catalog.album(lightcraft_catalog::AlbumId(a)).is_none_or(|al| al.folder || al.is_smart())
+        {
+            batch.discard_uncommitted(self);
+            let _ = std::fs::remove_dir_all(job.staging());
+            job.finish(serde_json::json!({
+                "failed": job.failed.clone(),
+                "error": "album must be a regular album",
+            }));
+            return;
+        }
+        // The worker prepared against the catalog as it was when it started. Another import may have
+        // added the same path or bytes since; convert those entries to duplicates now, and remove
+        // the copies this batch made for them, before the catalog half runs.
+        batch.revalidate_for_commit(self);
+        let commit0 = self.commits();
         let report = self.execute_fn("library.import", |s| {
             let report = crate::import::commit_prepared(s, &opts, &now, batch)?;
             let report = crate::cmd::library::import_batch_done(s, report, album, album_name.as_deref())?;
-            crate::cmd::library::import_finished(s, undo0, report)
+            crate::cmd::library::import_finished(s, commit0, report)
         });
         let finished = match report {
             Ok(report) => {
@@ -1555,7 +1626,6 @@ impl Session {
         if let Some(job) = self.immich_import.as_mut() {
             job.cancel();
         }
-
     }
 
     /// Warnings about the open library not handed out yet: its settings files, and a lock that

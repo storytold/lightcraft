@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -114,11 +114,8 @@ pub fn parse_date(text: &str) -> Option<String> {
         part.parse::<u32>().ok()
     };
     let (year, month, day) = (num(t.get(0..4)?)?, num(month)?, num(day)?);
-    if (1900..=2999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
-        Some(format!("{year:04}-{month:02}-{day:02}"))
-    } else {
-        None
-    }
+    let last_day = (1900..=2999).contains(&year).then(|| u32::from(crate::widgets::date_picker::days_in_month(year as i32, month as u8)))?;
+    if (1..=12).contains(&month) && (1..=last_day).contains(&day) { Some(format!("{year:04}-{month:02}-{day:02}")) } else { None }
 }
 
 impl ImmichDialog {
@@ -148,7 +145,8 @@ impl ImmichDialog {
             album_ids: if self.album_id.is_empty() { Vec::new() } else { vec![self.album_id.clone()] },
             is_favorite: self.favorite.then_some(true),
             rating: (self.rating >= 1 && self.rating <= 5).then_some(self.rating),
-            created_after: parse_date(&self.from_date),
+            // Immich validates createdAfter as an ISO datetime, not a date-only value.
+            created_after: parse_date(&self.from_date).map(|d| format!("{d}T00:00:00Z")),
             // LightCraft is a photo app: movies belong to the movie editors, not here
             asset_type: Some("IMAGE".into()),
             page: page.clamp(1, 100_000),
@@ -179,12 +177,15 @@ enum Event {
         generation: u64,
         id: String,
         image: Option<lightcraft_raster::Rgba8>,
+        /// Keeps the asset in `thumb_pending` until this event is applied (or dropped with a
+        /// worker that could not deliver it).
+        ticket: ThumbTicket,
     },
 }
 
 /// The Immich dialog's workers and their state (native only — `lightcraft-immich` does not exist
-/// on wasm). The dialog opens with it; closing the dialog calls [`close`], which drops it, and
-/// [`ImportRun`]'s Drop flags stop any running worker.
+/// on wasm). The dialog opens with it; closing the dialog calls [`close`], which signals the
+/// workers' HTTP clients and drops it.
 pub struct ImmichTask {
     /// Bumped on every server switch: late answers from the old server are dropped.
     generation: Arc<AtomicU64>,
@@ -201,6 +202,10 @@ pub struct ImmichTask {
     pub thumbs: HashMap<String, egui::TextureHandle>,
     thumb_failed: HashSet<String>,
     thumb_busy: Arc<AtomicUsize>,
+    /// Asset ids with a thumbnail request in flight or waiting in the event queue.
+    thumb_pending: Arc<Mutex<HashSet<String>>>,
+    /// Every worker's HTTP client, so closing the dialog stops the transfers too.
+    workers: WorkerCancel,
     /// The last import joined the library (the dialog shows its summary until closed).
     pub(crate) import_done: bool,
     pub total: usize,
@@ -211,7 +216,6 @@ pub struct ImmichTask {
     /// One line per asset that could not be imported.
     pub failed: Vec<String>,
     cancelled: bool,
-    undo0: usize,
     /// `(url, api key)` the dialog's current server — the workers' target and the thumbs'.
     server_url: String,
     server_key: String,
@@ -220,6 +224,51 @@ pub struct ImmichTask {
 impl std::fmt::Debug for ImmichTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImmichTask").field("searching", &self.searching).finish()
+    }
+}
+
+/// The dialog workers' HTTP clients, stopped together by [`close`]. A client registers itself
+/// after `Client::new`; if the dialog closed first, it starts already cancelled.
+#[derive(Clone, Default)]
+struct WorkerCancel {
+    state: Arc<Mutex<WorkerCancelState>>,
+}
+
+#[derive(Default)]
+struct WorkerCancelState {
+    closed: bool,
+    clients: Vec<Arc<AtomicBool>>,
+}
+
+impl WorkerCancel {
+    fn register(&self, client: &Client) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            client.set_cancelled(true);
+        } else {
+            state.clients.push(client.cancel_flag());
+        }
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        for client in state.clients.drain(..) {
+            client.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One asset's place in the thumbnail queue. It travels with [`Event::Thumb`] and leaves the
+/// pending set when the event is applied (or when a worker that could not deliver it exits).
+struct ThumbTicket {
+    pending: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for ThumbTicket {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
     }
 }
 
@@ -256,36 +305,47 @@ impl ImmichTask {
     }
 
     /// Ask for one cell's thumbnail, bounded to [`THUMB_IN_FLIGHT`] at once; the grid asks every
-    /// frame, so throttled ones start moments later.
+    /// frame, so a request already in flight (or waiting in the event queue) is not repeated.
     fn request_thumb(&mut self, id: &str, ctx: &egui::Context) {
         if self.server_url.is_empty() || self.thumbs.contains_key(id) || self.thumb_failed.contains(id) {
             return;
         }
-        // claim a slot (check and add are one step, so the bound holds between frames)
-        if self.thumb_busy.fetch_add(1, Ordering::Relaxed) >= THUMB_IN_FLIGHT {
-            self.thumb_busy.fetch_sub(1, Ordering::Relaxed);
-            return;
+        {
+            let mut pending = self.thumb_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.contains(id) {
+                return;
+            }
+            // claim a slot (check and add are one step, so the bound holds between frames)
+            if self.thumb_busy.fetch_add(1, Ordering::Relaxed) >= THUMB_IN_FLIGHT {
+                self.thumb_busy.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            pending.insert(id.to_string());
         }
         let tx = self.tx.clone();
         let (id, url, key) = (id.to_string(), self.server_url.clone(), self.server_key.clone());
         let generation = self.generation.load(Ordering::Relaxed);
-        // the guard moves into the worker and releases the slot when the thread ends; the event
-        // it sends only carries the pixels, so a thread that dies early still gives its slot back
+        // The slot guard releases the budget when the worker exits. The ticket travels with the
+        // event, so a successful send stays pending until tick applies the pixels; a failed send
+        // (or a worker that dies first) drops it right here.
         let slot = ThumbSlot { busy: self.thumb_busy.clone() };
+        let ticket = ThumbTicket { pending: self.thumb_pending.clone(), id: id.clone() };
+        let workers = self.workers.clone();
         let _ = spawn("lc-immich-thumb", ctx, move || {
             let image = lightcraft_engine::guard::catch("immich thumbnail", || {
                 let c = Client::new(&url, &key, Limits::default()).map_err(|e| e.to_string())?;
+                workers.register(&c);
                 let mut buf: Vec<u8> = Vec::new();
                 c.thumbnail(&id, "preview", &mut buf, |_| {}).map_err(|e| e.to_string())?;
                 lightcraft_codecs::decode_thumbnail(&buf, THUMB_EDGE).map(|th| th.image).map_err(|e| e.to_string())
             })
             .flatten()
             .ok();
-            let _ = tx.send(Event::Thumb { generation, id, image });
+            let _ = tx.send(Event::Thumb { generation, id, image, ticket });
             drop(slot);
         });
-        // a failed spawn drops the closure (and the guard) right here — the slot is released
-        // either way, exactly once
+        // a failed spawn drops the closure (and both guards) right here — the slot and the
+        // pending id are released either way, exactly once
     }
 
     /// Thumbnails asked for but not answered yet (for tests: the bound must hold).
@@ -298,7 +358,7 @@ impl ImmichTask {
 fn server_url_key(session: &lightcraft_engine::Session, sel: &str) -> Result<(String, String), String> {
     let list = &session.immich_servers;
     if list.is_empty() {
-        return Err("no Immich server is configured yet — add and test one in Settings ▸ Integrations".into());
+        return Err("no Immich server is configured yet — add and test one in Settings → Integrations".into());
     }
     let sel = sel.trim();
     let found = if sel.is_empty() {
@@ -338,10 +398,12 @@ fn set_dialog_lines(app: &mut LightcraftApp, error: Option<String>, info: Option
 fn start_albums(task: &mut ImmichTask, ctx: &egui::Context) {
     let (generation, tx) = (task.generation.load(Ordering::Relaxed), task.tx.clone());
     let (url, key) = (task.server_url.clone(), task.server_key.clone());
+    let workers = task.workers.clone();
     task.albums_busy = true;
     if let Err(e) = spawn("lc-immich-albums", ctx, move || {
         let r = lightcraft_engine::guard::catch("immich albums", move || {
             let c = Client::new(&url, &key, Limits::default()).map_err(|e| e.to_string())?;
+            workers.register(&c);
             let list = c.albums().map_err(|e| e.to_string())?;
             Ok(list.into_iter().map(|a| (a.id, a.album_name, a.asset_count)).collect::<Vec<_>>())
         });
@@ -357,10 +419,12 @@ fn start_search(task: &mut ImmichTask, query: SearchQuery, ctx: &egui::Context) 
     let (generation, tx) = (task.generation.load(Ordering::Relaxed), task.tx.clone());
     let (url, key) = (task.server_url.clone(), task.server_key.clone());
     let page = query.page;
+    let workers = task.workers.clone();
     task.searching = true;
     if let Err(e) = spawn("lc-immich-search", ctx, move || {
         let r = lightcraft_engine::guard::catch("immich search", move || {
             let c = Client::new(&url, &key, Limits::default()).map_err(|e| e.to_string())?;
+            workers.register(&c);
             let paged = c.search(&query).map_err(|e| e.to_string())?;
             let assets = paged
                 .items
@@ -409,7 +473,9 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         need_albums: !server.is_empty(),
         thumbs: HashMap::new(),
         thumb_failed: HashSet::new(),
-        thumb_busy: Arc::new(AtomicUsize::new(0)),
+        thumb_busy: app.immich_thumb_busy.clone(),
+        thumb_pending: Arc::new(Mutex::new(HashSet::new())),
+        workers: WorkerCancel::default(),
         import_done: false,
         total: 0,
         done: 0,
@@ -417,7 +483,6 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         skipped: 0,
         failed: Vec::new(),
         cancelled: false,
-        undo0: 0,
         server_url: url,
         server_key: key,
     });
@@ -430,9 +495,11 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// joined the catalog through `library.import` as the engine committed them.
 pub fn close(app: &mut LightcraftApp) {
     if let Some(mut job) = app.session.immich_import.take().filter(|j| j.finished.is_none()) {
-        job.abandon();
+        job.abandon(&mut app.session);
     }
-    app.immich_task.take();
+    if let Some(task) = app.immich_task.take() {
+        task.workers.cancel();
+    }
 }
 
 /// Start importing the selected assets (the dialog's Import button / `ui.dialog.confirm`); the
@@ -461,7 +528,10 @@ pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, 
         task.skipped = 0;
         task.failed.clear();
         task.cancelled = false;
-        task.undo0 = app.session.undo.len();
+    }
+    if let Some(Dialog::Immich { opts }) = app.ui.dialog.as_mut() {
+        // the previous run's failure must not be shown over this run's progress
+        opts.error = None;
     }
     app.run("immich.import", json!({ "server": d.server, "ids": ids, "background": true }))
 }
@@ -474,7 +544,13 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // the import runs in the engine (its worker downloads, the session commits): take in what it
     // brought back whether or not the dialog is open
     app.session.poll_immich_import();
-    let Some(mut task) = app.immich_task.take() else { return };
+    let Some(mut task) = app.immich_task.take() else {
+        // a background import has no dialog task to keep the frames coming
+        if app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        return;
+    };
     // the Cancel button asks for this; the work happens here, not in the paint pass
     if take_flag(ctx, CANCEL_FLAG) {
         task.cancelled = true;
@@ -526,7 +602,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Err(e) => set_dialog_lines(app, Some(e), None),
                 }
             }
-            Event::Thumb { generation, id, image } => {
+            Event::Thumb { generation, id, image, ticket } => {
                 // the budget slot was already released by the worker's guard — applying the
                 // event must not touch the counter again
                 if generation != task.generation.load(Ordering::Relaxed) {
@@ -545,6 +621,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                         task.thumb_failed.insert(id);
                     }
                 }
+                // the pixels are in the cache now; a later frame may ask for this id again
+                drop(ticket);
             }
         }
         if handled >= 64 {
@@ -552,15 +630,17 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             break;
         }
     }
-    // the import job repaints itself while it moves (like the search and album workers do)
-    if task.busy() || app.session.immich_import.as_ref().is_some() {
+    // the import job repaints itself while it moves (like the search and album workers do); a
+    // finished job stays in the session until the dialog closes, but has nothing left to poll
+    if task.busy() || app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
     app.immich_task = Some(task);
 }
 
-/// The engine finished the import (or gave up): fold its result into the dialog's summary, and
-/// merge the undo steps when photos joined.
+/// The engine finished the import (or gave up): fold its result into the dialog's summary. The
+/// engine has already merged exactly its own commits into one undo step, so the UI must not merge
+/// anything here — an Auto Import that landed during the download keeps its own step.
 fn reflect_finished(app: &mut LightcraftApp, task: &mut ImmichTask, ctx: &egui::Context, finished: Value) {
     if task.import_done {
         return;
@@ -569,7 +649,8 @@ fn reflect_finished(app: &mut LightcraftApp, task: &mut ImmichTask, ctx: &egui::
     task.done = task.total;
     if let Some(report) = finished.get("report") {
         let len = |k: &str| report[k].as_array().map_or(0, Vec::len);
-        task.imported += len("imported");
+        // a photo brought back from the trash joins the library just like a new import
+        task.imported += len("imported") + len("restored");
         task.skipped += len("duplicates");
         for entry in report["failed"].as_array().into_iter().flatten() {
             // the report's `failed` is (path, reason) pairs: the file name and the library's
@@ -588,13 +669,12 @@ fn reflect_finished(app: &mut LightcraftApp, task: &mut ImmichTask, ctx: &egui::
         let error = f.get("error").and_then(Value::as_str).unwrap_or("the download failed");
         task.failed.push(format!("{id}: {error}"));
     }
+    if let Some(e) = finished.get("error") {
+        set_dialog_lines(app, Some(e.as_str().unwrap_or("the import failed").to_string()), None);
+    }
     if task.imported > 0 {
         let plural = if task.imported == 1 { "" } else { "s" };
-        let steps = app.session.undo.len().saturating_sub(task.undo0);
-        app.session.merge_undo(steps, &crate::i18n::tr_format!("Add {} Photo{}", task.imported, plural));
         app.toast(ctx, crate::i18n::tr_format!("Added {} photo{} from Immich.", task.imported, plural));
-    } else if let Some(e) = finished.get("error") {
-        set_dialog_lines(app, Some(e.as_str().unwrap_or("the import failed").to_string()), None);
     }
 }
 
@@ -605,7 +685,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     let importing = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
     let finished = app.immich_task.as_ref().is_some_and(|x| x.import_done);
     if importing || finished {
-        import_progress(app, ui);
+        let error = if finished { d.error.as_deref() } else { None };
+        import_progress(app, ui, error);
         return;
     }
 
@@ -617,7 +698,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
         ui.label(egui::RichText::new(crate::i18n::tr("No Immich server is configured yet.")).color(t.text_label));
         ui.label(
             egui::RichText::new(crate::i18n::tr(
-                "Add your server in Settings ▸ Integrations, then Test it — File ▸ Import from Immich unlocks once it answers.",
+                "Add your server in Settings → Integrations, then Test it — File → Import from Immich unlocks once it answers.",
             ))
             .color(t.text_dim)
             .small(),
@@ -650,6 +731,13 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
         d.info = None;
         if let Some(task) = app.immich_task.as_mut() {
             task.generation.fetch_add(1, Ordering::Relaxed);
+            // The old server's workers may still be finishing. Cancel them and give the new
+            // server its own dedupe set: late events are stale by generation, and their tickets
+            // must not suppress the same asset ids on the new server. The budget stays app-wide,
+            // so old workers keep their claimed slots until they exit.
+            task.workers.cancel();
+            task.workers = WorkerCancel::default();
+            task.thumb_pending = Arc::new(Mutex::new(HashSet::new()));
             task.albums.clear();
             task.albums_busy = false;
             task.thumbs.clear();
@@ -670,8 +758,15 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     field(ui, "Album", |ui| {
         let cur = if d.album_id.is_empty() { crate::i18n::tr("All").to_string() } else { d.album_name.clone() };
         crate::widgets::dropdown_menu(ui, "combo:immichAlbum", "Album", &cur, None, |ui| {
-            if crate::widgets::menu_row(ui, "immich-album-all", Some("button:immichAlbum-all"), crate::i18n::tr("All albums"), None, d.album_id.is_empty(), true)
-            {
+            if crate::widgets::menu_row(
+                ui,
+                "immich-album-all",
+                Some("button:immichAlbum-all"),
+                crate::i18n::tr("All albums"),
+                None,
+                d.album_id.is_empty(),
+                true,
+            ) {
                 picked_album = Some(None);
             }
             for (id, name, count) in &albums {
@@ -702,7 +797,15 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
         let cur = if d.rating == 0 { crate::i18n::tr("Any rating").to_string() } else { "★".repeat(d.rating as usize) };
         let mut rate: Option<u32> = None;
         crate::widgets::dropdown_menu(ui, "combo:immichRating", "Rating", &cur, None, |ui| {
-            if crate::widgets::menu_row(ui, "immich-rating-any", Some("button:immichRating-any"), crate::i18n::tr("Any rating"), None, d.rating == 0, true) {
+            if crate::widgets::menu_row(
+                ui,
+                "immich-rating-any",
+                Some("button:immichRating-any"),
+                crate::i18n::tr("Any rating"),
+                None,
+                d.rating == 0,
+                true,
+            ) {
                 rate = Some(0);
             }
             for n in 1..=5u32 {
@@ -811,7 +914,7 @@ const CANCEL_FLAG: &str = "immich-cancel-requested";
 /// The import phase of the dialog: a status line, the failures, and Cancel. The progress bar
 /// itself lives in the activity stack (the engine holds a row for the run, docs/background-tasks.md),
 /// so the dialog does not draw its own.
-fn import_progress(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn import_progress(app: &mut LightcraftApp, ui: &mut egui::Ui, error: Option<&str>) {
     let t = Tokens::get(ui.ctx());
     let Some(task) = &app.immich_task else { return };
     let head: String = if task.import_done {
@@ -826,6 +929,10 @@ fn import_progress(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let summary = crate::i18n::tr_format!("Imported {} · {} already in the library · {} failed", task.imported, task.skipped, task.failed.len());
     let r = ui.label(egui::RichText::new(summary).color(t.text_dim));
     register(ui, "label:immichSummary", r.rect);
+    if let Some(error) = error.filter(|e| !e.is_empty()) {
+        let r = ui.label(egui::RichText::new(error).color(t.caution));
+        register(ui, "label:immichProgressError", r.rect);
+    }
     if !task.failed.is_empty() {
         egui::ScrollArea::vertical().id_salt("immich-failed").max_height(90.0).show(ui, |ui| {
             for line in &task.failed {
@@ -933,6 +1040,10 @@ struct SettingsTest {
     message: String,
     /// A success whose `immich.verify` has not run yet — the first [`tick`] after it runs it.
     fresh: bool,
+    /// The exact server configuration this result belongs to. A same-name replacement must not
+    /// inherit a success (or a status line) from the URL/key that was actually tested.
+    url: String,
+    api_key: String,
 }
 
 /// The tab's test outcomes, in egui memory so they live as long as the app (never on disk).
@@ -949,7 +1060,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     hint(
         ui,
         t,
-        "Import from a self-hosted Immich server (File ▸ Import from Immich…). Add your server and Test it — the menu item unlocks once the test passes.",
+        "Import from a self-hosted Immich server (File → Import from Immich…). Add your server and Test it — the menu item unlocks once the test passes.",
     );
     // iPhone photos are HEIC; this build may not have the optional HEIF decoder (HEVC patents
     // make it the distributor's call, so it is off by default). Say so here, where the user is
@@ -978,7 +1089,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut run_test: Option<(String, String, String)> = None; // (name, url, key)
     let mut remove: Option<String> = None;
     for (name, url, key, verified) in &servers {
-        let state = snapshot.get(name);
+        let state = snapshot.get(name).filter(|s| s.url == *url && s.api_key == *key);
         let status = match state {
             Some(s) if s.pending => crate::i18n::tr("Testing…").to_string(),
             Some(s) => s.message.clone(),
@@ -1016,7 +1127,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut add_key = ui.data(|d| d.get_temp::<String>(key_id)).unwrap_or_default();
     let mut add_clicked = false;
     heading(ui, t, "Add a server");
-    hint(ui, t, "Create the key in Immich under Settings ▸ API keys.");
+    hint(ui, t, "Create the key in Immich under Settings → API keys.");
     row(ui, t, "Name", |ui| {
         let r = ui.add(
             egui::TextEdit::singleline(&mut add_name).hint_text(crate::i18n::tr("Optional — the address's host by default")).desired_width(300.0),
@@ -1028,9 +1139,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         register(ui, "field:immichSettingsUrl", r.rect);
     });
     row(ui, t, "API key", |ui| {
-        // plain text, not a password field: the user is copying a key they just created, and
-        // a masked field invites paste mistakes that only surface as a 401 later
-        let r = ui.add(egui::TextEdit::singleline(&mut add_key).desired_width(300.0));
+        // pasted keys must not be exposed on screen shares or recordings; password mode still
+        // accepts paste and keeps the text out of the painted output
+        let r = ui.add(egui::TextEdit::singleline(&mut add_key).password(true).desired_width(300.0));
         register(ui, "field:immichSettingsKey", r.rect);
     });
     row(ui, t, "", |ui| {
@@ -1041,10 +1152,10 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 
     if let Some((name, url, key)) = run_test {
-        tests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.clone(), SettingsTest { pending: true, ok: false, message: String::new(), fresh: false });
+        tests.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            name.clone(),
+            SettingsTest { pending: true, ok: false, message: String::new(), fresh: false, url: url.clone(), api_key: key.clone() },
+        );
         let (ctx, tests2, name2) = (ui.ctx().clone(), tests.clone(), name.clone());
         let spawned = spawn("lc-immich-settings-test", &ctx, move || {
             let r: Result<String, String> = lightcraft_engine::guard::catch("immich settings test", || {
@@ -1061,7 +1172,13 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
             };
-            tests2.lock().unwrap_or_else(|e| e.into_inner()).insert(name2, SettingsTest { pending: false, ok, message, fresh: ok });
+            let result = SettingsTest { pending: false, ok, message, fresh: ok, url, api_key: key };
+            let mut tests = tests2.lock().unwrap_or_else(|e| e.into_inner());
+            // An answer for a configuration that is no longer being tested must not replace the
+            // current attempt's state (or resurrect a removed server's row).
+            if tests.get(&name2).is_some_and(|current| current.pending && current.url == result.url && current.api_key == result.api_key) {
+                tests.insert(name2, result);
+            }
         });
         if let Err(e) = spawned {
             tests.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
@@ -1112,18 +1229,23 @@ fn settings_message(ui: &mut egui::Ui, ok: bool, text: String) {
 /// so the menu unlocks even if the user closed Settings while the test was running.
 fn verify_fresh_settings_tests(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(tests) = settings_tests(ctx) else { return };
-    let mut to_verify: Vec<String> = Vec::new();
+    let mut to_verify: Vec<(String, String, String)> = Vec::new();
     {
         let mut map = tests.lock().unwrap_or_else(|e| e.into_inner());
         for (name, test) in map.iter_mut() {
             if test.ok && test.fresh && !test.pending {
-                to_verify.push(name.clone());
+                to_verify.push((name.clone(), test.url.clone(), test.api_key.clone()));
                 test.fresh = false;
             }
         }
     }
-    for name in to_verify {
-        let _ = app.run("immich.verify", json!({ "server": name }));
+    for (name, url, key) in to_verify {
+        // The worker may have finished after the server was replaced under the same name. Only a
+        // result for the configuration still on file may unlock Import.
+        let current = app.session.immich_servers.iter().any(|s| s.name.eq_ignore_ascii_case(&name) && s.url == url && s.api_key == key);
+        if current {
+            let _ = app.run("immich.verify", json!({ "server": name }));
+        }
     }
 }
 
@@ -1143,6 +1265,12 @@ mod tests {
         assert_eq!(parse_date("2026-13-01"), None, "month 13");
         assert_eq!(parse_date("2026-00-10"), None, "month 0");
         assert_eq!(parse_date("2026-04-32"), None, "day over 31");
+        assert_eq!(parse_date("2026-02-31"), None, "February has no 31st");
+        assert_eq!(parse_date("2026-04-31"), None, "April has 30 days");
+        assert_eq!(parse_date("2026-02-29"), None, "2026 is not a leap year");
+        assert_eq!(parse_date("2028-02-29").as_deref(), Some("2028-02-29"), "a leap day");
+        assert_eq!(parse_date("2000-02-29").as_deref(), Some("2000-02-29"), "400 divides the year");
+        assert_eq!(parse_date("2100-02-29"), None, "100 divides the year but 400 does not");
         assert_eq!(parse_date("2026-01-31T10:00"), None, "no timestamps");
         assert_eq!(parse_date(""), None);
         assert_eq!(parse_date("2026-01-3"), None);
@@ -1166,7 +1294,7 @@ mod tests {
         assert_eq!(q.album_ids, vec!["alb-1".to_string()]);
         assert_eq!(q.is_favorite, Some(true));
         assert_eq!(q.rating, Some(4));
-        assert_eq!(q.created_after.as_deref(), Some("2026-02-01"));
+        assert_eq!(q.created_after.as_deref(), Some("2026-02-01T00:00:00Z"));
         assert_eq!(q.asset_type.as_deref(), Some("IMAGE"), "movies are not photos");
         assert_eq!((q.page, q.page_size), (3, 60));
         // unchecked filters are simply not sent
@@ -1182,6 +1310,14 @@ mod tests {
         assert_eq!(q.page, 1, "pages are 1-based");
         // a hostile page is clamped, not trusted
         assert_eq!(d.query_for(u32::MAX).page, 100_000);
+    }
+
+    #[test]
+    fn from_filter_is_an_rfc3339_start_of_day() {
+        for (input, want) in [("2026", "2026-01-01T00:00:00Z"), ("2026-06", "2026-06-01T00:00:00Z"), ("2026-06-15", "2026-06-15T00:00:00Z")] {
+            let d = ImmichDialog { from_date: input.into(), ..Default::default() };
+            assert_eq!(d.query_for(1).created_after.as_deref(), Some(want), "from {input}");
+        }
     }
 
     #[test]
@@ -1233,17 +1369,224 @@ mod tests {
 
     #[test]
     fn applying_a_thumb_event_twice_does_not_drain_the_budget() {
-        // the old code released the slot in tick; a duplicate or late event would have
-        // underflowed the counter (and a worker that died before answering held its slot
-        // forever, so no further thumbnail was ever asked for). Now the worker's guard owns
-        // the release, so applying events is a no-op on the budget.
-        let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The worker's guard released the slot before either event is applied. tick must only
+        // apply the pixels: a duplicate or late event must not release the budget a second time.
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let task = test_task(false);
+        let busy = task.thumb_busy.clone();
         busy.fetch_add(1, Ordering::Relaxed);
-        let slot = ThumbSlot { busy: busy.clone() };
-        drop(slot); // the worker ends: released once, by the guard alone
+        drop(ThumbSlot { busy: busy.clone() });
         assert_eq!(busy.load(Ordering::Relaxed), 0);
-        // the events tick applies afterwards (even twice) touch nothing
-        assert_eq!(busy.load(Ordering::Relaxed), 0);
-        assert_eq!(busy.load(Ordering::Relaxed), 0);
+        let image = || lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[7, 8, 9, 255]] };
+        let ticket = || ThumbTicket { pending: task.thumb_pending.clone(), id: "a1".into() };
+        task.thumb_pending.lock().unwrap().insert("a1".into());
+        task.tx.send(Event::Thumb { generation: 1, id: "a1".into(), image: Some(image()), ticket: ticket() }).unwrap();
+        task.tx.send(Event::Thumb { generation: 1, id: "a1".into(), image: Some(image()), ticket: ticket() }).unwrap();
+        app.immich_task = Some(task);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tick(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        let task = app.immich_task.as_ref().unwrap();
+        assert!(task.thumbs.contains_key("a1"), "the queued events reached tick");
+        assert!(!task.thumb_failed.contains("a1"));
+        assert!(!task.thumb_pending.lock().unwrap().contains("a1"), "the applied event released the pending id");
+        assert_eq!(task.thumbs_in_flight(), 0, "applying the events twice released nothing");
+    }
+
+    #[test]
+    fn closing_the_dialog_cancels_the_thumbnail_workers_http_client() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+            }
+            seen_tx.send(()).unwrap();
+            let mut one = [0u8; 1];
+            let _ = closed_tx.send(matches!(stream.read(&mut one), Ok(0)));
+        });
+        let mut task = test_task(false);
+        task.server_url = url;
+        task.server_key = "k".into();
+        let ctx = egui::Context::default();
+        task.request_thumb("a1", &ctx);
+        seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.immich_task = Some(task);
+        close(&mut app);
+        assert!(closed_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), "close signalled the worker's HTTP client");
+        server.join().unwrap();
+    }
+
+    fn test_task(import_done: bool) -> ImmichTask {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ImmichTask {
+            generation: Arc::new(AtomicU64::new(1)),
+            rx,
+            tx,
+            albums: Vec::new(),
+            albums_busy: false,
+            searching: false,
+            need_albums: false,
+            thumbs: HashMap::new(),
+            thumb_failed: HashSet::new(),
+            thumb_busy: Arc::new(AtomicUsize::new(0)),
+            thumb_pending: Arc::new(Mutex::new(HashSet::new())),
+            workers: WorkerCancel::default(),
+            import_done,
+            total: 1,
+            done: 1,
+            imported: 0,
+            skipped: 0,
+            failed: Vec::new(),
+            cancelled: false,
+            server_url: String::new(),
+            server_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_stale_settings_test_does_not_verify_a_replacement_server() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let store = std::env::temp_dir().join(format!("lc-immich-stale-verify-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        app.session.immich_store = Some(store.clone());
+        app.session.execute("immich.servers", &json!({"add": {"name": "Home", "url": "http://photos.lan:2283", "apiKey": "old-key"}})).unwrap();
+        app.session.execute("immich.servers", &json!({"add": {"name": "Home", "url": "http://photos.lan:2283", "apiKey": "new-key"}})).unwrap();
+        assert!(!app.session.immich_servers[0].verified, "the replacement starts unverified");
+        let ctx = egui::Context::default();
+        let tests = Arc::new(Mutex::new(HashMap::from([(
+            "Home".to_string(),
+            SettingsTest {
+                pending: false,
+                ok: true,
+                message: "old server passed".into(),
+                fresh: true,
+                url: "http://photos.lan:2283".into(),
+                api_key: "old-key".into(),
+            },
+        )])));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("immich-settings-tests"), tests));
+        verify_fresh_settings_tests(&mut app, &ctx);
+        assert!(!app.session.immich_servers[0].verified, "a test of the old key must not verify its replacement");
+        let _ = std::fs::remove_file(store);
+    }
+
+    #[test]
+    fn restored_photos_count_as_imported_in_the_summary_and_toast() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.ui.dialog = Some(Dialog::Immich { opts: Box::new(ImmichDialog::default()) });
+        let mut task = test_task(false);
+        let ctx = egui::Context::default();
+        reflect_finished(&mut app, &mut task, &ctx, json!({"report": {"imported": [], "restored": [11, 12], "duplicates": []}, "failed": []}));
+        assert_eq!(task.imported, 2, "restored photos joined the library");
+        assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Added 2 photos from Immich.")), "{:?}", app.ui.toast);
+    }
+
+    #[test]
+    fn a_finished_import_with_photos_and_an_error_keeps_the_error_visible() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.ui.dialog = Some(Dialog::Immich { opts: Box::new(ImmichDialog::default()) });
+        let mut task = test_task(false);
+        let ctx = egui::Context::default();
+        reflect_finished(
+            &mut app,
+            &mut task,
+            &ctx,
+            json!({"report": {"imported": [11], "restored": [], "duplicates": []}, "failed": [], "error": "the album join failed"}),
+        );
+        assert_eq!(task.imported, 1);
+        let error = match app.ui.dialog.as_ref() {
+            Some(Dialog::Immich { opts }) => opts.error.clone(),
+            _ => None,
+        };
+        assert_eq!(error.as_deref(), Some("the album join failed"), "a partial success still reports its error");
+        assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Added 1 photo from Immich.")), "{:?}", app.ui.toast);
+    }
+
+    #[test]
+    fn a_restored_only_immich_import_leaves_auto_import_as_its_own_undo_step() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.ui.dialog = Some(Dialog::Immich { opts: Box::new(ImmichDialog::default()) });
+        let mut task = test_task(false);
+        // The Immich run starts first; Auto Import commits while it is downloading.
+        let auto = Photo::new(PhotoId(901), Source::File { path: "/auto/IMG_1.JPG".into() }, "IMG_1.JPG", "JPEG", 48, 32, "2026-01-02T03:04:05");
+        app.session.commit("Add 1 Photo", Op::AddPhoto { photo: Box::new(auto) }).unwrap();
+        // Then the engine's restored-only Immich commit, labelled by import_finished exactly as
+        // the background import path does it.
+        let commit0 = app.session.commits();
+        let restored =
+            Photo::new(PhotoId(902), Source::File { path: "/library/IMG_2.JPG".into() }, "IMG_2.JPG", "JPEG", 48, 32, "2026-01-02T03:04:05");
+        app.session.commit("Restore 1 Photo", Op::AddPhoto { photo: Box::new(restored) }).unwrap();
+        lightcraft_engine::cmd::library::import_finished(&mut app.session, commit0, json!({"imported": [], "restored": [902], "duplicates": []}))
+            .unwrap();
+        let ctx = egui::Context::default();
+        reflect_finished(&mut app, &mut task, &ctx, json!({"report": {"imported": [], "restored": [902], "duplicates": []}, "failed": []}));
+        assert!(task.imported > 0, "the restored photo counts as imported");
+        let labels = app.session.undo.iter().map(|u| u.label.as_str()).collect::<Vec<_>>();
+        assert_eq!(labels, ["Add 1 Photo", "Restore 1 Photo"], "the unrelated undo steps stay separate and in order");
+    }
+
+    #[test]
+    fn a_finished_import_error_is_shown_in_the_progress_view() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let d = ImmichDialog { error: Some("the commit failed".into()), ..Default::default() };
+        app.ui.dialog = Some(Dialog::Immich { opts: Box::new(d) });
+        app.immich_task = Some(test_task(true));
+        let mut h = crate::headless::Headless::new(app, [900.0, 700.0], 1.0);
+        h.settle(std::time::Duration::from_secs(60));
+        let widgets = h.request("ui.widgets", json!({"filter": "label:immichProgressError"}), std::time::Duration::from_secs(10));
+        assert_eq!(widgets["result"].as_array().map(Vec::len), Some(1), "{widgets}");
+    }
+
+    #[test]
+    fn a_finished_import_does_not_keep_requesting_repaints() {
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            format!("http://{addr}")
+        };
+        let mut session = lightcraft_engine::Session::new();
+        session.immich_store = Some(std::env::temp_dir().join(format!("lc-immich-finished-repaint-{}.json", std::process::id())));
+        session.execute("immich.servers", &json!({"add": {"url": dead, "apiKey": "k", "name": "Home"}})).unwrap();
+        session.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+        for _ in 0..1000 {
+            session.poll_immich_import();
+            if session.immich_import.as_ref().is_some_and(|j| j.finished.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(session.immich_import.as_ref().is_some_and(|j| j.finished.is_some()), "the failed import still finishes");
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        app.immich_task = Some(test_task(true));
+        let ctx = egui::Context::default();
+        // let the context's own first-frame repaint requests go by (see tests/activity.rs)
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        }
+        let mut repaint = false;
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            tick(&mut app, ui.ctx());
+            repaint = ui.ctx().has_requested_repaint();
+        });
+        frame.textures_delta.clear();
+        assert!(!repaint, "a finished job is no longer polled; only live workers need frames");
     }
 }

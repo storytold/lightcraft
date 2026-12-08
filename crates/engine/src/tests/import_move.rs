@@ -720,6 +720,38 @@ fn a_bad_backup_copy_is_caught_and_a_move_keeps_its_original() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// An abandoned import removes the copies and backups it made, never an identical backup that was
+/// already in the backup folder.
+#[test]
+fn an_abandoned_import_keeps_a_preexisting_backup() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    let base = temp_dir("backup-abandoned");
+    let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("bk"));
+    for (name, seed) in [("a.png", 1), ("b.png", 2)] {
+        write_png(&card.join(name), seed);
+    }
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::copy(card.join("a.png"), backup.join("a.png")).unwrap();
+    let mut s = session();
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dest.to_string_lossy().to_string()),
+        backup: Some(backup.to_string_lossy().to_string()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(dest.join("a.png").is_file() && dest.join("b.png").is_file(), "both copies were made");
+    assert!(backup.join("b.png").is_file(), "the missing backup was made");
+    prepared.discard_uncommitted(&s);
+    assert!(!dest.join("a.png").exists() && !dest.join("b.png").exists(), "the copies are removed");
+    assert!(backup.join("a.png").is_file(), "the backup that was already there stays");
+    assert!(!backup.join("b.png").exists(), "the backup this import made is removed");
+    assert!(card.join("a.png").is_file() && card.join("b.png").is_file(), "the sources are untouched");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A backup folder is refused where it could not be honest: adding in place copies nothing, and a
 /// folder that is the destination, or inside it, or holds it, could put the backup on the main
 /// copies themselves and count it as made.

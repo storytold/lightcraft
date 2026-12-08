@@ -143,6 +143,7 @@ pub(super) fn run_transfers(
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
     let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
     let mut placed = None;
+    let mut copied = false;
     let mut converted = false;
     let mut stored = match how {
         How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
@@ -154,7 +155,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => return PreparedItem::Failed(path, e),
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
-            Ok(p) => p,
+            Ok(p) => {
+                copied = true;
+                p
+            }
             Err(e) => return PreparedItem::Failed(path, e),
         },
     };
@@ -172,9 +176,14 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
+    let (backup, created_backups) = match backup {
+        Some((root, to)) => {
+            let (backup, created) = back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() });
+            (Some(backup), created)
+        }
+        None => (None, Vec::new()),
+    };
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -190,7 +199,7 @@ fn back_up(
     root: &Path,
     to: &Path,
     probe_hash: Option<&str>,
-) -> Result<String, String> {
+) -> (Result<String, String>, Vec<String>) {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
     let is_source = |p: &Path| {
@@ -199,17 +208,27 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
-    if is_source(&copy) {
-        return Err(refuse(&copy));
-    }
-    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
-        if is_source(&c) {
-            return Err(refuse(&c));
+    let mut created = Vec::new();
+    let result = (|| {
+        let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+        if copy.created {
+            created.push(copy.path.to_string_lossy().to_string());
         }
-    }
-    Ok(copy.to_string_lossy().to_string())
+        if is_source(&copy.path) {
+            return Err(refuse(&copy.path));
+        }
+        for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
+            let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+            if c.created {
+                created.push(c.path.to_string_lossy().to_string());
+            }
+            if is_source(&c.path) {
+                return Err(refuse(&c.path));
+            }
+        }
+        Ok(copy.path.to_string_lossy().to_string())
+    })();
+    (result, created)
 }
 
 /// A trashed photo's file is not where the library had it (never on the web, where paths are
@@ -258,6 +277,7 @@ impl Session {
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    let claim_owner = prepared.owner();
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
@@ -336,7 +356,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, .. } = *r;
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
@@ -419,8 +439,11 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     if !ops.is_empty()
         && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
-        // nothing was catalogued: take the moves back (their sources were never touched)
-        placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
+        // nothing was catalogued: take the moves back (their sources were never touched), except
+        // a destination another live prepared import has claimed
+        for (p, _) in &placed {
+            super::job::rollback_failed_commit(s, p, claim_owner);
+        }
         return Err(e);
     }
     if !placed.is_empty() {

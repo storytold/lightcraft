@@ -369,6 +369,10 @@ pub struct LightcraftApp {
     pub sync_owns_changes: bool,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
+    /// In-flight Immich thumbnail requests across the app. Successive dialogs share it, so closing
+    /// and reopening cannot multiply the budget while the old workers are still exiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_thumb_busy: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
     #[cfg(not(target_arch = "wasm32"))]
     pub immich_task: Option<immich::ImmichTask>,

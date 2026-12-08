@@ -137,6 +137,12 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     if unlisted && !running.iter().any(|t| t.kind == "import") {
         names.push(crate::i18n::tr("Importing"));
     }
+    // A cancelled Immich run is off the activity list before its last poll sets `finished`; the
+    // downloads it already finished still have to join the library, so quitting waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    if names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+        names.push(crate::i18n::tr("Importing from Immich"));
+    }
     if !names.is_empty() {
         app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
         return false;

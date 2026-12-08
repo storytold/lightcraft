@@ -138,11 +138,12 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
 /// What every finished `library.import` does: the whole import is one undo step ("Add N Photos"),
 /// and the first photo it brought in becomes the selection. The app's import task and the
 /// background Immich import commit their batches through this too.
-pub fn import_finished(s: &mut Session, undo0: usize, report: Value) -> Result<Value> {
-    // one undo step for the whole import
+pub fn import_finished(s: &mut Session, commit0: u64, report: Value) -> Result<Value> {
+    // one undo step for the whole import. The undo list is capped, so its length can't show how
+    // many steps the import just made; the session's monotonic commit counter can.
     let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
     let (imported, restored) = (ids_of("imported"), ids_of("restored"));
-    let n = s.undo.len().saturating_sub(undo0);
+    let n = usize::try_from(s.commits().wrapping_sub(commit0)).unwrap_or(usize::MAX);
     let (verb, count) = if imported.is_empty() && !restored.is_empty() { ("Restore", restored.len()) } else { ("Add", imported.len()) };
     s.merge_undo(n, &format!("{verb} {count} Photo{}", if count == 1 { "" } else { "s" }));
     let imported = if imported.is_empty() { restored } else { imported };

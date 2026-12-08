@@ -55,9 +55,12 @@ pub use files::{
     launch_path, launch_path_until,
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub(crate) use job::ImportClaims;
 #[cfg(test)]
 use job::PreparedItem;
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+#[cfg(test)]
+pub(crate) use job::{clear_cleanup_pause, on_cleanup_pause};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{

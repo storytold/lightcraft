@@ -27,7 +27,7 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
 /// duplicates are found across batches); each batch is then [`commit_prepared`] on the session.
 pub struct ImportJob {
     pub opts: ImportOptions,
-    /// The mode in effect (Copy / Move become Add in a library without its own folder).
+    /// The mode in effect (Copy / Move become Add only in the browser, whose library has no folder).
     mode: ImportMode,
     lib_dir: Option<PathBuf>,
     copy_root: Option<PathBuf>,
@@ -48,6 +48,8 @@ pub struct ImportJob {
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
+    /// The session's prepared-import claims, shared with the thread this job moves to.
+    claims: ImportClaims,
     /// Probes from a preceding scan (not read again). Taken back by the caller when the import
     /// ends — the Immich commit worker hands it to the session for the same purpose.
     pub(crate) cache: HashMap<String, ProbeInfo>,
@@ -66,6 +68,137 @@ pub struct ImportJob {
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Paths prepared imports have claimed but not committed yet. The session's cleanup of an
+/// abandoned import asks this before unlinking a file: another import may have readied that
+/// same path and be about to point a catalog record at it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportClaims {
+    inner: std::sync::Arc<std::sync::Mutex<ClaimedPaths>>,
+}
+
+#[derive(Debug, Default)]
+struct ClaimedPaths {
+    by_owner: HashMap<u64, Vec<PathBuf>>,
+    by_path: HashMap<PathBuf, std::collections::HashSet<u64>>,
+}
+
+#[cfg(test)]
+type CleanupHook = dyn Fn(&Path) + 'static;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only pauses for the cleanup interleavings: a claim can arrive while cleanup is between
+    /// its check and unlink, or the final check and unlink must be one atomic step.
+    static CLEANUP_PAUSE: std::cell::RefCell<Option<Box<CleanupHook>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_UNLINK: std::cell::RefCell<Option<Box<CleanupHook>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pause the calling thread's next cleanup removal before its final claim check.
+#[cfg(test)]
+pub(crate) fn on_cleanup_pause(hook: impl Fn(&Path) + 'static) {
+    CLEANUP_PAUSE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_cleanup_pause() {
+    CLEANUP_PAUSE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn cleanup_pause(path: &Path) {
+    CLEANUP_PAUSE.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(path);
+        }
+    });
+}
+
+#[cfg(test)]
+fn on_before_unlink(hook: impl Fn(&Path) + 'static) {
+    BEFORE_UNLINK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn clear_before_unlink() {
+    BEFORE_UNLINK.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn before_unlink(path: &Path) {
+    BEFORE_UNLINK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(path);
+        }
+    });
+}
+
+impl ImportClaims {
+    fn add(&self, owner: u64, path: &Path) {
+        let key = crate::import_move::compare_key(path);
+        let mut claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        claimed.by_owner.entry(owner).or_default().push(key.clone());
+        claimed.by_path.entry(key).or_default().insert(owner);
+    }
+
+    /// Remove `path` unless another live prepared import owns it. The claim check and the unlink
+    /// are one step under the claims lock: a preparation cannot register its claim in between and
+    /// be left pointing at a file this cleanup just removed.
+    fn remove_unclaimed(&self, path: &Path, owner: Option<u64>) -> bool {
+        let key = crate::import_move::compare_key(path);
+        let claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if claimed.by_path.get(&key).is_some_and(|owners| owners.iter().any(|o| Some(*o) != owner)) {
+            return false;
+        }
+        #[cfg(test)]
+        before_unlink(path);
+        std::fs::remove_file(path).is_ok()
+    }
+
+    fn release(&self, owner: u64) {
+        let mut claimed = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(paths) = claimed.by_owner.remove(&owner) else { return };
+        for key in paths {
+            let empty = claimed.by_path.get_mut(&key).is_some_and(|owners| {
+                owners.remove(&owner);
+                owners.is_empty()
+            });
+            if empty {
+                claimed.by_path.remove(&key);
+            }
+        }
+    }
+}
+
+/// One prepared batch's claims. Dropping the batch releases them (after a commit, its catalog
+/// records are the ownership; a discarded batch leaves no references behind).
+pub(crate) struct ImportClaim {
+    owner: u64,
+    claims: ImportClaims,
+}
+
+impl std::fmt::Debug for ImportClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportClaim").field("owner", &self.owner).finish()
+    }
+}
+
+impl ImportClaim {
+    fn new(claims: ImportClaims) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { owner: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), claims }
+    }
+
+    fn add(&self, path: &Path) {
+        self.claims.add(self.owner, path);
+    }
+}
+
+impl Drop for ImportClaim {
+    fn drop(&mut self) {
+        self.claims.release(self.owner);
+    }
+}
+
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
 #[derive(Debug, Default)]
 pub struct Prepared {
@@ -73,6 +206,8 @@ pub struct Prepared {
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
+    /// Paths this batch references, held until it commits or is dropped.
+    pub(super) claims: Option<ImportClaim>,
 }
 
 #[derive(Debug)]
@@ -100,11 +235,51 @@ pub(super) struct ReadyFile {
     pub(super) info: ProbeInfo,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
+    /// This batch made `stored` with Copy (including a DNG converted from it), rather than adding
+    /// a file that was already there.
+    pub(super) copied: bool,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
+    /// Backup files this batch created. An identical file already at the backup's place is not
+    /// listed: an abandoned import must not remove it.
+    pub(super) created_backups: Vec<String>,
 }
 
 impl Prepared {
+    pub(super) fn owner(&self) -> Option<u64> {
+        self.claims.as_ref().map(|c| c.owner)
+    }
+
+    /// Remember every path this batch may leave a catalog record pointing at, so another
+    /// import's abandoned-batch cleanup cannot unlink it before this batch commits.
+    fn claim_item(&self, item: &PreparedItem) {
+        let (Some(claim), PreparedItem::Ready(r)) = (&self.claims, item) else { return };
+        claim.add(Path::new(&r.path));
+        claim.add(Path::new(&r.stored));
+        if let Some(placed) = &r.placed {
+            claim.add(&placed.dst);
+            for sidecar in &placed.sidecars {
+                claim.add(&sidecar.dst);
+            }
+        }
+        if let Some(Ok(backup)) = &r.backup {
+            claim.add(Path::new(backup));
+        }
+        for backup in &r.created_backups {
+            claim.add(Path::new(backup));
+        }
+    }
+
+    /// Remove `path` if no catalog record points at it and no other live prepared import owns it.
+    fn cleanup_remove(&self, s: &Session, path: &Path) {
+        #[cfg(test)]
+        cleanup_pause(path);
+        if catalog_points_at(s, &path.to_string_lossy()) {
+            return;
+        }
+        s.import_claims.remove_unclaimed(path, self.owner());
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -112,7 +287,43 @@ impl Prepared {
             if let PreparedItem::Ready(r) = it
                 && let Some(pl) = &r.placed
             {
-                crate::import_move::rollback(pl);
+                for sc in pl.sidecars.iter().filter(|sc| sc.created) {
+                    self.remove_unclaimed(&sc.dst);
+                }
+                self.remove_unclaimed(&pl.dst);
+            }
+        }
+    }
+
+    fn remove_unclaimed(&self, path: &Path) {
+        #[cfg(test)]
+        cleanup_pause(path);
+        match &self.claims {
+            Some(claim) => {
+                claim.claims.remove_unclaimed(path, Some(claim.owner));
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Undo everything this batch created for an import that will never reach the catalog: Move
+    /// destinations and their sidecars, copies made into the library, and backup copies this batch
+    /// made. Files that were already there (an added photo, an identical backup) are left alone.
+    /// A path another import has already cataloged or prepared is left alone too: it is that
+    /// import's photo now, or will be when its batch commits.
+    pub(crate) fn discard_uncommitted(&self, s: &Session) {
+        for item in &self.items {
+            let PreparedItem::Ready(r) = item else { continue };
+            if let Some(pl) = &r.placed {
+                rollback_unless_cataloged(s, pl, self.owner());
+            }
+            if r.copied {
+                self.cleanup_remove(s, Path::new(&r.stored));
+            }
+            for backup in &r.created_backups {
+                self.cleanup_remove(s, Path::new(backup));
             }
         }
     }
@@ -129,28 +340,53 @@ impl Prepared {
     /// Recheck Add-only entries against the owner catalog immediately before commit.
     /// Preparation may have run while another import added the same path or content.
     pub fn revalidate_add(&mut self, s: &Session) {
+        self.revalidate_against(s, false);
+    }
+
+    /// Recheck a prepared batch against the catalog immediately before commit, disposing of
+    /// copies made for entries that have become duplicates. An import prepared on a worker may
+    /// have copied a photo into the library while another import added the same bytes.
+    pub(crate) fn revalidate_for_commit(&mut self, s: &Session) {
+        self.revalidate_against(s, true);
+    }
+
+    fn revalidate_against(&mut self, s: &Session, discard_created: bool) {
         let mut paths = HashMap::new();
         let mut hashes = HashMap::new();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
+            // A Local-only browse record isn't an in-library copy, so its bytes don't block an import
+            // (the same rule as `look_up_library`); its path still counts above.
+            if !photo.local
+                && let Some(hash) = &photo.content_hash
+            {
                 hashes.insert(hash.clone(), photo.id);
             }
         }
+        let owner = self.owner();
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
             let PreparedItem::Ready(ready) = item else {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
-                    crate::import_move::rollback(placed);
+                    rollback_unless_cataloged(s, placed, owner);
+                } else if discard_created && copied {
+                    // only a copy this batch made, and only when no catalog record or other
+                    // prepared import points at it
+                    self.cleanup_remove(s, Path::new(&stored));
+                }
+                if discard_created {
+                    for backup in &created_backups {
+                        self.cleanup_remove(s, Path::new(backup));
+                    }
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
@@ -160,7 +396,7 @@ impl Prepared {
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, copied, backup, created_backups })));
             }
         }
         self.items = items;
@@ -191,7 +427,7 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
 pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     let backup = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
     let transfer = matches!(opts.mode, ImportMode::Copy | ImportMode::Move);
-    let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
+    let mode = if cfg!(target_arch = "wasm32") && transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
     let root = opts
         .destination
         .as_deref()
@@ -206,6 +442,38 @@ fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.to_lowercase() } else { path }
 }
 
+/// Undo a Move's placements, except files another import has cataloged or prepared since: those
+/// are its photos now (or will be), not this batch's to unlink.
+fn rollback_unless_cataloged(s: &Session, placed: &crate::import_move::Placed, owner: Option<u64>) {
+    for sc in placed.sidecars.iter().filter(|sc| sc.created) {
+        remove_unless_cataloged(s, &sc.dst, owner);
+    }
+    remove_unless_cataloged(s, &placed.dst, owner);
+}
+
+fn remove_unless_cataloged(s: &Session, path: &Path, owner: Option<u64>) {
+    #[cfg(test)]
+    cleanup_pause(path);
+    if catalog_points_at(s, &path.to_string_lossy()) {
+        return;
+    }
+    s.import_claims.remove_unclaimed(path, owner);
+}
+
+/// A failed commit's Moves, for [`super::commit`].
+pub(crate) fn rollback_failed_commit(s: &Session, placed: &crate::import_move::Placed, owner: Option<u64>) {
+    rollback_unless_cataloged(s, placed, owner);
+}
+
+/// Whether any catalog file is `path`, also when a link, `..` or letter case spells it differently.
+fn catalog_points_at(s: &Session, path: &str) -> bool {
+    let wanted = crate::import_move::compare_key(Path::new(path));
+    s.catalog.photos().any(|p| match &p.source {
+        Source::File { path } => crate::import_move::compare_key(Path::new(path)) == wanted,
+        _ => false,
+    })
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
     /// the probes a preceding scan left ([`Session::import_probes`]).
@@ -213,10 +481,17 @@ impl ImportJob {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
         let mode = opts.mode;
-        // Only a library on disk has an `Originals/` folder. The browser build keeps the bytes of
-        // every added file in its own storage already, so "copy" there means "add".
         let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
-        let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
+        let non_disk = s.library.as_ref().is_some_and(|l| !l.on_disk);
+        // The browser build keeps the bytes of every added file in its own storage already, so
+        // "copy" there means "add". Native stores given without a folder have no Originals/ to
+        // copy or move into: silently adding would leave photos outside the library's storage.
+        if transfer && non_disk && !cfg!(target_arch = "wasm32") {
+            return Err(crate::EngineError::Other(
+                "copying or moving needs a library stored on disk, not one that keeps photos only in its own storage".into(),
+            ));
+        }
+        let mode = if transfer && non_disk { ImportMode::Add } else { mode };
         if mode == ImportMode::Move && opts.local {
             return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
         }
@@ -249,6 +524,7 @@ impl ImportJob {
             by_hash: HashMap::new(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
+            claims: s.import_claims.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             listed: ListedFolders::default(),
@@ -400,7 +676,14 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared { scanned: files.len(), claims: Some(ImportClaim::new(self.claims.clone())), ..Default::default() };
+        // Claim the inputs before any probing: another import's abandoned-batch cleanup may run
+        // while this worker is still reading, and an Add batch's catalog record points at its input.
+        if let Some(claim) = &out.claims {
+            for file in &files {
+                claim.add(Path::new(file));
+            }
+        }
         let mut todo = Vec::new();
         // browsed files replaced since: probed again with `todo`, their records brought up to date as they join the library
         let mut changed: HashMap<String, PhotoId> = HashMap::new();
@@ -630,7 +913,16 @@ impl ImportJob {
                 .backup_root
                 .as_ref()
                 .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, backup }))));
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
+                path,
+                stored,
+                info,
+                sidecar,
+                placed: None,
+                copied: false,
+                backup,
+                created_backups: Vec::new(),
+            }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
         out
@@ -655,6 +947,7 @@ impl ImportJob {
             {
                 self.by_hash.insert(h.clone(), None);
             }
+            out.claim_item(&item);
             out.items.push(item);
         }
     }

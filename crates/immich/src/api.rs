@@ -6,6 +6,7 @@
 //! server that omits (or adds) a field is a `None`, never a decode failure. A JSON answer we cannot
 //! read becomes [`Error::Api { status: 0, .. }`], because the server did answer.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,12 @@ pub struct Limits {
     pub max_download: u64,
     /// Cap on one downloaded thumbnail (a screen-sized JPEG is far under this).
     pub max_thumb: u64,
+    /// Cap on pages one `album_assets` call may request.
+    pub max_album_pages: u32,
+    /// Cap on assets one `album_assets` call may collect.
+    pub max_album_assets: usize,
+    /// Cap on the asset data and duplicate-page index one `album_assets` call may retain.
+    pub max_album_bytes: usize,
 }
 
 impl Default for Limits {
@@ -37,6 +44,9 @@ impl Default for Limits {
             max_json: 8 * 1024 * 1024,
             max_download: 4 * 1024 * 1024 * 1024,
             max_thumb: 32 * 1024 * 1024,
+            max_album_pages: 10_000,
+            max_album_assets: 1_000_000,
+            max_album_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -156,8 +166,8 @@ pub struct Paged<T> {
     pub items: Vec<T>,
     /// 1-based, the page these items came from.
     pub page: u32,
-    /// A full page usually means another one exists; the caller asks for the next and stops when
-    /// it comes back short or empty.
+    /// The server sent a `nextPage` cursor, or the page came back full; the caller asks for the
+    /// next page and stops when neither holds.
     pub maybe_more: bool,
 }
 
@@ -291,7 +301,7 @@ impl Client {
         let (mut body, mut content_type) = (body, content_type);
         let mut redirects = 0;
         loop {
-            let mut resp = http::request(method, &url, &self.headers(content_type), body, &self.limits())?;
+            let mut resp = http::request(method, &url, &self.headers(content_type), body, &self.limits()).map_err(|e| self.http_error(e))?;
             // A proxied Immich often answers with a redirect: an added /api prefix, a missing
             // trailing slash. Follow it — but only to the exact same origin (scheme, host and
             // port): an https → http downgrade or a hop to another port would re-send the API
@@ -310,7 +320,7 @@ impl Client {
                 return Err(Error::Api { status: resp.status, message: "the server keeps redirecting — add it with its final address".into() });
             }
             redirects += 1;
-            let next = url.join(&location)?;
+            let next = url.join(&location).map_err(|e| self.http_error(e))?;
             if next.tls != url.tls || next.host != url.host || next.port != url.port {
                 return Err(Error::Api {
                     status: resp.status,
@@ -337,22 +347,49 @@ impl Client {
         text.replace(&self.api_key, "[redacted]")
     }
 
+    /// An HTTP failure can quote server bytes too (a bad response header, a chunk size), so it
+    /// gets the same redaction before it leaves the client.
+    fn http_error(&self, error: http::HttpError) -> Error {
+        match Error::from(error) {
+            Error::Transport(text) => Error::Transport(self.redact(&text)),
+            other => other,
+        }
+    }
+
     /// Turn a non-2xx answer into an error, quoting the server's own message when it sent one —
     /// with the API key redacted, in case the server (or a proxy) reflected it back.
     fn error_from(&self, resp: &mut Response, what: &str) -> Error {
         let status = resp.status;
         if status == 404 {
-            return Error::NotFound(what.to_string());
+            return Error::NotFound(self.redact(what));
         }
-        let body = http::read_all(resp, self.limits.max_json, &self.limits()).unwrap_or_default();
+        if matches!(status, 401 | 403) {
+            return Error::Unauthorized;
+        }
+        // An error body we cannot read (over the cap, truncated) is itself the news: report the
+        // read failure rather than pretending the server gave no explanation. Its text can quote
+        // server bytes (a bad chunk size), so it gets the same redaction as an error body.
+        let body = match http::read_all(resp, self.limits.max_json, &self.limits()) {
+            Ok(body) => body,
+            Err(e) => {
+                let read = self.http_error(e);
+                if matches!(read, Error::Cancelled) {
+                    return Error::Cancelled;
+                }
+                return Error::Api { status, message: self.redact(&format!("could not read the server's error response: {read}")) };
+            }
+        };
         let text = self.redact(&String::from_utf8_lossy(&body));
         let quoted = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|v| ["message", "error", "detail"].iter().find_map(|k| v.get(*k).and_then(|m| m.as_str()).map(str::to_string)));
+            .and_then(|v| ["message", "error", "detail"].iter().find_map(|k| v.get(*k).and_then(json_message)));
         let message = quoted
             .or_else(|| if is_message(&text) { Some(text.trim().to_string()) } else { None })
             .or_else(|| (300..400).contains(&status).then(|| "a redirect without a Location header — check the server address".to_string()))
             .unwrap_or_else(|| "the server gave no explanation".to_string());
+        // `serde_json` decodes escapes after the raw body was redacted: a server can spell the
+        // key as `\u006bey`. Redact the decoded message too before it leaves the client.
+        let message = self.redact(&message);
         match status {
             401 | 403 => Error::Unauthorized,
             _ => Error::Api { status, message },
@@ -366,7 +403,7 @@ impl Client {
     }
 
     fn json<T: serde::de::DeserializeOwned>(&self, resp: &mut Response) -> Result<T, Error> {
-        let body = http::read_all(resp, self.limits.max_json, &self.limits())?;
+        let body = http::read_all(resp, self.limits.max_json, &self.limits()).map_err(|e| self.http_error(e))?;
         serde_json::from_slice(&body).map_err(|e| Error::Api { status: 0, message: format!("the server's answer was not the JSON we expected: {e}") })
     }
 
@@ -399,6 +436,30 @@ impl Client {
         self.get_json("/albums")
     }
 
+    /// Heap and inline bytes one asset retains in an album listing.
+    fn asset_retained_bytes(asset: &Asset) -> usize {
+        let optional = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
+        std::mem::size_of::<Asset>()
+            .saturating_add(asset.id.capacity())
+            .saturating_add(asset.checksum.capacity())
+            .saturating_add(asset.original_file_name.capacity())
+            .saturating_add(optional(&asset.file_created_at))
+            .saturating_add(optional(&asset.visibility))
+            .saturating_add(optional(&asset.library_id))
+    }
+
+    /// What one page adds to the listing and to the repeated-page index. `ids` is cloned from the
+    /// page, so its allocation is retained in addition to the assets' own strings.
+    fn page_retained_bytes(items: &[Asset], ids: &[String]) -> usize {
+        let assets = items.iter().fold(0usize, |n, a| n.saturating_add(Self::asset_retained_bytes(a)));
+        let id_strings = ids.iter().fold(0usize, |n, id| n.saturating_add(id.capacity()));
+        assets
+            .saturating_add(id_strings)
+            .saturating_add(ids.len().saturating_mul(std::mem::size_of::<String>()))
+            .saturating_add(std::mem::size_of::<Vec<String>>())
+            .saturating_add(std::mem::size_of::<u64>())
+    }
+
     /// The assets of one album, paged through the metadata search (`POST /search/metadata` with
     /// `albumIds`): the server's `GET /albums/{id}/assets` route is gone in 3.x, and the search is
     /// the supported way to list an album's assets.
@@ -406,11 +467,41 @@ impl Client {
         let mut query = SearchQuery { page: 1, page_size: 1000, ..Default::default() };
         query.album_ids.push(album_id.to_string());
         let mut assets = Vec::new();
+        let mut seen_pages = HashSet::new();
+        let mut pages = 0u32;
+        let mut retained = 0usize;
         loop {
+            if pages >= self.limits.max_album_pages {
+                return Err(Error::Limit(format!("the album has more than {} pages; stopped the import", self.limits.max_album_pages)));
+            }
             let page = self.search(&query)?;
-            let n = page.items.len();
+            pages = pages.saturating_add(1);
+            // A broken or hostile server that always answers with the same full page would
+            // otherwise keep this loop appending forever. Remember the ordered ids of each page.
+            let ids: Vec<String> = page.items.iter().map(|a| a.id.clone()).collect();
+            if seen_pages.contains(&ids) {
+                return Err(Error::Api {
+                    status: 0,
+                    message: format!("the server repeated a page of album assets after {} assets; stopped the import", assets.len()),
+                });
+            }
+            // Bound the aggregate, not just one response: distinct short pages can otherwise keep
+            // both collections growing until the process runs out of memory.
+            if assets.len().saturating_add(page.items.len()) > self.limits.max_album_assets {
+                return Err(Error::Limit(format!("the album has more than {} assets; stopped the import", self.limits.max_album_assets)));
+            }
+            let page_bytes = Self::page_retained_bytes(&page.items, &ids);
+            if retained.saturating_add(page_bytes) > self.limits.max_album_bytes {
+                return Err(Error::Limit(format!(
+                    "the album's asset list passed the {}-byte memory limit; stopped the import",
+                    self.limits.max_album_bytes
+                )));
+            }
+            seen_pages.insert(ids);
             assets.extend(page.items);
-            if !page.maybe_more || n < query.page_size as usize {
+            retained = retained.saturating_add(page_bytes);
+            // A short page is only the end when the server sent no nextPage cursor.
+            if !page.maybe_more {
                 return Ok(assets);
             }
             query.page = query.page.saturating_add(1);
@@ -430,7 +521,7 @@ impl Client {
         let mut done: u64 = 0;
         let mut buf = [0u8; 128 * 1024];
         loop {
-            let n = resp.read(&mut buf, &self.limits())?;
+            let n = resp.read(&mut buf, &self.limits()).map_err(|e| self.http_error(e))?;
             if n == 0 {
                 return Ok(done);
             }
@@ -461,7 +552,7 @@ impl Client {
         let mut done: u64 = 0;
         let mut buf = [0u8; 32 * 1024];
         loop {
-            let n = resp.read(&mut buf, &self.limits())?;
+            let n = resp.read(&mut buf, &self.limits()).map_err(|e| self.http_error(e))?;
             if n == 0 {
                 return Ok(done);
             }
@@ -473,6 +564,19 @@ impl Client {
             done = next;
             progress(done);
         }
+    }
+}
+
+/// A server's `message`/`error`/`detail` value: Immich's validation failures are an array of
+/// strings, which belong together in one line.
+fn json_message(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<&str> = items.iter().filter_map(|item| item.as_str()).collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        }
+        _ => None,
     }
 }
 

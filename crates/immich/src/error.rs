@@ -38,12 +38,13 @@ impl From<HttpError> for Error {
     fn from(e: HttpError) -> Error {
         match e {
             HttpError::Cancelled => Error::Cancelled,
-            HttpError::Tls(why) => Error::Transport(format!(
+            HttpError::TlsCertificate(why) => Error::Transport(format!(
                 "{why}: this client trusts the built-in webpki root certificates only, so a \
                  self-signed or internally issued certificate always fails. Serve the server's \
                  API over HTTPS with a publicly trusted certificate, or reach it over http:// on \
                  a network you trust."
             )),
+            HttpError::Tls(why) => Error::Transport(format!("secure connection failed: {why}")),
             other => Error::Transport(other.to_string()),
         }
     }

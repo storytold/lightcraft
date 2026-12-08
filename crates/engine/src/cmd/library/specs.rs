@@ -1536,10 +1536,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if req.paths.is_empty() {
                     return Err(bad("library.import", "no paths"));
                 }
-                let undo0 = s.undo.len();
+                let commit0 = s.commits();
                 let report = crate::import::import_with(s, &req.paths, &req.opts)?;
                 let report = import_batch_done(s, report, req.album, req.album_name.as_deref())?;
-                import_finished(s, undo0, report)
+                import_finished(s, commit0, report)
             }
         ),
         // ---- persistence
