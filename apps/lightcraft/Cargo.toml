@@ -19,6 +19,8 @@ heif = ["lightcraft-codecs/heif"]
 
 [dependencies]
 craft-nightly = { workspace = true }
+# Pen pressure that winit drops (X11, Wayland, macOS), as the touch force the mask brush reads.
+craft-tablet = { workspace = true }
 # Agents in the open window: the launcher's switch and the agent link (`agents` in main.rs).
 craft = { workspace = true, features = ["automation-agents"] }
 lightcraft-engine = { workspace = true, features = ["sam"] }
