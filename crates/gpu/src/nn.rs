@@ -216,6 +216,28 @@ fn conv_pieces(m: usize, bm: u32, npad: usize, k: usize, cap: u64) -> Vec<(u32, 
     pieces
 }
 
+/// The queue submissions of one tile, as ranges of its dispatches (`work` is each one's multiply-adds): consecutive,
+/// in order, covering every dispatch once. A new submission starts before a dispatch that would take the current one
+/// past `cap`; one bigger than `cap` goes alone. One range per submission, because a submission that runs too long
+/// loses the device to the driver's watchdog (see [`WORK_PER_SUBMIT`]).
+fn submissions(work: &[u64], cap: u64) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut queued = 0u64;
+    for (i, w) in work.iter().enumerate() {
+        if i > start && queued.saturating_add(*w) > cap {
+            ranges.push(start..i);
+            start = i;
+            queued = 0;
+        }
+        queued = queued.saturating_add(*w);
+    }
+    if start < work.len() {
+        ranges.push(start..work.len());
+    }
+    ranges
+}
+
 struct Layout {
     steps: Vec<Step>,
     /// Bytes of each activation buffer.
@@ -887,26 +909,29 @@ impl NetRunner {
         d.queue.write_buffer(&w.input, 0, bytemuck::cast_slice(&nhwc));
         // Several submissions per tile, none waited for (the results stay on the device): one that runs too long loses
         // the device to the driver's watchdog, so a new one starts before the work in this one would pass the cap.
-        let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
-        let mut queued = 0u64;
-        for (pipe, groups, bg, work) in calls {
-            if queued > 0 && queued.saturating_add(work) > self.shared.work_cap {
-                drop(pass);
-                d.queue.submit([enc.finish()]);
-                enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
-                queued = 0;
-            }
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-            queued = queued.saturating_add(work);
-        }
-        drop(pass);
         let bytes = (self.shared.layout.out_floats * 4) as u64;
-        enc.copy_buffer_to_buffer(&w.output, 0, &w.staging, 0, bytes);
-        d.queue.submit([enc.finish()]);
+        let work: Vec<u64> = calls.iter().map(|c| c.3).collect();
+        let mut ranges = submissions(&work, self.shared.work_cap);
+        if ranges.is_empty() {
+            // no dispatches: the copy is still submitted
+            ranges.push(0..0);
+        }
+        let last = ranges.len().saturating_sub(1);
+        for (i, range) in ranges.into_iter().enumerate() {
+            let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
+                for (pipe, groups, bg, _) in calls.get(range).unwrap_or_default() {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, *bg, &[]);
+                    pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                }
+            }
+            if i == last {
+                enc.copy_buffer_to_buffer(&w.output, 0, &w.staging, 0, bytes);
+            }
+            d.queue.submit([enc.finish()]);
+        }
         let slice = w.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -1101,6 +1126,30 @@ mod tests {
             eprintln!("{}: tile {tile}, {ch} channels, depth {depth}: off by {e:e} of the output's size", g.adapter());
             assert!(e < 2e-4, "tile {tile}, {ch} channels, depth {depth}: the GPU is off by {e:e} of the output's size");
         }
+    }
+
+    /// A tile is recorded into several queue submissions: a new one starts before the dispatch that would pass the cap.
+    #[test]
+    fn a_tile_submits_whenever_the_next_dispatch_would_pass_the_cap() {
+        assert_eq!(submissions(&[4, 6, 3], 10), vec![0..2, 2..3], "dispatches that exactly fill the cap share a submission");
+        assert_eq!(submissions(&[4, 4, 4], 10), vec![0..2, 2..3], "a dispatch that would overflow starts the next submission");
+        assert_eq!(submissions(&[3, 50, 3], 10), vec![0..1, 1..2, 2..3], "a dispatch over the cap goes alone");
+        assert_eq!(submissions(&[50, 3, 3], 10), vec![0..1, 1..3], "a dispatch over the cap pulls no neighbour in");
+        assert!(submissions(&[], 10).is_empty(), "no dispatches, so no submissions");
+        let n = net(1024, 64, 2, 21);
+        let (layout, _) = plan(&n, 1024, u64::MAX, WORK_PER_SUBMIT).unwrap();
+        let work: Vec<u64> = layout.steps.iter().map(|s| s.work).collect();
+        let ranges = submissions(&work, WORK_PER_SUBMIT);
+        assert!(ranges.len() > 1, "a big tile fits one submission");
+        let mut next = 0;
+        for r in &ranges {
+            assert_eq!(r.start, next, "the submissions skip or repeat a dispatch");
+            assert!(r.end > r.start, "a submission is empty");
+            let total: u64 = work.get(r.clone()).unwrap_or_default().iter().sum();
+            assert!(total <= WORK_PER_SUBMIT, "a submission holds more work than the cap");
+            next = r.end;
+        }
+        assert_eq!(next, work.len(), "the submissions do not cover every dispatch");
     }
 
     /// Issue #4551: one submission per tile, with one dispatch the size of a whole layer, can outlast the driver's
