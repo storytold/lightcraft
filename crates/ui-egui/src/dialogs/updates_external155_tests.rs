@@ -65,6 +65,10 @@ fn key(key: Key) -> Vec<Event> {
 
 #[test]
 fn updates155_real_retry_then_local_success_and_dismissal() {
+    // Only runs with updates enabled; the disabled-environment suite covers the disabled path.
+    if updates_disabled() {
+        return;
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let private = std::env::temp_dir().join(format!("lc-updates155-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
@@ -216,6 +220,10 @@ fn updates155_outside_primary_release_closes_but_notice_stays_modeless() {
 
 #[test]
 fn updates155_click_widget_hits_the_real_result_footer() {
+    // Only runs with updates enabled; the disabled-environment suite covers the disabled path.
+    if updates_disabled() {
+        return;
+    }
     use crate::headless::Headless;
     let private = std::env::temp_dir().join(format!("lc-updates155-hit-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
     let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
