@@ -352,8 +352,16 @@ impl LightcraftApp {
         {
             self.ui.tool.clear();
         }
+        if r.is_ok() && matches!(id, "mask.adjust" | "mask.select" | "mask.applyEffect") {
+            // a pending Selection-entry request from an earlier mask.add must not show it again
+            self.ui.mask_workspace_request = None;
+        }
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
+        if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate") {
+            // constructing a mask or adding a component opens the Selection workspace
+            self.ui.mask_workspace_request = Some((self.session.active(), true));
+        }
         if r.is_ok() && !self.ui.mask_overlay_hidden.is_empty() {
             // a mask an undo, a history step or pasted settings took away frees its id for the next new
             // mask: whether O hid its overlay goes with it

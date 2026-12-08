@@ -1,4 +1,5 @@
-use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, register, slider, text_button};
+use crate::icons::Icon;
 
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -208,13 +209,13 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
             if d.orientation.swaps_axes() { h / w } else { w / h }
         });
-        // wrapped: the label, the ratio and Lock are wider than a narrow panel, and a row wider than the panel would
+        ui.label(egui::RichText::new(crate::i18n::tr("Aspect Ratio")).color(Tokens::get(ui.ctx()).text_dim).size(12.0));
+        // wrapped: the ratio and Lock are wider than a narrow panel, and a row wider than the panel would
         // widen the whole column (the sliders' values and the buttons below ran past its edge)
         ui.horizontal_wrapped(|ui| {
-            ui.label(crate::i18n::tr("Aspect Ratio"));
             aspect_picker(app, ui, id, original);
             let locked = app.crop_tool_aspect().is_some();
-            if text_button(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
+            if crop_icon(ui, "cropLock", if locked { Icon::Lock } else { Icon::Unlock }, if locked { "Locked" } else { "Lock" }, locked).clicked() {
                 let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
             }
         });
@@ -226,30 +227,6 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 crate::widgets::register(ui, "cropSize", r.rect);
             });
         }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if text_button(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
-                let _ = app.run("photo.rotateLeft", json!({}));
-            }
-            if text_button(ui, "cropRotateRight", crate::i18n::tr("Rotate Right"), false).clicked() {
-                let _ = app.run("photo.rotateRight", json!({}));
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if text_button(ui, "cropFlipH", crate::i18n::tr("Flip H"), d.crop.flip_h).clicked() {
-                let _ = app.run("photo.flipHorizontal", json!({}));
-            }
-            if text_button(ui, "cropFlipV", crate::i18n::tr("Flip V"), d.crop.flip_v).clicked() {
-                let _ = app.run("photo.flipVertical", json!({}));
-            }
-            if text_button(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
-                let _ = app.run("crop.rotateAspect", json!({}));
-            }
-            if text_button(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
-                let _ = app.run("crop.reset", json!({}));
-            }
-        });
     });
     let ang = lightcraft_develop::controls::find("crop.angle").copied();
     if let Some(spec) = ang {
@@ -380,6 +357,24 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     divider(ui);
+    header(ui, "Rotate & Flip");
+    padded(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (id, icon, label, command, active) in [
+                ("cropRotateLeft", Icon::Rotate, "Rotate Left", "photo.rotateLeft", false),
+                ("cropRotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight", false),
+                ("cropFlipH", Icon::Flip, "Flip H", "photo.flipHorizontal", d.crop.flip_h),
+                ("cropFlipV", Icon::FlipVertical, "Flip V", "photo.flipVertical", d.crop.flip_v),
+                ("cropSwapAspect", Icon::BeforeAfter, "Swap Aspect (X)", "crop.rotateAspect", false),
+                ("cropReset", Icon::Rotate, "Reset", "crop.reset", false),
+            ] {
+                if crop_icon(ui, id, icon, label, active).clicked() {
+                    let _ = app.run(command, json!({}));
+                }
+            }
+        });
+    });
+    divider(ui);
     header(ui, "Geometry");
     padded(ui, |ui| {
         use lightcraft_develop::Upright;
@@ -427,17 +422,22 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
+    });
+    egui::Frame::NONE.fill(Tokens::get(ui.ctx()).inset).corner_radius(8.0).outer_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        header(ui, "Transform");
+        for spec in lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
+            let v = lightcraft_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
+            let out = slider(ui, spec, v, true, None);
+            crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
+        }
+    });
+    padded(ui, |ui| {
         ui.add_space(4.0);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
             let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
         }
     });
-    for spec in lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
-        let v = lightcraft_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
-        let out = slider(ui, spec, v, true, None);
-        crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
-    }
 }
 
 /// The Remove panel for photo `id`: the Mode dropdown, where None (shown while no brush is chosen)
@@ -505,6 +505,30 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                         );
                     }
                     Err(e) => app.toast(ui.ctx(), e),
+                }
+            }
+            ui.add_space(4.0);
+            if text_button(ui, "findBlemishes", crate::i18n::tr("Find Blemishes"), false)
+                .on_hover_text(crate::i18n::tr("Requires the face detector in Settings > Faces"))
+                .clicked()
+                && interactive
+            {
+                match app.run_typed("spot.findBlemishes", json!({})) {
+                    Ok(result) => {
+                        let count = result["added"].as_u64().unwrap_or(0);
+                        app.toast(
+                            ui.ctx(),
+                            if count == 0 {
+                                crate::i18n::tr("No blemishes found").to_string()
+                            } else {
+                                format!("{} : {count}", crate::i18n::tr("Corrections added"))
+                            },
+                        );
+                    }
+                    Err(error) if error.kind == lightcraft_engine::ErrorKind::ModelMissing(lightcraft_engine::AiModel::FaceDetector) => {
+                        let _ = app.run("app.settings", json!({"tab": "faces"}));
+                    }
+                    Err(error) => app.toast_error(ui.ctx(), error.message),
                 }
             }
             ui.add_space(4.0);
@@ -586,7 +610,11 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         padded(ui, |ui| {
             ui.push_id(("remove-selected-actions", id, selected), |ui| {
                 ui.horizontal(|ui| {
-                    if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() && interactive {
+                    // only Heal and Clone sample a source
+                    if sel.as_ref().is_some_and(|(_, sp)| matches!(sp.mode, lightcraft_develop::SpotMode::Heal | lightcraft_develop::SpotMode::Clone))
+                        && text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked()
+                        && interactive
+                    {
                         let _ = app.run("spot.refreshSource", json!({}));
                     }
                     if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() && interactive {
@@ -615,10 +643,8 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(4.0);
         ui.push_id(("remove-clear", id), |ui| {
             if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
-                // Preserve the original reverse indexed commands and their Undo steps.
-                for i in (0..d.spots.len()).rev() {
-                    let _ = app.run("spot.delete", json!({"index": i}));
-                }
+                // one command, one undo step
+                let _ = app.run("spot.clear", json!({}));
             }
         });
     });
@@ -936,3 +962,10 @@ mod red_eye_controls_flow_tests;
 #[cfg(test)]
 #[path = "crop_overlay_flow_tests.rs"]
 mod crop_overlay_flow_tests;
+
+/// Compact tool action with the same command and automation target as its text counterpart.
+fn crop_icon(ui: &mut egui::Ui, id: &str, icon: Icon, label: &str, active: bool) -> egui::Response {
+    let response = crate::widgets::icon_button(ui, id, icon, egui::vec2(34.0, 32.0), active, true, crate::i18n::tr(label));
+    register(ui, format!("button:{id}"), response.rect);
+    response
+}

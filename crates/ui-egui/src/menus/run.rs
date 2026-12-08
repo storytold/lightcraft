@@ -974,9 +974,11 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     .active_mask
                     .and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| (mid, crate::panels::detail::overlay_shown(app, m))))
             });
-            let shown = selected.is_some_and(|s| s.1) || (selected.is_none() && app.ui.mask_overlay);
+            let shown = selected.is_some_and(|s| s.1) || (selected.is_none() && app.ui.mask_overlay) || app.ui.mask_overlay_all;
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(!shown);
             app.ui.mask_overlay = show;
+            // O acts on every overlay, the all-masks mode included
+            app.ui.mask_overlay_all = false;
             let photo = app.session.active();
             if let Some(key) = selected.and_then(|s| photo.map(|p| (p, s.0))) {
                 // each hidden mask stays hidden until O shows it again (not until another is hidden)

@@ -84,7 +84,8 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             draw_spot(p, &target, band, light, false, sel);
         }
         let Some(&tq) = target.first() else { continue };
-        if let Some(o) = s.source_offset.filter(|_| sel) {
+        // only Heal and Clone sample from a source
+        if let Some(o) = s.source_offset.filter(|_| sel && matches!(s.mode, SpotMode::Heal | SpotMode::Clone)) {
             let source: Vec<Pos2> = s.points.iter().map(|q| map.screen(Point::new(q.x + o.x, q.y + o.y))).collect();
             if touches(&source, r, clip) {
                 draw_spot(p, &source, band, Stroke::new(1.0, Color32::from_white_alpha(150)), true, false);
@@ -167,7 +168,20 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
                     points.push(n);
                 }
             }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+            _ => {
+                let mut points = Vec::new();
+                // The first drag event can be far from the press on a slow frame. Preserve
+                // the press itself, rather than starting the edit at that later position.
+                if resp.drag_started()
+                    && let Some(start) = press
+                {
+                    points.push(map.norm(start));
+                }
+                if points.last() != Some(&n) {
+                    points.push(n);
+                }
+                app.gesture = Some(Gesture::Spot { points });
+            }
         }
     }
     if let Some(Gesture::Spot { points }) = &app.gesture {

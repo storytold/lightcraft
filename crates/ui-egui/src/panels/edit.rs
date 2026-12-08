@@ -43,7 +43,7 @@ use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{control, reload_preview_only};
-use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
+use sliders::{effect_group, hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The source-info gate and existing merge command stay at the original photo's row.
 /// A binding proposes only this pass's bool; no UI copy of the develop value is kept.
@@ -404,18 +404,47 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ["effects.texture", "effects.clarity", "effects.dehaze"] {
             control(app, ui, d, c, true);
         }
-        sub_title(ui, crate::i18n::tr("Vignette"));
-        if let Some(style) = vignette_style(app, ui, id, d.vignette.style) {
+        let vignette_open = effect_group(app, ui, "vignette", "Vignette");
+        control(app, ui, d, "vignette.amount", true);
+        if vignette_open && let Some(style) = vignette_style(app, ui, id, d.vignette.style) {
             let _ =
                 app.run("develop.merge", serde_json::json!({"settings": {"vignette": {"style": serde_json::to_value(style).unwrap_or_default()}}}));
         }
-        for c in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
-            let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
-            control(app, ui, d, c, enabled);
+        if vignette_open {
+            for c in ["vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
+                let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
+                control(app, ui, d, c, enabled);
+            }
         }
-        sub_title(ui, crate::i18n::tr("Grain"));
-        for c in ["grain.amount", "grain.size", "grain.roughness"] {
-            control(app, ui, d, c, c == "grain.amount" || d.grain.amount != 0.0);
+        let grain_open = effect_group(app, ui, "grain", "Grain");
+        control(app, ui, d, "grain.amount", true);
+        if grain_open {
+            for c in ["grain.size", "grain.roughness"] {
+                control(app, ui, d, c, d.grain.amount != 0.0);
+            }
+        }
+        let glow_open = effect_group(app, ui, "glow", "Glow");
+        control(app, ui, d, "effects.glow.amount", true);
+        if glow_open {
+            ui.add_enabled_ui(d.effects.glow.amount > 0.0, |ui| {
+                use lightcraft_develop::GlowStyle as G;
+                let styles =
+                    [(G::Bloom, "Bloom"), (G::Diffusion, "Diffusion"), (G::Halation, "Halation"), (G::Motion, "Motion"), (G::Streak, "Streak")];
+                let style = d.effects.glow.style;
+                let entries: Vec<_> =
+                    styles.iter().map(|(value, label)| craft::ui::contract::Entry::new(*value, crate::i18n::tr(label).to_owned())).collect();
+                if let Some(next) = crate::widgets::select(ui, "dropdown:glowStyle", crate::i18n::tr("Glow"), style, &entries, None, None) {
+                    let _ = app.run("develop.merge", serde_json::json!({"settings": {"effects": {"glow": {"style": next}}}}));
+                }
+                for c in ["effects.glow.range", "effects.glow.spread", "effects.glow.warmth"] {
+                    control(app, ui, d, c, true);
+                }
+                if matches!(style, G::Motion | G::Streak) {
+                    for c in ["effects.glow.direction", "effects.glow.softness"] {
+                        control(app, ui, d, c, true);
+                    }
+                }
+            });
         }
         ui.add_space(8.0);
     });

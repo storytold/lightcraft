@@ -28,7 +28,7 @@ struct Palette {
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { button: t.button, hover: t.hover, pressed: t.pressed, border: t.button_border, text: t.text, focus: t.accent }
+        Self { button: t.button, hover: t.hover, pressed: t.pressed, border: t.field_border, text: t.text, focus: t.accent }
     }
 }
 
@@ -79,12 +79,14 @@ impl Component for DenseTextButton {
         // The original selected face stays pressed even when hovered. A disabled scope already
         // fades its painter; do not fade its colours twice or change the selected surface.
         let fill = if key.active {
-            Stateful::new(color(p.pressed))
+            Stateful::new(color(p.button.lerp_to_gamma(p.focus, 0.32)))
         } else {
             Stateful::new(color(p.button)).off(States::new(color(p.button), color(p.hover), color(p.hover), color(p.button)))
         };
         DenseStyle {
-            surface: SurfaceLook::new(fill).radius(CornerRadius::same(4)).border(Stateful::new(color(p.border)), 1.0),
+            surface: SurfaceLook::new(fill)
+                .radius(CornerRadius::same(6))
+                .border(Stateful::new(color(if key.active { p.focus } else { p.border })), 1.0),
             // Inside the control so narrow/mobile clipping never hides the keyboard focus ring.
             focus: FocusLook::new(Stroke::new(2.0, p.focus), -2.0),
             metrics: Metrics::new(),

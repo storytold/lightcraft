@@ -487,11 +487,11 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (_, r) = ui.allocate_space(vec2(w, 52.0));
+    let (_, r) = ui.allocate_space(vec2(w, t.section_h));
     let resp = HitArea::new(title.to_string(), ui.scope_id().with(("section", id))).widget(format!("section:{id}")).expanded(open).show_at(ui, r);
     let p = ui.painter();
     if ui.rect_contains_pointer(r) {
-        p.rect_filled(r, 0.0, t.chrome.gamma_multiply(1.06));
+        p.rect_filled(r.shrink2(vec2(8.0, 3.0)), 7.0, t.hover.gamma_multiply(0.8));
     }
     let chev = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(16.0, 16.0));
     paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_label);
@@ -578,9 +578,11 @@ pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
 /// addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
 pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
-    let per_row = per_row.max(1);
     let gap = 4.0;
     let w = ui.available_width();
+    let widest = items.iter().map(|(label, _)| text_button_size(ui, label)).fold(24.0_f32, f32::max);
+    let fitting = ((w + gap) / (widest + gap)).floor().max(1.0) as usize;
+    let per_row = per_row.max(1).min(fitting);
     let seg_w = ((w - gap * (per_row as f32 - 1.0)) / per_row as f32).max(24.0);
     let mut clicked = None;
     for (row_i, row) in items.chunks(per_row).enumerate() {
@@ -602,8 +604,8 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
                     t.button
                 };
                 let p = ui.painter();
-                p.rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-                p.text(r.center(), Align2::CENTER_CENTER, label, t.semibold(11.5), t.text);
+                p.rect(r, CornerRadius::same(6), fill, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+                p.with_clip_rect(r.shrink(2.0)).text(r.center(), Align2::CENTER_CENTER, label, t.font(11.5), t.text);
                 // the face fills the leaf's focus ring: it goes under it, not over it
                 resp.face_under_ring();
                 if resp.clicked() {
