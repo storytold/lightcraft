@@ -645,8 +645,9 @@ RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc
 
 On Linux, enable **Show HDR photos in HDR on HDR displays** in Settings ▸ Performance.
 Restart LightCraft to request native Wayland when WGPU uses Vulkan. The setting defaults to off. LightCraft uses XWayland when
-available if HDR is off, if the renderer uses OpenGL, or if the automatic Wayland connection fails.
-XWayland supports file drops from the file manager. Native Wayland supports HDR and fractional scaling.
+available if HDR is off, if the renderer uses OpenGL, or if automatic Wayland startup cannot open the display or create a compatible GPU surface.
+Native Wayland supports HDR and fractional scaling. To drag photos from the file manager into LightCraft, use XWayland.
+On native Wayland, use **Import** to open the files.
 `LIGHTCRAFT_WAYLAND=1` forces native Wayland. `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available.
 
 ### FreeBSD

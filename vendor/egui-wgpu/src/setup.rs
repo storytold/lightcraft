@@ -48,7 +48,6 @@ pub enum WgpuSetup {
     /// By default can also be configured with various environment variables:
     /// * `WGPU_BACKEND`: `vulkan`, `dx12`, `metal`, `opengl`, `webgpu`
     /// * `WGPU_POWER_PREF`: `low`, `high` or `none`
-    /// * `WGPU_TRACE`: Path to a file to output a wgpu trace file.
     ///
     /// Each instance flag also comes with an environment variable (for details see [`wgpu::InstanceFlags`]):
     /// * `WGPU_VALIDATION`: Enables validation (enabled by default in debug builds).

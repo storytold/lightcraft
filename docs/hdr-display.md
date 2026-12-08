@@ -3,7 +3,7 @@
 The Develop preview shows highlights above SDR white when the window and its display support HDR.
 Enable HDR for the photo, then enable **Show HDR photos in HDR on HDR displays** in Settings.
 Restart the app after a change to the display setting. The setting defaults to off on Linux because
-native Wayland affects file drag and drop.
+the native Wayland window cannot accept files dragged from the file manager. Use Import to open files there.
 
 ## Source Build
 
@@ -12,8 +12,8 @@ from `vendor/egui-wgpu`. The other egui crates use LightCraft’s existing Story
 
 ## Tester Packages
 
-Download the archive for your operating system from the [community HDR tester release](https://github.com/AhmedKhan-GH/lightcraft/releases/tag/hdr-preview-test-20261206).
-These packages use commit `0ccbae35`. Build from source to test the latest review fixes.
+Download the archive for your operating system from the [community HDR tester release](https://github.com/AhmedKhan-GH/lightcraft/releases/tag/hdr-preview-test-804a8772).
+These packages use commit `804a8772`. Build from source to test the latest review fixes.
 Extract the whole archive, then start the launcher below. It opens the numbered chart in a temporary library.
 
 | Operating System | Launcher |
@@ -39,7 +39,8 @@ When the current headroom reaches 1× or becomes unknown, LightCraft shows the p
 
 Windows uses scRGB when the current monitor reports HDR headroom. With HDR display enabled in LightCraft,
 a window can start on SDR and switch to HDR when it moves. Linux needs a compositor that reports output
-luminance. A Wayland compositor can use a packed 10-bit PQ surface with the same floating-point scene. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
+luminance. On Wayland with Windows-scRGB, each linear unit represents 80 nits. LightCraft scales the scene to the compositor’s reported reference white.
+A Wayland compositor can also use a packed 10-bit PQ surface with the same floating-point scene. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
 new swapchain. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
 luminance with ST 2084.
 
@@ -59,12 +60,13 @@ and 4 times reference white, from left to right. Patch 3 is the reference in the
 
 1. Open the [numbered highlight chart](images/HDR-Patches.avif) with the launcher in the tester package.
    For a source build, run `cargo run --locked -p lightcraft -- docs/images/HDR-Patches.avif` from the checkout.
-   In Develop, select Fit and enable HDR in the Edit panel.
+   In Develop, select Fit and After, then enable HDR in the Edit panel. Leave Visualize HDR off.
 2. Compare the patches above reference white with the editor’s white. Record the last distinct patch.
 3. Move the window to an SDR display. Check that the SDR rendition appears with the photo still open.
 4. Return to the HDR display. Check that the bright patches return without another edit.
-5. Start LightCraft on the SDR display. Move the window to the HDR display and repeat the patch check.
+5. Start LightCraft on the SDR display. The tester opens a fresh library on each launch. Enable HDR in Edit again, then move the window to the HDR display and repeat the patch check.
 
+For optional diagnostics, add `--control 7980` before the image path in the source-build command. See the [control protocol](control-protocol.md).
 The control request `ui.inspect` returns `hdrDisplay.active`, `hdrDisplay.headroom`, and
 `hdrDisplay.loupeHdr`. These fields identify the rendition that the app selects.
 A screenshot clips highlights to SDR white. Check above-white output on the physical display.
@@ -76,7 +78,7 @@ Run the following command in the LightCraft checkout to test the vendored render
 with the application’s lockfile. The GPU tests also run on an SDR display.
 
 ```sh
-cargo test --locked -p lightcraft-hdr-display -p egui-wgpu --features egui-wgpu/capture --lib -- --nocapture
+cargo test --locked -p lightcraft-hdr-display -p egui-wgpu --features egui-wgpu/winit --lib -- --nocapture
 ```
 
 The test reads pixels from the GPU after the final output transform. It checks SDR white
