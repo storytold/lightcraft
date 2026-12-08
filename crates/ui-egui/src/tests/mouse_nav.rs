@@ -235,6 +235,21 @@ fn the_buttons_wait_for_a_slider_drag_to_end() {
 /// counts as mid-drag: the photo stays (review of #3324). A later press steps again.
 #[test]
 fn a_press_before_the_drag_ends_in_the_same_frame_waits() {
+    press_in_the_frame_the_drag_ends(false);
+}
+
+/// As above, with the pointer leaving the window and coming back while the slider is held: egui
+/// keeps the button down through `PointerGone` (the slider goes on dragging outside), so Forward
+/// pressed after the pointer is back is still mid-drag.
+#[test]
+fn a_press_after_the_pointer_left_and_came_back_mid_drag_waits() {
+    press_in_the_frame_the_drag_ends(true);
+}
+
+/// Hold the Exposure slider, then in one host frame move it (leaving the window and coming back
+/// first when `leave`), press and let go Forward, and let go of the slider: the photo stays, and a
+/// later Forward steps.
+fn press_in_the_frame_the_drag_ends(leave: bool) {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let ids = h.app.session.visible_cloned();
@@ -247,7 +262,11 @@ fn a_press_before_the_drag_ends_in_the_same_frame_waits() {
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, at, true)]);
     h.settle(SETTLE);
     let to = at + egui::vec2(30.0, 0.0);
-    // one host frame: the drag moves, Forward is pressed and let go, then the drag's button is let go
+    // one host frame: the drag moves (out of the window and back when `leave`), Forward is pressed
+    // and let go, then the drag's button is let go
+    if leave {
+        h.events.extend([egui::Event::PointerMoved(egui::pos2(-10.0, at.y)), egui::Event::PointerGone]);
+    }
     h.events.extend([
         egui::Event::PointerMoved(to),
         button(egui::PointerButton::Extra2, to, true),
@@ -256,7 +275,7 @@ fn a_press_before_the_drag_ends_in_the_same_frame_waits() {
     ]);
     h.step();
     h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first), "Forward pressed before the release keeps the photo");
+    assert_eq!(h.app.session.active(), Some(first), "Forward pressed before the release keeps the photo (leave: {leave})");
     press(&mut h, egui::PointerButton::Extra2);
-    assert_eq!(h.app.session.active(), Some(second), "a later Forward steps again");
+    assert_eq!(h.app.session.active(), Some(second), "a later Forward steps again (leave: {leave})");
 }

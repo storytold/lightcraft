@@ -149,7 +149,8 @@ impl LightcraftApp {
     /// to the pointer, on the photo navigation is about to switch to. Each press keeps whether the
     /// primary button was down at that point of the batch (`primary_down` is its state before the
     /// batch): a press made mid-drag stays mid-drag even when the drag's release follows it in the
-    /// same batch.
+    /// same batch. `PointerGone` leaves that state as it is, as egui does: a slider held while the
+    /// pointer leaves the window keeps dragging until the primary release.
     fn take_nav_buttons(&mut self, raw: &mut egui::RawInput, mut primary_down: bool) {
         raw.events.retain(|event| match event {
             egui::Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
@@ -160,10 +161,6 @@ impl LightcraftApp {
             }
             egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => {
                 primary_down = *pressed;
-                true
-            }
-            egui::Event::PointerGone => {
-                primary_down = false;
                 true
             }
             _ => true,
