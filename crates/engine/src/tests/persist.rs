@@ -158,28 +158,29 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     s.set_develop(id, first, "Exposure").unwrap();
     s.persist().unwrap();
     s.begin_interaction("Exposure").unwrap();
-    s.execute("edit.undo", &json!({})).unwrap();
+    s.undo_step().unwrap();
+    s.persist().unwrap();
     let committed = s.catalog.photo(id).unwrap().clone();
     assert_eq!(committed.develop, original);
 
     let mut preview = (*original).clone();
     preview.light.exposure = 1.0;
     s.set_develop(id, preview, "Exposure").unwrap();
+    assert!(s.interaction.is_some());
     let editing = s.catalog.photo(id).unwrap().clone();
     assert_ne!(editing.develop, committed.develop);
 
+    let classify = Op::Relink {
+        id,
+        file_name: "new.dng".into(),
+        source: Source::File { path: "new.dng".into() },
+        format: Some("DNG".into()),
+        kind: Some(MediaKind::Raw),
+    };
+    assert!(s.library.as_mut().unwrap().journal_mut().needs_snapshot_for(std::slice::from_ref(&classify)));
     store.set_failing(false);
     s.execute_fn("photo.reload", |s| {
-        s.commit(
-            "Refresh classification",
-            Op::Relink {
-                id,
-                file_name: "new.dng".into(),
-                source: Source::File { path: "new.dng".into() },
-                format: Some("DNG".into()),
-                kind: Some(MediaKind::Raw),
-            },
-        )?;
+        s.commit("Refresh classification", classify)?;
         Ok(json!({}))
     })
     .unwrap();
