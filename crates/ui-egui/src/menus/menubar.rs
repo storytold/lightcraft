@@ -984,7 +984,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 }
                 builtin = b;
                 let preset_name = p.name;
-                let label = crate::i18n::tr(&preset_name).to_string();
+                let label = if b { crate::i18n::tr(&preset_name).to_string() } else { preset_name.clone() };
                 v.push(item("app.export", json!({"preset": preset_name, "background": true}), label, None, sel, None));
             }
             v.push(MenuNode::Separator);
