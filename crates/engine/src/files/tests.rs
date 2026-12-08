@@ -1845,6 +1845,7 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+    assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
@@ -2260,4 +2261,15 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     assert_eq!(at(Process::V4, 1.0), 255.0, "V4 is frozen");
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
+}
+
+/// `std::time::Instant::now()` panics on wasm32-unknown-unknown ("time not implemented on this platform"), and the
+/// web build develops every raw through these loaders: the hot-pixel timer in `load.rs` (on for newly imported raws)
+/// made raws fail there with `RuntimeError: unreachable`, after showing the camera preview. No CI job runs tests on
+/// wasm32, so this reads the sources instead.
+#[test]
+fn raw_loaders_read_the_clock_through_web_time() {
+    for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
+        assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
+    }
 }

@@ -113,6 +113,94 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.settle(SETTLE);
 }
 
+/// The densities of the brush strokes of mask `mask`, in painting order.
+fn stroke_densities(h: &Headless, mask: usize) -> Vec<f64> {
+    develop(h).masks[mask]
+        .components
+        .iter()
+        .flat_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => strokes.iter().map(|s| s.density).collect(),
+            _ => vec![],
+        })
+        .collect()
+}
+
+/// The Density slider caps what a stroke covers, as in Lightroom: a full-flow stroke at Density
+/// 40 paints 40 %, however many of its dabs overlap, and keeps the density it was painted with
+/// when the slider changes later.
+#[test]
+fn brush_density_caps_the_stroke() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:brush");
+    let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0, "brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // a short drag: dozens of overlapping dabs over the centre
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.4, "y": 0.5}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]),
+    );
+    assert_eq!(stroke_densities(&h, 0), [40.0]);
+    let cover = mask_coverage(&h, 0, 50, 50);
+    assert!((cover - 0.4).abs() < 0.01, "{cover}");
+    // a later stroke at another density leaves the first one as it was
+    let r = h.request("ui.set", json!({"brushDensity": 80.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    brush_at(&mut h, 0.15, 0.15);
+    assert_eq!(stroke_densities(&h, 0), [40.0, 80.0]);
+    let cover = mask_coverage(&h, 0, 50, 50);
+    assert!((cover - 0.4).abs() < 0.01, "{cover}");
+    h.settle(SETTLE);
+}
+
+/// Double-clicking Density resets it to full, its default, not to the slider's minimum; a
+/// density of 0 set over the control channel paints at the slider's minimum instead of nothing.
+#[test]
+fn brush_density_resets_to_full_and_never_paints_at_zero() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.resize", json!({"width": 1200, "height": 1400}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    h.app.ui.brush_density = 30.0;
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "sliderLabel:ui.brushDensity", "count": 2, "fx": 0.1}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.brush_density, 100.0);
+    // the other brush sliders still reset to their minimum
+    (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow) = (0.1, 40.0, 60.0);
+    for id in ["ui.brushSize", "ui.brushFeather", "ui.brushFlow"] {
+        // (half a second apart, so egui counts a new double-click rather than a third click)
+        for _ in 0..40 {
+            h.step();
+        }
+        let r = h.request("ui.clickWidget", json!({"id": format!("sliderLabel:{id}"), "count": 2, "fx": 0.1}), T);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    }
+    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (1.0 / 400.0, 0.0, 1.0));
+    let r = h.request("ui.set", json!({"brushDensity": 0.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    brush_at(&mut h, 0.5, 0.5);
+    let d = develop(&h);
+    let density = d.masks[0].components.iter().find_map(|c| match &c.shape {
+        MaskShape::Brush { strokes } => strokes.first().map(|s| s.density),
+        _ => None,
+    });
+    assert_eq!(density, Some(1.0));
+}
+
+/// A settings file from before Density paints at full density; one out of range is clamped.
+#[test]
+fn restored_brush_density_is_kept_in_range() {
+    let old = serde_json::from_str::<crate::UiState>(r#"{"brushFlow": 30}"#).expect("settings").sanitized();
+    assert_eq!((old.brush_flow, old.brush_density), (30.0, 100.0));
+    for (saved, want) in [(0.0, 1.0), (55.0, 55.0), (1e9, 100.0)] {
+        let s = serde_json::from_value::<crate::UiState>(json!({"brushDensity": saved})).expect("settings").sanitized();
+        assert_eq!(s.brush_density, want);
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(crate::UiState { brush_density: bad, ..Default::default() }.sanitized().brush_density, 100.0, "{bad}");
+    }
+}
+
 #[test]
 fn new_brush_starts_a_separate_mask_in_paint_mode() {
     let mut h = detail("panel.masking");
@@ -1994,6 +2082,104 @@ fn adding_radial_component_disarms_color_range_picker() {
     assert!(rx > 0.22, "dragging a radial handle resizes the component: {rx}");
 }
 
+/// A gradient subtracted from (or intersected with) a brush mask while the brush is still armed
+/// must be draggable: the brush took every press on the photo, so its handles were dead and each
+/// drag painted a stroke instead.
+#[test]
+fn adding_a_gradient_to_a_brush_mask_disarms_the_brush() {
+    for op in ["subtract", "intersect"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, "tool.brush", json!({"new": true}));
+        assert_eq!(h.app.ui.tool, "brush", "the brush is armed");
+        let strokes = |h: &Headless| match &develop(h).masks[0].components[0].shape {
+            MaskShape::Brush { strokes } => strokes.len(),
+            other => panic!("brush, got {other:?}"),
+        };
+
+        exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": op, "center": [0.5, 0.5], "rx": 0.22, "ry": 0.22}));
+        assert!(h.app.ui.tool.is_empty(), "{op}: adding a radial component disarms the brush");
+
+        let rect = h.app.widgets.iter().find(|(id, _)| id == "maskHandle:1:1:1").unwrap().1;
+        let image = h.app.image_rect.unwrap();
+        let q = rect.center();
+        let (x, y) = ((q.x - image.left()) / image.width(), (q.y - image.top()) / image.height());
+        pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "drag", "x": x + 0.05, "y": y}, {"kind": "up", "x": x + 0.05, "y": y}]));
+        let MaskShape::Radial { rx, .. } = develop(&h).masks[0].components[1].shape else { panic!("radial") };
+        assert!(rx > 0.22, "{op}: dragging a radial handle resizes the component: {rx}");
+        assert_eq!(strokes(&h), 0, "{op}: the drag painted no brush stroke");
+    }
+
+    // a brush component of the brush's own kind keeps it armed
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "brush", "op": "subtract"}));
+    assert_eq!(h.app.ui.tool, "brush", "Subtract > Brush keeps the brush armed");
+
+    // an omitted kind is a brush, as in the engine: the brush stays armed for painting
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    exec(&mut h, "mask.addComponent", json!({"op": "subtract"}));
+    assert_eq!(h.app.ui.tool, "brush", "an omitted kind is a brush component and keeps the brush armed");
+    assert!(matches!(develop(&h).masks[0].components[1].shape, MaskShape::Brush { .. }), "the engine adds a brush component when kind is omitted");
+}
+
+/// Every combination of an armed tool that takes the photo's presses (the colour-range eyedropper,
+/// the brush, the Object tool) and a component kind added to the mask: the tool stays armed only
+/// for a component of its own kind (an omitted kind is a brush, as in the engine); any other kind
+/// disarms it, so that component's handles can be dragged (review of #3475).
+#[test]
+fn adding_a_component_disarms_the_tools_of_other_kinds() {
+    const KINDS: [&str; 10] = ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt"];
+    const AI: [&str; 5] = ["sky", "subject", "background", "object", "prompt"];
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
+    for tool in ["colorRange", "brush", "object"] {
+        for kind in KINDS.iter().map(|k| Some(*k)).chain([None]) {
+            h.app.ui.tool = tool.into();
+            let mut p = json!({"op": "add"});
+            if let Some(k) = kind {
+                p["kind"] = json!(k);
+            }
+            let r = h.request("engine.execute", json!({"command": "mask.addComponent", "params": p}), T);
+            if r["ok"] != true {
+                // the AI kinds need a model this build may not have: a refused add changes nothing
+                assert!(AI.contains(&kind.unwrap_or("brush")), "{tool}, {kind:?}: {r}");
+                assert_eq!(h.app.ui.tool, tool, "{tool}, {kind:?}: a refused add leaves the tool armed");
+                continue;
+            }
+            let keeps = kind.unwrap_or("brush") == tool;
+            assert_eq!(h.app.ui.tool == tool, keeps, "{tool} armed, {kind:?} added: kept armed {}", h.app.ui.tool == tool);
+            if !keeps {
+                assert!(h.app.ui.tool.is_empty(), "{tool}, {kind:?}: disarmed, no other tool armed instead");
+            }
+        }
+    }
+    // a tool that doesn't take the photo's presses is left alone
+    h.app.ui.tool = "lensBlurFocus".into();
+    exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "add"}));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+}
+
+/// The Object tool takes every click on the photo and ignores drags, so a gradient added while it
+/// is armed must disarm it: its handles were drawn but a drag on one did nothing.
+#[test]
+fn adding_a_gradient_while_the_object_tool_is_armed_disarms_it() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
+    h.app.ui.tool = "object".into();
+
+    exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "subtract", "center": [0.5, 0.5], "rx": 0.22, "ry": 0.22}));
+    assert!(h.app.ui.tool.is_empty(), "adding a radial component disarms the object tool");
+
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "maskHandle:1:1:1").unwrap().1;
+    let image = h.app.image_rect.unwrap();
+    let q = rect.center();
+    let (x, y) = ((q.x - image.left()) / image.width(), (q.y - image.top()) / image.height());
+    pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "drag", "x": x + 0.05, "y": y}, {"kind": "up", "x": x + 0.05, "y": y}]));
+    let MaskShape::Radial { rx, .. } = develop(&h).masks[0].components[1].shape else { panic!("radial") };
+    assert!(rx > 0.22, "dragging a radial handle resizes the component: {rx}");
+}
+
 /// Regression: the Colour Range "Pick" button armed the eyedropper, but with the Masking panel
 /// open the loupe's clicks went to the mask overlay, so no sample was ever taken.
 #[test]
@@ -2177,6 +2363,31 @@ fn a_fast_brush_stroke_shows_without_gaps_before_the_button_is_released() {
     for (x, y) in [(0.3, a.1), (0.6, a.1), (0.3, a.1 + 0.02), (0.6, a.1 - 0.025), (0.45, a.1 + 0.06)] {
         let (l, k) = (px(&held, x, y), px(&done, x, y));
         assert!((0..3).all(|i| (l[i] - k[i]).abs() < 24.0), "live {l:?} vs committed {k:?} at ({x}, {y})");
+    }
+}
+
+/// Density caps the stroke being painted as it caps the committed one (#4005): at Density 40 the
+/// live overlay is 40 % of the full-coverage tint, and the committed stroke matches it.
+#[test]
+fn a_reduced_density_stroke_shows_at_its_density_while_held() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    let r = h.request("ui.set", json!({"brushSize": 0.03, "brushFeather": 50.0, "brushFlow": 100.0, "brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let y = 0.4;
+    let (photo, held) = hold_fast_stroke(&mut h, y);
+    let col = h.app.ui.mask_overlay_color.map(|v| v as f32);
+    let op = h.app.ui.mask_overlay_opacity / 100.0 * 0.4;
+    let off: Vec<_> = photo.iter().zip(&held).filter(|(p, l)| (0..3).any(|k| (l[k] - (p[k] + (col[k] - p[k]) * op)).abs() > 12.0)).collect();
+    assert!(off.is_empty(), "{} of 74 points off the 40 % tint, first {:?}", off.len(), off.first());
+    pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": y}]));
+    // (the committed mask's pin sits on the stroke)
+    h.app.ui.mask_pins = false;
+    h.settle(SETTLE);
+    let done = stroke_centreline(&h, y);
+    for (l, k) in held.iter().zip(&done) {
+        assert!((0..3).all(|i| (l[i] - k[i]).abs() < 24.0), "live {l:?} vs committed {k:?}");
     }
 }
 
@@ -2491,6 +2702,32 @@ fn painting_a_mask_with_settings_shows_its_effect_not_red() {
     assert!(h.app.brush_live.is_some(), "O: the overlay colour while painting");
     pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.3}]));
     h.settle(SETTLE);
+}
+
+/// On a mask with settings the stroke goes to the photo while painted: at the Density set, so the
+/// effect doesn't show at full strength and drop to the set density on release.
+#[test]
+fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    brush_at(&mut h, 0.2, 0.5);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    let r = h.request("ui.set", json!({"brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let last = |h: &Headless| {
+        develop(h).masks.last().and_then(|m| {
+            m.components.iter().rev().find_map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.last().cloned() } else { None })
+        })
+    };
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}, {"kind": "drag", "x": 0.3, "y": 0.7}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "a live stroke");
+    let held = last(&h).expect("the stroke is on the photo while painted");
+    assert!(held.density < 100.0, "while painted: density {}", held.density);
+    pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.7}]));
+    h.settle(SETTLE);
+    assert_eq!(last(&h).map(|s| s.density), Some(held.density), "the release keeps the density shown while painting");
 }
 
 /// A live stroke the photo refused (here: more pressure values than points) is not live: the release
