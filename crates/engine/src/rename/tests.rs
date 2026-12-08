@@ -1516,3 +1516,55 @@ fn token_expansion_stops_at_the_output_cap() {
     p.meta.title = "Harbour".into();
     assert_eq!(expand_tokens("a-{title}-b", &p, 1, 1), "a-Harbour-b", "ordinary templates are unchanged");
 }
+
+#[test]
+fn arriving_raw_cannot_take_a_jpegs_existing_stem_packet() {
+    let root = crate::tests_xmp::temp_dir("arriving-raw-stem");
+    for (name, bytes) in [("a.dng", "raw"), ("b.jpg", "jpeg"), ("b.xmp", "jpeg edits")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    for (id, name) in [(1, "a.dng"), (2, "b.jpg")] {
+        let mut photo = file_photo(id, &root.join(name).to_string_lossy());
+        if id == 1 {
+            photo.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids":[1],"active":1})).unwrap();
+    let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err();
+    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "a.dng");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn tiff_renamed_beside_a_jpeg_keeps_its_packet_across_undo_and_redo() {
+    for existing in [false, true] {
+        let root = crate::tests_xmp::temp_dir(if existing { "tiff-beside-edited-jpeg" } else { "tiff-beside-jpeg" });
+        for (name, bytes) in [("a.tif", "tiff"), ("a.xmp", "tiff edits"), ("b.jpg", "jpeg")] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        if existing {
+            std::fs::write(root.join("b.xmp"), "jpeg edits").unwrap();
+        }
+        let mut s = Session::new();
+        for (id, name) in [(1, "a.tif"), (2, "b.jpg")] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &root.join(name).to_string_lossy())) }).unwrap();
+        }
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids":[1],"active":1})).unwrap();
+        s.execute("photo.rename", &serde_json::json!({"ids":[1],"template":"b"})).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("b.tif.xmp")).unwrap(), "tiff edits");
+        assert_eq!(std::fs::read_to_string(root.join("b.xmp")).ok().as_deref(), existing.then_some("jpeg edits"));
+        assert!(!root.join("a.xmp").exists());
+        let after = files_under(&root);
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), before);
+        s.execute("edit.redo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), after);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

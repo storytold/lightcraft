@@ -213,7 +213,10 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let shares = self.stem_shares(fs, &moves);
+        let (shares, conflict) = self.stem_shares(fs, &moves);
+        if let Some(path) = conflict {
+            return Err(EngineError::Other(format!("Moving to {path} would take another photo's XMP sidecar. Choose a different name.")));
+        }
         let steps = self.commits();
         if let Err(e) = move_all_shared(fs, &moves, &shares) {
             let message = self.follow_stuck(&op, e, true).0;
@@ -318,9 +321,9 @@ impl Session {
 
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> StemShares {
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, Option<String>) {
         if moves.is_empty() {
-            return StemShares::new();
+            return (StemShares::new(), None);
         }
         let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
         let moving: Vec<&std::sync::Arc<Photo>> = self
@@ -356,9 +359,17 @@ impl Session {
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
+        let mut conflict = None;
         let mut shares = StemShares::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
+            if conflict.is_none()
+                && !crate::sidecar::same_stem(a, b)
+                && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains(b))
+                && has_stem_packet(fs, b)
+            {
+                conflict = Some(b.clone());
+            }
             if matches!(share, StemShare::Owner | StemShare::Alone)
                 && !crate::sidecar::same_stem(a, b)
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
@@ -372,7 +383,7 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        shares
+        (shares, conflict)
     }
 
     /// Physical moves to the final `SetFile` destination of each photo. A merged history

@@ -1164,6 +1164,8 @@ impl StemOwners {
 pub(crate) struct ImportStems {
     /// The arriving files that own the stem sidecar of their stem, by path as it arrives.
     owners: HashSet<String>,
+    /// Arriving owners that outrank a file remaining in the library at the destination stem.
+    pub(crate) displaces: HashSet<String>,
 }
 
 impl ImportStems {
@@ -1212,15 +1214,19 @@ impl ImportStems {
                 }
             }
         }
+        let mut displaces = HashSet::new();
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
                 let (rank, path) = arriving?;
                 let wins = in_library.as_ref().is_none_or(|b| (rank.0, rank.1.as_str()) < (b.0, b.1.as_str()));
+                if wins && in_library.is_some() {
+                    displaces.insert(path.to_string());
+                }
                 wins.then(|| path.to_string())
             })
             .collect();
-        ImportStems { owners }
+        ImportStems { owners, displaces }
     }
 
     /// Whether the arriving file at `original` owns the stem sidecar of its stem.
