@@ -8,7 +8,7 @@ use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, LensSource};
 use lightcraft_geom::Orientation;
 
 use crate::Session;
-use crate::lens_profiles::{choices, chosen};
+use crate::lens_profiles::{ChosenFor, choices, chosen};
 
 const DB: &str = r#"<lensdatabase>
   <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
@@ -21,6 +21,11 @@ const DB: &str = r#"<lensdatabase>
   <camera><maker>Othercam</maker><model>OC-1</model><mount>O</mount><cropfactor>1</cropfactor></camera>
   <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8</model><mount>O</mount><cropfactor>1</cropfactor>
     <calibration><distortion model="poly3" focal="50" k1="0.03" /></calibration></lens></lensdatabase>"#;
+
+/// A 600 × 400 photo from `camera` at `focal` mm (`focal_35mm` its 35 mm equivalent), as [`chosen`] reads it.
+fn shot<'a>(camera: (&'a str, &'a str), focal: Option<f64>, focal_35mm: Option<f64>) -> ChosenFor<'a> {
+    ChosenFor { camera, focal, focal_35mm, aperture: None, size: (600.0, 400.0), orientation: Orientation::Normal }
+}
 
 fn db() -> lightcraft_lensdb::LensDb {
     lightcraft_lensdb::LensDb::parse(DB).unwrap()
@@ -56,18 +61,14 @@ fn a_chosen_profile_is_read_for_the_photos_focal_length() {
     let db = db();
     let cam = ("Testcam", "Testcam TC-1");
     let zoom = "Testcam 18-55mm f/3.5-5.6";
-    let at = |f: f64| chosen(&db, zoom, cam, (Some(f), None), None, (600.0, 400.0), Orientation::Normal).unwrap();
+    let at = |f: f64| chosen(&db, zoom, &shot(cam, Some(f), None)).unwrap();
     assert_eq!(at(18.0).source, LensSource::Chosen);
     assert!(at(18.0).warp.is_some());
     assert_ne!(at(18.0), at(55.0), "the zoom's correction follows the focal length");
     // a prime gives its own focal length to a photo that records none; a zoom can't
-    assert!(chosen(&db, "Testcam 50mm f/1.8", cam, (None, None), None, (600.0, 400.0), Orientation::Normal).is_ok());
-    assert!(chosen(&db, zoom, cam, (None, None), None, (600.0, 400.0), Orientation::Normal).unwrap_err().contains("no focal length"));
-    assert!(
-        chosen(&db, "Testcam 85mm", cam, (Some(85.0), None), None, (600.0, 400.0), Orientation::Normal)
-            .unwrap_err()
-            .contains("no lens profile named")
-    );
+    assert!(chosen(&db, "Testcam 50mm f/1.8", &shot(cam, None, None)).is_ok());
+    assert!(chosen(&db, zoom, &shot(cam, None, None)).unwrap_err().contains("no focal length"));
+    assert!(chosen(&db, "Testcam 85mm", &shot(cam, Some(85.0), None)).unwrap_err().contains("no lens profile named"));
 }
 
 /// The photo gets the chosen correction, its Lens field names it and the correction is switched on, for its virtual
@@ -155,7 +156,7 @@ fn a_render_uses_the_chosen_profile() {
 #[test]
 fn a_name_picks_the_profile_for_the_cameras_mount() {
     let db = db();
-    let at = |cam: (&str, &str)| chosen(&db, "Testcam 50mm f/1.8", cam, (Some(50.0), None), None, (600.0, 400.0), Orientation::Normal).unwrap();
+    let at = |cam: (&str, &str)| chosen(&db, "Testcam 50mm f/1.8", &shot(cam, Some(50.0), None)).unwrap();
     let t = at(("Testcam", "Testcam TC-1"));
     let o = at(("Othercam", "Othercam OC-1"));
     assert_ne!(t, o, "each camera gets its own mount's calibration");
@@ -167,8 +168,7 @@ fn a_name_picks_the_profile_for_the_cameras_mount() {
     <calibration><distortion model="poly3" focal="50" k1="-0.01" />"#,
     ))
     .unwrap();
-    let o_alone =
-        chosen(&only_o, "Testcam 50mm f/1.8", ("Othercam", "Othercam OC-1"), (Some(50.0), None), None, (600.0, 400.0), Orientation::Normal).unwrap();
+    let o_alone = chosen(&only_o, "Testcam 50mm f/1.8", &shot(("Othercam", "Othercam OC-1"), Some(50.0), None)).unwrap();
     assert_eq!(o, o_alone, "the O-mount calibration");
 }
 
@@ -178,7 +178,30 @@ fn a_name_picks_the_profile_for_the_cameras_mount() {
 fn a_crop_shot_uses_its_35mm_equivalent() {
     let db = db();
     let cam = ("Testcam", "Testcam TC-1");
-    let read = |f35: Option<f64>| chosen(&db, "Testcam 50mm f/1.8", cam, (Some(50.0), f35), None, (600.0, 400.0), Orientation::Normal).unwrap();
+    let read = |f35: Option<f64>| chosen(&db, "Testcam 50mm f/1.8", &shot(cam, Some(50.0), f35)).unwrap();
     assert_eq!(read(None), read(Some(50.0)), "full frame either way");
     assert_ne!(read(None), read(Some(75.0)), "a 1.5x crop of the frame reads the profile for it");
+}
+
+/// A call that names its photo works with nothing selected and no active photo (an agent, a script); a photo the
+/// library doesn't have is refused as such, never as "nothing selected".
+#[test]
+fn a_named_photo_needs_no_selection() {
+    use crate::EngineError;
+    use serde_json::json;
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, "")) }).unwrap();
+    assert!(s.selected().is_empty(), "nothing selected, no active photo");
+    let profiles = s.execute("lens.profiles", &json!({"id": 1})).expect("the named photo's profiles");
+    assert!(profiles["profiles"].is_array());
+    // without a lens database (or a file to read) the choice can still fail here, but not for want of a selection
+    let chose = s.execute("photo.chooseLensProfile", &json!({"ids": [1], "lens": "Testcam 50mm f/1.8"}));
+    assert!(!matches!(chose, Err(EngineError::Disabled(..))), "{chose:?}");
+    for (cmd, params) in [("lens.profiles", json!({"id": 9})), ("photo.chooseLensProfile", json!({"ids": [1, 9], "lens": "Testcam 50mm f/1.8"}))] {
+        match s.execute(cmd, &params) {
+            Err(EngineError::BadParams { msg, .. }) => assert!(msg.contains("no such photo 9"), "{cmd}: {msg}"),
+            other => panic!("{cmd}: {other:?}"),
+        }
+    }
+    assert!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens.is_none(), "a refused call changes nothing");
 }

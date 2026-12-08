@@ -51,15 +51,15 @@ pub(crate) fn ops_for(
     let (w, h) = if o.swaps_axes() { (info.height, info.width) } else { (info.width, info.height) };
     let focal = info.meta.focal_mm.or(ph.meta.focal_mm).map(f64::from);
     let aperture = info.meta.aperture.or(ph.meta.aperture).map(f64::from);
-    let lens = crate::lens_profiles::chosen(
-        db,
-        name,
-        (&ph.meta.make, &ph.meta.camera),
-        (focal, focal_35mm),
+    let shot = crate::lens_profiles::ChosenFor {
+        camera: (&ph.meta.make, &ph.meta.camera),
+        focal,
+        focal_35mm,
         aperture,
-        (f64::from(w.max(1)), f64::from(h.max(1))),
-        o,
-    )?;
+        size: (f64::from(w.max(1)), f64::from(h.max(1))),
+        orientation: o,
+    };
+    let lens = crate::lens_profiles::chosen(db, name, &shot)?;
     let mut ops = Vec::new();
     // the photo and its virtual copies share the file and the lens
     for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id)).map(|c| &**c)) {
@@ -101,9 +101,13 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .ok_or_else(|| bad(C, "`lens` names a profile from lens.profiles"))?;
+    // the photos a call names are checked first: one that isn't in the library is an error, whatever else is missing
+    let targets = s.targets(p)?;
+    if let Some(gone) = targets.iter().find(|id| s.catalog.photo(**id).is_none()) {
+        return Err(bad(C, format!("no such photo {}", gone.0)));
+    }
     let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings ▸ Lens Corrections)"))?;
     let probe = s.media.file_probe.clone().ok_or_else(|| bad(C, "this session can't read files"))?;
-    let targets = s.targets(p)?;
     s.end_interaction()?;
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
@@ -144,23 +148,30 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            query "lens.profiles",
-            "Lens Profiles",
-            [],
-            None,
-            "{id?} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
-            has_active,
-            profiles
-        ),
-        cmd!(
-            "photo.chooseLensProfile",
-            "Choose Lens Profile",
-            [],
-            None,
-            "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step → {chosen: [ids], skipped: [{id, why}]}",
-            has_selection,
-            choose
-        ),
+        // a call that names its photo (`id` / `ids`) isn't held back by an empty selection: the command checks the photo
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                query "lens.profiles",
+                "Lens Profiles",
+                [],
+                None,
+                "{id?} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
+                has_active,
+                profiles
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.chooseLensProfile",
+                "Choose Lens Profile",
+                [],
+                None,
+                "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step → {chosen: [ids], skipped: [{id, why}]}",
+                has_selection,
+                choose
+            )
+        },
     ]
 }

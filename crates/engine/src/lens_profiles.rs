@@ -316,21 +316,26 @@ pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
     names
 }
 
-/// The profile named `name` (one of [`choices`]) for a photo taken with the camera `make` / `camera` at `focal` mm
-/// (`focal_35mm` its 35 mm equivalent, when the file records it) and `aperture`, for its `w × h` (unoriented,
-/// default-cropped) image, re-expressed after `orientation` and marked
-/// [`LensSource::Chosen`] (issue #1049). A photo without a focal length takes a prime's (a profile calibrated at one
-/// focal length). `Err` says why there is none.
-#[allow(clippy::too_many_arguments)]
-pub fn chosen(
-    db: &LensDb,
-    name: &str,
-    (make, camera): (&str, &str),
-    (focal, focal_35mm): (Option<f64>, Option<f64>),
-    aperture: Option<f64>,
-    (w, h): (f64, f64),
-    orientation: lightcraft_geom::Orientation,
-) -> Result<EmbeddedLens, String> {
+/// A photo as [`chosen`] reads a profile for it.
+#[derive(Clone, Copy, Debug)]
+pub struct ChosenFor<'a> {
+    /// The camera's make and model, as the library shows them.
+    pub camera: (&'a str, &'a str),
+    /// The focal length in mm, when the photo records one.
+    pub focal: Option<f64>,
+    /// Its 35 mm equivalent, when the file records it: a full-frame body shooting a crop says so this way.
+    pub focal_35mm: Option<f64>,
+    pub aperture: Option<f64>,
+    /// The unoriented, default-cropped image's `w × h`.
+    pub size: (f64, f64),
+    pub orientation: lightcraft_geom::Orientation,
+}
+
+/// The profile named `name` (one of [`choices`]) for the photo `shot` describes, re-expressed after its orientation
+/// and marked [`LensSource::Chosen`] (issue #1049). A photo without a focal length takes a prime's (a profile
+/// calibrated at one focal length). `Err` says why there is none.
+pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedLens, String> {
+    let ChosenFor { camera: (make, camera), focal, focal_35mm, aperture, size: (w, h), orientation } = *shot;
     let cam = camera_of(db, make, camera);
     // the profile [`choices`] listed under this name: for the camera's mount when one fits, as the list is made
     let named = |l: &&lightcraft_lensdb::Profile| display_name(l).as_deref() == Some(name);

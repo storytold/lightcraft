@@ -528,7 +528,9 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     let current = if chosen { p.meta.lens.trim().to_string() } else { crate::i18n::tr("Choose…").to_string() };
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Lens Profile")).size(11.5).color(t.text_dim));
-        let r = crate::widgets::dropdown(ui, "lensProfileChoose", &current, t.font(11.5), t.text);
+        // a long lens name is cut short: a wider row would widen the panel's content and push the sliders past its edge
+        let max = ui.available_width();
+        let r = crate::widgets::dropdown_within(ui, "lensProfileChoose", &current, t.font(11.5), t.text, max);
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let query_id = egui::Id::unique(("lensProfileQuery", id.0));
             let mut query = ui.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
@@ -550,7 +552,8 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
                     let b = ui.button(name.as_str());
                     crate::widgets::register(ui, format!("lensProfileOption:{i}"), b.rect);
                     if b.clicked() {
-                        match app.run("photo.chooseLensProfile", serde_json::json!({"lens": name})) {
+                        // the photo the panel shows, as the other Optics controls: never the rest of the selection
+                        match app.run("photo.chooseLensProfile", serde_json::json!({"ids": [id.0], "lens": name})) {
                             // a photo it couldn't be given to says why (its file isn't there, a zoom needs a focal length…)
                             Ok(r) => {
                                 if let Some(first) = r["skipped"].as_array().and_then(|a| a.first()) {
