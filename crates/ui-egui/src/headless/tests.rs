@@ -2046,6 +2046,95 @@ fn export_dialog_drops_a_depth_the_format_lacks() {
     assert_eq!(opened(&mut h, json!({"format": "tiff", "bitDepth": 32})).bit_depth, Some(32));
 }
 
+/// Review of #5085: a rights override given to an automation export does not prefill the Export
+/// dialog, which has no field to show or clear it; Export with Previous still repeats it.
+#[test]
+fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
+    let mut h = demo([1600.0, 1000.0]);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let sink = written.clone();
+    h.app.services.write = Some(Box::new(move |_: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
+        Ok(())
+    }));
+    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
+    let first = written.lock().unwrap().pop().expect("the export wrote a file");
+    assert_eq!(creator(&first).as_deref(), Some("Studio X"));
+
+    let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let Some(crate::state::Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("no Export dialog") };
+    assert_eq!(opts.quality, 77, "the dialog opens with the previous export's settings");
+    assert_eq!(opts.rights, None, "but not with its hidden rights override");
+    assert!(opts.to_json().get("rights").is_none());
+    h.app.ui.dialog = None;
+
+    let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let again = written.lock().unwrap().pop().expect("Export with Previous wrote a file");
+    assert_eq!(creator(&again), creator(&first), "Export with Previous repeats the override");
+}
+
+/// Review of #5085: rights a preset brought into the Export dialog don't make it fail under
+/// Metadata None. A rendered file then embeds no metadata; an Original export still writes the
+/// override to its sidecar, as it does whatever the metadata policy.
+#[test]
+fn export_dialog_rights_under_metadata_none() {
+    use lightcraft_engine::export::{ExportFormat, MetadataPolicy, RightsOverride};
+    let dir = std::env::temp_dir().join(format!("lc-ui-rights-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services), [1600.0, 1000.0], 1.0);
+    let t = Duration::from_secs(20);
+    let written = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let sink = written.clone();
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        sink.lock().map_err(|e| e.to_string())?.push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let r = h.request("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let id = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id;
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+    let export = |h: &mut Headless, format: ExportFormat| -> Vec<(String, Vec<u8>)> {
+        written.lock().unwrap().clear();
+        h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+        let Some(crate::state::Dialog::Export { opts, full_size, dir, .. }) = &mut h.app.ui.dialog else { panic!("no Export dialog") };
+        // as a preset with rights loads them; the dialog has no rights field
+        opts.format = format;
+        opts.metadata = MetadataPolicy::None;
+        opts.rights = Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() }));
+        *full_size = true;
+        *dir = "/lc-rights-none".into();
+        let r = h.request("ui.dialog.confirm", json!({}), t);
+        assert_eq!(r["ok"], true, "{format:?}: {r}");
+        let t0 = Instant::now();
+        while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+            h.step();
+        }
+        let last = h.app.last_export_result.clone().unwrap_or_default();
+        assert_eq!(last["files"].as_array().map(Vec::len), Some(1), "{format:?}: {last}");
+        written.lock().unwrap().clone()
+    };
+    let jpeg = export(&mut h, ExportFormat::Jpeg);
+    let (_, bytes) = jpeg.iter().find(|(p, _)| p.ends_with(".jpg")).expect("a JPEG");
+    let back = lightcraft_meta::extract(bytes);
+    assert!(back.artist.is_none(), "Metadata None embeds no creator: {back:?}");
+    let original = export(&mut h, ExportFormat::Original);
+    let (_, xmp) = original.iter().find(|(p, _)| p.ends_with(".xmp")).expect("the original's sidecar");
+    let packet = lightcraft_meta::parse_xmp(std::str::from_utf8(xmp).unwrap()).unwrap().metadata;
+    assert_eq!(packet.artist.as_deref(), Some("Studio X"), "the Original's sidecar carries the override");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]
