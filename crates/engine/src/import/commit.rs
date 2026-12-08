@@ -332,12 +332,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                             // (not onto a path another record holds, a file only browsed in Local)
                             if reason == "content"
                                 && trashed_file_is_gone(&s.catalog, id)
-                                && !held_paths.get_or_insert_with(|| {
-                                    s.catalog.photos().filter_map(|p| match &p.source {
-                                        Source::File { path } => Some(path.clone()),
-                                        _ => None,
-                                    }).collect::<std::collections::HashSet<_>>()
-                                }).contains(&path)
+                                && !held_paths
+                                    .get_or_insert_with(|| {
+                                        s.catalog
+                                            .photos()
+                                            .filter_map(|p| match &p.source {
+                                                Source::File { path } => Some(path.clone()),
+                                                _ => None,
+                                            })
+                                            .collect::<std::collections::HashSet<_>>()
+                                    })
+                                    .contains(&path)
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
                             }
