@@ -377,6 +377,7 @@ fn a_cancelled_merge_reads_no_photos() {
     let mut s = Session::new().with_fs();
     let ids = import(&mut s, paths);
     let (kind, finish) = crate::merge::parse("merge.panorama", &json!({})).unwrap();
+    let ids: Vec<_> = ids.into_iter().map(lightcraft_catalog::PhotoId).collect();
     let mut job = s.plan_merge(kind, finish, &ids, true).unwrap();
     let reads = std::sync::Arc::new(AtomicUsize::new(0));
     let (inner, counter) = (job.read.clone(), reads.clone());
