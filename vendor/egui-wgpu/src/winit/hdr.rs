@@ -9,6 +9,8 @@ use web_time::Instant;
 #[cfg(not(windows))]
 pub(crate) const PQ_REFERENCE_WHITE: u16 = 203;
 
+const SCRGB_UNIT_NITS: f32 = 80.0;
+
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct WindowHdr {
@@ -44,8 +46,8 @@ impl WindowHdr {
             info.luminance
                 .and_then(|l| l.sdr_white_nits)
                 .filter(|n| n.is_finite() && *n > 0.0)
-                .unwrap_or(80.0)
-                / 80.0
+                .unwrap_or(SCRGB_UNIT_NITS)
+                / SCRGB_UNIT_NITS
         } else {
             1.0
         };
@@ -61,7 +63,7 @@ impl WindowHdr {
         space: Option<wgpu::SurfaceColorSpace>,
     ) -> bool {
         #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]
-        let (headroom, white_nits, changed) = {
+        let (headroom, white_nits, windows_scrgb, changed) = {
             if space.is_none()
                 || self
                     .last_read
@@ -75,10 +77,11 @@ impl WindowHdr {
                 info.tone_map_headroom(),
                 info.luminance.and_then(|l| l.sdr_white_nits),
                 false,
+                false,
             )
         };
         #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
-        let (headroom, white_nits, changed) = {
+        let (headroom, white_nits, windows_scrgb, changed) = {
             if self.wayland.is_none() {
                 if self
                     .last_read
@@ -95,16 +98,14 @@ impl WindowHdr {
             (
                 levels.and_then(|l| l.headroom()),
                 levels.map(|l| l.white as f32),
+                self.wayland
+                    .as_ref()
+                    .is_some_and(|query| query.windows_scrgb()),
                 levels != previous,
             )
         };
         self.headroom = headroom;
-        let white_nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
-        self.white = if space == Some(wgpu::SurfaceColorSpace::Bt2100Pq) {
-            white_nits.unwrap_or(f32::from(PQ_REFERENCE_WHITE))
-        } else {
-            1.0
-        };
+        self.white = output_white(space, white_nits, windows_scrgb);
         changed
     }
 
@@ -114,9 +115,43 @@ impl WindowHdr {
     }
 }
 
+#[cfg(not(windows))]
+fn output_white(
+    space: Option<wgpu::SurfaceColorSpace>,
+    white_nits: Option<f32>,
+    windows_scrgb: bool,
+) -> f32 {
+    let nits = white_nits.filter(|n| n.is_finite() && *n > 0.0);
+    match space {
+        Some(wgpu::SurfaceColorSpace::Bt2100Pq) => nits.unwrap_or(f32::from(PQ_REFERENCE_WHITE)),
+        // Wayland Windows-scRGB represents 80 nits per unit. Relative linear surfaces
+        // (including Metal EDR) already place reference white at 1.0.
+        Some(wgpu::SurfaceColorSpace::ExtendedSrgbLinear) if windows_scrgb => {
+            nits.unwrap_or(SCRGB_UNIT_NITS) / SCRGB_UNIT_NITS
+        }
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WindowHdr;
+    #[cfg(not(windows))]
+    #[test]
+    fn reference_white_uses_the_units_of_each_surface() {
+        use wgpu::SurfaceColorSpace::{Bt2100Pq, ExtendedSrgbLinear};
+        let linear = Some(ExtendedSrgbLinear);
+        let pq = Some(Bt2100Pq);
+        assert_eq!(super::output_white(linear, Some(203.0), true) * 80.0, 203.0);
+        assert_eq!(super::output_white(linear, Some(203.0), false), 1.0);
+        assert_eq!(super::output_white(None, Some(203.0), true), 1.0);
+        assert_eq!(super::output_white(pq, Some(100.0), true), 100.0);
+        for missing in [None, Some(0.0), Some(f32::NAN)] {
+            assert_eq!(super::output_white(linear, missing, true), 1.0);
+            assert_eq!(super::output_white(pq, missing, true), 203.0);
+        }
+    }
+
     #[test]
     fn windows_uses_one_observation_for_hdr_and_reference_white() {
         let mut output = WindowHdr::default();

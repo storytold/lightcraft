@@ -68,6 +68,11 @@ impl OutputQuery {
         self.state.levels
     }
 
+    /// Mesa uses the absolute Windows-scRGB encoding for an extended-linear surface when advertised.
+    pub fn windows_scrgb(&self) -> bool {
+        self.state.windows_scrgb
+    }
+
     /// Dispatch pending feedback for this window on its own display connection.
     pub fn read(&mut self) -> Option<Luminance> {
         if self.queue.dispatch_pending(&mut self.state).is_err() {
@@ -84,6 +89,7 @@ struct State {
     manager: Option<(u32, WpColorManagerV1)>,
     manager_ready: bool,
     parametric: bool,
+    windows_scrgb: bool,
     subscription: Option<WpColorManagementSurfaceFeedbackV1>,
     description: Option<WpImageDescriptionV1>,
     info: Option<WpImageDescriptionInfoV1>,
@@ -144,6 +150,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 s.clear_subscription();
                 s.manager_ready = false;
                 s.parametric = false;
+                s.windows_scrgb = false;
                 if let Some((_, manager)) = s.manager.take() {
                     manager.destroy();
                 }
@@ -158,6 +165,9 @@ impl Dispatch<WpColorManagerV1, ()> for State {
             match ev {
                 wp_color_manager_v1::Event::SupportedFeature { feature: WEnum::Value(wp_color_manager_v1::Feature::Parametric) } => {
                     s.parametric = true
+                }
+                wp_color_manager_v1::Event::SupportedFeature { feature: WEnum::Value(wp_color_manager_v1::Feature::WindowsScrgb) } => {
+                    s.windows_scrgb = true
                 }
                 wp_color_manager_v1::Event::Done => s.manager_ready = true,
                 _ => {}
