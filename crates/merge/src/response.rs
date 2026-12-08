@@ -36,6 +36,8 @@
 use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
 use rayon::prelude::*;
 
+use lightcraft_raster::resample::{Filter, fit as downscale};
+
 use crate::frame::Frame;
 use crate::linalg;
 
@@ -43,6 +45,10 @@ use crate::linalg;
 pub const LEVELS: usize = 256;
 /// The level `g` is fixed at (0 there).
 const MID: usize = LEVELS / 2;
+/// Long edge (at most) of the frames the curve is fitted on. A larger frame is box-filtered down to it first, so the
+/// fit and its tests see the same samples whatever size the merge runs at: the merge dialog's preview runs on frames of
+/// this size, and JPEG noise and blocking would otherwise pass the tests at one size and fail them at the other.
+pub const FIT_EDGE: usize = 1024;
 /// Samples the grid aims for.
 const TARGET_SAMPLES: usize = 20_000;
 /// Fewer flat samples than this and no curve is fitted.
@@ -58,6 +64,57 @@ const FLAT_LEVELS: usize = 6;
 const LAMBDA: f64 = 30.0;
 /// The fitted curve must leave at most this share of the linear assumption's squared residual.
 pub const MIN_GAIN: f64 = 0.5;
+
+/// Why a display-referred bracket is taken as linear light (its transfer function undone, no curve recovered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Linear {
+    /// A frame has no exposure time.
+    NoExposureTimes,
+    /// The exposure times are all within 0.1 EV of the first.
+    SameExposure,
+    /// Too few flat pixels to sample (fewer than 1,000).
+    TooFewSamples,
+    /// The samples cover fewer than a quarter of the levels in a channel.
+    TooFewLevels,
+    /// The fit has no solution, or no rising one.
+    NoFit,
+    /// The curve explains the samples no clearly better than linear light does ([`MIN_GAIN`]).
+    NoGain,
+    /// Panorama: only some positions' brackets are display-referred, and one curve can't serve them all.
+    Mixed,
+}
+
+impl Linear {
+    /// The reason's name in automation results.
+    pub fn code(self) -> &'static str {
+        match self {
+            Linear::NoExposureTimes => "noExposureTimes",
+            Linear::SameExposure => "sameExposure",
+            Linear::TooFewSamples => "tooFewSamples",
+            Linear::TooFewLevels => "tooFewLevels",
+            Linear::NoFit => "noFit",
+            Linear::NoGain => "noGain",
+            Linear::Mixed => "mixed",
+        }
+    }
+}
+
+/// The flat samples of one bracket, each pixel's level in every frame with that frame's log exposure; [`fit`] takes
+/// those of one bracket or of several (the positions of an HDR panorama).
+#[derive(Clone, Debug, Default)]
+pub struct Samples {
+    rows: Vec<Vec<([u8; 3], f64)>>,
+}
+
+impl Samples {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
 
 /// The response recovered for a bracket: for each channel, the linear value of each level of `Z`.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,17 +163,54 @@ fn hat(z: usize) -> f64 {
 }
 
 /// Recover the response of `frames` (one bracket, aligned, same size) from their log exposures `ln_dt` (natural log,
-/// any common offset). `valid[i]`, when given, marks the pixels frame `i` has after alignment. `None` when the
-/// brackets don't constrain a curve (too few flat samples, too few distinct levels among them, a degenerate fit) or
-/// the curve is not clearly better than the linear assumption.
-pub fn recover(frames: &[Frame], valid: &[Option<Vec<bool>>], ln_dt: &[f64]) -> Option<ResponseCurve> {
+/// any common offset). `valid[i]`, when given, marks the pixels frame `i` has after alignment. `Err` says why the
+/// bracket gives no curve: the samples don't constrain one, or it is not clearly better than the linear assumption.
+pub fn recover(frames: &[Frame], valid: &[Option<Vec<bool>>], ln_dt: &[f64]) -> Result<ResponseCurve, Linear> {
+    fit(std::slice::from_ref(&samples(frames, valid, ln_dt)))
+}
+
+/// The samples of one bracket (as [`recover`] takes it), on frames box-filtered down to [`FIT_EDGE`].
+pub fn samples(frames: &[Frame], valid: &[Option<Vec<bool>>], ln_dt: &[f64]) -> Samples {
     let n = frames.len();
     if n < 2 || ln_dt.len() != n || valid.len() != n || ln_dt.iter().any(|v| !v.is_finite()) {
-        return None;
+        return Samples::default();
     }
-    let samples = sample(frames, valid);
-    if samples.len() < MIN_SAMPLES || (0..3).any(|c| distinct_levels(&samples, c) < MIN_DISTINCT_LEVELS) {
-        return None;
+    let Some(first) = frames.first() else { return Samples::default() };
+    let (w, h) = (first.width(), first.height());
+    if frames.iter().any(|f| f.width() != w || f.height() != h || f.image.data.len() != w * h) {
+        return Samples::default();
+    }
+    let rows = if w.max(h) > FIT_EDGE {
+        let images: Vec<lightcraft_raster::Rgb32f> = frames.par_iter().map(|f| downscale(&f.image, FIT_EDGE, FIT_EDGE, Filter::Box)).collect();
+        let (sw, sh) = images.first().map_or((0, 0), |i| (i.width, i.height));
+        let valid: Vec<Option<Vec<bool>>> = valid.iter().map(|v| v.as_ref().map(|v| shrink_mask(v, w, h, sw, sh))).collect();
+        let images: Vec<&lightcraft_raster::Rgb32f> = images.iter().collect();
+        sample(&images, &valid)
+    } else {
+        sample(&frames.iter().map(|f| &f.image).collect::<Vec<_>>(), valid)
+    };
+    Samples { rows: rows.into_iter().map(|zs| zs.into_iter().zip(ln_dt.iter().copied()).collect()).collect() }
+}
+
+/// A validity mask box-filtered from `w × h` to `sw × sh`: a pixel is valid when every pixel it covers is.
+fn shrink_mask(v: &[bool], w: usize, h: usize, sw: usize, sh: usize) -> Vec<bool> {
+    let span = |i: usize, small: usize, big: usize| (i * big / small.max(1), ((i + 1) * big).div_ceil(small.max(1)).min(big));
+    (0..sw * sh)
+        .map(|i| {
+            let ((x0, x1), (y0, y1)) = (span(i % sw, sw, w), span(i / sw, sh, h));
+            (y0..y1).all(|y| (x0..x1).all(|x| v.get(y * w + x).copied().unwrap_or(false)))
+        })
+        .collect()
+}
+
+/// One curve from the samples of one or more brackets.
+pub fn fit(sets: &[Samples]) -> Result<ResponseCurve, Linear> {
+    let samples: Vec<&[([u8; 3], f64)]> = sets.iter().flat_map(|s| s.rows.iter().map(Vec::as_slice)).collect();
+    if samples.len() < MIN_SAMPLES {
+        return Err(Linear::TooFewSamples);
+    }
+    if (0..3).any(|c| distinct_levels(&samples, c) < MIN_DISTINCT_LEVELS) {
+        return Err(Linear::TooFewLevels);
     }
     let mut levels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let (mut fitted, mut linear) = (0.0, 0.0);
@@ -125,24 +219,24 @@ pub fn recover(frames: &[Frame], valid: &[Option<Vec<bool>>], ln_dt: &[f64]) -> 
     // sRGB curve gives it. The top level has no weight, so it is extrapolated and can differ from channel to channel:
     // scaling each channel by its own top gave neutral greys a cast. This also keeps the mid-tones as bright as the
     // linear assumption left them.
-    let anchor = lin_g.get(MID)?.exp();
+    let anchor = lin_g.get(MID).ok_or(Linear::NoFit)?.exp();
     for (c, out) in levels.iter_mut().enumerate() {
-        let g = fit_channel(&samples, c, ln_dt)?;
-        fitted += residual(&samples, c, ln_dt, &g);
-        linear += residual(&samples, c, ln_dt, &lin_g);
-        let mid = *g.get(MID)?;
+        let g = fit_channel(&samples, c).ok_or(Linear::NoFit)?;
+        fitted += residual(&samples, c, &g);
+        linear += residual(&samples, c, &lin_g);
+        let mid = *g.get(MID).ok_or(Linear::NoFit)?;
         *out = g.iter().enumerate().map(|(z, v)| if z == 0 { 0.0 } else { (anchor * (v - mid).exp()) as f32 }).collect();
     }
     let residual_ratio = fitted / linear;
-    (residual_ratio.is_finite() && residual_ratio < MIN_GAIN).then_some(ResponseCurve { levels, residual_ratio })
+    if residual_ratio.is_finite() && residual_ratio < MIN_GAIN { Ok(ResponseCurve { levels, residual_ratio }) } else { Err(Linear::NoGain) }
 }
 
 /// The distinct levels of channel `c` that constrain `g`: those with weight in a sample where at least two frames have
 /// weight (a sample seen in one frame only fixes its own `ln E` and nothing of the curve).
-fn distinct_levels(samples: &[Vec<[u8; 3]>], c: usize) -> usize {
+fn distinct_levels(samples: &[&[([u8; 3], f64)]], c: usize) -> usize {
     let mut seen = [false; LEVELS];
     for zs in samples {
-        let weighted: Vec<usize> = zs.iter().map(|z| usize::from(z[c])).filter(|&z| hat(z) > 0.0).collect();
+        let weighted: Vec<usize> = zs.iter().map(|(z, _)| usize::from(z[c])).filter(|&z| hat(z) > 0.0).collect();
         if weighted.len() >= 2 {
             for z in weighted {
                 if let Some(s) = seen.get_mut(z) {
@@ -155,10 +249,10 @@ fn distinct_levels(samples: &[Vec<[u8; 3]>], c: usize) -> usize {
 }
 
 /// The levels of each frame at flat, valid pixels of a grid: `samples[s][j][c]`.
-fn sample(frames: &[Frame], valid: &[Option<Vec<bool>>]) -> Vec<Vec<[u8; 3]>> {
+fn sample(frames: &[&lightcraft_raster::Rgb32f], valid: &[Option<Vec<bool>>]) -> Vec<Vec<[u8; 3]>> {
     let Some(first) = frames.first() else { return Vec::new() };
-    let (w, h) = (first.width(), first.height());
-    if w < 3 || h < 3 || frames.iter().any(|f| f.width() != w || f.height() != h || f.image.data.len() != w * h) {
+    let (w, h) = (first.width, first.height);
+    if w < 3 || h < 3 || frames.iter().any(|f| f.width != w || f.height != h || f.data.len() != w * h) {
         return Vec::new();
     }
     let step = ((w * h) as f64 / TARGET_SAMPLES as f64).sqrt().max(1.0) as usize;
@@ -176,7 +270,7 @@ fn sample(frames: &[Frame], valid: &[Option<Vec<bool>>]) -> Vec<Vec<[u8; 3]>> {
                     let mut hi = [0usize; 3];
                     for yy in y - 1..=y + 1 {
                         for xx in x - 1..=x + 1 {
-                            let p = f.image.data.get(yy * w + xx)?;
+                            let p = f.data.get(yy * w + xx)?;
                             for c in 0..3 {
                                 let z = quantise(p[c]);
                                 lo[c] = lo[c].min(z);
@@ -187,7 +281,7 @@ fn sample(frames: &[Frame], valid: &[Option<Vec<bool>>]) -> Vec<Vec<[u8; 3]>> {
                     if (0..3).any(|c| hi[c] - lo[c] > FLAT_LEVELS) {
                         return None;
                     }
-                    let p = f.image.data.get(i)?;
+                    let p = f.data.get(i)?;
                     zs.push(p.map(|v| quantise(v) as u8));
                 }
                 Some(zs)
@@ -197,14 +291,14 @@ fn sample(frames: &[Frame], valid: &[Option<Vec<bool>>]) -> Vec<Vec<[u8; 3]>> {
 }
 
 /// `g` for channel `c`: the normal equations of the paper's least squares, with the `ln E` eliminated.
-fn fit_channel(samples: &[Vec<[u8; 3]>], c: usize, ln_dt: &[f64]) -> Option<Vec<f64>> {
+fn fit_channel(samples: &[&[([u8; 3], f64)]], c: usize) -> Option<Vec<f64>> {
     let l = LEVELS;
     let mut a = vec![0f64; l * l];
     let mut b = vec![0f64; l];
     let mut total = 0f64;
     for zs in samples {
         // squared row weights of this pixel's rows
-        let ws: Vec<(usize, f64, f64)> = zs.iter().zip(ln_dt).map(|(z, t)| (usize::from(z[c]), hat(usize::from(z[c])).powi(2), *t)).collect();
+        let ws: Vec<(usize, f64, f64)> = zs.iter().map(|(z, t)| (usize::from(z[c]), hat(usize::from(z[c])).powi(2), *t)).collect();
         let d: f64 = ws.iter().map(|(_, w, _)| w).sum();
         if d <= 0.0 {
             continue;
@@ -247,13 +341,12 @@ fn fit_channel(samples: &[Vec<[u8; 3]>], c: usize, ln_dt: &[f64]) -> Option<Vec<
 }
 
 /// The paper's data term for channel `c` under the curve `g`, each pixel at its best `ln E`.
-fn residual(samples: &[Vec<[u8; 3]>], c: usize, ln_dt: &[f64], g: &[f64]) -> f64 {
+fn residual(samples: &[&[([u8; 3], f64)]], c: usize, g: &[f64]) -> f64 {
     samples
         .iter()
         .map(|zs| {
             let rows: Vec<(f64, f64)> = zs
                 .iter()
-                .zip(ln_dt)
                 .filter_map(|(z, t)| {
                     let z = usize::from(z[c]);
                     let w = hat(z).powi(2);

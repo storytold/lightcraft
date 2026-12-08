@@ -388,7 +388,9 @@ fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
         assert!(!f.display_referred, "{transfer:?} is not a display encoding");
     }
     let bytes: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 8) as u8; 3]).collect();
-    let sdr = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default()).unwrap();
+    let sdr =
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default())
+            .unwrap();
     assert!(lightcraft_merge::load_frame(&sdr, None, false).unwrap().display_referred, "an 8-bit PNG is");
 }
 
@@ -417,4 +419,64 @@ fn a_neutral_grey_stays_neutral_when_one_channel_never_reaches_the_highlights() 
         .collect();
     let cast = pct(cast, 0.5);
     assert!(cast < 0.02, "a neutral grey comes out with a cast of {cast} (ln red/blue)");
+}
+
+/// [`shoot_display`] with JPEG-like noise: `sigma` levels of Gaussian noise on the 8-bit code values.
+fn shoot_noisy(t: &Rgb32f, k: f32, sigma: f32, seed: u64) -> Frame {
+    use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
+    let mut rng = Rng(seed * 0x9e37_79b9 + 11);
+    let mut img = t.clone();
+    for p in img.data.iter_mut() {
+        for v in p.iter_mut() {
+            *v = srgb_to_linear(((linear_to_srgb(camera_curve(*v * k)) * 255.0 + sigma * rng.gauss()).round().clamp(0.0, 255.0)) / 255.0);
+        }
+    }
+    Frame { display_referred: true, ..Frame::from_linear_rec2020(img, Some((k as f64).log2())) }
+}
+
+/// The merge dialog's preview runs on frames of at most 1,024 px, the final merge at full size. The curve is fitted on
+/// frames box-filtered to the same size in both, so JPEG noise can't pass the tests at one size and fail them at the
+/// other, leaving the written DNG tone-curved while the preview showed it linearised (wanikhawar on #4854).
+#[test]
+fn a_noisy_bracket_gets_the_same_curve_at_preview_size_and_at_full_size() {
+    use lightcraft_merge::response::{FIT_EDGE, recover};
+    use lightcraft_raster::resample::{Filter, fit};
+    let scene = lightcraft_scenes::demo_library().into_iter().find(|s| s.kind == lightcraft_scenes::Kind::OceanSunset).unwrap();
+    let img = scene.render(2 * FIT_EDGE, 4 * FIT_EDGE / 3);
+    let mut l: Vec<f32> = img.data.iter().map(|p| p[1]).collect();
+    l.sort_by(|a, b| a.total_cmp(b));
+    let s = 0.18 / l[l.len() / 2].max(1e-6);
+    let t = img.map(|p| p.map(|v| v * s));
+    let ks = [0.25f32, 1.0, 4.0];
+    let full: Vec<Frame> = ks.iter().zip(1..).map(|(k, seed)| shoot_noisy(&t, *k, 3.0, seed)).collect();
+    let preview: Vec<Frame> = full.iter().map(|f| Frame { image: fit(&f.image, FIT_EDGE, FIT_EDGE, Filter::Box), ..f.clone() }).collect();
+    let ln_dt: Vec<f64> = ks.iter().map(|k| f64::from(*k).ln()).collect();
+    let valid = vec![None; ks.len()];
+    let (at_full, at_preview) = (recover(&full, &valid, &ln_dt), recover(&preview, &valid, &ln_dt));
+    let (a, b) = (at_full.expect("a curve at full size"), at_preview.expect("a curve at preview size"));
+    let worst = (0..3).flat_map(|c| (32..224).map(move |z| (c, z))).map(|(c, z)| (a.levels[c][z] / b.levels[c][z]).ln().abs()).fold(0.0f32, f32::max);
+    assert!(worst < 0.05, "the two curves differ by up to {worst} (ln)");
+}
+
+/// An HDR panorama's brackets get one curve fitted from all of them. On its own, a position of flat patches (sky) gives
+/// none while its neighbours are linearised, which shows as seams; together they share one (wanikhawar on #4854).
+#[test]
+fn an_hdr_panoramas_brackets_share_one_curve() {
+    let t = truth();
+    let patches = Rgb32f::from_fn(W + 2 * M, H + 2 * M, |x, y| match (x * 3 / (W + 2 * M), y * 2 / (H + 2 * M)) {
+        (0, 0) => [0.05; 3],
+        (1, 0) => [0.12; 3],
+        (2, 0) => [0.3; 3],
+        (0, _) => [0.08, 0.06, 0.05],
+        (1, _) => [0.2, 0.18, 0.15],
+        _ => [0.5, 0.45, 0.4],
+    });
+    let bracket = |scene: &Rgb32f| -> Vec<Frame> { [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(scene, *k, camera_curve)).collect() };
+    let alone = merge_hdr(bracket(&patches), &NO_ALIGN, &no_progress).unwrap();
+    assert!(alone.response.is_none(), "on its own, the flat position gets no curve");
+    assert_eq!(alone.linear, Some(lightcraft_merge::response::Linear::TooFewLevels), "and says why");
+    let r = lightcraft_merge::merge_hdr_brackets(vec![bracket(&t), bracket(&patches)], &NO_ALIGN, &no_progress).unwrap();
+    let curves: Vec<_> = r.iter().map(|r| r.response.clone()).collect();
+    assert!(curves[0].is_some(), "the panorama gets a curve");
+    assert_eq!(curves[0], curves[1], "every position the same one");
 }
