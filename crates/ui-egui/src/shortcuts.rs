@@ -985,9 +985,23 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         }
         return true;
     }
+    // photos of Recently Deleted selected elsewhere: there is nothing to move, and the menus hide Delete
+    // Photo for them, so say where they can be restored or deleted instead of asking to move them
+    if deleted_selection(app).is_some() {
+        app.toast(ctx, crate::i18n::tr("These photos are already in Recently Deleted: use Photo → Restore or Delete Permanently"));
+        return true;
+    }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
     // stay in the library and their folder (issue #1805)
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
+}
+
+/// The selected photos, when there are some and every one of them is in Recently Deleted.
+fn deleted_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let deleted = !ids.is_empty() && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    deleted.then(|| ids.iter().map(|id| id.0).collect())
 }
 
 /// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
@@ -995,12 +1009,7 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 /// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
 /// a photo that is not there permanently.
 fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
-    let s = &app.session;
-    let ids = s.selected();
-    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
-        && !ids.is_empty()
-        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
-    trashed.then(|| ids.iter().map(|id| id.0).collect())
+    deleted_selection(app).filter(|_| app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted)
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted
