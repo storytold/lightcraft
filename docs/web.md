@@ -107,13 +107,15 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
   confirmation: it deletes every imported photo too).
 
-  For a temporary embedded session use `?host=parent&store=memory` (either order).
-  Imported originals, the catalog, edits and settings live only in this page. Reloading
-  discards them. The frame takes no library Web Lock. Library backup and restore are
-  unavailable. Exports still reach the parent in a `lightcraft:save` message.
-  The `lightcraft:dirty` signal tracks pending writes, flushes and reported save errors.
-  It does not track which edits have been exported. Even a frame reporting `dirty: false`
-  can lose its temporary library on reload.
+  For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
+  Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
+  those originals without a storage backend. The originals cache holds up to 768 MiB; once an
+  original is evicted it cannot be reloaded from browser storage. Keep the source files.
+  Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
+  Backup and restore are unavailable. Exports reach the parent in a `lightcraft:save` message.
+  The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
+  settings write can turn it on. Without a backend to flush those writes, it can stay on after
+  export. A false signal also gives no guarantee that temporary work will survive a reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
