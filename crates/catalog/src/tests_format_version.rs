@@ -151,6 +151,235 @@ fn newer_snapshot_is_refused_untouched() {
     assert!(e.contains(&format!("v{}", VERSION + 1)), "{e}");
 }
 
+/// Issue #3962: `catalog.snap` at stamp `version` holding `base`, with `extra` spliced in as more
+/// top-level members (empty: an ordinary snapshot).
+fn snap_at(version: u32, base: &Catalog, extra: &str) -> Vec<u8> {
+    format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},{extra}\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes()
+}
+
+/// The readable stamps the layout tests run at: this build's and an older one.
+const READABLE: [u32; 2] = [VERSION, VERSION - 1];
+
+/// A snapshot at a readable stamp with a top-level key this format never writes (a fork that kept
+/// its photos elsewhere) is refused untouched, not loaded as a catalog without them and then saved
+/// over by the upgrade or the next snapshot (#3962). Before the fix the open succeeded.
+#[test]
+fn unknown_top_level_key_is_refused_untouched() {
+    let (base, log, _) = legacy_parts();
+    for version in READABLE {
+        for (key, extra) in [("segments", r#""segments":["0001.seg","0002.seg"],"#), ("photoIndex", r#""photoIndex":{"count":2},"#)] {
+            let m = MemStore::new();
+            m.set(SNAPSHOT, snap_at(version, &base, extra));
+            m.set(LOG, log.clone().into_bytes());
+            assert_refused_untouched(&m);
+            let e = Journal::open(Box::new(m)).err().unwrap().to_string();
+            assert!(e.contains(&format!("{key:?}")) && e.contains("layout isn't one this version reads"), "v{version}: {e}");
+        }
+    }
+}
+
+/// A `segments` folder next to an otherwise ordinary snapshot: the snapshot isn't the whole
+/// library, so it is refused untouched (#3962). Also with no snapshot at all, where a new empty
+/// one would otherwise be written beside the folder. Before the fix the open succeeded.
+#[test]
+fn segments_folder_is_refused_untouched() {
+    let (base, log, _) = legacy_parts();
+    for version in READABLE {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap_at(version, &base, ""));
+        m.set(LOG, log.clone().into_bytes());
+        m.set("segments/0001.seg", b"photos live here".to_vec());
+        assert_refused_untouched(&m);
+        let e = Journal::open(Box::new(m)).err().unwrap().to_string();
+        assert!(e.contains("\"segments\" folder") && e.contains("layout isn't one this version reads"), "v{version}: {e}");
+    }
+    // no snapshot, with and without a log: refused for the folder, and no catalog.snap or
+    // catalog.log appears beside it
+    for log in [None, Some(log)] {
+        let m = MemStore::new();
+        m.set("segments/0001.seg", b"photos live here".to_vec());
+        if let Some(log) = &log {
+            m.set(LOG, log.clone().into_bytes());
+        }
+        assert_refused_untouched(&m);
+        let e = Journal::open(Box::new(m.clone())).err().unwrap().to_string();
+        assert!(e.contains("\"segments\" folder") && e.contains("layout isn't one this version reads"), "log {}: {e}", log.is_some());
+        assert_eq!(m.get(SNAPSHOT), None, "no snapshot written beside the folder");
+        assert_eq!(m.get(LOG).is_some(), log.is_some(), "no log created");
+    }
+}
+
+/// A store that can't tell whether a `segments` folder is there fails the open with that error,
+/// before anything is written: guessing "no folder" would let the upgrade or a new snapshot save
+/// over a library it couldn't see (#3962). With a snapshot and without one.
+#[test]
+fn a_folder_check_that_fails_stops_the_open_untouched() {
+    let (base, log, _) = legacy_parts();
+    for snap in [Some(snap_at(VERSION - 1, &base, "")), None] {
+        let t = crate::tests_torn_append::Torn::default();
+        if let Some(snap) = &snap {
+            t.files.set(SNAPSHOT, snap.clone());
+        }
+        t.files.set(LOG, log.clone().into_bytes());
+        t.folder_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = t.files.files.lock().unwrap().clone();
+        let e = Journal::open(Box::new(t.clone())).err().expect("the open fails");
+        assert!(matches!(&e, CatalogError::Io(m) if m.contains("folder listing refused")), "snapshot {}: {e:?}", snap.is_some());
+        assert_eq!(*t.files.files.lock().unwrap(), before, "nothing written, nothing renamed");
+        // the same store once it can answer: the library opens
+        t.folder_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        Journal::open(Box::new(t)).unwrap();
+    }
+}
+
+/// A snapshot whose top level isn't an object is corrupt, not newer and not a catalog, and keeps
+/// its bytes (#3962): an array, a string, a number or `null`, and an array that reads as the
+/// stamp (`[format, version]`, which the header check takes) and so reaches the key check.
+#[test]
+fn non_object_snapshot_is_corrupt_and_untouched() {
+    let stamp_array = format!("[\"lightcraft-catalog\",{VERSION}]\n");
+    for top in ["[]", "\"lightcraft-catalog\"", "7", "null", stamp_array.as_str()] {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, top.as_bytes().to_vec());
+        let e = Journal::open(Box::new(m.clone())).err().expect("refused");
+        assert!(matches!(&e, CatalogError::Corrupt(msg) if msg.starts_with(SNAPSHOT)), "{top:.20}: {e:?}");
+        assert_eq!(m.get(SNAPSHOT).as_deref(), Some(top.as_bytes()), "{top:.20}: snapshot untouched");
+        assert_eq!(m.get(LOG), None, "{top:.20}: no log created");
+    }
+}
+
+/// The checks behind the one-pass read keep their order (#3989): a snapshot whose keys come in
+/// another order than this build writes them, or whose catalog doesn't parse, still gets the
+/// answer of stamp, then layout, then catalog — not the first problem the pass ran into.
+#[test]
+fn snapshot_checks_keep_their_order_off_the_one_pass_read() {
+    let (base, log, full) = legacy_parts();
+    let cat = base.to_snapshot();
+    let open = |snap: String| {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.into_bytes());
+        m.set(LOG, log.clone().into_bytes());
+        (Journal::open(Box::new(m.clone())), m)
+    };
+    // the catalog first, the stamp last: still a readable library
+    let (r, _) = open(format!("{{\"catalog\":{cat},\"seq\":2,\"version\":{VERSION},\"format\":\"lightcraft-catalog\"}}"));
+    assert_eq!(r.unwrap().1.to_snapshot(), full.to_snapshot());
+    // an unknown key after a catalog that doesn't parse: refused for the key, not corrupt
+    let (r, m) = open(format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{{\"photos\":7}},\"segments\":[]}}"));
+    assert!(matches!(r.err(), Some(CatalogError::Newer(e)) if e.contains("\"segments\"")));
+    assert_refused_untouched(&m);
+    // a newer stamp after the catalog: refused for the version
+    let (r, _) = open(format!("{{\"format\":\"lightcraft-catalog\",\"catalog\":{cat},\"seq\":2,\"version\":{}}}", VERSION + 1));
+    assert!(matches!(r.err(), Some(CatalogError::Newer(e)) if e.contains(&format!("v{}", VERSION + 1))));
+    // a key twice: corrupt, as the header check finds it
+    let (r, _) = open(format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"version\":{VERSION},\"seq\":2,\"catalog\":{cat}}}"));
+    assert!(matches!(r.err(), Some(CatalogError::Corrupt(e)) if e.contains("duplicate field")));
+}
+
+/// The same refusal through the native store, where the folder is a real directory: the snapshot
+/// and log keep their bytes and no file is added (#3962). Before the fix the open succeeded.
+#[test]
+fn segments_folder_on_disk_is_refused_untouched() {
+    let (base, log, _) = legacy_parts();
+    for version in READABLE {
+        let dir = std::env::temp_dir().join(format!("lc-layout-{version}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("segments")).unwrap();
+        std::fs::write(dir.join("segments").join("0001.seg"), b"photos live here").unwrap();
+        let snap = snap_at(version, &base, "");
+        std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
+        std::fs::write(dir.join(LOG), log.as_bytes()).unwrap();
+        let before = names(&dir);
+        let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
+        assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
+        assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap);
+        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), log.as_bytes());
+        assert_eq!(names(&dir), before, "no file added or renamed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The entries of `dir`, sorted (what an open may not add to or rename).
+fn names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    v.sort();
+    v
+}
+
+/// The native store's `has_folder` on disk (#3962): a regular file named `segments` is no folder
+/// (the library opens), a `segments` folder with no snapshot beside it is refused and no
+/// `catalog.snap` or `catalog.log` is created, and a link to a folder counts as the folder.
+#[test]
+fn segments_entries_on_disk() {
+    let (base, log, full) = legacy_parts();
+    let dir = std::env::temp_dir().join(format!("lc-layout-entries-{}", std::process::id()));
+
+    // a file called `segments`: no folder, the library opens
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("segments"), b"not a folder").unwrap();
+    std::fs::write(dir.join(SNAPSHOT), snap_at(VERSION, &base, "")).unwrap();
+    std::fs::write(dir.join(LOG), log.as_bytes()).unwrap();
+    let mut store = FsStore::open(&dir).unwrap();
+    assert!(!store.has_folder("segments").unwrap());
+    let (_, c, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(c.to_snapshot(), full.to_snapshot());
+    assert_eq!(std::fs::read(dir.join("segments")).unwrap(), b"not a folder");
+
+    // a `segments` folder and nothing else: refused, nothing created beside it
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("segments")).unwrap();
+    std::fs::write(dir.join("segments").join("0001.seg"), b"photos live here").unwrap();
+    let before = names(&dir);
+    let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Newer(m) if m.contains("\"segments\" folder")), "{e:?}");
+    assert_eq!(names(&dir), before, "no catalog.snap or catalog.log created");
+
+    // a link to a folder elsewhere: what another build would read, so refused too
+    #[cfg(unix)]
+    {
+        let elsewhere = std::env::temp_dir().join(format!("lc-layout-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("segments")).unwrap();
+        let snap = snap_at(VERSION, &base, "");
+        std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
+        let before = names(&dir);
+        assert!(FsStore::open(&dir).unwrap().has_folder("segments").unwrap());
+        let e = Journal::open(Box::new(FsStore::open(&dir).unwrap())).err().expect("refused");
+        assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
+        assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap);
+        assert_eq!(names(&dir), before, "no file added or renamed");
+        assert_eq!(names(&elsewhere), Vec::<std::ffi::OsString>::new(), "nothing written through the link");
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Controls for #3962: an ordinary library at a readable stamp still opens with its photos (a
+/// `segments` *file* or a key-like string inside the catalog is no folder or top-level key), and a
+/// stamp above [`VERSION`] is still refused for its version, even with an unknown key beside it.
+#[test]
+fn ordinary_layout_still_opens_and_a_newer_stamp_still_names_its_version() {
+    let (base, log, full) = legacy_parts();
+    for version in READABLE {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap_at(version, &base, ""));
+        m.set(LOG, log.clone().into_bytes());
+        m.set("segments", b"not a folder".to_vec());
+        let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(c.to_snapshot(), full.to_snapshot());
+        assert_eq!(r.upgraded_from, (version != VERSION).then_some(version));
+    }
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(VERSION + 1, &base, r#""segments":[],"#));
+    assert_refused_untouched(&m);
+    let e = Journal::open(Box::new(m)).err().unwrap().to_string();
+    assert!(e.contains(&format!("is catalog format v{}", VERSION + 1)), "{e}");
+}
+
 /// A log record with a valid CRC whose op this version doesn't know: refused, not taken for a
 /// torn tail (truncated) or damage (renamed) — wherever it is in the log.
 #[test]
@@ -219,6 +448,129 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
     assert_eq!(again.photo(id).unwrap().analysis, Some(b));
 }
 
+#[test]
+fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut local = Photo::new(id, Source::File { path: "/p/a.dng".into() }, "a.dng", "DNG", 160, 120, "2026-01-01");
+    local.local = true;
+    Arc::make_mut(&mut local.develop).enhance.denoise = 25.0;
+    Arc::make_mut(&mut local.develop).enhance.denoise_on = Some(false);
+    local.import_look = Some(local.develop.clone());
+    local.set_local_baseline();
+    base.apply(Op::AddPhoto { photo: Box::new(local) }).unwrap();
+
+    let id2 = base.alloc_photo_id();
+    let mut other = Photo::new(id2, Source::File { path: "/p/b.dng".into() }, "b.dng", "DNG", 160, 120, "2026-01-01");
+    let legacy_pin = DenoiseModelPin { id: "legacy".into(), version: "1".into(), sha256: Some("a".repeat(64)) };
+    let existing_pin = DenoiseModelPin { id: "existing".into(), version: "2".into(), sha256: None };
+    let mut pinned = DevelopSettings::default();
+    pinned.enhance.denoise = 40.0;
+    pinned.enhance.denoise_model = Some(existing_pin.clone());
+    other.versions.push(Version { name: "Saved".into(), created: "then".into(), settings: Arc::new(pinned), auto: false });
+    let unedited = other.develop.clone();
+    base.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+
+    let mut step = DevelopSettings::default();
+    step.enhance.denoise_on = Some(true);
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step) } };
+    let m = MemStore::new();
+    let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
+    m.set(SNAPSHOT, old.clone());
+    let log = format!("{}\n", encode_record(3, &op)).into_bytes();
+    m.set(LOG, log.clone());
+
+    assert!(matches!(Journal::open(Box::new(m.clone())), Err(CatalogError::Invalid(why)) if why.contains("previous denoise model")));
+    assert_eq!(m.get(SNAPSHOT), Some(old.clone()));
+    assert_eq!(m.get(LOG), Some(log.clone()));
+    let err = CatalogError::Io("cannot preserve the global model".into());
+    assert_eq!(
+        Journal::open_with_legacy_denoise(Box::new(m.clone()), || Err(CatalogError::Io("cannot preserve the global model".into()))).err(),
+        Some(err)
+    );
+    assert_eq!(m.get(SNAPSHOT), Some(old.clone()));
+    assert_eq!(m.get(LOG), Some(log));
+
+    let (_, loaded, report) = Journal::open_with_legacy_denoise(Box::new(m.clone()), || Ok(legacy_pin.clone())).unwrap();
+    assert_eq!((report.replayed, report.upgraded_from), (1, Some(14)));
+    assert_eq!(m.get(&report.kept[0]), Some(old));
+    let first = loaded.photo(id).unwrap();
+    assert!(first.untouched_local());
+    assert_eq!(first.develop.enhance.denoise_on, Some(false));
+    assert_eq!(first.develop.enhance.denoise_model.as_ref(), Some(&legacy_pin));
+    assert_eq!(first.import_look.as_ref().unwrap().enhance.denoise_model.as_ref(), Some(&legacy_pin));
+    let second = loaded.photo(id2).unwrap();
+    assert_eq!(second.develop, unedited);
+    assert_eq!(second.history[0].settings.enhance.denoise_model.as_ref(), Some(&legacy_pin));
+    assert_eq!(second.versions[0].settings.enhance.denoise_model.as_ref(), Some(&existing_pin));
+
+    let snapshot = m.get(SNAPSHOT);
+    let (_, reopened, report) = Journal::open_with_legacy_denoise(Box::new(m.clone()), || panic!("already migrated")).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(reopened.to_snapshot(), loaded.to_snapshot());
+    assert_eq!(m.get(SNAPSHOT), snapshot);
+}
+
+#[test]
+fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FULL: AtomicBool = AtomicBool::new(true);
+    for old_library in [true, false] {
+        FULL.store(true, Ordering::SeqCst);
+        let files = MemStore::new();
+        let (base, old_log, _) = legacy_parts();
+        let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+        if old_library {
+            files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
+            files.set(LOG, old_log.as_bytes().to_vec());
+        }
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && FULL.load(Ordering::SeqCst) };
+        let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        let seq = journal.seq();
+        let add = photo(&mut catalog);
+        catalog.apply(add.clone()).unwrap();
+        let id = catalog.photos().next().unwrap().id;
+        let rating = Op::SetRating { id, rating: 1 };
+        let mut develop = DevelopSettings::default();
+        develop.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: Some("a".repeat(64)) });
+        let develop = Arc::new(develop);
+        let pinned = Op::Batch { ops: vec![Op::SetDevelop { id, settings: develop.clone(), label: "Model".into(), edited: None }] };
+        catalog.apply(rating.clone()).unwrap();
+        catalog.apply(pinned.clone()).unwrap();
+        journal.append(&[add, rating.clone(), pinned.clone()]).unwrap();
+        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+        let mut tail = log.lines().rev();
+        let protected = tail.next().unwrap();
+        assert_eq!(tail.next().unwrap(), encode_record(seq + 2, &rating), "an ordinary edit stays readable");
+        assert_eq!(journal::decode_record(protected), Some((seq + 3, pinned.clone())));
+        // The v14 reader verifies the CRC, then deserializes the body directly as Op.
+        // A valid CRC with an unknown op is Newer, which refuses the library untouched.
+        let record: serde_json::Value = serde_json::from_str(protected).unwrap();
+        let body = protected.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert_eq!(record["crc"].as_u64(), Some(u64::from(crc32fast::hash(body.as_bytes()))));
+        assert!(serde_json::from_str::<Op>(body).is_err());
+
+        // Reopening after a crash replays the tagged change from the log.
+        let crashed = MemStore::new();
+        if old_library {
+            crashed.set(SNAPSHOT, old_snap.as_bytes().to_vec());
+        }
+        crashed.set(LOG, log.into_bytes());
+        let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().develop, develop);
+
+        FULL.store(false, Ordering::SeqCst);
+        journal.snapshot(&catalog).unwrap();
+        if old_library {
+            assert_eq!(files.get("catalog.snap.v14-3"), Some(old_snap.into_bytes()));
+            assert_eq!(files.get("catalog.log.v14-3"), Some(old_log.into_bytes()));
+        }
+        journal.append(std::slice::from_ref(&pinned)).unwrap();
+        assert_eq!(String::from_utf8(files.get(LOG).unwrap()).unwrap(), encode_record(seq + 4, &pinned) + "\n");
+    }
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
 /// variant here under the new version. A version that only adds serialized fields raises
@@ -265,9 +617,9 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
         }
     }
-    /// v14: `Analysis.rank` (v13: Lens Blur in develop settings and mask adjustments; v12: `Catalog.grids` and `SegMask.grid`;
+    /// v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
     /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 14;
+    const NEWEST_FIELDS: u32 = 15;
     let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

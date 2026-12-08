@@ -300,13 +300,17 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 }
 
 /// Whether a photo is the same as far as synchronizing goes: its file, its place in the library
-/// and what a sidecar is compared with. Face and pet regions found in the background meanwhile
-/// don't make a scan stale.
+/// and what a sidecar is compared with. Only unnamed regions marked as detector output are
+/// ignored, so background detection does not make a scan stale while user region edits do.
 fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
     }
-    let meta = |p: &Photo| lightcraft_catalog::Meta { regions: Vec::new(), ..p.meta.clone() };
+    let meta = |p: &Photo| {
+        let mut meta = p.meta.clone();
+        meta.regions.retain(|r| r.name.is_some() || !crate::cmd::face_detect::is_detected(r));
+        meta
+    };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
         == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited, &b.develop)
         && meta(a) == meta(b)
