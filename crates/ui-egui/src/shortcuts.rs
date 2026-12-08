@@ -978,10 +978,15 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         _ => {}
     }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
-    // Delete Permanently does in their place (issue #4425)
+    // Delete Permanently does in their place, and a toast says how many (issue #4425)
     if let Some(ids) = trashed_selection(app) {
-        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
-            app.toast(ctx, e);
+        match crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
+            Ok(r) => {
+                let n = r["deleted"].as_u64().unwrap_or(0);
+                let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+                app.toast(ctx, crate::i18n::tr_format!("Deleted {what} permanently", what = what));
+            }
+            Err(e) => app.toast(ctx, e),
         }
         return true;
     }

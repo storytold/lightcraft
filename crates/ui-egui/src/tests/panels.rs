@@ -2869,6 +2869,7 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
         assert_eq!(h.app.ui.dialog, None, "nothing to confirm (confirm {confirm})");
+        assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains('2')), "a toast says how many (confirm {confirm})");
         assert!(pair.iter().all(|&i| h.app.session.catalog.photo(photos[i]).is_none()), "deleted permanently (confirm {confirm})");
         assert!(in_trash(&h, other), "only the selection (confirm {confirm})");
         assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
