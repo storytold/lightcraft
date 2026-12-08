@@ -398,10 +398,15 @@ pub(crate) fn reload_ops(
         meta_ops.iter().any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm));
     let lookup_changed = file_changed(ph, info) || !lens.is_empty() || lookup_meta_changed;
     let stamp = (lookup_changed && !ph.lens_checked.is_empty()).then(|| Op::SetLensChecked { id, checked: String::new() });
-    let mut mine: Vec<Op> = content.into_iter().chain(meta_ops).chain(lens).chain(as_shot_wb_op(id, ph, info)).chain(stamp).collect();
+    let mut mine: Vec<Op> = content.into_iter().chain(meta_ops).chain(lens).chain(as_shot_wb_op(id, ph, info)).collect();
+    // clearing a stamp alone is not a change of the photo: it is not reloaded, only looked up again later
+    let has_changes = !mine.is_empty();
+    mine.extend(stamp);
     if !mine.is_empty() {
         ops.append(&mut mine);
-        changed.push(id);
+        if has_changes {
+            changed.push(id);
+        }
     }
     // virtual copies share the file
     let mut copy_changed_lookup = false;
@@ -419,10 +424,14 @@ pub(crate) fn reload_ops(
         // Copies share the source file but may have independently edited metadata. Repair only
         // recognizable legacy shutter values, not every missing field on the copy.
         let shutter_op = repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
-        let theirs: Vec<Op> = content.into_iter().chain(shutter_op).chain(lens).chain(as_shot_wb_op(c.id, c, info)).chain(stamp).collect();
+        let mut theirs: Vec<Op> = content.into_iter().chain(shutter_op).chain(lens).chain(as_shot_wb_op(c.id, c, info)).collect();
+        let has_changes = !theirs.is_empty();
+        theirs.extend(stamp);
         if !theirs.is_empty() {
             ops.extend(theirs);
-            changed.push(c.id);
+            if has_changes {
+                changed.push(c.id);
+            }
         }
     }
     // The lookup keys on the file, not on the record, and the sweep resolves a copy to its original before it looks
@@ -431,12 +440,8 @@ pub(crate) fn reload_ops(
     if lookup_changed || copy_changed_lookup {
         for member in file_family(cat, id) {
             let stale = cat.photo(member).is_some_and(|m| !m.lens_checked.is_empty());
-            let cleared = ops.iter().any(|op| matches!(op, Op::SetLensChecked { id, checked } if *id == member && checked.is_empty()));
-            if stale && !cleared {
+            if stale && !ops.iter().any(|op| matches!(op, Op::SetLensChecked { id, checked } if *id == member && checked.is_empty())) {
                 ops.push(Op::SetLensChecked { id: member, checked: String::new() });
-                if !changed.contains(&member) {
-                    changed.push(member);
-                }
             }
         }
     }
