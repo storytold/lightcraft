@@ -112,7 +112,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   those originals without a storage backend. The originals cache holds up to 768 MiB; once an
   original is evicted it cannot be reloaded from browser storage. Keep the source files.
   Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
-  Backup and restore are unavailable. Exports reach the parent in a `lightcraft:save` message.
+  Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
   The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
   settings write can turn it on. Without a backend to flush those writes, it can stay on after
   export. A false signal also gives no guarantee that temporary work will survive a reload.
