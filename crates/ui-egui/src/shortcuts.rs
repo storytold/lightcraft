@@ -266,6 +266,8 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                 key = Some(
                     Key::from_name(k)
                         .or(match k {
+                            "Page Up" => Some(Key::PageUp),
+                            "Page Down" => Some(Key::PageDown),
                             "Right" => Some(Key::ArrowRight),
                             "Left" => Some(Key::ArrowLeft),
                             "Up" => Some(Key::ArrowUp),
