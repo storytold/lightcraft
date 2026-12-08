@@ -625,6 +625,15 @@ impl LightcraftApp {
         }
     }
 
+    /// As the app quits, before the app settings are written: a change the session made to the app-wide settings it keeps
+    /// (the crop tool's aspect list, background preparation) since the last logic pass is copied to them, or the last
+    /// change would be lost. Before the first pass the session hasn't taken the settings yet, and nothing is copied.
+    pub fn sync_settings_at_exit(&mut self) {
+        if self.prep_synced {
+            self.sync_prep_settings();
+        }
+    }
+
     /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
     /// into the session once, then a change made through `prefs.setBackgroundPrep` is saved with
     /// them. Run at the start of every logic pass, before any command of that pass (also before
