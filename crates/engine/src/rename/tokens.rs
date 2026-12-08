@@ -7,10 +7,14 @@ pub(super) fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// `s` with the characters a file name can't hold (Windows-reserved and control characters)
+/// replaced by `-`; nothing is trimmed, so dots and spaces stay.
+pub(crate) fn replace_reserved(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect()
+}
+
 fn sanitize(s: &str) -> String {
-    let t: String =
-        s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
-    t.trim().trim_matches('.').trim().to_string()
+    replace_reserved(s).trim().trim_matches('.').trim().to_string()
 }
 
 /// `%Y%m%d`-style formatting of an ISO local time. `%B` / `%b` are the English month name

@@ -17,7 +17,7 @@ pub struct CanvasMap {
 }
 
 impl CanvasMap {
-    pub(super) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
+    pub(crate) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
         let k = 8.0f32;
         let (w, h) = ((rect.width() * k).round().max(1.0) as usize, (rect.height() * k).round().max(1.0) as usize);
         let to_norm = frame.out_to_norm(w, h);
@@ -37,6 +37,13 @@ impl CanvasMap {
     /// [`Self::for_mask`] for the mask `id` of `d` (none, or a new mask: on the photo).
     pub(crate) fn for_mask_id(&self, d: &lightcraft_develop::DevelopSettings, id: Option<u32>) -> CanvasMap {
         self.for_mask(id.and_then(|id| d.masks.iter().find(|m| m.id == id)).is_none_or(|m| m.on_photo))
+    }
+    /// The point of the photo itself under `p`: on the oriented photo before lens and
+    /// perspective correction, where a picker that samples the photo's own pixels looks.
+    /// [`Self::norm`] gives the point of the corrected frame, which is another pixel of the photo
+    /// wherever the warp moves pixels.
+    pub(crate) fn photo_point(&self, p: Pos2) -> Point {
+        self.for_mask(true).norm(p)
     }
     pub fn norm(&self, p: Pos2) -> Point {
         let n = self.to_norm.apply(Point::new(((p.x - self.rect.left()) * self.k) as f64, ((p.y - self.rect.top()) * self.k) as f64));
@@ -246,6 +253,12 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
     let (w, h) = frame.native_size();
     let px = |v: f64| if v.is_finite() { v.round().clamp(1.0, 1e9) as usize } else { 1 };
     [px(w), px(h)]
+}
+
+/// Render dimensions at a rounded long edge, preserving the frame's aspect to rounding.
+pub(crate) fn render_size(edge: usize, aspect: f32) -> (usize, usize) {
+    let short = |a: f32| ((edge as f32 / a).round() as usize).max(1);
+    if aspect >= 1.0 { (edge, short(aspect)) } else { (short(1.0 / aspect), edge) }
 }
 
 /// The camera's focus point of `photo` in the displayed frame (its crop, rotation and flips), as the
@@ -514,5 +527,111 @@ mod mask_map_tests {
             let guide: Vec<Pos2> = super::super::masks::linear_guide(&m, start, end, at).concat();
             assert!(guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).count() > 2, "{at:?}: the guide crosses the canvas");
         }
+    }
+
+    /// A radial gradient that reaches past a strongly warped photo draws no stray lines over it:
+    /// `screen` falls back to the unwarped point where the warp can't be undone, and an outline
+    /// joined through those points crossed the canvas with long straight lines (#5144). Every point
+    /// drawn is on the ellipse, and a radial on the photo is still drawn whole.
+    #[test]
+    fn a_radial_gradients_outline_on_a_warped_photo_has_no_stray_lines() {
+        let mut d = DevelopSettings::default();
+        d.geometry.vertical = 35.0;
+        d.optics.distortion = 50.0;
+        let frame = Frame::new(400, 300, &d, true);
+        let m = CanvasMap::new(&frame, Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0))).for_mask(true);
+        assert!(m.warped());
+        let l = super::super::masks::frame_long_norm(&m);
+        let diag = m.rect.size().length();
+        // a step of the outline that is drawn over the canvas and is long: a stray line there (far
+        // off the photo the warp stretches the ellipse, so its steps out there are long anyway)
+        let stray = |a: Pos2, b: Pos2| a.distance(b) >= diag / 4.0 && (0..=16).any(|i| m.rect.contains(a.lerp(b, i as f32 / 16.0)));
+        // (center, rx, ry, angle in degrees): one on the photo, then large ones and one off to a
+        // side, whose samples fall far off the photo where the warp can't be undone
+        let radials = [
+            (Point::new(0.5, 0.5), 0.3, 0.25, 30.0),
+            (Point::new(0.5, 0.5), 1.2, 1.2, 0.0),
+            (Point::new(0.5, 0.5), 2.0, 1.5, 20.0),
+            (Point::new(1.2, 0.5), 1.5, 1.0, 0.0),
+        ];
+        for (k, (center, rx, ry, angle)) in radials.into_iter().enumerate() {
+            let (s, co) = f64::to_radians(angle).sin_cos();
+            let at = |i: usize| {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                let (x, y) = (rx * a.cos(), ry * a.sin());
+                Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)
+            };
+            // the old drawing: every sample through `screen`, joined in a closed line
+            let old_strays = (0..64).filter(|i| stray(m.screen(at(*i)), m.screen(at(i + 1)))).count();
+            assert_eq!(old_strays > 0, k > 0, "{center:?}: the old drawing crosses the canvas with stray lines ({old_strays})");
+
+            let runs = super::super::masks::radial_outline(&m, center, rx, ry, angle);
+            for run in &runs {
+                assert!(!run.windows(2).any(|w| stray(w[0], w[1])), "{center:?}: a stray line over the canvas");
+            }
+            let inside: Vec<Pos2> = runs.concat().into_iter().filter(|q| m.rect.expand(-2.0).contains(*q)).collect();
+            if k == 0 {
+                assert!(runs.len() == 1 && inside.len() > 64, "a radial on the photo is drawn whole: {} runs", runs.len());
+            }
+            for q in inside {
+                let n = m.norm(q);
+                let (dx, dy) = ((n.x - center.x) / l.0, (n.y - center.y) / l.1);
+                let (x, y) = (dx * co + dy * s, -dx * s + dy * co);
+                let r = (x / rx).powi(2) + (y / ry).powi(2);
+                assert!((r - 1.0).abs() < 1e-2, "{center:?} {q:?}: {r} on the ellipse, want 1");
+            }
+        }
+    }
+
+    /// A short run of the outline (two or three samples where the warp can be undone) is still cut
+    /// where the curve jumps between them, as a strong warp's inverse does when it lands on another
+    /// branch, while steps that only bend or speed up stay drawn. On a made-up warp: a circle placed
+    /// only around some samples, shifted far to the side past a chosen point.
+    #[test]
+    fn a_short_run_of_the_outline_is_cut_where_the_warp_jumps() {
+        use super::super::masks::{loop_runs, runs, split_jumps};
+        const STEPS: usize = 96;
+        let step = std::f64::consts::TAU / STEPS as f64;
+        let circle = |a: f64| pos2(300.0 + 100.0 * a.cos() as f32, 200.0 + 60.0 * a.sin() as f32);
+        // placed for samples `lo..=hi` only; past sample `jump` (between it and the next) shifted away
+        let warp = |lo: usize, hi: usize, jump: Option<usize>| {
+            move |a: f64| {
+                let i = a / step;
+                if i < lo as f64 - 0.5 || i > hi as f64 + 0.5 {
+                    return None;
+                }
+                Some(if jump.is_some_and(|j| i > j as f64 + 0.5) { circle(a) + vec2(1200.0, 300.0) } else { circle(a) })
+            }
+        };
+        let longest = |runs: &[Vec<Pos2>]| runs.iter().flat_map(|r| r.windows(2).map(|w| w[0].distance(w[1]))).fold(0.0_f32, f32::max);
+        let at = |i: usize| circle(i as f64 * step);
+        let same = |a: &[Vec<Pos2>], b: &[Vec<Pos2>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(r, s)| r.len() == s.len() && r.iter().zip(s).all(|(p, q)| p.distance(*q) < 1e-3))
+        };
+        for (lo, hi, jump) in [(10, 11, 10), (20, 22, 21), (30, 32, 30)] {
+            let f = warp(lo, hi, Some(jump));
+            // (joined sample to sample, as before, the run keeps the jump)
+            let old = split_jumps(runs((0..=STEPS).map(|i| f(i as f64 * step))));
+            assert!(longest(&old) > 500.0, "{lo}..={hi}: the old outline bridges the jump");
+            let new = loop_runs(STEPS, f);
+            assert!(longest(&new) < 50.0, "{lo}..={hi}: a stray line across the jump: {new:?}");
+            // the samples on either side that still form an edge are drawn: before the jump in
+            // place, after it shifted
+            let before = (lo..=jump).map(at).collect::<Vec<_>>();
+            let after = (jump + 1..=hi).map(|i| at(i) + vec2(1200.0, 300.0)).collect::<Vec<_>>();
+            let edges: Vec<Vec<Pos2>> = [before, after].into_iter().filter(|e| e.len() >= 2).collect();
+            assert!(same(&new, &edges), "{lo}..={hi}: the edges beside the jump stay: {new:?}");
+        }
+        // a two-sample edge without a jump stays whole
+        assert!(same(&loop_runs(STEPS, warp(40, 41, None)), &[vec![at(40), at(41)]]));
+        // a warp that bends the loop and speeds it up unevenly keeps it one closed run
+        let uneven = |a: f64| {
+            let (s, c) = a.sin_cos();
+            Some(pos2(300.0 + (120.0 * c * (1.0 + 0.6 * s)) as f32, 200.0 + (50.0 * s + 30.0 * (2.0 * a).sin()) as f32))
+        };
+        let whole = loop_runs(STEPS, uneven);
+        assert_eq!(whole.len(), 1, "one run: {}", whole.len());
+        assert_eq!(whole[0].len(), STEPS + 1);
+        assert!(whole[0].first().zip(whole[0].last()).is_some_and(|(a, b)| a.distance(*b) < 1e-3), "closed");
     }
 }
