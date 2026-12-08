@@ -942,7 +942,7 @@ impl Session {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(mut retention) = discard {
-                for &id in &invalidated {
+                for &(id, _) in &invalidated {
                     retention.update(id, self.catalog.photo(id).map(|p| &**p));
                 }
             }
