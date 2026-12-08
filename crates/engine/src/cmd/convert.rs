@@ -25,12 +25,61 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
 /// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
 /// written to a temp file, synced, read back identical and only then given its name — never
 /// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
-pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
-    write_dng_with(s.media.file_bytes.as_ref(), path, packet)
+///
+/// Takes the file reader instead of the session so imports can convert on a worker thread.
+pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    match write_dng(file_bytes, path, packet, false)? {
+        DngFile::Written(out) | DngFile::Existing(out) => Ok(out),
+    }
 }
 
-/// [`write_dng_for`] without the session (imports convert on a worker thread).
-pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+/// Where a raw's DNG came from.
+pub(crate) enum DngFile {
+    /// Newly written under a free name.
+    Written(String),
+    /// A DNG next to the raw that already holds the same raw data; nothing was written.
+    Existing(String),
+}
+
+/// [`write_dng_with`], except that a DNG next to the raw (`<stem>.dng`, `<stem>-2.dng`…) holding the same raw data is
+/// reused instead of writing another one. Its embedded settings may be older than `packet`: the catalog is
+/// authoritative and an existing file is never replaced.
+pub(crate) fn write_or_find_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<DngFile, String> {
+    write_dng(s.media.file_bytes.as_ref(), path, packet, true)
+}
+
+/// Do two decoded rasters hold the same raw data (dimensions, channels and every sample)?
+fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    (a.width, a.height, a.cpp) == (b.width, b.height, b.cpp)
+        && match (&a.data, &b.data) {
+            (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
+            (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        }
+}
+
+/// The first DNG next to `path` (not `path` itself) that decodes to the same raw data as `raw`.
+fn find_same_dng(file_bytes: Option<&crate::merge::ByteReader>, path: &str, raw: &lightcraft_raw::RawImage) -> Option<String> {
+    for cand in dng_names(path).take_while(|c| c.exists()) {
+        let cand = cand.to_string_lossy().to_string();
+        if Path::new(&cand) == Path::new(path) {
+            continue;
+        }
+        let bytes = match file_bytes {
+            Some(r) => r(&cand).ok(),
+            None => std::fs::read(&cand).ok(),
+        };
+        let Some(other) = bytes.and_then(|b| lightcraft_raw::decode(&b).ok()) else { continue };
+        if same_raw_samples(&other, raw) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn write_dng(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String, reuse: bool) -> std::result::Result<DngFile, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
@@ -38,23 +87,19 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
+    if reuse && let Some(existing) = find_same_dng(file_bytes, path, &raw) {
+        return Ok(DngFile::Existing(existing));
+    }
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
     let back = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-    let same = match (&back.data, &raw.data) {
-        (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
-        (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-        }
-        _ => false,
-    };
-    if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
+    if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
     drop((raw, back));
     let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(out.to_string_lossy().to_string())
+    Ok(DngFile::Written(out.to_string_lossy().to_string()))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
@@ -83,9 +128,24 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
-        match write_dng_for(s, path, packet) {
-            Ok(out) => {
+        match write_or_find_dng_for(s, path, packet) {
+            Ok(file) => {
+                let (out, reused) = match file {
+                    DngFile::Written(out) => (out, false),
+                    DngFile::Existing(out) => (out, true),
+                };
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                // another photo uses it already, in the library or earlier in this batch (nothing is committed yet)
+                if reused
+                    && (s
+                        .catalog
+                        .photos()
+                        .any(|o| !o.deleted && o.id != id && o.copy_of != Some(id) && o.source == (Source::File { path: out.clone() }))
+                        || converted.iter().any(|c: &Value| c["path"] == out.as_str()))
+                {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
+                    continue;
+                }
                 // virtual copies of this photo follow it to the DNG
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
                     ops.push(Op::Relink {
@@ -96,7 +156,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     });
                 }
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
-                converted.push(json!({"id": id.0, "path": out, "original": path}));
+                converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
@@ -114,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept → {converted: [{id, path, original}], skipped}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data is reused instead of writing another (`reused`); a photo whose DNG another photo already uses is skipped → {converted: [{id, path, original, reused}], skipped}",
         has_selection,
         convert
     )]
