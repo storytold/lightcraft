@@ -110,7 +110,7 @@ fn has_packet(fs: &dyn MoveFs, path: &str, naming: SidecarNaming) -> bool {
 
 /// Whether a file other than `path` shares its stem in its folder on `fs` (sidecars aside); `true` when the folder can't
 /// be listed.
-fn other_file_of_stem(fs: &dyn MoveFs, path: &str) -> bool {
+pub(super) fn other_file_of_stem(fs: &dyn MoveFs, path: &str) -> bool {
     let p = Path::new(path);
     let (Some(dir), Some(name), Some(stem)) = (p.parent(), p.file_name(), p.file_stem()) else { return true };
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };

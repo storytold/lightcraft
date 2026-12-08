@@ -1,6 +1,7 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, rest_after_move_back, set_file_ops_to, share_key,
+    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, rest_after_move_back,
+    set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
@@ -359,8 +360,18 @@ impl Session {
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
         let mut shares = StemShares::new();
+        let mut earlier_destinations = HashSet::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
+            // An earlier move can deliver a packet to this file's old stem. If this file
+            // has none of its own before the batch, leave the delivered packet with its owner.
+            if matches!(share, StemShare::Owner | StemShare::Alone)
+                && earlier_destinations.contains(&crate::sidecar::stem_key(a))
+                && !has_stem_packet(fs, a)
+            {
+                share = StemShare::Sibling;
+            }
+            earlier_destinations.insert(crate::sidecar::stem_key(b));
             if matches!(share, StemShare::Owner | StemShare::Alone)
                 && !crate::sidecar::same_stem(a, b)
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
@@ -371,6 +382,16 @@ impl Session {
                     (true, StemShare::Owner) => StemShare::Demoted,
                     (true, _) => StemShare::DemotedAlone,
                 };
+            }
+            // The lone file brings its own packet to a shared destination. Remember its
+            // ownership there for undo and repairs, provided no file on disk shares it at home.
+            if share == StemShare::Alone
+                && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains(b))
+                && !crate::sidecar::same_stem(a, b)
+                && has_stem_packet(fs, a)
+                && !other_file_of_stem(fs, a)
+            {
+                share = StemShare::Owner;
             }
             shares.insert(share_key(a, b), share);
         }

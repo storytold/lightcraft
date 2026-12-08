@@ -1625,3 +1625,32 @@ fn rejected_batch_leaves_unrelated_destination_packets_alone() {
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_departing_raw_never_takes_a_packet_delivered_earlier_in_the_batch() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-delivered-stem",
+        &[("a.cr3", "A", Some(Raw)), ("b.dng", "B", Some(Raw)), ("b.jpg", "J", Some(Image)), ("z.jpg", "Z", Some(Image)), ("a.xmp", "A edits", None)],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let plans = [plan(1, "a.cr3", "b.cr3"), plan(2, "b.dng", "c.dng"), plan(4, "z.jpg", "last.jpg")];
+    let before = files_under(&root);
+    for refused_packet in ["c.xmp", "b.xmp"] {
+        let fs = Refuse { renames: vec![root.join("z.jpg"), root.join(refused_packet)], removes: Vec::new() };
+        assert!(s.apply_rename_with(&fs, &plans).is_err());
+        if refused_packet == "b.xmp" {
+            assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"A edits");
+            assert!(!root.join("a.xmp").exists());
+        }
+        s.repair_sidecars_with(&RealFs).unwrap();
+        assert_eq!(files_under(&root), before);
+    }
+    s.apply_rename_with(&RealFs, &plans).unwrap();
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"A edits");
+    assert!(!root.join("c.xmp").exists());
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
