@@ -351,6 +351,11 @@ pub enum Dialog {
     ConfirmDelete {
         count: usize,
     },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        photos: usize,
+        files: usize,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {

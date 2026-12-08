@@ -2892,6 +2892,38 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
     }
 }
 
+/// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay
+/// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
+#[test]
+fn empty_recently_deleted_asks_first() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless| photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let Some(crate::state::Dialog::EmptyRecentlyDeleted { photos: n, .. }) = h.app.ui.dialog.clone() else {
+        panic!("the menu item asks: {:?}", h.app.ui.dialog)
+    };
+    assert_eq!(n, 2);
+    assert!(in_trash(&h), "asking removes nothing");
+    h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(in_trash(&h), "Cancel keeps the photos in Recently Deleted");
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_none()), "confirming removes them from the library");
+}
+
 /// New Album's "Include selected photos" (as in Lightroom): on by default; unticked, the new album
 /// starts empty; with nothing selected the option isn't shown, and a folder never has it.
 #[test]

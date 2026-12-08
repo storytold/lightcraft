@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::{Dialog, RightPanel, ViewMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1167,6 +1167,14 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
+    if id == "library.emptyRecentlyDeleted" {
+        let (ids, files) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+        if !ids.is_empty() {
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { photos: ids.len(), files });
+            return Ok(Value::Null);
+        }
     }
     let was = app.session.active();
     let r = app.run(id, params);

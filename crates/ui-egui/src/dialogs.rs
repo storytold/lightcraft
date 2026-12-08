@@ -871,6 +871,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
@@ -976,6 +977,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
         Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
         | Dialog::NewSmartAlbum { .. }
@@ -2153,6 +2155,26 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+        }
+        Dialog::EmptyRecentlyDeleted { photos, files } => {
+            let what = if *photos == 1 {
+                crate::i18n::tr("this photo").to_string()
+            } else {
+                crate::i18n::tr_format!("these {count} photos", count = photos)
+            };
+            ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
+            let kept = match *files {
+                0 => None,
+                1 => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
+                n => Some(crate::i18n::tr_format!(
+                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
+                    files = n
+                )),
+            };
+            if let Some(kept) = kept {
+                ui.label(egui::RichText::new(kept).color(t.text_dim));
+            }
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
