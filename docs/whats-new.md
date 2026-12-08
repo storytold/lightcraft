@@ -57,7 +57,7 @@
 - Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
   the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
-  merges as before (#4853).
+  merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
