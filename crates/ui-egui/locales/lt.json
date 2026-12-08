@@ -5291,5 +5291,9 @@
   "Close {app}": "Uždarykite „{app}“",
   "{app} {version} follows the version chosen in the launcher, so it does not update itself.": "„{app}“ {version} versiją valdo paleidimo programa, todėl ji pati nesinaujina.",
   "{app} updated to {version}.": "„{app}“ atnaujinta iki versijos {version}.",
-  "{app} {version} is the newest version available.": "Naudojama naujausia „{app}“ versija ({version})."
+  "{app} {version} is the newest version available.": "Naudojama naujausia „{app}“ versija ({version}).",
+  "Originals and copies": "Originalai ir kopijos",
+  "Virtual copies": "Virtualios kopijos",
+  "Sharpening strength": "Stiprumas",
+  "No sharpening": "Neaštrinant"
 }
