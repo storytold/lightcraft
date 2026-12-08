@@ -112,6 +112,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("luminanceRange", "Luminance", Icon::Sliders),
             ("colorRange", "Color", Icon::Picker),
         ];
+        let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
         // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
         let widest = |size: f32| {
             let font = t.font(size);
@@ -1686,10 +1687,10 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         }
         enabled && shown.ran
     };
-    if item(ui, "object", crate::i18n::tr("Object")) {
+    if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "object", crate::i18n::tr("Object")) {
         start_object(app, ui.ctx(), op);
     }
-    if item(ui, "prompt", crate::i18n::tr("Describe…")) {
+    if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "prompt", crate::i18n::tr("Describe…")) {
         start_describe(app, op);
     }
     for (kind, label) in [

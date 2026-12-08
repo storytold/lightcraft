@@ -620,6 +620,8 @@ fn hidden_slideshow_pauses_and_keeps_its_remaining_time() {
                 histogram: None,
                 ms: 0.0,
                 quick: None,
+                full_res: false,
+                first_pixel: None,
                 pixels: None,
                 slide_photo: None,
             },

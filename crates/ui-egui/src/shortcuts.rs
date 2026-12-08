@@ -533,16 +533,14 @@ fn alt_digit_owner() -> egui::Id {
 
 /// Holds the Alt+digit chords for the app, every pass the app's shortcuts are live. The runtime turns a digit typed with
 /// Alt alone into Alt-code entry (⌥0 then types nothing, and the shortcut never sees the key) unless a component claims
-/// the chord; a held chord reaches the app instead, and `handle` reads it back. A text field, dialog or shortcut
-/// recording keeps its own digits, so nothing is held while they own the keyboard.
+/// the chord; a held chord reaches the app instead, and `handle` reads it back. While the shortcuts dialog records a binding,
+/// the same claim lets its recorder see the chord before Alt-code entry consumes the digit.
 pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
-    let owned = app.ui.dialog.is_some()
-        || crate::panels::notices::blocks_input(app)
-        || crate::panels::library_problem::blocks_dialog_input(app)
-        || app.recording_shortcut.is_some()
-        || app.ui.name_edit.is_some()
-        || keyboard_owned(app, ctx);
-    if owned {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+        return;
+    }
+    let recording = matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) && app.recording_shortcut.is_some();
+    if !recording && (app.ui.dialog.is_some() || app.ui.name_edit.is_some() || keyboard_owned(app, ctx)) {
         return;
     }
     for (_, text) in ALT_DIGITS {
@@ -874,11 +872,21 @@ fn fire_rating_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> boo
     } else if matches!(f, "photo.decreaseRating" | "photo.increaseRating" | "photo.clearLabel") {
         cull(app, f, json!({}), false);
     } else if let Some(l) = f.strip_prefix("label:") {
+        let l = toggled_label(app, l);
         cull(app, "photo.label", json!({"label": l}), false);
     } else {
         return false;
     }
     true
+}
+
+/// The label a colour label key (6-9) or Photo ▸ Set Color Label item gives: `none` when the active
+/// photo has that label already, so a second press takes it off, as in Lightroom and as the Info
+/// panel's colour circles do (issue #3081); else `label`.
+pub(crate) fn toggled_label(app: &LightcraftApp, label: &str) -> String {
+    let s = &app.session;
+    let current = s.active().and_then(|id| s.catalog.photo(id)).and_then(|p| p.label);
+    if current.is_some() && current == lightcraft_catalog::ColorLabel::parse(label) { "none".to_string() } else { label.to_string() }
 }
 
 /// The keys of a grid or of Compare / Survey that move the active photo or the selection; whether `f` was one.

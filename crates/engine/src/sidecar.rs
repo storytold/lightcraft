@@ -724,12 +724,19 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false)
+    sidecar_packet_with(p, cat, false, None)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
-/// `remove_location` is set (an export with "Remove location info").
-pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool) -> String {
+/// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
+/// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
+/// copied original's own embedded metadata is unchanged.
+pub fn sidecar_packet_with(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -757,6 +764,9 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
         ..Default::default()
     };
     let mut meta = meta;
+    if let Some(r) = rights {
+        r.apply(&mut meta);
+    }
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
@@ -906,6 +916,11 @@ fn windows_style(path: &str) -> bool {
 /// `path` with its separators written `/` when it is a Windows path ([`windows_style`]); as it is otherwise.
 fn separators_folded(path: &str) -> std::borrow::Cow<'_, str> {
     if windows_style(path) && path.contains('\\') { path.replace('\\', "/").into() } else { path.into() }
+}
+
+/// Whether files `a` and `b` map to the same stem sidecar.
+pub(crate) fn same_stem(a: &str, b: &str) -> bool {
+    stem_key(a) == stem_key(b)
 }
 
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
@@ -1123,6 +1138,12 @@ impl StemOwners {
         file_path(p).is_none_or(|path| self.0.get(&stem_key(path)).is_none_or(|owner| *owner == p.id))
     }
 
+    /// For photo `p` whose stem another catalogued file shares: whether `p` owns the stem sidecar.
+    /// `None` when no other catalogued file has its stem.
+    pub(crate) fn owns_shared(&self, p: &Photo) -> Option<bool> {
+        file_path(p).and_then(|path| self.0.get(&stem_key(path))).map(|owner| *owner == p.id)
+    }
+
     /// `naming` for photo `p`, except that a stem sidecar another file owns becomes Full.
     fn naming(&self, p: &Photo, naming: SidecarNaming) -> SidecarNaming {
         match (naming, file_path(p)) {
@@ -1151,6 +1172,16 @@ impl ImportStems {
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        ImportStems::for_moves(cat, incoming, &HashSet::new())
+    }
+
+    /// [`ImportStems::for_import`] for files that move: the library's files at the paths in `leaving`
+    /// (they move away in the same batch) are no rivals at the stems the files `incoming` arrive at.
+    pub(crate) fn for_moves<'a>(
+        cat: Option<&lightcraft_catalog::Catalog>,
+        incoming: impl Iterator<Item = (&'a str, MediaKind)>,
+        leaving: &HashSet<&str>,
+    ) -> ImportStems {
         // per stem: the best of the library's files, and the best arriving file with its path
         let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
         // (the arriving paths as [`identity_of`]: a file's own record may spell them otherwise)
@@ -1166,7 +1197,8 @@ impl ImportStems {
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
-                let Some(path) = file_path(p) else { continue };
+                // (a file that leaves the stem in the same batch is not a rival either)
+                let Some(path) = file_path(p).filter(|path| !leaving.contains(*path)) else { continue };
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
                 // the arriving file's own record (a trashed photo imported again) is not a rival,
@@ -1862,6 +1894,18 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn export_rights_override_reaches_the_packet_only_when_given() {
+        let p = photo();
+        let cat = lightcraft_catalog::Catalog::new();
+        let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
+        let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
+        let plain = artist(&sidecar_packet(&p, &cat));
+        assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
     }
 
     #[test]

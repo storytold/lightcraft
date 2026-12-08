@@ -217,8 +217,8 @@ impl<'a> Padded<'a> {
         let (y1, x1) = ((ty + TILE + 3).min(self.h), (tx + TILE + 3).min(self.w));
         let (ww, hh) = (x1 - x0, y1 - y0);
         let l: Vec<f32> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| oklab(self.rgb[y * self.w + x])[0]).collect();
-        let (hi, lo) = (max_filter(&l, ww, hh, 3), max_filter(&l.iter().map(|v| -v).collect::<Vec<_>>(), ww, hh, 3));
-        (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] + lo[y * ww + x] >= EDGE))
+        let (hi, lo) = (max_filter(&l, ww, hh, 3), min_filter(&l, ww, hh, 3));
+        (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] - lo[y * ww + x] >= EDGE))
     }
 
     /// The network's input for the tile at (`ty`, `tx`): its five planes folded 2 × 2 into 20 channels.
@@ -251,7 +251,7 @@ fn band(rgb: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, u
     let lp: Vec<f32> = lab.iter().map(|p| p[0]).collect();
     let chroma: Vec<f32> = lab.iter().map(|p| (p[1] * p[1] + p[2] * p[2] + 1e-12).sqrt()).collect();
     let l_hi = max_filter(&lp, w, lrows, 3);
-    let l_lo = max_filter(&lp.iter().map(|v| -v).collect::<Vec<_>>(), w, lrows, 3);
+    let l_lo = min_filter(&lp, w, lrows, 3);
     let c_hi = max_filter(&chroma, w, lrows, 3);
     let rows = e1 - e0;
     // the guarded change, for rows e0..e1
@@ -265,7 +265,7 @@ fn band(rgb: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, u
         .into_par_iter()
         .map(|i| {
             let j = (i / w + e0 - l0) * w + i % w;
-            compose(ab[i], chroma[j], l_hi[j] + l_lo[j], c_hi[j], raw[i])
+            compose(ab[i], chroma[j], l_hi[j] - l_lo[j], c_hi[j], raw[i])
         })
         .collect();
     let moved: Vec<f32> = ab.iter().zip(&new).map(|(a, n)| f32::from(u8::from(dist(*a, *n) > 1e-4))).collect();
@@ -366,19 +366,32 @@ fn compose(ab: [f32; 2], c: f32, range: f32, c_hi: f32, raw: [f32; 3]) -> [f32; 
 
 /// The largest value within `r` pixels (a (2r + 1)² square, inside the picture) of each pixel of a `w × h` plane.
 fn max_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    square_filter(v, w, h, r, f32::NEG_INFINITY, f32::max)
+}
+
+/// The smallest value within `r` pixels (a (2r + 1)² square, inside the picture) of each pixel of a `w × h` plane.
+fn min_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    square_filter(v, w, h, r, f32::INFINITY, f32::min)
+}
+
+/// `pick` folded from `start` over the (2r + 1)² square (inside the picture) around each pixel of a `w × h` plane:
+/// along each row, then down each column of the row results, rows in parallel.
+fn square_filter(v: &[f32], w: usize, h: usize, r: usize, start: f32, pick: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    let line_len = w.max(1);
     let mut rows = vec![0f32; w * h];
-    for y in 0..h {
-        let line = &v[y * w..(y + 1) * w];
-        for x in 0..w {
-            rows[y * w + x] = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    rows.par_chunks_mut(line_len).zip(v.par_chunks(line_len)).for_each(|(out, line)| {
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(start, &pick);
         }
-    }
-    let mut out = vec![0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            out[y * w + x] = (y.saturating_sub(r)..(y + r + 1).min(h)).map(|yy| rows[yy * w + x]).fold(f32::NEG_INFINITY, f32::max);
+    });
+    let mut out = vec![start; w * h];
+    out.par_chunks_mut(line_len).enumerate().for_each(|(y, out)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
+            for (o, &v) in out.iter_mut().zip(&rows[yy * w..(yy + 1) * w]) {
+                *o = pick(*o, v);
+            }
         }
-    }
+    });
     out
 }
 
