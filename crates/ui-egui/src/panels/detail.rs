@@ -504,14 +504,17 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
     if app.renderer.is_pending(Slot::Main) || app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id) {
         return;
     }
-    let ids = app.session.visible_cloned();
     let mode = prep_mode(app);
     let prep = app.session.prep_settings();
     let ahead = prep.ahead(mode);
     // editing: the next photos are decoded and kept, ready for their edits (their view render is not
     // what is wanted, and a cached one would leave the photo undecoded)
     let develop = mode == lightcraft_engine::prep::Mode::Develop;
-    let Some(i) = ids.iter().position(|p| *p == id).filter(|_| ahead > 0) else { return };
+    if ahead == 0 {
+        return;
+    }
+    let (_, ids) = app.session.visible_shared();
+    let Some(i) = ids.iter().position(|p| *p == id) else { return };
     let mut targets = app.look_ahead.targets_n(&ids, i, ahead, BEHIND);
     if prep.scope(mode) == lightcraft_engine::prep::Scope::Marked {
         targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
@@ -1352,7 +1355,9 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let n = map.norm(q);
+            // the selector samples the photo's own pixels, so the point clicked goes back through
+            // lens and perspective correction to the pixel shown under the pointer
+            let n = map.photo_point(q);
             let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
             app.ui.tool.clear();
         }

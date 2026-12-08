@@ -17,7 +17,7 @@ pub struct CanvasMap {
 }
 
 impl CanvasMap {
-    pub(super) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
+    pub(crate) fn new(frame: &Frame, rect: Rect) -> CanvasMap {
         let k = 8.0f32;
         let (w, h) = ((rect.width() * k).round().max(1.0) as usize, (rect.height() * k).round().max(1.0) as usize);
         let to_norm = frame.out_to_norm(w, h);
@@ -37,6 +37,13 @@ impl CanvasMap {
     /// [`Self::for_mask`] for the mask `id` of `d` (none, or a new mask: on the photo).
     pub(crate) fn for_mask_id(&self, d: &lightcraft_develop::DevelopSettings, id: Option<u32>) -> CanvasMap {
         self.for_mask(id.and_then(|id| d.masks.iter().find(|m| m.id == id)).is_none_or(|m| m.on_photo))
+    }
+    /// The point of the photo itself under `p`: on the oriented photo before lens and
+    /// perspective correction, where a picker that samples the photo's own pixels looks.
+    /// [`Self::norm`] gives the point of the corrected frame, which is another pixel of the photo
+    /// wherever the warp moves pixels.
+    pub(crate) fn photo_point(&self, p: Pos2) -> Point {
+        self.for_mask(true).norm(p)
     }
     pub fn norm(&self, p: Pos2) -> Point {
         let n = self.to_norm.apply(Point::new(((p.x - self.rect.left()) * self.k) as f64, ((p.y - self.rect.top()) * self.k) as f64));
