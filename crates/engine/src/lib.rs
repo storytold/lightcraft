@@ -1626,12 +1626,9 @@ impl Session {
                     self.view_filter(self.source, &Filter::default())
                 }
             });
-            // Views whose order or photos are not the query's alone are worked out whole each time: an album in
-            // its own order, Recently Added (how far back it reaches moves with every import), Missing Photos.
-            let own_order = matches!(self.source, LibrarySource::Album(a) if self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && self.filter == Filter::default()
-                && self.catalog.album(a).is_some_and(|al| !al.is_smart()));
-            let whole = own_order || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
+            // back it reaches moves with every import) and Missing Photos.
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
@@ -1666,36 +1663,29 @@ impl Session {
                 self.library_folder = None;
                 return self.visible_unnarrowed();
             }
-            if matches!(self.source, LibrarySource::Album(_))
-                && self.sort.key == lightcraft_catalog::SortKey::CaptureDate
-                && let LibrarySource::Album(a) = self.source
-                && let Some(al) = self.catalog.album(a)
-                && !al.is_smart()
-                && self.filter == Filter::default()
-            {
-                // each photo's place looked up, not searched for (a big album sorted in O(n log n))
-                let mut place: std::collections::HashMap<PhotoId, usize> = std::collections::HashMap::with_capacity(al.photos.len());
-                for (i, id) in al.photos.iter().enumerate() {
-                    place.entry(*id).or_insert(i);
-                }
-                visible.sort_by_key(|id| place.get(id).copied().unwrap_or(usize::MAX));
-                if !self.sort.ascending {
-                    visible.reverse();
-                }
-            }
             if self.source == LibrarySource::RecentlyAdded {
                 // newest import first, whatever the sort direction (the grid groups by import day);
                 // a batch stays in file order (name, then id)
                 let cat = &self.catalog;
-                visible.sort_by(|a, b| {
-                    let key = |id: &PhotoId| cat.photo(*id).map(|p| p.imported.clone()).unwrap_or_default();
-                    let name = |id: &PhotoId| cat.photo(*id).map(|p| p.file_name.as_str());
-                    let by_name = match (name(a), name(b)) {
-                        (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    key(b).cmp(&key(a)).then(by_name).then(a.cmp(b))
+                let mut entries: Vec<_> = visible
+                    .iter()
+                    .map(|&id| {
+                        let photo = cat.photo(id);
+                        (id, photo.map_or("", |p| p.imported.as_str()), photo.map(|p| p.file_name.as_str()))
+                    })
+                    .collect();
+                entries.sort_unstable_by(|(a, date_a, name_a), (b, date_b, name_b)| {
+                    date_b
+                        .cmp(date_a)
+                        .then_with(|| match (name_a, name_b) {
+                            (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
+                            _ => std::cmp::Ordering::Equal,
+                        })
+                        .then(a.cmp(b))
                 });
+                for (id, (sorted, _, _)) in visible.iter_mut().zip(entries) {
+                    *id = sorted;
+                }
             }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked

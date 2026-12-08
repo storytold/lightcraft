@@ -156,7 +156,7 @@ impl Backend for Headless {
                 }
             }
             "app.export" => self.export(&p),
-            m if m.starts_with("ui.") || m == "app.quit" => {
+            m if needs_window(m) => {
                 Err(format!("`{m}` needs the desktop app: start `lightcraft --control 7980` and run the MCP server with `--connect`"))
             }
             other => Err(format!("unknown method `{other}`")),
@@ -170,6 +170,12 @@ impl Backend for Headless {
     fn describe(&self) -> String {
         "headless".into()
     }
+}
+
+/// Whether `method` only the desktop window can answer: the headless session refuses it. The
+/// `ui.*` methods it handles itself (`ui.render`, `ui.menu.invoke`) are not among them.
+pub(crate) fn needs_window(method: &str) -> bool {
+    (method.starts_with("ui.") && !matches!(method, "ui.render" | "ui.menu.invoke")) || method == "app.quit"
 }
 
 /// Expand folders (recursively, sorted; bounded, see `lightcraft_engine::walk`) into photo files
