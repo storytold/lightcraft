@@ -7,18 +7,50 @@
 #![deny(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use lightcraft_engine::Session;
+mod library;
+mod native;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use lightcraft_ui_egui::{LightcraftApp, Services};
 
-struct PhotoLightHost(LightcraftApp);
+struct PhotoLightHost {
+    app: LightcraftApp,
+    accepts_drops: bool,
+}
+
+/// A file iPadOS dropped on the app, in the form egui's own drops take.
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn services() -> Services {
+    Services {
+        picker: Some(Box::new(native::pick)),
+        write: Some(Box::new(native::save_export)),
+        write_shared: Some(Arc::new(native::save_export)),
+        ..Services::default()
+    }
+}
 
 impl eframe::App for PhotoLightHost {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.0.logic(ctx);
+        self.app.logic(ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.0.raw_input_hook(ctx, raw);
+        raw.dropped_files.extend(native::take_dropped().into_iter().map(|path| Arc::new(Dropped(path)) as egui::DroppedFileHandle));
+        self.app.raw_input_hook(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -27,12 +59,15 @@ impl eframe::App for PhotoLightHost {
         ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
         let safe_area = ui.ctx().content_rect();
         let mut safe_ui = ui.new_child(egui::UiBuilder::new().max_rect(safe_area));
-        self.0.ui(&mut safe_ui);
+        self.app.ui(&mut safe_ui);
+        if !self.accepts_drops {
+            self.accepts_drops = native::attach_drop();
+        }
     }
 
     fn on_exit(&mut self) {
-        let _ = self.0.shutdown(std::time::Duration::from_secs(2));
-        let _ = self.0.session.close_library();
+        let _ = self.app.shutdown(std::time::Duration::from_secs(2));
+        let _ = self.app.session.close_library();
     }
 }
 
@@ -45,9 +80,7 @@ impl eframe::App for PhotoLightHost {
 pub extern "C" fn start_winit_app() {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PhotoLight")
-            .with_inner_size([1024.0, 768.0]),
+        viewport: egui::ViewportBuilder::default().with_title("PhotoLight").with_inner_size([1024.0, 768.0]),
         ..Default::default()
     };
 
@@ -61,9 +94,12 @@ pub extern "C" fn start_winit_app() {
                 use winit::platform::ios::WindowExtIOS as _;
                 window.set_prefers_status_bar_hidden(true);
             }
-            let app = LightcraftApp::new(Session::new(), Services::default());
+            native::set_context(cc.egui_ctx.clone());
+            let (session, problem) = library::open();
+            let mut app = LightcraftApp::new(session, services());
+            app.library_problem = problem;
             app.try_install_framework(&cc.egui_ctx)?;
-            Ok(Box::new(PhotoLightHost(app)))
+            Ok(Box::new(PhotoLightHost { app, accepts_drops: false }))
         }),
     );
 

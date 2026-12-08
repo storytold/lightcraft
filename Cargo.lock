@@ -5984,9 +5984,11 @@ version = "0.22.0"
 dependencies = [
  "eframe",
  "egui",
+ "lightcraft-catalog",
  "lightcraft-engine",
  "lightcraft-ui-egui",
  "log",
+ "serde_json",
  "winit",
 ]
 

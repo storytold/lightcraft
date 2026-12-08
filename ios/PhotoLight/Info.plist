@@ -35,6 +35,12 @@
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>PhotoLight loads the originals of the photos you choose and saves exports to the PhotoLight Exports album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>PhotoLight saves your exported photos to Photos.</string>
+    <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+    <true/>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>
