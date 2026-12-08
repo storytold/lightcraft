@@ -2453,9 +2453,13 @@ fn lossy_dng_export_scales_and_shrinks() {
         result.bytes
     };
     let lossless = export(json!({"format": "dng"}));
-    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": 16}));
+    let original = lightcraft_raw::decode(&lossless).unwrap();
+    let long_edge = original.width.max(original.height) / 2;
+    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": long_edge}));
     let raw = lightcraft_raw::decode(&lossy).unwrap();
-    assert_eq!((raw.cpp, raw.cfa.is_none(), raw.width, raw.height), (3, true, 16, 12));
+    assert_eq!((raw.cpp, raw.cfa.is_none()), (3, true));
+    assert_eq!(raw.width.max(raw.height), long_edge);
+    assert_eq!(raw.width * original.height, raw.height * original.width);
     assert_eq!(raw.color.as_shot_neutral, Some([0.5, 1.0, 0.7]));
     assert!(lossy.len() < lossless.len(), "{} vs {}", lossy.len(), lossless.len());
     let _ = std::fs::remove_dir_all(&src);
