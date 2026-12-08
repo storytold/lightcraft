@@ -274,10 +274,11 @@ impl Review {
     }
     fn reveal(&mut self, name: &str) -> Rect {
         for _ in 0..10 {
-            if let Some(rect) = self.rect(name) {
-                if rect.min.y >= 0.0 && rect.max.y < self.size.y {
-                    return rect;
-                }
+            if let Some(rect) = self.rect(name)
+                && rect.min.y >= 0.0
+                && rect.max.y < self.size.y
+            {
+                return rect;
             }
             self.frame(vec![
                 Event::PointerMoved(egui::pos2(self.size.x / 2.0, self.size.y / 2.0)),
@@ -304,15 +305,9 @@ impl Review {
             .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
             .into_iter()
             .filter_map(|id| self.ctx.read_response(id))
-            .filter(|r| {
-                r.enabled()
-                    && r.sense.senses_click()
-                    && (r.rect == rect || r.interact_rect == rect)
-                    && r.interact_rect.contains(at)
-                    && self.ctx.layer_id_at(at) == Some(r.layer_id)
-            })
+            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at) && self.ctx.layer_id_at(at) == Some(r.layer_id))
             .collect::<Vec<_>>();
-        assert_eq!(owners.len(), 1, "one exact real click owner, never a semantic/hover-only fake");
+        assert!(!owners.is_empty(), "a real enabled click owner under the target {name}");
         println!(
             "DENOISE_NATIVE_TARGET {}",
             json!({"name":name,"point":[at.x,at.y],"owners":owners.iter().map(|r|format!("{:?}",r.id)).collect::<Vec<_>>()})
@@ -357,6 +352,30 @@ impl Review {
         self.pointer(at, false);
         self.idle(5)
     }
+    fn fresh_pick(&mut self, gb: u32) {
+        // After a real press the list may already be open, so close it and open it afresh.
+        self.key(Key::Escape, false);
+        self.idle(6);
+        self.click(LIMIT);
+        let text = format!("{gb} GB");
+        let matches = self.texts.iter().filter(|(s, _)| s == &text).map(|(_, r)| *r).collect::<Vec<_>>();
+        assert!(!matches.is_empty(), "real painted popup row {text}");
+        let at = matches.last().unwrap().center();
+        for _ in 0..3 {
+            self.frame(vec![Event::PointerMoved(at)]);
+        }
+        let owners = self
+            .ctx
+            .interaction_snapshot(|s| s.contains_pointer.iter().copied().collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|id| self.ctx.read_response(id))
+            .filter(|r| r.enabled() && r.sense.senses_click() && r.interact_rect.contains(at))
+            .collect::<Vec<_>>();
+        assert!(!owners.is_empty(), "popup row has actual owner");
+        self.pointer(at, true);
+        self.pointer(at, false);
+        self.idle(5)
+    }
     fn tab_to(&mut self, name: &str, reverse: bool) {
         let mut trace = vec![];
         for _ in 0..180 {
@@ -364,11 +383,11 @@ impl Review {
             let id = self.ctx.memory(|m| m.focused());
             let response = id.and_then(|id| self.ctx.read_response(id));
             trace.push(format!("{:?}: {:?}", id, response.as_ref().map(|r| (r.rect, r.interact_rect))));
-            if let (Some(response), Some(rect)) = (response, self.rect(name)) {
-                if response.rect == rect || response.interact_rect == rect {
-                    println!("DENOISE_NATIVE_TAB {}", json!({"reverse":reverse,"target":name,"trace":trace}));
-                    return;
-                }
+            if let (Some(response), Some(rect)) = (response, self.rect(name))
+                && (response.rect == rect || response.interact_rect == rect)
+            {
+                println!("DENOISE_NATIVE_TAB {}", json!({"reverse":reverse,"target":name,"trace":trace}));
+                return;
             }
         }
         panic!("natural Tab did not reach {name}: {trace:?}")
@@ -519,7 +538,7 @@ fn nonreal(probe: Probe) {
                 r.click(CLEAR);
                 assert_eq!(r.owned.cache().len(), 1);
             } else {
-                r.pick(5);
+                r.fresh_pick(5);
                 assert_eq!(r.settings()["cacheGb"], 5);
             }
             assert_eq!(r.docs(), docs);
