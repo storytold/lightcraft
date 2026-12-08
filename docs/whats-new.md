@@ -9,6 +9,28 @@
 
 ## Unreleased
 
+### Rights metadata per export
+- Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
+  terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
+  library (issue #5067). An Original export leaves the copied file's embedded metadata as it is and writes the
+  override only to its XMP sidecar. The creator also feeds the `{creator}` file-name token, and a TIFF
+  carries the override in its XMP only, not in the Artist and Copyright tags.
+
+### A second 6, 7, 8 or 9 takes the colour label off
+- Pressing a colour label key again takes the label off, as in Lightroom: 6 on a red photo clears its label. Photo
+  ▸ Set Color Label does the same for the colour the photo has. With several photos selected, the active photo
+  decides, as the Info panel's colour circles do. Shift+6 to Shift+9 still set the label and go on (issue #3081).
+
+### Delete in Recently Deleted deletes permanently
+- In Recently Deleted, the Delete key deletes the selected photos permanently, as Photo ▸ Delete Permanently does.
+  It used to ask to move them to Recently Deleted, where they already were, and then do nothing. The files stay on
+  disk, and Undo brings the photos back (issue #4425).
+
+### Albums sort by capture date again
+- An album sorted by Capture Date, with no filter on, listed its photos in the order they were added to the album, and
+  descending only reversed that. It now lists them by capture date, as All Photos, folders and smart albums do
+  (issues #4411 and #5143).
+
 ### AI agents in the open window
 - While the open LightCraft window accepts agents, an AI app's plain `lightcraft-cli mcp` works in it by itself: no
   port, token or flag to configure. A window started with `--control PORT` keeps that port open for the whole run,
@@ -44,6 +66,16 @@
 - The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
   library, older versions refuse it, as with every format change.
 
+### Renaming one photo of a pair no longer gives it the other's metadata
+- When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
+  `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
+  to. A photo whose same-named sibling is not in the library still copies the shared sidecar, leaving the sibling's. Renaming or
+  moving the other photo used to put a copy of that sidecar under its new name, and renaming the owner left a copy
+  behind; either way one photo later read the other's rating, metadata and edits. Undo and redo do the same
+  (issue #4713). Renaming a photo to a name whose shared sidecar another photo in the library comes first for (a raw
+  of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
+  in that photo's sidecar.
+
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
   `--no-update-check` to skip it for one launch. **Help ▸ Check for Updates…** still checks on request.
@@ -77,13 +109,29 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The White Balance Selector picks the spot you click on a corrected photo
+- With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
+  one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
+  strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
 ## 2026-12-01
+
+### LUT profiles move with their library
+- A library moved or restored to another folder lost its imported LUT profiles without a word: they were still listed
+  and set on their photos, but every render came out as if no profile were set. They are now found in the moved
+  library's Profiles folder, as camera profiles already were. A LUT profile whose file is gone stays in the list, and
+  choosing it says the file is missing instead of quietly rendering with no profile (#4902).
 
 ### A new preset no longer takes another preset's place
 - Create Preset could give a new preset the id of one already in the list once a preset had been deleted. The two
   then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
   of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
   second under a new id (#4903).
+
+### Print shows the photo with its latest edits
+- The Print dialog's page could show a photo as it was before its latest edits, for example still in colour after
+  switching it to black and white in Develop, when no grid or filmstrip had shown the photo since. The page now
+  updates each photo to its current edits, as the grid does; the printed PDF was already right (#4849).
 
 ## 2026-10-31
 
@@ -100,6 +148,10 @@
   could only select three stars and up (#3311).
 
 ## 0.22.0 (2026-11-28)
+
+### Brush Density
+- The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
+  many times you paint over it (issue #4005). Effect presets carry it with the other brush settings.
 
 ### Scripted imports say what they skipped
 - `library.import` now reports what its folder walk left out, `skipped: {unreadable, unsupported}`, as
@@ -153,6 +205,14 @@
 
 ### Export subfolder variables
 - The Export dialog's Subfolder field now supports `{album}` (active album name sanitized for filesystem safety, empty outside an album view), `{date}` (batch export date in `YYYYMMDD`, local time), and `{hour}` (batch export time in `HHMM`, local time). An **Insert…** dropdown next to the field inserts tokens at the cursor. Tokens are stored in presets and expanded at export time, so the same preset produces dated subfolders on every use.
+
+### Edit in Other Editor works again on a photo whose copy was never changed
+- Running Edit in Other Editor a second time on a photo, with its first copy left as LightCraft rendered it (the editor
+  didn't open, or was closed without saving), failed with "invalid parameters for `photo.editExternal`", never opened
+  the editor, and left another full-size `-Edit-N.tif` on disk each time. The render is the same bytes as the existing
+  copy, so the library skipped it as a duplicate. The editor now opens that existing copy, and the file just written
+  is removed.
+
 ### Heal meets its surroundings (process 14)
 - A healed spot is now pinned to the photo around its edge: on a gradient (a sky, a shaded wall, a cheek) it no
   longer leaves a faint disc or ring, and a dark line a few pixels or more beyond the spot's edge no longer smudges
@@ -302,6 +362,12 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### The targeted-adjustment button is a plain ring with a dot
+- The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance
+  tabs) drew a ring with a pair of arrows jammed against it, which looked like one blob and sat off-centre in its
+  button. It is now a ring with a dot, centred, as the tool looks in Lightroom Classic. The tooltip and the message
+  shown when the tool is on still say to drag up or down on the photo.
 
 ## 2026-11-02
 

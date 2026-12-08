@@ -866,11 +866,21 @@ fn fire_rating_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> boo
     } else if matches!(f, "photo.decreaseRating" | "photo.increaseRating" | "photo.clearLabel") {
         cull(app, f, json!({}), false);
     } else if let Some(l) = f.strip_prefix("label:") {
+        let l = toggled_label(app, l);
         cull(app, "photo.label", json!({"label": l}), false);
     } else {
         return false;
     }
     true
+}
+
+/// The label a colour label key (6-9) or Photo ▸ Set Color Label item gives: `none` when the active
+/// photo has that label already, so a second press takes it off, as in Lightroom and as the Info
+/// panel's colour circles do (issue #3081); else `label`.
+pub(crate) fn toggled_label(app: &LightcraftApp, label: &str) -> String {
+    let s = &app.session;
+    let current = s.active().and_then(|id| s.catalog.photo(id)).and_then(|p| p.label);
+    if current.is_some() && current == lightcraft_catalog::ColorLabel::parse(label) { "none".to_string() } else { label.to_string() }
 }
 
 /// The keys of a grid or of Compare / Survey that move the active photo or the selection; whether `f` was one.
@@ -977,9 +987,30 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         R::RedEye => return true,
         _ => {}
     }
+    // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
+    // Delete Permanently does in their place (issue #4425)
+    if let Some(ids) = trashed_selection(app) {
+        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
+            app.toast(ctx, e);
+        }
+        return true;
+    }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
     // stay in the library and their folder (issue #1805)
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
+}
+
+/// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
+/// selection kept from another view, or one that adds a photo of the library to the deleted ones,
+/// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
+/// a photo that is not there permanently.
+fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
+        && !ids.is_empty()
+        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    trashed.then(|| ids.iter().map(|id| id.0).collect())
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted
