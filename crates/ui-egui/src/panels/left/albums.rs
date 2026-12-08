@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 
-use super::rows::{
-    AlbumDrag, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list, submenu,
-    tree_inside, tree_open,
-};
+use super::rows::{AlbumDrag, MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, side_list, submenu};
 use super::{Album, AlbumId, Align2, LibrarySource, LightcraftApp, Rect, Tokens, json, pos2, register, vec2};
+use crate::tree_state::{AlbumScope, Branch, Said};
 
 /// How far each level of the albums' tree steps in, for the line that shows where a dragged album
 /// would go.
@@ -23,7 +21,8 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     }
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
+    let scope = AlbumScope::for_session(&app.session);
+    flatten(app, ui, &scope, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
@@ -31,18 +30,18 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     for event in &out.events {
         match event {
             SideEvent::Open { key, open } => {
-                if let Some(open_id) = meta.get(key).and_then(|m| m.open_id) {
+                if let Some(branch) = meta.get(key).and_then(|m| m.branch.as_ref()) {
                     // Alt-click opens or folds every album inside this folder, and says so once for all of them
                     let all = ui.input(|i| i.modifiers.alt);
-                    set_tree_open_with(ui, open_id, *open, all);
+                    app.ui.sidebar_trees.set_with(branch, *open, all);
                 }
             }
             SideEvent::Activate(key) => {
                 let Some(m) = meta.get(key) else { continue };
                 if m.album.folder {
                     // a folder is no source, so its row folds it too; the triangle is the same click, aimed
-                    if let Some(open_id) = m.open_id {
-                        set_tree_open(ui, open_id, !m.open);
+                    if let Some(branch) = &m.branch {
+                        app.ui.sidebar_trees.set(branch, !m.open);
                     }
                 } else {
                     let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
@@ -64,10 +63,10 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     for row in &out.shown {
         let Some(m) = meta.get(&row.key) else { continue };
         let mut open = m.open;
-        if album_drag_over(app, ui, row.rect, &m.album, m.open_id.map(|_| &mut open), m.depth)
-            && let Some(open_id) = m.open_id
+        if album_drag_over(app, ui, row.rect, &m.album, m.branch.as_ref().map(|_| &mut open), m.depth)
+            && let Some(branch) = &m.branch
         {
-            set_tree_open(ui, open_id, true);
+            app.ui.sidebar_trees.show(branch);
         }
         if m.album.folder {
             refuse_photos(
@@ -104,7 +103,7 @@ struct Meta {
     album: Album,
     depth: usize,
     /// A folder with something inside it: its open state (the triangle's), and where that is kept.
-    open_id: Option<egui::Id>,
+    branch: Option<Branch>,
     open: bool,
     /// A smart album whose rules no longer check.
     problems: bool,
@@ -116,6 +115,7 @@ struct Meta {
 fn flatten(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
+    scope: &AlbumScope,
     all: &AlbumKids,
     parent: Option<AlbumId>,
     depth: usize,
@@ -131,13 +131,13 @@ fn flatten(
     let Some(kids) = all.get(&parent) else { return };
     for a in kids {
         if a.folder {
-            let open_id = egui::Id::unique(("folder-open", a.id.0));
-            let mut open = tree_open(ui, open_id, true, above);
+            let branch = scope.branch(a.id.0);
+            let mut open = app.ui.sidebar_trees.open(&branch, above);
             // what an Alt-click on the folder's triangle said of the albums inside it
-            let inside = tree_inside(ui, open_id, above);
+            let inside = app.ui.sidebar_trees.inside(&branch, above);
             if open_to.contains(&a.id) && !open {
                 open = true;
-                set_tree_open(ui, open_id, true);
+                app.ui.sidebar_trees.show(&branch);
             }
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
             let id = format!("folder:{}", a.id.0);
@@ -146,9 +146,9 @@ fn flatten(
                 row = row.group(open, format!("albumToggle:{}", a.id.0));
             }
             rows.push(row);
-            meta.insert(id, Meta { album: a.clone(), depth, open_id: has_children.then_some(open_id), open, problems: false });
+            meta.insert(id, Meta { album: a.clone(), depth, branch: has_children.then_some(branch), open, problems: false });
             if open && has_children {
-                flatten(app, ui, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
+                flatten(app, ui, scope, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
             }
         } else {
             let icon = if a.is_smart() { "sparkles" } else { "bookmark" };
@@ -184,7 +184,7 @@ fn flatten(
                 row = row.tip(tip);
             }
             rows.push(row);
-            meta.insert(id, Meta { album: a.clone(), depth, open_id: None, open: false, problems: !problems.is_empty() });
+            meta.insert(id, Meta { album: a.clone(), depth, branch: None, open: false, problems: !problems.is_empty() });
         }
     }
 }

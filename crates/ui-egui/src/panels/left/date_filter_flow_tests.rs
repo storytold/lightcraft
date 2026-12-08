@@ -102,7 +102,13 @@ fn document_core(app: &LightcraftApp) -> Value {
         "slideOverlays":s.slide_overlays,"slideTitles":s.slide_titles,"holdView":s.hold_view})
 }
 fn document(app: &LightcraftApp) -> Value {
-    json!({"core":document_core(app),"ui":app.ui})
+    let mut ui = json!(app.ui);
+    // The fixture guards this one expected disclosure effect separately with its own oracle.
+    ui.as_object_mut().unwrap().remove("sidebarTrees");
+    json!({"core":document_core(app),"ui":ui})
+}
+fn saved_disclosures(app: &LightcraftApp) -> Value {
+    json!(app.ui.sidebar_trees)
 }
 fn action(key: &str) -> String {
     format!("source:date:{key}")
@@ -130,6 +136,8 @@ struct Fixture {
     previous_locale: crate::i18n::Locale,
     expected_open: std::collections::BTreeSet<String>,
     pending_open: Option<std::collections::BTreeSet<String>>,
+    expected_saved: Vec<(String, bool)>,
+    pending_saved: Option<Vec<(String, bool)>>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -167,6 +175,8 @@ impl Fixture {
             previous_locale,
             expected_open: Default::default(),
             pending_open: None,
+            expected_saved: Vec::new(),
+            pending_saved: None,
         };
         f.settle();
         f
@@ -263,6 +273,12 @@ impl Fixture {
         assert!(
             opened == self.expected_open || self.pending_open.as_ref() == Some(&opened),
             "exact app-owned expansion state; trace={:#?}",
+            self.trace
+        );
+        let saved = saved_disclosures(&self.app);
+        assert!(
+            saved == json!(self.expected_saved) || self.pending_saved.as_ref().is_some_and(|expected| saved == json!(expected)),
+            "exact saved sidebar choices; actual={saved}; trace={:#?}",
             self.trace
         );
         self.safe();
@@ -377,22 +393,40 @@ impl Fixture {
         GROUPS
             .iter()
             .filter(|key| {
-                use super::super::rows::{tree_inside_at, tree_open_at};
-                let above = key.split_once('-').and_then(|(year, _)| tree_inside_at(&self.ctx, date_open_id(year), None));
-                tree_open_at(&self.ctx, date_open_id(key), false, above)
+                let trees = &self.app.ui.sidebar_trees;
+                let above = key.split_once('-').and_then(|(year, _)| trees.inside(&Branch::date(year), None));
+                trees.open(&Branch::date(key), above)
             })
             .map(|key| key.to_string())
             .collect()
     }
-    fn toggle(&mut self, key: &str) {
+    fn arm_disclosure(&mut self, key: &str, open: bool) {
         let mut expected = self.expected_open.clone();
-        if !expected.remove(key) {
+        if open {
             expected.insert(key.into());
+        } else {
+            expected.remove(key);
         }
         self.pending_open = Some(expected);
+        // Independent expected serialized state: only this row is written, at the end.
+        let key = format!("date:{key}");
+        let mut saved = self.expected_saved.clone();
+        saved.retain(|(row, _)| row != &key);
+        saved.push((key, open));
+        self.pending_saved = Some(saved);
+    }
+    fn accept_disclosure(&mut self) {
+        let expected = self.pending_open.take().unwrap();
+        let saved = self.pending_saved.take().unwrap();
+        assert_eq!(self.opened(), expected);
+        assert_eq!(saved_disclosures(&self.app), json!(saved));
+        self.expected_open = expected;
+        self.expected_saved = saved;
+    }
+    fn toggle(&mut self, key: &str) {
+        self.arm_disclosure(key, !self.expected_open.contains(key));
         self.click(&format!("dateToggle:{key}"));
-        assert_eq!(self.opened(), self.pending_open.take().unwrap());
-        self.expected_open = self.opened();
+        self.accept_disclosure();
         self.settle();
     }
     fn arm_date(&mut self, key: &str) {
@@ -418,6 +452,8 @@ impl Drop for Fixture {
         if !std::thread::panicking() {
             self.safe();
             assert_eq!(document(&self.app), self.baseline);
+            assert_eq!(self.opened(), self.expected_open);
+            assert_eq!(saved_disclosures(&self.app), json!(self.expected_saved));
         }
         crate::i18n::set_language(self.previous_locale);
     }
@@ -483,6 +519,17 @@ fn date_day_filter_uses_original_command_and_exact_photo_identity() {
     assert_eq!(f.app.session.filter.date.as_deref(), Some("2026-03-14"));
 }
 #[test]
+#[should_panic(expected = "exact saved sidebar choices")]
+fn date_oracle_rejects_an_unarmed_saved_write_without_an_open_change() {
+    let mut f = Fixture::new();
+    // The year starts folded. An unauthorized saved "folded" entry changes only persistence,
+    // so the ordinary open-state and protected document checks cannot catch it.
+    f.app.ui.sidebar_trees.set(&Branch::date("2026"), false);
+    assert!(f.opened().is_empty());
+    f.frame(vec![]);
+}
+
+#[test]
 fn date_selected_prefix_clears_without_gratuitous_source_reset() {
     let mut f = Fixture::new();
     f.run_both("library.source", json!({"kind":"album","id":2}));
@@ -536,22 +583,16 @@ fn date_natural_tab_enter_activates_actual_first_year() {
 fn date_natural_tree_arrows_expand_descend_collapse_and_activate() {
     let mut f = Fixture::new();
     f.enter_dates();
-    let mut expected = f.expected_open.clone();
-    expected.insert("2026".into());
-    f.pending_open = Some(expected);
+    f.arm_disclosure("2026", true);
     f.key(Key::ArrowRight);
-    assert_eq!(f.opened(), f.pending_open.take().unwrap());
-    f.expected_open = f.opened();
+    f.accept_disclosure();
     f.key(Key::ArrowDown);
     assert!(f.focused(&action("2026-04")), "natural next month identity; trace={:#?}", f.trace);
     f.key(Key::ArrowDown);
     assert!(f.focused(&action("2026-03")), "second month identity; trace={:#?}", f.trace);
-    let mut expected = f.expected_open.clone();
-    expected.insert("2026-03".into());
-    f.pending_open = Some(expected);
+    f.arm_disclosure("2026-03", true);
     f.key(Key::ArrowRight);
-    assert_eq!(f.opened(), f.pending_open.take().unwrap());
-    f.expected_open = f.opened();
+    f.accept_disclosure();
     f.key(Key::ArrowDown);
     assert!(f.focused(&action("2026-03-15")), "newest first actual day; trace={:#?}", f.trace);
     f.arm_date("2026-03-15");
@@ -560,12 +601,9 @@ fn date_natural_tree_arrows_expand_descend_collapse_and_activate() {
     assert_eq!(f.visible(), [102].into_iter().collect());
     f.key(Key::ArrowLeft);
     assert!(f.focused(&action("2026-03")), "back reaches actual parent; trace={:#?}", f.trace);
-    let mut expected = f.expected_open.clone();
-    expected.remove("2026-03");
-    f.pending_open = Some(expected);
+    f.arm_disclosure("2026-03", false);
     f.key(Key::ArrowLeft);
-    assert_eq!(f.opened(), f.pending_open.take().unwrap());
-    f.expected_open = f.opened();
+    f.accept_disclosure();
     f.key(Key::Escape);
 }
 #[test]
@@ -752,7 +790,7 @@ fn an_expanded_by_date_tree_keeps_showing_past_the_size_guard() {
                 if tick == 0 {
                     // Open every year and its months using the same instruction as an Option-click.
                     for group in &groups {
-                        set_tree_open_with(ui, date_open_id(&group.year), true, true);
+                        app.ui.sidebar_trees.set_with(&Branch::date(&group.year), true, true);
                     }
                 }
                 draw_section(&mut app, ui);

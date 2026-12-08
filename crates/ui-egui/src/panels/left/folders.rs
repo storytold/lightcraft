@@ -2,23 +2,20 @@ use std::collections::HashMap;
 
 use super::albums::pointer_over_row;
 use super::local::same_folder;
-use super::rows::{
-    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
-    submenu, tree_inside, tree_open,
-};
+use super::rows::{LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, SideEvent, SideRow, SideSpec, entry, host_menu, rule, side_list, submenu};
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
+use crate::tree_state::{Branch, Said, TreeState};
 
 /// What a Folders row stands for, by the row's key.
 struct Meta<'a> {
     node: &'a FolderNode,
-    open_id: egui::Id,
+    branch: Branch,
     open: bool,
 }
 
 /// The rows of `nodes` and, for the open ones, of the folders inside them.
 fn flatten<'a>(
     app: &LightcraftApp,
-    ui: &egui::Ui,
     nodes: &'a [FolderNode],
     depth: usize,
     rows: &mut Vec<SideRow>,
@@ -26,14 +23,9 @@ fn flatten<'a>(
     above: Option<Said>,
 ) {
     for n in nodes {
-        let key = lightcraft_catalog::query::folder_key(&n.path);
-        let open_id = egui::Id::unique(("libfolder-open", key));
-        // a disk starts open, and so does a folder that holds nothing itself and leads to one
-        // folder (`Users` → `me`): the first row where the library branches is what you look for
-        let leads_on = n.own == 0 && n.children.len() == 1;
-        let open = tree_open(ui, open_id, n.volume || leads_on, above);
-        // what an Alt-click on this row's triangle said of the folders inside it
-        let inside = tree_inside(ui, open_id, above);
+        let branch = folder_branch(n);
+        let open = app.ui.sidebar_trees.open(&branch, above);
+        let inside = app.ui.sidebar_trees.inside(&branch, above);
         // a row whose path would cover other disks' photos too only opens and closes
         let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
         let id = format!("libfolder:{}", n.path);
@@ -53,9 +45,9 @@ fn flatten<'a>(
             row = row.group(open, format!("libraryFolderToggle:{}", n.path));
         }
         rows.push(row);
-        meta.insert(id, Meta { node: n, open_id, open });
+        meta.insert(id, Meta { node: n, branch, open });
         if open && !n.children.is_empty() && depth < MAX_DEPTH {
-            flatten(app, ui, &n.children, depth + 1, rows, meta, inside);
+            flatten(app, &n.children, depth + 1, rows, meta, inside);
         }
     }
 }
@@ -63,7 +55,7 @@ fn flatten<'a>(
 pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[FolderNode]) {
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, nodes, 0, &mut rows, &mut meta, None);
+    flatten(app, nodes, 0, &mut rows, &mut meta, None);
     let selected = meta
         .iter()
         .find(|(_, m)| {
@@ -81,7 +73,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
                 if let Some(m) = meta.get(key) {
                     // Imported folders are already in the catalog, so Alt-click opens or folds the whole branch.
                     let all = ui.input(|i| i.modifiers.alt);
-                    set_tree_open_with(ui, m.open_id, *open, all);
+                    app.ui.sidebar_trees.set_with(&m.branch, *open, all);
                 }
             }
             SideEvent::Activate(key) => {
@@ -90,7 +82,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
                     // a source like an album or a Local folder: it replaces what the grid showed
                     let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": m.node.path}));
                 } else {
-                    set_tree_open(ui, m.open_id, !m.open);
+                    app.ui.sidebar_trees.set(&m.branch, !m.open);
                 }
             }
             SideEvent::Menu { key, at } => {
@@ -104,7 +96,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     if app.ui.dragging_photos.is_some() {
         for row in &out.shown {
             if let Some(m) = meta.get(&row.key) {
-                folder_drop_target(app, ui, row.rect, m.node, m.open_id, &mut m.open.clone());
+                folder_drop_target(app, ui, row.rect, m.node, &m.branch, m.open);
             }
         }
     }
@@ -120,28 +112,81 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
 // folder: its photos and those of the folders inside it fill the grid. The triangle opens a
 // level. Only folders holding imported photos are listed; every folder on disk is under Local.
 
+/// What the library had the grid show when it was opened (as the app starts, or by Open
+/// Library): a Local folder, a folder of the library, each for as long as the grid still shows
+/// it. That is no choice of now: the trees are as they were left, so showing where the grid is
+/// opens only the rows nobody left folded ([`TreeState::show_unless_left`]). Once what is shown
+/// changes, the rows above it open whatever was said of them, as they always have.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct AsOpened {
+    /// Which opening of a library this is of ([`lightcraft_engine::Session::library_generation`]).
+    library: u64,
+    pub(super) local: Option<String>,
+    folder: Option<String>,
+}
+
+const AS_OPENED: &str = "sidebar-shown-as-opened";
+
+/// Follows what the grid shows, every frame and whether the sidebar is drawn or not, so that a
+/// folder chosen while it is hidden is known for a choice when it is shown again.
+pub(crate) fn follow_shown(app: &LightcraftApp, ctx: &egui::Context) {
+    let library = app.session.library_generation();
+    let local = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path.as_str());
+    let folder = app.session.library_folder.as_deref().filter(|_| app.session.source == LibrarySource::LibraryFolder);
+    let id = egui::Id::unique(AS_OPENED);
+    ctx.data_mut(|d| {
+        let as_opened =
+            d.get_temp_mut_or_insert_with(id, || AsOpened { library, local: local.map(str::to_owned), folder: folder.map(str::to_owned) });
+        if as_opened.library != library {
+            *as_opened = AsOpened { library, local: local.map(str::to_owned), folder: folder.map(str::to_owned) };
+        } else {
+            // Returning to a source after leaving it is an explicit choice, not another restore.
+            if as_opened.local.as_deref() != local {
+                as_opened.local = None;
+            }
+            if as_opened.folder.as_deref() != folder {
+                as_opened.folder = None;
+            }
+        }
+    });
+}
+
+pub(super) fn as_opened(ctx: &egui::Context) -> AsOpened {
+    ctx.data(|d| d.get_temp::<AsOpened>(egui::Id::unique(AS_OPENED))).unwrap_or_default()
+}
+
 /// Whenever the shown folder changes (a click, an agent, a rename or its undo), open the rows
 /// above it so it is on screen; folding one by hand afterwards sticks until the choice changes.
-pub(super) fn reveal_chosen(app: &LightcraftApp, ui: &egui::Ui, tree: &[FolderNode]) {
+pub(super) fn reveal_chosen(app: &mut LightcraftApp, ui: &egui::Ui, tree: &[FolderNode], forced: bool) {
     let shown = app.session.library_folder.clone().filter(|_| app.session.source == LibrarySource::LibraryFolder);
+    let as_left = !forced && shown.is_some() && shown == as_opened(ui.ctx()).folder;
     let chosen = shown.filter(|c| !lightcraft_catalog::query::folder_key(c).is_empty());
     let seen = egui::Id::unique(LIBFOLDER_REVEALED);
     let now = chosen.as_deref().map(lightcraft_catalog::query::folder_key);
-    if ui.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
+    if ui.data(|d| d.get_temp::<(u64, Option<String>)>(seen)) == Some((app.session.library_generation(), now.clone())) && !forced {
         return;
     }
-    ui.data_mut(|d| d.insert_temp(seen, now));
+    ui.data_mut(|d| d.insert_temp(seen, (app.session.library_generation(), now)));
     let Some(chosen) = chosen else { return };
-    fn open_above(ui: &egui::Ui, nodes: &[FolderNode], chosen: &str) {
+    fn open_above(trees: &mut TreeState, nodes: &[FolderNode], chosen: &str, as_left: bool) {
         for n in nodes {
             if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
-                let key = lightcraft_catalog::query::folder_key(&n.path);
-                set_tree_open(ui, egui::Id::unique(("libfolder-open", key)), true);
-                open_above(ui, &n.children, chosen);
+                let branch = folder_branch(n);
+                if as_left {
+                    trees.show_unless_left(&branch);
+                } else {
+                    trees.show(&branch);
+                }
+                open_above(trees, &n.children, chosen, as_left);
             }
         }
     }
-    open_above(ui, tree, &chosen);
+    open_above(&mut app.ui.sidebar_trees, tree, &chosen, as_left);
+}
+
+/// Start disks and single-child passthrough folders open, as before.
+fn folder_branch(node: &FolderNode) -> Branch {
+    Branch::folder(&lightcraft_catalog::query::folder_key(&node.path), node.volume || (node.own == 0 && node.children.len() == 1))
 }
 
 /// The Folders row that stands for folder `dir`, however it is spelled. `None` when no row is that
@@ -183,13 +228,15 @@ fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], folder: &s
 /// they will go, as the same gesture onto an album only adds them to it. Held over a closed row,
 /// it opens. Photos that can't go there leave it dark (a row covering several disks; Local photos,
 /// not in the library) and a release says why; photos already there say so.
-fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
+fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n: &FolderNode, branch: &Branch, open: bool) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
     if !pointer_over_row(ui, rect) {
         return;
     }
-    spring_open(ui, n, open_id, open);
+    if spring_open(ui, n, open) {
+        app.ui.sidebar_trees.show(branch);
+    }
     // (the label, the confirmation and the toast say which folder when another row has the name)
     let name = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), &n.path);
     let photos: Vec<_> = ids.iter().filter_map(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id))).collect();
@@ -240,9 +287,9 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n:
 /// Photos dragged over the closed row `n` for [`SPRING_OPEN_SECONDS`] open it (a row with folders
 /// inside it). Restarts on each row the pointer comes to, and when it comes back to one after
 /// leaving it (or after another drag).
-fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
-    if *open || n.children.is_empty() {
-        return;
+fn spring_open(ui: &egui::Ui, n: &FolderNode, open: bool) -> bool {
+    if open || n.children.is_empty() {
+        return false;
     }
     let key = egui::Id::unique("folder-spring-open");
     let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
@@ -253,13 +300,12 @@ fn spring_open(ui: &egui::Ui, n: &FolderNode, open_id: egui::Id, open: &mut bool
     };
     ui.data_mut(|d| d.insert_temp(key, (n.path.clone(), since, frame)));
     if now - since >= SPRING_OPEN_SECONDS {
-        *open = true;
-        set_tree_open(ui, open_id, true);
         ui.data_mut(|d| d.remove::<(String, f64, u64)>(key));
-    } else {
-        // keep the clock running while the pointer rests
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        return true;
     }
+    // keep the clock running while the pointer rests
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    false
 }
 
 /// Move photos (`ids`, else the selection) into the folder `path` on disk (`photo.moveToFolder`).

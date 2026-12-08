@@ -22,6 +22,9 @@ impl LightcraftApp {
             if !req.take() {
                 continue;
             }
+            // A successful Open Library in this batch establishes the restored source before
+            // a following request can choose something else in that same frame.
+            crate::panels::left::follow_shown(self, ctx);
             let reply = req.reply.clone();
             match control::handle(self, ctx, &req) {
                 control::Outcome::Done(v) => {

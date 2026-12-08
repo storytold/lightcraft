@@ -140,6 +140,7 @@ mod text_prompt;
 mod thumb;
 mod titlebar;
 mod tool_overlay;
+mod tree_state;
 mod unsaved;
 mod view_cost;
 mod wb_selector;
