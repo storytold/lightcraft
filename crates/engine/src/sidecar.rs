@@ -22,8 +22,9 @@
 //! arriving beside its raw's `IMG_0001.xmp` reads its own `<file>.xmp`, never the raw's packet
 //! (issue #1905).
 //!
-//! **Read** (on import, and `photo.readMetadataFromFile`): the sidecar wins for metadata, except
-//! the capture time: a time embedded in the file wins, and the sidecar's (`exif:DateTimeOriginal`,
+//! **Read** (on import, and `photo.readMetadataFromFile`): the sidecar wins for metadata (GPS
+//! included: a position in the sidecar replaces the one the camera embedded, as the MWG guidelines
+//! have it for XMP over Exif), except the capture time: a time embedded in the file wins, and the sidecar's (`exif:DateTimeOriginal`,
 //! else `photoshop:DateCreated`, else `xmp:CreateDate`) fills in only when the file has none; develop
 //! settings are restored from `lc:settings` when present, else mapped from interoperable `crs:`
 //! fields ([`crate::crs`]). For raw/DNG files without a sidecar the file's embedded XMP is used.
@@ -99,6 +100,27 @@ impl SidecarLookup {
     pub fn find(self, original: &str) -> Option<PathBuf> {
         self.candidates(original).find(|p| p.is_file())
     }
+
+    /// Read the first sidecar, distinguishing a missing file from one we cannot read.
+    fn read_for_gps_clear(self, original: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        for path in self.candidates(original) {
+            let read_error = |e| EngineError::Other(format!("cannot read XMP sidecar {}: {e}", path.display()));
+            match path.metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(e) => return Err(read_error(e)),
+            }
+            match crate::read_file::read_regular(&path, SIDECAR_READ_MAX) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(e) => return Err(read_error(e)),
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Find the sidecar for a file an import is adding, by the ownership [`ImportStems`] worked out
@@ -157,6 +179,8 @@ pub struct SidecarData {
     pub country: Option<String>,
     pub alt_text: Option<String>,
     pub extended_description: Option<String>,
+    /// `exif:GPSLatitude` / `exif:GPSLongitude` (latitude, longitude): wins over a position embedded in the file.
+    pub gps: Option<(f64, f64)>,
     pub keywords: Option<Vec<String>>,
     pub regions: Option<Vec<lightcraft_meta::Region>>,
     /// The size the regions were drawn on, when they don't say how the photo was turned
@@ -203,6 +227,7 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
         country: m.country.clone(),
         alt_text: m.alt_text.clone(),
         extended_description: m.extended_description.clone(),
+        gps: m.gps.map(|g| (g.latitude, g.longitude)),
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
             .then(|| lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords)),
         // A sidecar that has `mwg-rs:Regions` at all (even an empty list) was written by an app that
@@ -336,6 +361,11 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             *dst = v.clone();
         }
     }
+    if let Some(gps) = sc.gps {
+        m.gps = Some(gps);
+        m.gps_removed = None;
+        m.gps_removed_sidecar = None;
+    }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
     }
@@ -433,6 +463,9 @@ impl SidecarData {
         }
         if other.extended_description.is_some() {
             self.extended_description = other.extended_description;
+        }
+        if other.gps.is_some() {
+            self.gps = other.gps;
         }
         if other.keywords.is_some() {
             self.keywords = other.keywords;
@@ -730,6 +763,11 @@ pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info").
 pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool) -> String {
+    packet(p, cat, remove_location, true)
+}
+
+/// [`sidecar_packet_with`]; the GPS position is left out unless `gps` is set.
+fn packet(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_location: bool, gps: bool) -> String {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -753,7 +791,7 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
         rating: Some(p.rating.min(5) as i8),
         label: p.label.map(|l| cat.label_name(l)),
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
-        gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
+        gps: p.meta.gps.filter(|_| gps).map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
     let mut meta = meta;
@@ -797,8 +835,8 @@ pub const OWNED: &[&str] = &[
     "lc:*",
 ];
 
-/// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
-/// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
+/// Properties replaced only when LightCraft has a value (capture time, GPS): otherwise the
+/// sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
@@ -806,6 +844,62 @@ pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateC
 /// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
 /// removed from the sidecar instead of the old value staying (ported from PR #810).
 pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSAltitudeRef"];
+
+/// Every GPS tag a sidecar can state: the Exif GPS IFD as the XMP Exif schema maps it, all named
+/// `exif:GPS*` (`GPSVersionID`, `GPSLatitude`, `GPSLongitude`, `GPSAltitudeRef`, `GPSAltitude`,
+/// `GPSTimeStamp`, `GPSSatellites`, `GPSStatus`, `GPSMeasureMode`, `GPSDOP`, `GPSSpeedRef`, `GPSSpeed`,
+/// `GPSTrackRef`, `GPSTrack`, `GPSImgDirectionRef`, `GPSImgDirection`, `GPSMapDatum`, `GPSDestLatitude`,
+/// `GPSDestLongitude`, `GPSDestBearingRef`, `GPSDestBearing`, `GPSDestDistanceRef`, `GPSDestDistance`,
+/// `GPSProcessingMethod`, `GPSAreaInformation`, `GPSDifferential`), plus Exif 2.3's
+/// `exifEX:GPSHPositioningError`. A save that removes a position ([`removes_gps`]) removes all of them,
+/// so no altitude, time, direction or destination of the old place is left behind; nothing else in the
+/// `exif:` namespace starts with `GPS`.
+const GPS_PROPS: &[&str] = &["exif:GPS*", "exifEX:GPSHPositioningError"];
+
+/// How far apart (metres, along the globe) a sidecar's position and the one removed in LightCraft may
+/// be and still be the same place: the library's copy is a float, the file's text is degrees and
+/// minutes (or seconds) in its writer's precision. Minutes to 2 decimals (±0.005′, up to about 13 m
+/// diagonally) and finer are within it; a geotag this close to the removed one is that tag written
+/// again, and stripping it is what the user meant.
+const SAME_PLACE_M: f64 = 15.0;
+
+/// Great-circle distance in metres between two (latitude, longitude) positions in degrees (haversine on
+/// the mean Earth radius): 180°E and 180°W, or any two longitudes at a pole, are the same place.
+fn distance_m((lat1, lon1): (f64, f64), (lat2, lon2): (f64, f64)) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let (dp, dl) = (p2 - p1, (lon2 - lon1).to_radians());
+    let h = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * 6_371_008.8 * h.clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// Whether saving photo `p` over the sidecar packet `old` (parsed, when it parses) removes the packet's
+/// GPS ([`GPS_PROPS`]): `p`'s position was removed in LightCraft ([`lightcraft_catalog::Meta::gps_removed`])
+/// and not set again, and `old` states no position, or only one of the positions remembered by the clear
+/// (within [`SAME_PLACE_M`]; every pair must match the same place). Different positions and unrecognised spellings
+/// stay, along with any other positions in the packet. A save doesn't change the catalog (undo and redo
+/// would disagree with it), so this is decided by comparing with the file each time.
+fn removes_gps(old: Option<&lightcraft_meta::XmpData>, p: &Photo) -> bool {
+    let (None, Some(removed), Some(d)) = (p.meta.gps, p.meta.gps_removed, old) else { return false };
+    packet_matches_gps(d, removed) || p.meta.gps_removed_sidecar.is_some_and(|earlier| packet_matches_gps(d, earlier))
+}
+
+fn packet_matches_gps(d: &lightcraft_meta::XmpData, position: (f64, f64)) -> bool {
+    let (lats, lons) = packet_gps_properties(d);
+    lats.len() == lons.len() && lats.iter().zip(lons).all(|(la, lo)| gps_for_clear(la, lo).is_some_and(|g| distance_m(g, position) < SAME_PLACE_M))
+}
+
+fn packet_gps_properties(d: &lightcraft_meta::XmpData) -> (&[String], &[String]) {
+    let stated = |k: &str| d.properties.get(k).map_or(&[][..], Vec::as_slice);
+    (stated("exif:GPSLatitude"), stated("exif:GPSLongitude"))
+}
+
+/// Accept plain decimal degrees for clear matching as well as the standard XMP spellings.
+fn gps_for_clear(lat: &str, lon: &str) -> Option<(f64, f64)> {
+    lightcraft_meta::parse_gps_position(lat, lon).or_else(|| {
+        let (lat, lon) = (lat.trim().parse::<f64>().ok()?, lon.trim().parse::<f64>().ok()?);
+        ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+    })
+}
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -848,22 +942,26 @@ pub struct SidecarSaved {
     pub backup: Option<PathBuf>,
 }
 
-/// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
-/// Returns (contents, merged, backup).
-fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+/// The new contents for photo `p`'s sidecar at `path`: its packet merged into the existing file,
+/// if any. Returns (contents, merged, backup).
+fn sidecar_contents(
+    path: &Path,
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    stamp: &str,
+    gps_owned: bool,
+) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((sidecar_packet(p, cat), false, None)),
         // can't see what is there: never overwrite it blindly
         Err(e) => return Err(e),
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((fresh, false, None));
+        return Ok((sidecar_packet(p, cat), false, None));
     }
-    let owned: Vec<&str> = OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).copied().collect();
-    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
-        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
+        Ok(old) => match merge_gps_packet(old, p, cat, gps_owned) {
             Ok(merged) => return Ok((merged, true, None)),
             // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
             // that is valid but over the parser's complexity limits: fail the save and keep the file
@@ -883,7 +981,35 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) ->
     };
     let b = backup(path, stamp)?;
     log::warn!("{}: not readable as XMP ({why}); kept a copy as {} before replacing it", path.display(), b.display());
-    Ok((fresh, false, Some(b)))
+    Ok((sidecar_packet(p, cat), false, Some(b)))
+}
+
+fn merge_gps_packet(
+    old: &str,
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    gps_owned: bool,
+) -> std::result::Result<String, lightcraft_meta::XmpError> {
+    let stated = lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok();
+    let keep_position = states_gps(stated.as_ref(), p.meta.gps);
+    let mut owned = OWNED.to_vec();
+    if removes_gps(stated.as_ref(), p) {
+        owned.extend_from_slice(GPS_PROPS);
+    } else if gps_owned && p.meta.gps_removed.is_none() && !keep_position {
+        // Use the existing ownership rule for GPS edits without a recorded removal,
+        // including undoing a Map geotag.
+        owned.extend_from_slice(GPS_OWNED);
+    }
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
+    lightcraft_meta::merge_xmp(old, &packet(p, cat, false, !keep_position), rules)
+}
+
+/// Whether packet `old` (parsed) already states position `gps` (to about a centimetre). Saving leaves
+/// such a position as the file writes it, in its own precision and form, rather than rewriting it from
+/// the library's copy: GPS read from a sidecar goes back unchanged unless it was changed here.
+fn states_gps(old: Option<&lightcraft_meta::XmpData>, gps: Option<(f64, f64)>) -> bool {
+    let (Some((lat, lon)), Some(g)) = (gps, old.and_then(|d| d.metadata.gps)) else { return false };
+    (g.latitude - lat).abs() < 1e-7 && (g.longitude - lon).abs() < 1e-7
 }
 
 /// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
@@ -1242,6 +1368,30 @@ impl Session {
         }
     }
 
+    /// An unsaved GPS edit can leave an earlier position in an owned sidecar. Remember that
+    /// position at clear time so a later save can still distinguish it from a new external edit.
+    pub(crate) fn gps_clear_sidecars(&self, ids: &[PhotoId]) -> Result<HashMap<PhotoId, (f64, f64)>> {
+        let owned: Vec<_> = ids.iter().copied().filter(|id| self.gps_edited.contains(id)).collect();
+        let mut positions = HashMap::new();
+        for (&id, lookup) in owned.iter().zip(self.sidecar_lookups(&owned)) {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let Some(gps) = p.meta.gps else { continue };
+            let Some(orig) = file_path(p).filter(|orig| p.copy_of.is_none() && Path::new(orig).is_absolute()) else { continue };
+            let Some(bytes) = lookup.read_for_gps_clear(orig)? else { continue };
+            let Ok(packet) = String::from_utf8(bytes) else { continue };
+            let Ok(data) = lightcraft_meta::parse_xmp(packet.strip_prefix('\u{feff}').unwrap_or(&packet)) else { continue };
+            let (lats, lons) = packet_gps_properties(&data);
+            if let (Some(lat), Some(lon)) = (lats.first(), lons.first())
+                && let Some(earlier) = gps_for_clear(lat, lon)
+                && packet_matches_gps(&data, earlier)
+                && !packet_matches_gps(&data, gps)
+            {
+                positions.insert(id, earlier);
+            }
+        }
+        Ok(positions)
+    }
+
     /// Write the photo's XMP sidecar, merged into an existing one (see the module docs).
     pub fn save_sidecar(&mut self, id: PhotoId) -> Result<SidecarSaved> {
         self.save_sidecar_with(id, &StemOwners::among(&self.catalog, &[id]))
@@ -1283,8 +1433,7 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (data, merged, backup) =
-            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), self.gps_edited.contains(&id)).map_err(err)?;
+        let (data, merged, backup) = sidecar_contents(&path, p, &self.catalog, &(self.clock)(), self.gps_edited.contains(&id)).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -1740,8 +1889,10 @@ mod tests {
         assert!(lightcraft_meta::parse_xmp(&old).is_ok(), "the existing sidecar is readable");
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
-        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
+        let cat = lightcraft_catalog::Catalog::new();
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01T00:00:00");
+        photo.rating = 3;
+        assert!(super::sidecar_contents(&path, &photo, &cat, "t", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1755,9 +1906,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
-        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false).unwrap();
-        assert!(!merged && data == fresh);
+        let cat = lightcraft_catalog::Catalog::new();
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01T00:00:00");
+        photo.rating = 3;
+        let (data, merged, backup) = super::sidecar_contents(&path, &photo, &cat, "t", false).unwrap();
+        assert!(!merged && data == super::sidecar_packet(&photo, &cat));
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1775,8 +1928,10 @@ mod tests {
         assert_eq!(lightcraft_meta::parse_xmp(&old).unwrap_err(), lightcraft_meta::XmpError::TooComplex);
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
-        let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false).is_err());
+        let cat = lightcraft_catalog::Catalog::new();
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01T00:00:00");
+        photo.rating = 3;
+        assert!(super::sidecar_contents(&path, &photo, &cat, "t", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
