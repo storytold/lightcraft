@@ -341,7 +341,8 @@ fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
         s.catalog.apply(op).unwrap();
     }
     assert!(s.catalog.photo(PhotoId(2)).unwrap().embedded_lens.is_some(), "the copy received the file's lens data");
-    assert!(changed.contains(&PhotoId(1)) && changed.contains(&PhotoId(2)), "both records changed: {changed:?}");
+    // (the original already had the lens data: losing its stamp alone doesn't make it reloaded)
+    assert_eq!(changed, [PhotoId(2)], "only the copy, which got the lens data, is reloaded");
     for id in [PhotoId(1), PhotoId(2)] {
         assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the stamp read the file without its lens data", id.0);
     }
