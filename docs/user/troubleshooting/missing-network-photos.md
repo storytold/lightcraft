@@ -14,10 +14,12 @@ Photos imported from a network share are missing after you log back in to KDE.
 ## Fix
 
 1. Open the same share at a mount point that stays the same after login, such as `/mnt/nas`. If you only access the share through the KDE file picker, ask the person who manages your Linux setup to mount it at a permanent path first. Check that you can open one of the missing originals there.
-2. In LightCraft, choose **File** → **Find Missing Photos…**.
-3. Select the folder on the stable mount that contains the missing originals. Choosing the closest matching folder limits how much LightCraft needs to search.
-4. For each photo still missing, including ambiguous matches, check its original **File Path** and identify the corresponding original on the stable mount. If you cannot distinguish it from another candidate, leave that photo missing. Once you have identified the original, right-click the photo, choose **Locate Missing File…**, and select that file.
-5. Open a relinked photo to check the result. Use the stable mount when importing more photos from this share.
+2. For each missing photo, check **File Path** in the **Info** panel. Use its folder and filename to identify the original on the stable mount. If you cannot distinguish it from another file, leave that photo missing.
+3. Right-click a photo whose original you have identified, choose **Locate Missing File…**, and select that file. Open the photo to verify the result. Use the stable mount for future imports from this share.
+
+**Reconnecting a whole folder.** The automatic finder considers every missing photo in the library, including photos from other offline drives. A single candidate with the same filename and size can be assigned even if its contents differ. If filenames could collide, or you are unsure, use the individual steps above.
+
+When you know the files in the folder uniquely identify their missing originals across the library, choose **File** → **Find Missing Photos…** and select that folder on the stable mount. Verify the relinked photos. For anything still missing or reported as ambiguous, use the individual steps above.
 
 ## Why this happens
 
