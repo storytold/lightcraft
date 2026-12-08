@@ -25,9 +25,28 @@ fn profiles_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"))
 }
 
-/// Register every imported profile's LUT with the pipeline (missing files are skipped).
-pub fn register_all(s: &Session) {
+/// Register every imported profile's LUT with the pipeline (missing or damaged files are skipped: the profile is not
+/// accepted by `develop.profile` until its file is back; the entry is kept).
+///
+/// A library's own copies are found in `profiles`, the `Profiles/` folder of the library being opened (`None`: not on
+/// disk), wherever the saved path points: a library moved or restored elsewhere keeps its LUTs (the saved path is
+/// updated), as camera profiles do.
+pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
+    if let Some(dir) = profiles {
+        for p in &mut s.lut_profiles {
+            if let Some(here) = super::dcp_profiles::library_copy(dir, &p.file) {
+                p.file = here.to_string_lossy().to_string();
+            }
+        }
+    }
     for p in &s.lut_profiles {
+        // an entry without a file (imported with no library on disk) has only its registration
+        if p.file.is_empty() {
+            continue;
+        }
+        // the registry outlives a library: a LUT loaded under this id before (this library opened earlier in the
+        // session, or another one) goes first, so a file that can't be read leaves the profile unloaded
+        lightcraft_pipeline::lut::unregister(&p.id);
         if let Some(l) = std::fs::read_to_string(&p.file).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
             lightcraft_pipeline::lut::register(&p.id, l);
         }

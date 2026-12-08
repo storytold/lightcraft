@@ -37,23 +37,21 @@ impl SyntheticLibrary {
         let dir = std::env::temp_dir().join(format!("lc-ui-fixture-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let [w, h] = size;
         let mut photos = Vec::new();
         for i in 0..n {
             let name = format!("{}.png", char::from(b'a' + i as u8));
-            let data: Vec<[u8; 4]> = (0..w * h)
-                .map(|p| {
-                    let (x, y) = (p % w, p / w);
-                    [((x * 3 + i * 17) % 256) as u8, ((y * 4 + i * 9) % 256) as u8, ((x + y + i) % 256) as u8, 255]
-                })
-                .collect();
-            let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-            let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
             let path = dir.join(name);
-            std::fs::write(&path, png).unwrap();
+            write_png(&path, size, |x, y| [((x * 3 + i * 17) % 256) as u8, ((y * 4 + i * 9) % 256) as u8, ((x + y + i) % 256) as u8, 255]);
             photos.push(path);
         }
         SyntheticLibrary { dir, photos, size }
+    }
+
+    /// A fresh folder for `tag` whose one photo, `a.png` (64×48), has `pixel(x, y)` at `(x, y)`.
+    pub(crate) fn with_image(tag: &str, pixel: impl Fn(usize, usize) -> [u8; 4]) -> SyntheticLibrary {
+        let lib = SyntheticLibrary::new(tag);
+        write_png(&lib.photos[0], lib.size, pixel);
+        lib
     }
 
     /// A session whose library holds only the fixture photos, the first active and selected, with
@@ -89,4 +87,12 @@ impl Drop for SyntheticLibrary {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Write a `size` PNG (the size [`SyntheticLibrary::app`] records) with `pixel(x, y)` at `(x, y)`.
+fn write_png(path: &std::path::Path, [w, h]: [usize; 2], pixel: impl Fn(usize, usize) -> [u8; 4]) {
+    let data: Vec<[u8; 4]> = (0..w * h).map(|p| pixel(p % w, p / w)).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, png).unwrap();
 }

@@ -343,6 +343,32 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
     assert!(r.thumb_current(&p, 256, 10), "the recorded key's larger texture serves the smaller bucket");
 }
 
+/// Print asks for a photo's thumbnail at the size it already has (#4849), but not behind a
+/// request that failed: that size would stay failed, so the print cell asks at its own.
+#[test]
+fn a_failed_thumbnail_gives_no_size_to_ask_at() {
+    let p = photo();
+    let quick = Slot::ThumbQuick(p.id);
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 512, 77, 10);
+    r.pending.insert(quick, (77, 11));
+    assert_eq!(r.thumb_bucket(p.id), Some(512), "on its way");
+    r.pending.remove(&quick);
+    r.failed.insert(quick, (77, "unrecognised image format".into(), r.catalog_rev, p.id));
+    assert_eq!(r.thumb_bucket(p.id), None, "failed");
+}
+
+/// Another library reuses photo ids: what the camera previews of the last one were asked at
+/// is forgotten with the rest.
+#[test]
+fn another_library_forgets_the_embedded_thumbnail_sizes() {
+    let p = photo();
+    let mut r = Renderer::default();
+    r.remember_embedded_thumb(&p, 128, 77, 10);
+    r.forget_all();
+    assert!(r.embedded_thumbs.is_empty());
+}
+
 /// Issue #2682: writes to other photos in the background (faces found, metadata read) moved
 /// the catalog revision on and sent every undecodable file back to the decoder, 37 times each
 /// in 154 s of idle. A failure is tried again only when its own photo changes, when the
