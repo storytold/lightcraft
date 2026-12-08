@@ -49,6 +49,9 @@ const MID: usize = LEVELS / 2;
 /// fit and its tests see the same samples whatever size the merge runs at: the merge dialog's preview runs on frames of
 /// this size, and JPEG noise and blocking would otherwise pass the tests at one size and fail them at the other.
 pub const FIT_EDGE: usize = 1024;
+/// Points of the table a curve is undone through ([`ResponseCurve::linearise`]): over 70 per level at the bottom, 18 at
+/// the top.
+const TABLE: usize = 4096;
 /// Samples the grid aims for.
 const TARGET_SAMPLES: usize = 20_000;
 /// Fewer flat samples than this and no curve is fitted.
@@ -146,10 +149,32 @@ impl ResponseCurve {
     }
 
     /// Replace a frame's values with linear ones, and move its clip level with them (to the lowest channel's, so
-    /// saturation is never seen later than before).
+    /// saturation is never seen later than before). The values go through a table per channel ([`Self::apply`] at
+    /// [`TABLE`] points), not the sRGB encoding each: a bracket of large frames is billions of values.
     pub fn linearise(&self, frame: &mut Frame) {
-        frame.image.data.par_iter_mut().for_each(|p| *p = [0, 1, 2].map(|c| self.apply(c, p[c])));
+        let tables = [0, 1, 2].map(|c| self.table(c));
+        frame.image.data.par_iter_mut().for_each(|p| *p = [0, 1, 2].map(|c| lookup(&tables[c], p[c])));
         frame.clip = (0..3).map(|c| self.apply(c, frame.clip)).fold(f32::INFINITY, f32::min);
+    }
+
+    /// Channel `c`'s curve at `TABLE` points even in `√v`: closest near black, where the sRGB levels are closest in `v`.
+    fn table(&self, c: usize) -> Vec<f32> {
+        (0..TABLE)
+            .map(|i| {
+                let u = i as f32 / (TABLE - 1) as f32;
+                self.apply(c, u * u)
+            })
+            .collect()
+    }
+}
+
+/// A value through a [`ResponseCurve::table`], interpolated (as [`ResponseCurve::apply`], clamped to 0..1, NaN as 0).
+fn lookup(table: &[f32], v: f32) -> f32 {
+    let u = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0).sqrt() * (TABLE - 1) as f32 };
+    let i = (u as usize).min(TABLE - 2);
+    match (table.get(i), table.get(i + 1)) {
+        (Some(a), Some(b)) => a + (b - a) * (u - i as f32),
+        _ => v,
     }
 }
 

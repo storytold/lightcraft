@@ -502,3 +502,21 @@ fn rounded_exif_exposures_still_recover_a_curve_only_where_there_is_one() {
     let (with, without) = (scaled_log_error(&curved.radiance, &t), scaled_log_error(&assumed_linear.radiance, &t));
     assert!(with < 0.5 * without, "recovered curve {with}, linear assumption {without}");
 }
+
+/// Undoing a recovered curve goes through a table per channel rather than the sRGB encoding of every value of every
+/// frame (wanikhawar on #4854). The table gives the curve's own values, near black and at the clip as in between.
+#[test]
+fn a_frame_linearised_through_the_table_gets_the_curves_values() {
+    let t = truth();
+    let frames: Vec<Frame> = [0.25f32, 1.0, 4.0].iter().map(|k| shoot_display(&t, *k, camera_curve)).collect();
+    let curve = merge_hdr(frames, &NO_ALIGN, &no_progress).unwrap().response.expect("a curve is recovered");
+    let ramp: Vec<f32> = (0..=4000).map(|i| (i as f32 / 4000.0).powi(3) * 1.1).collect();
+    let mut f = Frame::from_linear_rec2020(Rgb32f::from_fn(ramp.len(), 1, |x, _| [ramp[x]; 3]), None);
+    curve.linearise(&mut f);
+    for (x, v) in ramp.iter().enumerate() {
+        for c in 0..3 {
+            let (got, want) = (f.image.get(x, 0)[c], curve.apply(c, *v));
+            assert!((got - want).abs() <= 2e-3 * want + 2e-5, "channel {c} at {v}: {got} through the table, {want} exact");
+        }
+    }
+}
