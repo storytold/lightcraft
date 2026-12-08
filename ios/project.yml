@@ -51,12 +51,12 @@ targets:
     platform: iOS
     sources:
       - path: PhotoLight
-    info:
-      path: PhotoLight/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.augustgisler.photolight
         PRODUCT_NAME: PhotoLight
+        # Not an `info:` block: XcodeGen would overwrite the checked-in plist.
+        INFOPLIST_FILE: PhotoLight/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_EMIT_LOC_STRINGS: YES
         SWIFT_OBJC_BRIDGING_HEADER: "$(PROJECT_DIR)/PhotoLight/PhotoLight-Bridging-Header.h"
