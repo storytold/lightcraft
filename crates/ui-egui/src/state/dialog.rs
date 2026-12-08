@@ -410,6 +410,8 @@ pub struct SyncCounts {
     #[serde(default)]
     pub offline: bool,
     pub new: usize,
+    #[serde(default)]
+    pub changed: usize,
     pub duplicates: usize,
     pub unreadable: usize,
     pub missing: usize,

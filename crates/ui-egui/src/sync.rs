@@ -131,6 +131,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         duplicates: changes.duplicates,
         unreadable: changes.unreadable.len(),
         missing: changes.missing.len(),
+        changed: changes.changed.len(),
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
@@ -196,10 +197,15 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
             dim(ui, &count("Skipped: files that can't be read", c.unreadable));
         }
     };
+    if c.changed > 0 {
+        dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
+    }
     if c.up_to_date() {
         // nothing to choose: the answer takes the choices' place, and the one button closes
         // (`only_shows`)
-        ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        if c.changed == 0 {
+            ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        }
         skipped(ui);
         return;
     }
