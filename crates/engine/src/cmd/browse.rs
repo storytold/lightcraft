@@ -268,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder",
             [],
             None,
-            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
             always,
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
@@ -324,8 +324,15 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Rename `from` to `to` on disk (a folder; everything in it goes along). Never overwrites:
 /// refused when `to` exists (a case-only rename on a case-insensitive file system goes through
-/// a temporary name). Missing parents of `to` are created.
-pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
+/// a temporary name). Missing parents of `to` are created. On another volume the folder is
+/// copied and checked ([`crate::rename::move_folder_across_volumes`]), and its originals stay
+/// until [`FolderChange::finish`]: the change says what to remove once the photos follow it.
+pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<FolderChange, String> {
+    let copied = rename_or_copy_folder(from, to)?;
+    Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied })
+}
+
+fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<crate::rename::Copied>, String> {
     let (src, dst) = (Path::new(from), Path::new(to));
     if !src.is_dir() {
         return Err(format!("{from} is not a folder (moved or deleted?)"));
@@ -346,27 +353,83 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
             return Err(format!("{} already exists", tmp.display()));
         }
         std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
-        return std::fs::rename(&tmp, dst).map_err(|e| {
+        return std::fs::rename(&tmp, dst).map(|()| None).map_err(|e| {
             let _ = std::fs::rename(&tmp, src);
             format!("{from} → {to}: {e}")
         });
     }
-    std::fs::rename(src, dst).map_err(|e| format!("{from} → {to}: {e}"))
+    // another drive (a NAS, a card) can't take a rename: the folder is copied and checked, and the originals stay
+    // until the change is final
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            // the link moves, not the folder it points at: copying through it would remove the target's files
+            if is_link(src) {
+                return Err(format!("{from} is a link, which can't be moved to another drive: move or remove it first"));
+            }
+            crate::rename::move_folder_across_volumes(src, dst).map(Some).map_err(|e| format!("{from} → {to}: {e}"))
+        }
+        Err(e) => Err(format!("{from} → {to}: {e}")),
+    }
+}
+
+/// A folder change done on disk ([`folder_on_disk`]) whose step isn't settled yet. A move to
+/// another drive has left the originals in place beside the checked copy: [`Self::finish`] removes
+/// them once the photos point at the copy, [`Self::revert`] takes the copy back instead. Dropped
+/// unsettled (the catalog took only part of the step), both stay, so every photo's file exists.
+#[must_use]
+pub(crate) struct FolderChange {
+    from: String,
+    to: String,
+    copied: Option<crate::rename::Copied>,
+}
+
+impl FolderChange {
+    /// The change is final: a move to another drive removes the originals it copied (one changed
+    /// since the copy, or added to the folder after it, stays where it is).
+    pub(crate) fn finish(self) {
+        if let Some(c) = &self.copied
+            && let Err(e) = c.remove_originals()
+        {
+            log::warn!("moved {} to {}, but some of the original was kept: {e}", self.from, self.to);
+        }
+    }
+
+    /// A copy to another drive, whose originals are all still in place.
+    pub(crate) fn is_copy(&self) -> bool {
+        self.copied.is_some()
+    }
+
+    /// The change stays unsettled, with the originals and the copies both on disk: what was copied, for the step
+    /// that settles it later (`None` for a change that copied nothing).
+    pub(crate) fn into_copies(self) -> Option<std::sync::Arc<crate::rename::Copied>> {
+        self.copied.map(std::sync::Arc::new)
+    }
+
+    /// Undo the change on disk: a renamed folder gets its old name back, a copy to another drive
+    /// is removed (its originals are all still there).
+    pub(crate) fn revert(self) -> std::result::Result<(), String> {
+        match &self.copied {
+            None => folder_on_disk(&self.to, &self.from).map(FolderChange::finish),
+            Some(c) => c.remove_copies().map_err(|e| format!("{}: {e}", self.to)),
+        }
+    }
 }
 
 /// Do an undo step's folder change on disk: rename `from` → `to`; with `to` empty, remove the
 /// empty folder `from`; with `from` empty, create the folder `to`. Never overwrites.
-pub(crate) fn folder_on_disk(from: &str, to: &str) -> std::result::Result<(), String> {
+pub(crate) fn folder_on_disk(from: &str, to: &str) -> std::result::Result<FolderChange, String> {
+    let done = FolderChange { from: from.to_string(), to: to.to_string(), copied: None };
     match (from.is_empty(), to.is_empty()) {
         (false, false) => rename_folder_on_disk(from, to),
-        (false, true) => remove_empty_folder(from),
+        (false, true) => remove_empty_folder(from).map(|()| done),
         (true, false) => {
             if Path::new(to).exists() {
                 return Err(format!("{to} already exists"));
             }
-            std::fs::create_dir(to).map_err(|e| format!("{to}: {e}"))
+            std::fs::create_dir(to).map(|()| done).map_err(|e| format!("{to}: {e}"))
         }
-        (true, true) => Ok(()),
+        (true, true) => Ok(done),
     }
 }
 
@@ -403,7 +466,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
-    folder_on_disk("", &path).map_err(|e| bad(C, e))?;
+    folder_on_disk("", &path).map_err(|e| bad(C, e))?.finish();
     let undo = crate::FolderMove { from: path.clone(), to: String::new(), on_disk: true };
     if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
         let _ = remove_empty_folder(&path);
@@ -703,7 +766,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Repairs retain their exact old paths, including those on surviving history entries.
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
-    rename_folder_on_disk(&from, &to)?;
+    let change = rename_folder_on_disk(&from, &to)?;
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
@@ -731,14 +794,27 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     if let Err(e) = s.commit_with_folder(&label, Op::Batch { ops }, folder) {
         if matches!(e, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })) {
             // part of it stays, and the undo step that takes it back renames the folder: it stays where it is
+            keep_partly_applied(s, change);
             return Err(e.to_string());
         }
         // the catalog didn't take it: put the folder back where the photos still point
-        let back = rename_folder_on_disk(&to, &from).err().map(|b| format!("; moving it back failed too: {b}")).unwrap_or_default();
+        let back = change.revert().err().map(|b| format!("; moving it back failed too: {b}")).unwrap_or_default();
         return Err(format!("{e}{back}"));
     }
+    change.finish();
     follow_folder(s, &from, &to);
     Ok(n)
+}
+
+/// A folder change whose step the catalog took only in part. A rename stays, for the step's undo to rename it back.
+/// A copy to another drive keeps its originals too, where the photos not relinked still point: the undo step can't
+/// move the folder back onto them, so it only takes the catalog back and then removes the checked copies.
+pub(crate) fn keep_partly_applied(s: &mut Session, change: FolderChange) {
+    if let Some(copies) = change.into_copies()
+        && let Some(e) = s.undo.last_mut()
+    {
+        e.copies = Some(copies);
+    }
 }
 
 /// Whether `path` is the user's home folder or one of its standard places (Pictures, Desktop,
