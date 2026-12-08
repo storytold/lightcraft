@@ -8,7 +8,12 @@
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
 //!   Originals/     (photos imported with "copy into library")
+//!   Smart Previews/  Profiles/  Interop/  denoise/   (see [`DATA_FOLDERS`])
 //! ```
+//!
+//! People may keep their own photo folders in the library's folder too (a library made inside a
+//! folder of photos): imports, Synchronize Folder and Local walk those like any other folder, and
+//! stay out of the library's own [`DATA_FOLDERS`] ([`crate::walk::files_in`]).
 //!
 //! The files live in [`Store`]s: a directory ([`FsStore`]) natively, or any other implementation
 //! via [`Session::open_library_in`] (the browser build keeps them in OPFS or IndexedDB).
@@ -35,6 +40,12 @@ use crate::{EngineError, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
+
+/// The folders LightCraft keeps its own files in, directly inside a library's folder: the
+/// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
+/// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
+/// Local) never enters them; the rest of the library's folder is walked like any other.
+pub const DATA_FOLDERS: &[&str] = &["thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// (`catalog.snap`, `catalog.log`, `catalog.lock`) means the folder that holds it. Any other
@@ -868,10 +879,11 @@ impl Session {
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
+        let profiles = on_disk.then(|| dir.join("Profiles"));
         self.lut_profiles = prefs.lut_profiles;
-        crate::cmd::lut_profiles::register_all(self);
+        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
-        crate::cmd::dcp_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
+        crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;
@@ -907,11 +919,22 @@ impl Session {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
+            let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
+            // every id in the file is reserved, so a replacement never takes the id of a later preset
+            let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(f.user.iter().map(|u| u.id.clone())).collect();
+            let mut seen = std::collections::HashSet::new();
+            for mut u in f.user {
+                // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
+                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
+                // (a built-in) is skipped, as before
+                if listed.contains(&u.id) {
+                    continue;
                 }
+                if !seen.insert(u.id.clone()) {
+                    u.id = crate::presets::free_id(&u.id, |id| taken.contains(id));
+                    taken.insert(u.id.clone());
+                }
+                self.presets.push(u);
             }
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()

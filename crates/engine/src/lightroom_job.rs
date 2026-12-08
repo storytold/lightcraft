@@ -85,6 +85,9 @@ pub struct PreparedLightroom {
     pub(crate) archive_path: Option<PathBuf>,
     pub(crate) token: LightroomLibraryToken,
     pub(crate) missing_sources: HashSet<String>,
+    /// Originals that are online-only placeholders of a cloud folder ([`crate::cloud_files`]): not
+    /// read, so not downloaded; added from the catalog's record like missing ones, but not missing.
+    pub(crate) cloud_only: HashSet<String>,
     pub(crate) update_existing: bool,
     pub(crate) now: String,
     cancelled: bool,
@@ -211,6 +214,8 @@ pub struct LightroomJob {
     token: LightroomLibraryToken,
     archive_dir: Option<PathBuf>,
     progress: LightroomProgress,
+    /// Whether an original is an online-only placeholder ([`crate::cloud_files::path_is_placeholder`]).
+    placeholder: fn(&Path) -> bool,
 }
 
 impl LightroomJob {
@@ -229,7 +234,22 @@ impl LightroomJob {
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
-        Ok(Self { path, update_existing, import, token: LightroomLibraryToken::capture(s), archive_dir, progress })
+        Ok(Self {
+            path,
+            update_existing,
+            import,
+            token: LightroomLibraryToken::capture(s),
+            archive_dir,
+            progress,
+            placeholder: crate::cloud_files::path_is_placeholder,
+        })
+    }
+
+    /// Tests: tell online-only placeholders by `placeholder` (a test can't make a real one).
+    #[cfg(test)]
+    pub(crate) fn with_placeholder_check(mut self, placeholder: fn(&Path) -> bool) -> Self {
+        self.placeholder = placeholder;
+        self
     }
 
     /// The job's progress, to watch from another thread while [`LightroomJob::prepare`] runs.
@@ -264,7 +284,7 @@ impl LightroomJob {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let (paths, missing_sources) = original_paths(&data, cancel)?;
+        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, self.placeholder, cancel)?;
         // Catalog entries name files, never folders. Missing originals already have enough
         // catalog metadata for placeholders; probing them again only adds failed I/O and errors.
         // Complete the catalog step before the separate read/add photo progress starts.
@@ -286,6 +306,7 @@ impl LightroomJob {
             archive_path,
             token: self.token.clone(),
             missing_sources,
+            cloud_only,
             update_existing: self.update_existing,
             now: self.import.now().to_string(),
             cancelled: cancel.load(Ordering::Relaxed),
@@ -309,12 +330,22 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         s.skip_auto_write = true;
     }
 
+    // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
+    let before = s.before_step();
     let undo0 = s.undo.len();
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
-    let files = crate::import::commit_prepared(s, &options, &now, prepared.normal)?;
-    let applied = lightroom_catalog::apply_prepared(
+    // A file step that fails may have committed a partly applied step: the history then stays as the command left it.
+    let files = match crate::import::commit_prepared(s, &options, &now, prepared.normal) {
+        Ok(files) => files,
+        Err(e) => {
+            s.step_kept(before);
+            return Err(e);
+        }
+    };
+    let file_step = s.committed_step(&before);
+    let applied = match lightroom_catalog::apply_prepared(
         s,
         prepared.data,
         lightroom_catalog::ApplyPrepared {
@@ -325,15 +356,50 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             missing_sources: &prepared.missing_sources,
             undo0,
         },
-    )?;
+    ) {
+        Ok(applied) => {
+            s.step_kept(before);
+            applied
+        }
+        // The file step has made the catalog's originals records, and photos browsed in Local the library's. A catalog
+        // the import then can't apply (collections it can't match safely, an album id it can't give) must not leave them
+        // so, without the catalog's ratings, flags, edits or collections, while it reports only the error: take that step
+        // back, with the redo history and the oldest undo step it would have dropped. It is records only: Add moves and
+        // copies no file.
+        Err(e) => {
+            let Some(step) = file_step else {
+                s.step_kept(before);
+                return Err(e);
+            };
+            return Err(match s.take_back(step, before) {
+                Ok(()) => e,
+                Err(back) => crate::EngineError::Other(format!("{e}; the photos it added could not be taken back: {back}")),
+            });
+        }
+    };
+    let mut report = applied.report;
+    if let Some(o) = report.as_object_mut() {
+        o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
+    }
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
     let bytes = if path.is_some() { Some(serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?) } else { None };
-    Ok(LightroomCompletion { report: applied.report, finalization: LightroomArchiveFinalization { path, bytes } })
+    Ok(LightroomCompletion { report, finalization: LightroomArchiveFinalization { path, bytes } })
 }
 
-fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(Vec<String>, HashSet<String>)> {
+/// The catalog's originals by what the import does with them.
+struct Originals {
+    /// Read (probed) as a file import reads them.
+    read: Vec<String>,
+    /// Not there: offline records.
+    missing: HashSet<String>,
+    /// There, but online-only placeholders: not read, so a cloud client downloads nothing.
+    cloud_only: HashSet<String>,
+}
+
+fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
+    let mut cloud_only = HashSet::new();
     let mut seen = HashSet::new();
     for photo in &data.photos {
         if cancel.load(Ordering::Relaxed) {
@@ -346,13 +412,15 @@ fn original_paths(data: &CatalogImport, cancel: &AtomicBool) -> crate::Result<(V
         if !seen.insert(key.clone()) {
             continue;
         }
-        if photo.original_is_file() {
-            paths.push(photo.path.clone());
-        } else {
+        if !photo.original_is_file() {
             missing.insert(key);
+        } else if placeholder(Path::new(&photo.path)) {
+            cloud_only.insert(key);
+        } else {
+            paths.push(photo.path.clone());
         }
     }
-    Ok((paths, missing))
+    Ok(Originals { read: paths, missing, cloud_only })
 }
 
 fn normalize(path: &str) -> String {
@@ -386,6 +454,7 @@ mod tests {
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
+            cloud_only: HashSet::new(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: true,
@@ -428,6 +497,7 @@ mod tests {
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
+            cloud_only: HashSet::new(),
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -578,6 +648,7 @@ mod tests {
                 archive_path,
                 token,
                 missing_sources: HashSet::new(),
+                cloud_only: HashSet::new(),
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
                 cancelled: false,
@@ -590,6 +661,125 @@ mod tests {
             );
             assert_eq!(session.catalog.len(), 5_000);
             std::fs::remove_dir_all(archive_dir).unwrap();
+        }
+    }
+
+    fn album_step(s: &mut crate::Session, name: &str) -> lightcraft_catalog::AlbumId {
+        let id = s.catalog.alloc_album_id();
+        s.commit(name, lightcraft_catalog::Op::AddAlbum { album: lightcraft_catalog::Album::new(id, name) }).unwrap();
+        id
+    }
+
+    fn undo_labels(s: &crate::Session) -> Vec<String> {
+        s.undo.iter().map(|e| e.label.clone()).collect()
+    }
+
+    /// The take-back a failed import uses reverses its own step and nothing older: a step committed, merged or undone
+    /// after it means the top of the undo stack may be someone else's, and it refuses.
+    #[test]
+    fn a_take_back_refuses_once_its_step_is_no_longer_the_last() {
+        type Change = fn(&mut crate::Session);
+        let changes: [(&str, Change); 3] = [
+            ("committed", |s| {
+                album_step(s, "later");
+            }),
+            ("merged", |s| s.merge_undo(2, "merged")),
+            ("undone", |s| {
+                s.undo_step().unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let mut s = crate::Session::new();
+            album_step(&mut s, "mine");
+            let before = s.before_step();
+            album_step(&mut s, "import");
+            let step = s.committed_step(&before).unwrap();
+            change(&mut s);
+            let (albums, undo) = (s.catalog.albums().count(), undo_labels(&s));
+            let e = s.take_back(step, before).unwrap_err();
+            assert!(e.to_string().contains("no longer the last one"), "{what}: {e}");
+            assert_eq!((s.catalog.albums().count(), undo_labels(&s)), (albums, undo), "{what}: nothing was taken back");
+        }
+        // no step, or two, since: nothing to take back
+        let mut s = crate::Session::new();
+        let before = s.before_step();
+        assert!(s.committed_step(&before).is_none());
+        album_step(&mut s, "one");
+        album_step(&mut s, "two");
+        assert!(s.committed_step(&before).is_none());
+        s.step_kept(before);
+    }
+
+    /// The step leaves the queue for the library's log when it hasn't been written, so neither it nor its reversal
+    /// reaches the disk; once written, its reversal is logged after it, as an undo's is.
+    #[test]
+    fn a_take_back_drops_an_unwritten_step_and_logs_the_reversal_of_a_written_one() {
+        for written in [false, true] {
+            let mut s = crate::Session::new();
+            album_step(&mut s, "mine");
+            let before = s.before_step();
+            let id = album_step(&mut s, "import");
+            let step = s.committed_step(&before).unwrap();
+            let log = if written { s.drain_log() } else { Vec::new() };
+            s.take_back(step, before).unwrap();
+            assert!(s.catalog.album(id).is_none());
+            assert_eq!(undo_labels(&s), ["mine"], "written: {written}");
+            assert!(s.redo.is_empty(), "nothing to redo");
+            let queued = s.drain_log();
+            if written {
+                assert_eq!(log.len(), 2);
+                assert!(matches!(queued.as_slice(), [lightcraft_catalog::Op::RemoveAlbum { id: removed }] if *removed == id), "{queued:?}");
+            } else {
+                assert!(matches!(queued.as_slice(), [lightcraft_catalog::Op::AddAlbum { album }] if album.name == "mine"), "{queued:?}");
+            }
+        }
+    }
+
+    /// A step whose reversal the catalog refuses stays on the undo stack, and the error says why.
+    #[test]
+    fn a_step_that_cannot_be_taken_back_stays_on_the_undo_stack() {
+        let mut s = crate::Session::new();
+        let before = s.before_step();
+        let id = album_step(&mut s, "import");
+        let step = s.committed_step(&before).unwrap();
+        // the album goes behind the step's back: its reversal (removing it) has nothing to remove
+        s.apply_system(lightcraft_catalog::Op::RemoveAlbum { id }).unwrap();
+        assert!(s.take_back(step, before).is_err());
+        assert_eq!(undo_labels(&s), ["import"]);
+    }
+
+    /// A take-back leaves the history as it was: the redo steps a commit clears and the oldest undo step it pushes out
+    /// at the cap come back. A step that is kept drops them, as any commit does.
+    #[test]
+    fn a_take_back_brings_back_the_history_the_step_pushed_out() {
+        let labels = |entries: &[crate::UndoEntry]| entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        for kept in [false, true] {
+            let mut s = crate::Session::new();
+            for i in 0..crate::UNDO_LIMIT {
+                album_step(&mut s, &format!("a{i}"));
+            }
+            // one step undone leaves a redo; one more commit's worth of room is then refilled to the cap, without
+            // clearing that redo, by putting the undone step back on the undo stack as a copy
+            s.undo_step().unwrap();
+            let last = s.undo.last().cloned().unwrap();
+            s.undo.push(last);
+            assert_eq!((s.undo.len(), s.redo.len()), (crate::UNDO_LIMIT, 1));
+            let (undo, redo) = (labels(&s.undo), labels(&s.redo));
+            let before = s.before_step();
+            let id = album_step(&mut s, "import");
+            if kept {
+                assert!(s.committed_step(&before).is_some());
+                s.step_kept(before);
+                let mut want = undo[1..].to_vec();
+                want.push("import".into());
+                assert_eq!(labels(&s.undo), want, "only the oldest step is dropped");
+                assert!(s.redo.is_empty(), "the commit cleared the redo history");
+            } else {
+                let step = s.committed_step(&before).unwrap();
+                s.take_back(step, before).unwrap();
+                assert!(s.catalog.album(id).is_none());
+                assert_eq!((labels(&s.undo), labels(&s.redo)), (undo, redo));
+            }
         }
     }
 
@@ -612,5 +802,53 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(std::fs::read(&sidecar).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A catalog whose one photo has `Photos/test.ARW` as its original, in a folder removed when the guard drops
+    /// (after a failed assertion as well).
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn catalog_with_original(name: &str) -> (Fixture, PathBuf) {
+        use crate::lightroom_catalog::tests::{native_catalog, photo_tables};
+        let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let guard = Fixture(dir.clone());
+        std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
+        let source = dir.join("source.lrcat");
+        std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
+        (guard, source)
+    }
+
+    /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
+    /// the catalog's record and is not reported missing, and the report counts it. A file that is here is read.
+    #[test]
+    fn an_online_only_original_is_not_read_and_not_missing() {
+        use std::sync::atomic::AtomicUsize;
+        for (online_only, probes) in [(true, 0), (false, 1)] {
+            let (_dir, source) = catalog_with_original(if online_only { "online-only" } else { "local" });
+            let mut s = crate::Session::new();
+            let probed = Arc::new(AtomicUsize::new(0));
+            let count = probed.clone();
+            s.media.file_probe = Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })
+            }));
+            let check: fn(&Path) -> bool = if online_only { |_| true } else { |_| false };
+            let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(check);
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let report = commit_prepared(&mut s, prepared).unwrap().report;
+            assert_eq!(probed.load(Ordering::Relaxed), probes, "online only {online_only}: {report}");
+            assert_eq!(report["cloudOnly"].as_u64(), Some(u64::from(online_only)), "{report}");
+            assert_eq!(report["missing"].as_array().map(Vec::len), Some(0), "not missing: {report}");
+            let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
+            assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {report}");
+        }
     }
 }

@@ -150,27 +150,26 @@ impl PrepSettings {
     /// Apply the fields of `patch` (a partial object, as `prefs.setBackgroundPrep` takes it).
     pub fn patched(&self, patch: &Value) -> Result<PrepSettings, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        merge(&mut v, patch, 0);
+        merge(&mut v, patch, 0)?;
         let p: PrepSettings = serde_json::from_value(v).map_err(|e| format!("background preparation settings: {e}"))?;
         Ok(p.sanitized())
     }
 }
 
 /// `patch` merged into `into`, objects field by field (two levels deep: mode → field).
-fn merge(into: &mut Value, patch: &Value, depth: usize) {
+fn merge(into: &mut Value, patch: &Value, depth: usize) -> Result<(), String> {
     match (into, patch) {
         (Value::Object(a), Value::Object(b)) if depth < 3 => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    Some(old) => merge(old, v, depth + 1),
-                    None => {
-                        a.insert(k.clone(), v.clone());
-                    }
+                    Some(old) => merge(old, v, depth + 1)?,
+                    None => return Err(format!("unknown background preparation setting `{k}`")),
                 }
             }
         }
         (a, b) => *a = b.clone(),
     }
+    Ok(())
 }
 
 /// What the user is doing, as far as preparation goes.
@@ -225,14 +224,12 @@ pub struct PrepState {
     pub(crate) fail_starts: usize,
     /// The view the steps were counted in, the photo last seen, and the steps.
     steps_in: Option<u64>,
+    signature_cache: Option<((u64, usize, Scope, u64), u64)>,
     last_at: Option<PhotoId>,
     steps: usize,
     /// The view whose previews a finished build left all there ([`Prepared`]); kept in the
     /// library's `prefs.json`, so opening the library again doesn't go over its photos.
     pub prepared: Option<Prepared>,
-    /// The signature last worked out, with what it was worked out from: (view generation, scope,
-    /// catalog size, signature). A view that hasn't changed isn't hashed again on every frame.
-    sig_cache: Option<(u64, Scope, usize, u64)>,
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
@@ -405,19 +402,17 @@ pub fn marked(s: &Session, id: PhotoId) -> bool {
 }
 
 impl Session {
-    /// The photos of the view and their signature, worked out again only when the view changed.
-    fn view_signature(&mut self, scope: Scope) -> (Arc<[PhotoId]>, u64) {
-        let (generation, ids) = self.visible_shared();
-        let len = self.catalog.len();
-        if scope != Scope::Marked
-            && let Some((g, sc, n, sig)) = self.prep.sig_cache
-            && (g, sc, n) == (generation, scope, len)
+    fn prep_signature(&mut self, generation: u64, ids: &[PhotoId], scope: Scope) -> u64 {
+        let revision = if scope == Scope::Marked { self.catalog.revision } else { 0 };
+        let key = (generation, self.catalog.len(), scope, revision);
+        if let Some((cached, value)) = self.prep.signature_cache
+            && cached == key
         {
-            return (ids, sig);
+            return value;
         }
-        let sig = signature(&ids, self, scope);
-        self.prep.sig_cache = Some((generation, scope, len, sig));
-        (ids, sig)
+        let value = signature(ids, self, scope);
+        self.prep.signature_cache = Some((key, value));
+        value
     }
 
     /// How long until a view whose build couldn't start tries again ([`RETRY_AFTER`]), while one
@@ -458,7 +453,10 @@ impl Session {
             if b.running() {
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
-                } else if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(want.scope).1) {
+                } else if self.prep.started_for.is_some_and(|sig| {
+                    let (generation, ids) = self.visible_shared();
+                    sig != self.prep_signature(generation, &ids, want.scope)
+                }) {
                     // another view (a folder, a filter, another library): this build's photos are
                     // not the ones shown; stopped, and the view now shown is prepared in its place
                     // (not counted as stopped by the user)
@@ -507,7 +505,8 @@ impl Session {
             return;
         }
         let Some(at) = at else { return };
-        let (ids, sig) = self.view_signature(want.scope);
+        let (generation, ids) = self.visible_shared();
+        let sig = self.prep_signature(generation, &ids, want.scope);
         if self.prep.steps_in != Some(sig) {
             self.prep.steps_in = Some(sig);
             self.prep.steps = 0;
@@ -536,7 +535,7 @@ impl Session {
             return;
         }
         let ids: Vec<u64> = match want.scope {
-            Scope::Marked => ids.iter().filter(|id| marked(self, **id)).map(|id| id.0).collect(),
+            Scope::Marked => ids.iter().copied().filter(|id| marked(self, *id)).map(|id| id.0).collect(),
             _ => ids.iter().map(|id| id.0).collect(),
         };
         self.prep.started_for = Some(sig);
@@ -634,6 +633,22 @@ mod tests {
         assert_eq!(p.develop.scope, Scope::OnScreen);
         assert_eq!(p.ahead(Mode::Develop), 0);
         assert!(PrepSettings::default().patched(&json!({"culling": {"scope": "sometimes"}})).is_err());
+        assert!(PrepSettings::default().patched(&json!({"library": {"previews": false, "unknown": true}})).is_err());
+    }
+
+    #[test]
+    fn a_patch_with_an_unknown_field_is_rejected_at_every_level() {
+        let original = PrepSettings::default().patched(&json!({"culling": {"ahead": 3}, "develop": {"ahead": 1}})).unwrap();
+        let before = original;
+        for patch in [
+            json!({"unknown": true}),
+            json!({"culling": {"ahead": 4}, "unknown": true}),
+            json!({"culling": {"previews": false, "unknown": true}}),
+            json!({"develop": {"ahead": 0, "unknown": true}}),
+        ] {
+            assert!(original.patched(&patch).is_err(), "{patch}");
+            assert_eq!(original, before, "{patch} leaves the settings as they were");
+        }
     }
 
     /// Tests side by side: one test's release doesn't free the build another test holds (CodeRabbit on #3077).
