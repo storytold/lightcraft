@@ -793,6 +793,7 @@ fn file_session() -> Session {
 }
 
 fn render(args: &[String]) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let mut input = None;
     let mut output = None;
     let mut values = serde_json::Map::new();
@@ -888,6 +889,8 @@ fn render(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli: added to Apple Photos: {photos}");
     }
+    let paths: Vec<_> = sidecars.iter().map(|(path, _)| path).collect();
+    println!("{}", json!({"path": output, "width": e.width, "height": e.height, "sidecars": paths, "ms": started.elapsed().as_millis()}));
     Ok(())
 }
 
