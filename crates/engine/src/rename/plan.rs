@@ -1,5 +1,7 @@
 use super::fs::{MoveFs, RealFs, folded_path};
-use super::moves::{BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_shared, rest_after_move_back, set_file_ops_to, share_key};
+use super::moves::{
+    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, rest_after_move_back, set_file_ops_to, share_key,
+};
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
 use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
@@ -213,12 +215,9 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let (shares, conflict) = self.stem_shares(fs, &moves);
-        if let Some(path) = conflict {
-            return Err(EngineError::Other(format!("Moving to {path} would take another photo's XMP sidecar. Choose a different name.")));
-        }
+        let (shares, displaces) = self.stem_shares(fs, &moves);
         let steps = self.commits();
-        if let Err(e) = move_all_shared(fs, &moves, &shares) {
+        if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
             let message = self.follow_stuck(&op, e, true).0;
             self.keep_stem_shares(steps, shares);
             return Err(EngineError::Other(message));
@@ -321,9 +320,9 @@ impl Session {
 
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, Option<String>) {
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, HashSet<String>) {
         if moves.is_empty() {
-            return (StemShares::new(), None);
+            return (StemShares::new(), HashSet::new());
         }
         let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
         let moving: Vec<&std::sync::Arc<Photo>> = self
@@ -359,17 +358,9 @@ impl Session {
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
-        let mut conflict = None;
         let mut shares = StemShares::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
-            if conflict.is_none()
-                && !crate::sidecar::same_stem(a, b)
-                && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains(b))
-                && has_stem_packet(fs, b)
-            {
-                conflict = Some(b.clone());
-            }
             if matches!(share, StemShare::Owner | StemShare::Alone)
                 && !crate::sidecar::same_stem(a, b)
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
@@ -383,7 +374,7 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        (shares, conflict)
+        (shares, at_destination.map(|s| s.displaces).unwrap_or_default())
     }
 
     /// Physical moves to the final `SetFile` destination of each photo. A merged history

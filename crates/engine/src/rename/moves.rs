@@ -422,12 +422,31 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
 /// file stands to the sidecar of its stem as `shares` says.
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
-    let listed = ListedSources::new(fs, moves);
+    move_all_guarded(fs, moves, shares, &HashSet::new())
+}
+
+/// Check the destination packet just before its move: an earlier owner in the batch may have taken it along.
+pub(super) fn move_all_guarded(
+    disk: &dyn MoveFs,
+    moves: &[(String, String)],
+    shares: &StemShares,
+    displaces: &HashSet<String>,
+) -> std::result::Result<(), BatchMoveError> {
+    let listed = ListedSources::new(disk, moves);
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
-        let Err(e) = move_file_shared(fs, &m.0, &m.1, share(&m.0, &m.1)) else {
+        let result = if displaces.contains(&m.1) && !crate::sidecar::same_stem(&m.0, &m.1) && has_stem_packet(disk, &m.1) {
+            Err(MoveError {
+                message: format!("Moving to {} would take another photo's XMP sidecar. Choose a different name.", m.1),
+                moved: false,
+                pending_sidecars: Vec::new(),
+            })
+        } else {
+            move_file_shared(fs, &m.0, &m.1, share(&m.0, &m.1))
+        };
+        let Err(e) = result else {
             done.push(m);
             continue;
         };

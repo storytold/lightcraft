@@ -1568,3 +1568,37 @@ fn tiff_renamed_beside_a_jpeg_keeps_its_packet_across_undo_and_redo() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[test]
+fn an_arriving_raw_can_follow_a_departing_stem_owner_in_a_batch() {
+    for blocked in [false, true] {
+        let root = crate::tests_xmp::temp_dir(if blocked { "departing-stem-blocked" } else { "departing-stem-free" });
+        let mut s = Session::new();
+        for (id, name, title) in [(1, "b.dng", "c"), (2, "a.cr3", "b"), (3, "b.jpg", "")] {
+            std::fs::write(root.join(name), name).unwrap();
+            let mut p = file_photo(id, &root.join(name).to_string_lossy());
+            if id != 3 {
+                p.kind = lightcraft_catalog::MediaKind::Raw;
+            }
+            p.meta.title = title.into();
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        std::fs::write(root.join("b.xmp"), "DNG edits").unwrap();
+        if blocked {
+            std::fs::write(root.join("c.xmp"), "existing packet").unwrap();
+        }
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids":[1,2],"active":1})).unwrap();
+        let result = s.execute("photo.rename", &serde_json::json!({"ids":[1,2],"template":"{title}"}));
+        if blocked {
+            assert!(result.unwrap_err().to_string().contains("another photo's XMP sidecar"));
+            assert_eq!(files_under(&root), before);
+        } else {
+            result.unwrap();
+            assert!(root.join("c.dng").is_file() && root.join("b.cr3").is_file());
+            assert!(!root.join("b.xmp").exists());
+            assert_eq!(std::fs::read(root.join("c.xmp")).unwrap(), b"DNG edits");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
