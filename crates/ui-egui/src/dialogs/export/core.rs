@@ -289,6 +289,7 @@ fn export_preset_row(
 fn export_preset_rename(app: &mut LightcraftApp, ui: &mut egui::Ui, preset_name: &mut String, preset: &mut ExportDialogPreset) -> bool {
     let (Some((name, false)), Some(Pending::Rename(mut text))) = (preset.loaded.clone(), preset.pending.clone()) else { return false };
     let r = crate::text_field::TextField::singleline("field:exportPresetRename", &mut text)
+        .label(crate::i18n::tr("Preset name"))
         .width(PRESET_W)
         .select_on_focus(true)
         .show(ui);

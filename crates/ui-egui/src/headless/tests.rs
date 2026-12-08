@@ -2098,6 +2098,13 @@ fn has_widget(h: &Headless, w: &str) -> bool {
     h.app.widgets.iter().any(|(id, _)| id == w)
 }
 
+/// The role and name a screen reader hears for the node with the keyboard focus (AccessKit on).
+fn focused_access(h: &Headless) -> Option<(egui::accesskit::Role, Option<String>)> {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT)?;
+    let update = tree.update();
+    update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, node)| (node.role(), node.label().map(str::to_owned)))
+}
+
 fn preset_names(h: &Headless) -> Vec<String> {
     h.app.session.export_presets.iter().map(|p| p.name.clone()).collect()
 }
@@ -2118,6 +2125,7 @@ fn shows_text(h: &Headless, text: &str) -> bool {
 #[test]
 fn export_dialog_manages_a_loaded_preset() {
     let mut h = demo([1200.0, 1100.0]);
+    h.view.ctx.enable_accesskit();
     h.app.session.execute("export.savePreset", &json!({"name": "Web", "params": {"format": "jpeg", "quality": 70}})).unwrap();
     h.app.session.execute("export.savePreset", &json!({"name": "Small PNG", "params": {"format": "png", "width": 64}})).unwrap();
     h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), Duration::from_secs(10));
@@ -2186,6 +2194,11 @@ fn loaded_preset_menu_updates_and_renames(h: &mut Headless) {
     // Rename… edits the name where the menu is: Esc leaves it, and the dialog, as they were…
     preset_menu_item(h, "exportRenamePreset");
     assert!(has_widget(h, "field:exportPresetRename") && !has_widget(h, "combo:exportPreset"));
+    // the editor that took the focus from the Preset list has a name a screen reader reads out,
+    // starting with the row's visible caption
+    let focused = focused_access(h);
+    let named = |name: &Option<String>| name.as_deref().is_some_and(|n| n.starts_with(crate::i18n::tr("Preset")));
+    assert!(focused.as_ref().is_some_and(|(role, name)| *role == egui::accesskit::Role::TextInput && named(name)), "{focused:?}");
     preset_ask(h, "ui.text", json!({"text": "Nope"}));
     assert_eq!(preset_state(h).2, Some(Pending::Rename("Nope".into())));
     preset_ask(h, "ui.key", json!({"key": "Escape"}));
