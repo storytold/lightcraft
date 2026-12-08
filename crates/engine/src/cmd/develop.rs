@@ -1147,7 +1147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup]} (default: all but crop, masks, remove)",
+            "{groups?: [settingsGroup]} (default: all but crop, masks, remove, red eye, lens blur)",
             has_active,
             |s, p| {
                 let c = "develop.copy";

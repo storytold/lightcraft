@@ -1206,8 +1206,8 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
 }
 
-/// Copying Lens Blur takes the source's Boost, brushes, shape and focus area even at their defaults (issue #5190).
-/// Auto Sync carries Boost, Transition and the shape back to their defaults too, and never touches the other photo's
+/// Copying Lens Blur takes the source's Boost, brushes, shape and focus area even at their defaults (issue #5190),
+/// when Lens Blur is picked: a Sync with the default groups leaves it out. Auto Sync carries Boost, Transition and the shape back to their defaults too, and never touches the other photo's
 /// focus area, brushes or focus mask.
 #[test]
 fn lens_blur_copy_takes_the_defaults_and_auto_sync_keeps_each_photos_area() {
@@ -1249,8 +1249,11 @@ fn lens_blur_copy_takes_the_defaults_and_auto_sync_keeps_each_photos_area() {
     assert_eq!(sliders(&synced), sliders(&active), "Amount, Boost, Transition and shape follow, defaults included");
     let own = |b: &lightcraft_develop::LensBlur| (b.area, b.focus_strokes.clone(), b.blur_strokes.clone(), b.focus_mask);
     assert_eq!(own(&synced), own(&other), "the focus area, brushes and focus mask stay with their photo");
-    // copy / paste of the Lens Blur group: the target takes the source's values, defaults included
+    // Lens Blur is not among the default groups: a default Sync leaves the other photo's Lens Blur as it is
     s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, synced, "a default Sync keeps the other photo's Lens Blur");
+    // copy / paste of the Lens Blur group: the target takes the source's values, defaults included
     s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["lensBlur"]})).unwrap();
     s.execute("library.select", &json!({"ids": [ids[1].0], "active": ids[1].0})).unwrap();
