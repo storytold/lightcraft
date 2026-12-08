@@ -199,6 +199,14 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     };
     if c.changed > 0 {
         dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
+        if let Some(changes) = &app.session.folder_changes {
+            let row = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::vertical().max_height(4.0 * row).show_rows(ui, row, changes.changed.len(), |ui, rows| {
+                for item in &changes.changed[rows] {
+                    ui.label(&item.path);
+                }
+            });
+        }
     }
     if c.up_to_date() {
         // nothing to choose: the answer takes the choices' place, and the one button closes

@@ -29,14 +29,21 @@ fn the_listing_answers_only_what_it_is_sure_of() {
     let l = listing(&[
         (
             "/pics/trip",
-            &[("IMG_1.CR3", File), ("IMG_1.xmp", File), ("img_2.jpg", File), ("sub", Folder), ("link.jpg", Other), (".hidden.xmp", File)],
+            &[
+                ("IMG_1.CR3", File(None)),
+                ("IMG_1.xmp", File(None)),
+                ("img_2.jpg", File(None)),
+                ("sub", Folder),
+                ("link.jpg", Other),
+                (".hidden.xmp", File(None)),
+            ],
             true,
         ),
-        ("/pics/cut", &[("IMG_1.CR3", File)], false),
-        ("/pics/names", &[("IMG_1.CR3", File), ("Größe.JPG", File)], true),
+        ("/pics/cut", &[("IMG_1.CR3", File(None))], false),
+        ("/pics/names", &[("IMG_1.CR3", File(None)), ("Größe.JPG", File(None))], true),
         // (the capital sharp s, which a file system that folds case takes for `SS`)
-        ("/pics/sharp", &[("IMG_1.CR3", File), ("STRA\u{1e9e}E.jpg", File)], true),
-        ("/pics/devices", &[("aux.jpg", File), ("COM\u{b9}.jpg", File), ("IMG_1.CR3", File)], true),
+        ("/pics/sharp", &[("IMG_1.CR3", File(None)), ("STRA\u{1e9e}E.jpg", File(None))], true),
+        ("/pics/devices", &[("aux.jpg", File(None)), ("COM\u{b9}.jpg", File(None)), ("IMG_1.CR3", File(None))], true),
     ]);
     let (there, gone, ask) = (Some(true), Some(false), None);
     for (path, exists, is_file) in [
@@ -100,7 +107,7 @@ fn the_listing_answers_only_what_it_is_sure_of() {
         let mut l = Listing::default();
         l.note(
             Path::new("/pics/raw"),
-            vec![(std::ffi::OsString::from("IMG_1.CR3"), File), (std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f]), File)],
+            vec![(std::ffi::OsString::from("IMG_1.CR3"), File(None)), (std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f]), File(None))],
             true,
         );
         assert_eq!((l.exists(Path::new("/pics/raw/IMG_1.CR3")), l.exists(Path::new("/pics/raw/IMG_2.CR3"))), (there, ask));
@@ -202,4 +209,14 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     }
     assert_eq!(only_plain.asked.load(std::sync::atomic::Ordering::Relaxed), 0, "every answer came from the listing");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup() {
+    let l = listing(&[("/offline", &[("known.jpg", File(Some(24))), ("unknown.jpg", File(None))], true)]);
+    assert!(l.size_changed(Path::new("/offline/known.jpg"), 20));
+    assert!(!l.size_changed(Path::new("/offline/known.jpg"), 24));
+    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!l.size_changed(Path::new("/offline/unknown.jpg"), 20));
+    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

@@ -236,7 +236,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         Some(&mut |dir, names, complete, _| {
             use std::sync::atomic::Ordering::Relaxed;
             progress.folders_listed.fetch_add(1, Relaxed);
-            let files = names.iter().filter(|(_, kind)| *kind == crate::walk::EntryKind::File).count();
+            let files = names.iter().filter(|(_, kind)| matches!(kind, crate::walk::EntryKind::File(_))).count();
             progress.files_listed.fetch_add(files, Relaxed);
             listing.note(dir, names, complete);
             // ✕ stops the walk too (a cancelled scan's result is not used)
@@ -504,9 +504,19 @@ impl Listing {
     pub(crate) fn is_file(&self, path: &Path) -> Option<bool> {
         match self.kind(path)? {
             Some(crate::walk::EntryKind::Other) => None,
-            Some(kind) => Some(kind == crate::walk::EntryKind::File),
+            Some(kind) => Some(matches!(kind, crate::walk::EntryKind::File(_))),
             None => Some(false),
         }
+    }
+
+    fn size_changed(&self, path: &Path, recorded: u64) -> bool {
+        use crate::walk::EntryKind;
+        let known = match self.kind(path) {
+            Some(Some(EntryKind::File(Some(size)))) => Some(size != recorded),
+            Some(None | Some(EntryKind::Folder)) => Some(false),
+            _ => None,
+        };
+        self.or_ask(known, || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
     }
 
     /// The listing's answer, or the disk's where it has none.
@@ -541,7 +551,7 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listin
         let replaced = c != Check::Missing
             && p.copy_of.is_none()
             && p.file_size > 0
-            && p.library_file().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|m| m.is_file() && m.len() != p.file_size);
+            && p.library_file().is_some_and(|path| listing.size_changed(Path::new(path), p.file_size));
         progress.checked.fetch_add(1, Relaxed);
         (c, replaced)
     };
