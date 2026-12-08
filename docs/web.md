@@ -97,10 +97,6 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
-  - Known limitation: the browser storage has no file locks, so two tabs of the same origin open
-    the same library and the last one to write a snapshot wins (the desktop app and the CLI lock
-    a library folder: `catalog.lock`, issue #99). Use one tab at a time; a guard through the Web
-    Locks API (`navigator.locks`) is still to do.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
     `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (≤ 768 MB)
     and loads the rest on demand (the active photo is prefetched).
@@ -110,6 +106,14 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
   confirmation: it deletes every imported photo too).
+
+  For a temporary embedded session use `?host=parent&store=memory` (either order).
+  Imported originals, the catalog, edits and settings live only in this page. Reloading
+  discards them. The frame takes no library Web Lock. Library backup and restore are
+  unavailable. Exports still reach the parent in a `lightcraft:save` message.
+  The `lightcraft:dirty` signal tracks pending writes, flushes and reported save errors.
+  It does not track which edits have been exported. Even a frame reporting `dirty: false`
+  can lose its temporary library on reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
