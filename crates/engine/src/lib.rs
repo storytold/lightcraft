@@ -1497,8 +1497,11 @@ impl Session {
 
     /// Amount edits, presets and the first toggle all remember which denoiser made the picture.
     fn pin_denoiser(&self, id: PhotoId, settings: &mut DevelopSettings) {
-        if settings.enhance.needs_denoise_model() && self.catalog.photo(id).is_some_and(|photo| denoise::eligible(photo)) {
-            settings.enhance.denoise_model = Some(self.denoise_assignment_pin());
+        if settings.enhance.needs_denoise_model()
+            && let Some(photo) = self.catalog.photo(id).filter(|photo| denoise::eligible(photo))
+        {
+            // a finished picture with no model for its kind stays unpinned: it remembers one once one is chosen
+            settings.enhance.denoise_model = self.denoise_assignment_pin_for(photo);
         }
     }
 
