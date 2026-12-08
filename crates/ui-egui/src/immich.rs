@@ -1555,24 +1555,40 @@ mod tests {
 
     #[test]
     fn a_finished_import_does_not_keep_requesting_repaints() {
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-            format!("http://{addr}")
-        };
+        use std::io::Write;
+        // A deterministic failed download: the runner's handling of a closed localhost port is
+        // not (a Windows runner can take longer than this test's polling budget to refuse it).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !server_stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
         let mut session = lightcraft_engine::Session::new();
         session.immich_store = Some(std::env::temp_dir().join(format!("lc-immich-finished-repaint-{}.json", std::process::id())));
-        session.execute("immich.servers", &json!({"add": {"url": dead, "apiKey": "k", "name": "Home"}})).unwrap();
+        session.execute("immich.servers", &json!({"add": {"url": url, "apiKey": "k", "name": "Home"}})).unwrap();
         session.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !session.immich_import.as_ref().is_some_and(|j| j.finished.is_some()) {
+            assert!(std::time::Instant::now() < deadline, "the failed import still finishes");
             session.poll_immich_import();
-            if session.immich_import.as_ref().is_some_and(|j| j.finished.is_some()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(session.immich_import.as_ref().is_some_and(|j| j.finished.is_some()), "the failed import still finishes");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
         let mut app = crate::LightcraftApp::new(session, crate::Services::default());
         app.immich_task = Some(test_task(true));
         let ctx = egui::Context::default();
