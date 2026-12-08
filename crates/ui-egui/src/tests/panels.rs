@@ -2049,6 +2049,36 @@ fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }
 
+/// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
+/// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
+/// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
+/// rating changed by hand, so it can still be right-clicked.
+#[test]
+fn show_in_folders_from_the_grid_says_why_the_filter_refuses_the_photo() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/home/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.settle(SETTLE);
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    assert!(h.app.ui.toast.is_none());
+    let at = widget(&h, &format!("thumb:{}", b.0)).center();
+    let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    click(&mut h, "button:contextShowInFolders");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/home"), "the folder is shown");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("filter") && toast.contains("Clear"), "the refusal and what to do are said: {toast:?}");
+    assert!(h.painted_text().iter().any(|t| t.contains("Clear or change the filter")), "and drawn: {:?}", h.painted_text());
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
+}
+
 /// With the photo's folder already shown and the grid scrolled away from it, Show in Folders brings
 /// the grid back to the photo (#3456).
 #[test]

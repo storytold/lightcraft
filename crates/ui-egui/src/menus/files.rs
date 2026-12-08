@@ -111,7 +111,7 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
         // an active photo without a cell, and the filter is the person's to change. Asked before a
         // collapsed stack it is in is opened, so a refusal changes no stack and adds no undo step.
         if !app.session.view_matches(photo) {
-            return Err("the filter hides this photo in its folder".into());
+            return Err(filter_hides(app, ctx));
         }
         let hidden = app.session.catalog.stack_of(photo).is_some_and(|st| st.collapsed && st.photos.first() != Some(&photo));
         if hidden {
@@ -119,7 +119,7 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
         }
         let shown: std::collections::HashSet<_> = app.session.visible_cloned().into_iter().collect();
         if !shown.contains(&photo) {
-            return Err("the filter hides this photo in its folder".into());
+            return Err(filter_hides(app, ctx));
         }
         // the photos of the selection this folder shows stay selected, with this one active
         let mut ids: Vec<u64> = selected.iter().filter(|p| **p != photo && shown.contains(p)).map(|p| p.0).collect();
@@ -128,6 +128,21 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
         crate::panels::grid::follow_active_again(ctx);
     }
     Ok(json!({"path": path}))
+}
+
+/// Show in Folders' refusal of a photo its folder's view leaves out: said in the window too, whichever way it was
+/// asked for (the grid's menu, Photo ▸ Show in Folders), since the folder has changed by then and the photo is
+/// nowhere to be seen. Only a filter bar that asks something is named as the reason. The command's own error stays
+/// the untranslated English text.
+fn filter_hides(app: &mut LightcraftApp, ctx: &egui::Context) -> String {
+    let filtered = app.session.filter != lightcraft_catalog::Filter::default();
+    let said = if filtered {
+        crate::i18n::tr("The filter hides this photo in its folder. Clear or change the filter to see it.")
+    } else {
+        crate::i18n::tr("This photo isn't shown in its folder.")
+    };
+    app.toast(ctx, said);
+    if filtered { "the filter hides this photo in its folder" } else { "this photo isn't shown in its folder" }.into()
 }
 
 /// Photo ▸ Edit In: render a copy of each selected photo with its edits (stacked on its original)

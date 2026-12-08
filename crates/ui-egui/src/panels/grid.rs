@@ -1639,7 +1639,8 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
     // (the photo right-clicked, which a multi-selection may leave other than the active one)
     let in_folders = crate::menus::show_in_folders_enabled(app, Some(id));
-    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
+    // (a photo the filter hides in its folder is refused with a toast, which the command shows itself)
+    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).named("button:contextShowInFolders").show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
     if Row::new(crate::i18n::tr("Show in Map")).show(ui) {

@@ -810,7 +810,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-10-31 | patch | MENU-PHOTO-SHOWFOLDERS: Show in Folders makes the photo the active one, opens a collapsed stack it is hidden in and brings the grid and filmstrip back to it, also when its folder was already shown (#3455, #3456, #3457); status unchanged |
+| 2026-10-31 | patch | MENU-PHOTO-SHOWFOLDERS: Show in Folders makes the photo the active one, opens a collapsed stack it is hidden in and brings the grid and filmstrip back to it, also when its folder was already shown (#3455, #3456, #3457); a photo the filter bar hides in its folder is refused with a toast saying so; status unchanged |
 | 2026-11-09 | patch | LR-MASK-BRUSH: a Density slider (`ui.brushDensity`, 1–100) caps what a stroke covers, live and committed; effect presets carry it (`tests/masking` `brush_density_caps_the_stroke`); status unchanged (🟡: no A/B brushes) |
 | 2026-12-03 | patch | LR-FILT-TYPE: an Originals / Virtual copies choice in the filter bar (`library.filter` `virtualCopy`, #5029); status unchanged |
 | 2026-12-03 | patch | LR-FILT-LABEL: a No label choice in the filter bar shows the photos without a colour label (`library.filter` `unlabeled`, #5028); status unchanged |

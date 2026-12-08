@@ -7,16 +7,6 @@
   import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
   each one under its warnings (issue #5001).
 
-## 2026-10-31
-
-### Show in Folders lands on the photo
-- Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
-  folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
-  selected (issue #3455).
-- The grid and the filmstrip scroll back to the photo, also when its folder was already shown and you had scrolled away
-  (issue #3456).
-- A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
-
 ## Unreleased
 
 ### Delete in Recently Deleted deletes permanently
@@ -99,6 +89,16 @@
   second under a new id (#4903).
 
 ## 2026-10-31
+
+### Show in Folders lands on the photo
+- Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
+  folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
+  selected (issue #3455).
+- The grid and the filmstrip scroll back to the photo, also when its folder was already shown and you had scrolled away
+  (issue #3456).
+- A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
+- When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
+  filter, instead of showing the folder without a word.
 
 ### Filter for unrated photos
 - In the filter bar, Rating "= exactly" or "≤ at most" with no stars now shows the photos without a rating, as in
