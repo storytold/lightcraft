@@ -63,6 +63,20 @@ fn grid_pages_scroll_without_changing_the_selection() {
 }
 
 #[test]
+fn a_page_key_in_an_empty_grid_does_not_scroll_the_next_view() {
+    let mut h = demo("photoGrid");
+    h.app.run("library.filter", json!({"text": "absent-grid-test-photo"})).unwrap();
+    h.step();
+    assert!(h.app.session.visible_cloned().is_empty());
+    assert_eq!(h.request("ui.key", json!({"key": "PageDown"}), T)["ok"], true);
+    h.app.run("library.filter", json!({"text": ""})).unwrap();
+    h.step();
+    h.step();
+    assert!(!h.app.session.visible_cloned().is_empty());
+    assert_eq!(grid_y(&h), 0.0);
+}
+
+#[test]
 fn grid_keeps_the_users_scroll_position() {
     let mut h = demo("photoGrid");
     assert_eq!(grid_y(&h), 0.0);
