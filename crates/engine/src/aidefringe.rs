@@ -435,6 +435,28 @@ impl Correction {
         done
     }
 
+    /// Copy the correction for `key` at `from` to `to` as the correction for `new_key` (the same photo, model and
+    /// lens profile, its content known by another name), through a temporary file. `Ok(false)`: `from` is no
+    /// correction for `key`.
+    fn copy_rekeyed(from: &Path, to: &Path, key: u64, new_key: u64) -> std::io::Result<bool> {
+        let mut b = std::fs::read(from)?;
+        let Some(at) = b.get_mut(8..16).filter(|at| **at == key.to_le_bytes()) else { return Ok(false) };
+        at.copy_from_slice(&new_key.to_le_bytes());
+        // (a new temp file: an entry already under the name is removed, never written through)
+        let tmp = to.with_extension("rekey.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &b))
+            .and_then(|()| std::fs::rename(&tmp, to));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.map(|()| true)
+    }
+
     /// The correction at `path`, if it is one, for `key`, and intact.
     fn read(path: &Path, key: u64) -> Option<Correction> {
         let b = std::fs::read(path).ok()?;
@@ -749,6 +771,19 @@ impl Session {
         let model = Arc::new(load_model(&read_model_file(&file, &m)?)?);
         self.aidefringe.model = Some((m.sha256.clone(), model.clone()));
         Ok((m.sha256, model))
+    }
+
+    /// Give `old`'s correction the name `new` has for it too (the same photo, its content known by another name).
+    /// Returns the file under the old name (`None`: no model is installed, or the photo has no correction), to
+    /// remove once the catalog says `new`.
+    pub(crate) fn aidefringe_also_named(&mut self, old: &Photo, new: &Photo) -> std::io::Result<Option<PathBuf>> {
+        let (Some(dir), Some(from), Some(to)) = (self.aidefringe_dir(), self.aidefringe_key(old), self.aidefringe_key(new)) else { return Ok(None) };
+        let (from_path, to_path) = (dir.join(format!("{from:016x}.lcadf")), dir.join(format!("{to:016x}.lcadf")));
+        if from == to || !from_path.is_file() {
+            return Ok(None);
+        }
+        let named = to_path.is_file() || Correction::copy_rekeyed(&from_path, &to_path, from, to)?;
+        Ok(named.then_some(from_path))
     }
 
     fn aidefringe_recipe(&mut self, id: PhotoId) -> Result<Recipe, String> {

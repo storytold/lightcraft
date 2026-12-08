@@ -29,8 +29,11 @@ pub(crate) struct Indexes {
     stacks: OnceLock<Option<HashMap<PhotoId, StackId>>>,
     /// Album → its photos (regular albums; a smart album's list is empty).
     albums: OnceLock<HashMap<AlbumId, HashSet<PhotoId>>>,
-    /// Content ([`content_key`]) → the photos that have it.
+    /// Content ([`content_keys`]) → the photos that have it.
     contents: OnceLock<HashMap<String, Vec<PhotoId>>>,
+    /// How many photos are known only by the hash of before the SHA-256 was kept ([`Catalog::on_older_hash`]):
+    /// counted when first asked, then kept up with the ops.
+    older_hashes: OnceLock<usize>,
     /// Whether a smart album asks whether a photo has the same content as another ([`Catalog::follows_contents`]).
     contents_asked: OnceLock<bool>,
     /// Folder (its [`photo_folder_index_key`], lower-cased) → the photos whose file is directly in
@@ -486,14 +489,17 @@ impl KeywordIndex {
     }
 }
 
-/// The content photo `p` stands for in the library: its file's hash, without the `:dup<id>` a Duplicate's carries.
-/// `None` for a photo with no hash, a virtual copy (the same photo as its master, not another one), a photo in
-/// Recently Deleted and one only browsed in Local.
-pub(crate) fn content_key(p: &Photo) -> Option<&str> {
+/// What photo `p`'s content is known by in the library: its file's SHA-256 (as `sha256:<digest>`), and the older
+/// hash of a photo catalogued before that was kept (without the `:dup<id>` a Duplicate's carries). Two photos have the
+/// same content when their SHA-256 is the same; where one of them has none, when their older hash is
+/// ([`Catalog::has_same_content`]). Nothing for a virtual copy (the same photo as its master, not another one), a
+/// photo in Recently Deleted and one only browsed in Local.
+pub(crate) fn content_keys(p: &Photo) -> [Option<String>; 2] {
     if p.copy_of.is_some() || p.deleted || p.local {
-        return None;
+        return [None, None];
     }
-    p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
+    let hash = p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty());
+    [p.sha256.as_ref().map(|s| format!("sha256:{s}")), hash.map(str::to_string)]
 }
 
 impl Catalog {
@@ -563,22 +569,27 @@ impl Catalog {
         self.index.rule_text.get().is_some()
     }
 
-    /// Content → its photos, by the index (built on first use).
+    /// Content → its photos, by the index (built on first use): under each of [`content_keys`].
     fn contents(&self) -> &HashMap<String, Vec<PhotoId>> {
         self.index.contents.get_or_init(|| {
             let mut m: HashMap<String, Vec<PhotoId>> = HashMap::with_capacity(self.photos.len());
             for p in self.photos.values() {
-                if let Some(k) = content_key(p) {
-                    m.entry(k.to_string()).or_default().push(p.id);
+                for k in content_keys(p).into_iter().flatten() {
+                    m.entry(k).or_default().push(p.id);
                 }
             }
             m
         })
     }
 
-    /// Whether another photo of the library has the same content as `p` ([`content_key`]).
+    /// Whether another photo of the library has the same content as `p`: the same SHA-256, or, where one of the two
+    /// has none on record (it was catalogued before the SHA-256 was kept), the same older hash.
     pub fn has_same_content(&self, p: &Photo) -> bool {
-        content_key(p).is_some_and(|k| self.contents().get(k).is_some_and(|ids| ids.iter().any(|id| *id != p.id)))
+        let [sha256, hash] = content_keys(p);
+        let with = |k: &Option<String>| k.as_ref().and_then(|k| self.contents().get(k)).into_iter().flatten().filter(|id| **id != p.id);
+        // (two photos that both have a SHA-256 are compared by it alone)
+        let by_hash = |id: &PhotoId| p.sha256.is_none() || self.photos.get(id).is_some_and(|q| q.sha256.is_none());
+        with(&sha256).next().is_some() || with(&hash).any(by_hash)
     }
 
     /// Whether ops have to follow photos' contents ([`Catalog::content_moved`]): the index was built (a rule
@@ -591,27 +602,46 @@ impl Catalog {
             })
     }
 
-    /// The content photo `id` stands for now ([`content_key`]).
-    pub(crate) fn content_of(&self, id: PhotoId) -> Option<String> {
-        self.photos.get(&id).and_then(|p| content_key(p)).map(str::to_string)
+    /// What the content of photo `id` is known by now ([`content_keys`]).
+    pub(crate) fn content_of(&self, id: PhotoId) -> [Option<String>; 2] {
+        self.photos.get(&id).map(|p| content_keys(p)).unwrap_or_default()
     }
 
-    /// The op just applied took photo `id` from content `old` to `new` ([`Catalog::follows_contents`]): the index
-    /// follows, and the photos with either content are touched too ([`Catalog::touched_since`]), as whether they
+    /// The op just applied took photo `id` from the contents `old` to `new` ([`Catalog::follows_contents`]): the
+    /// index follows, and the photos with any of them are touched too ([`Catalog::touched_since`]), as whether they
     /// have the same content as another photo may have changed with it.
-    pub(crate) fn content_moved(&mut self, id: PhotoId, old: Option<String>, new: Option<String>) {
+    pub(crate) fn content_moved(&mut self, id: PhotoId, old: [Option<String>; 2], new: [Option<String>; 2]) {
         if old == new {
             return;
         }
         let built = self.index.contents.get().is_some();
         // (built now if it wasn't: from the catalog as it is, this op included, which holds the same other photos)
         let twins: Vec<PhotoId> =
-            [&old, &new].into_iter().flatten().filter_map(|k| self.contents().get(k.as_str())).flatten().copied().filter(|p| *p != id).collect();
+            old.iter().chain(&new).flatten().filter_map(|k| self.contents().get(k.as_str())).flatten().copied().filter(|p| *p != id).collect();
         if built {
-            self.index.content_changed(id, old.as_deref(), new);
+            for (old, new) in old.into_iter().zip(new) {
+                if old != new {
+                    self.index.content_changed(id, old.as_deref(), new);
+                }
+            }
         }
         for p in twins {
             self.touch(p);
+        }
+    }
+
+    /// How many photos are known only by the hash of before the SHA-256 was kept: the library's photos (those in
+    /// Recently Deleted too) that have one and no SHA-256. While there are any, a file is matched with them by that
+    /// hash, so it is taken of files as well.
+    pub fn on_older_hash(&self) -> usize {
+        *self.index.older_hashes.get_or_init(|| self.photos.values().filter(|p| p.on_older_hash()).count())
+    }
+
+    /// The op just applied may have changed whether photo `id` is known only by its older hash (it was: `was`).
+    pub(crate) fn older_hash_changed(&mut self, id: PhotoId, was: bool) {
+        let is = self.photos.get(&id).is_some_and(|p| p.on_older_hash());
+        if let Some(n) = self.index.older_hashes.get_mut() {
+            *n = (*n + usize::from(is)).saturating_sub(usize::from(was));
         }
     }
 

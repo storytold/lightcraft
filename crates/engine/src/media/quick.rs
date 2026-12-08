@@ -178,11 +178,15 @@ pub fn source_identity(p: &Photo) -> Hash128 {
     k.finish()
 }
 
+/// What everything made from a photo's file is named after: the file's SHA-256. A photo catalogued before that was
+/// kept is named after its older hash until `library.upgradeContentHashes` has renamed what it has (so nothing is
+/// made again for it), and a photo with neither after where it is.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
-        (Some(h), _) => h.clone(),
-        (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
+    match (&p.content_hash, &p.sha256, &p.source) {
+        (Some(h), _, _) => h.clone(),
+        (None, Some(s), _) => s.clone(),
+        (None, None, Source::Demo { scene }) => format!("demo:{scene}"),
+        (None, None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
     }
 }
 

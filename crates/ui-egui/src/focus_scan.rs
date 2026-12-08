@@ -1,6 +1,7 @@
 //! Keeps the engine's focus-point reader going (`focus.pump`): it reads the camera's focus point for photos imported
 //! before it was read, a few KB of each file, at the pace the face scan uses (nothing new while the user drags, types or
-//! scrolls). Its progress is its row in the activity stack.
+//! scrolls). Its progress is its row in the activity stack. The job that upgrades photos catalogued by their older
+//! content hash to SHA-256 (`contentHashes.pump`) is kept going from here too, at the same pace.
 
 use serde_json::json;
 
@@ -15,8 +16,10 @@ pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
         return;
     }
     let pace = crate::panels::faces::background_pace(app, ctx, now);
-    let Ok(v) = app.session.execute("focus.pump", &json!({"pace": pace})) else { return };
-    if v["active"] == true {
+    // (photos on the older content hash are upgraded to SHA-256 at the same pace: `contentHashes.pump`)
+    let active =
+        ["focus.pump", "contentHashes.pump"].map(|pump| app.session.execute(pump, &json!({"pace": pace})).is_ok_and(|v| v["active"] == true));
+    if active.contains(&true) {
         app.caches.focus_next_pump = now + BUSY_SECS;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     }

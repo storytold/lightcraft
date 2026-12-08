@@ -14,6 +14,8 @@ mod batch_sidebar;
 mod bursts;
 mod color;
 mod constrain_crop;
+mod content_hashes;
+mod content_identity;
 mod crop_angle;
 mod crop_aspect;
 mod dcp;

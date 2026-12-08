@@ -28,6 +28,9 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+mod content;
+#[cfg(not(target_arch = "wasm32"))]
+mod content_hashes;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
@@ -376,6 +379,9 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    /// The upgrade of photos on the older content hash to SHA-256 (`library.upgradeContentHashes`, `contentHashes.pump`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) content_hashes: content_hashes::ContentHashes,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -609,6 +615,8 @@ impl Session {
             faces: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            content_hashes: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,
@@ -949,6 +957,29 @@ impl Session {
         }
         applied?;
         Ok(())
+    }
+
+    /// Put on record what unchanged files are known by (`fills`: [`Op::SetHashes`], from `cmd::convert::digest_ops`
+    /// or `library.upgradeContentHashes`), as bookkeeping ([`Session::apply_system`]): no undo step. No sidecar is
+    /// rewritten for it either (the hashes are never written to XMP, and auto-write looks only at ops that change
+    /// what a sidecar holds).
+    pub(crate) fn apply_digests(&mut self, fills: Vec<Op>) {
+        if !fills.is_empty()
+            && let Err(e) = self.apply_system(Op::Batch { ops: fills })
+        {
+            log::warn!("could not store SHA-256 digests: {e}");
+        }
+        self.older_hash_wanted();
+    }
+
+    /// Whether a file's older hash is taken beside its SHA-256: while the library has photos known by that hash
+    /// alone ([`lightcraft_catalog::Catalog::on_older_hash`]), which a file can be matched with by nothing else.
+    /// Asked before files are read (an import, a scan, Reload); it tells the session's probe too
+    /// ([`media::MediaCache::older_hash`]).
+    pub fn older_hash_wanted(&self) -> bool {
+        let wanted = self.catalog.on_older_hash() > 0;
+        self.media.older_hash.store(wanted, std::sync::atomic::Ordering::Relaxed);
+        wanted
     }
 
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they

@@ -232,6 +232,7 @@ fn the_preview_pill_keeps_its_word_on_a_short_photo_with_no_marks() {
         height: 900,
         file_size: p.file_size,
         content_hash: p.content_hash.clone(),
+        sha256: None,
         preview_only: Some("Cr3 files are not decoded yet".into()),
         preview_checked: "0.5.0".into(),
     };

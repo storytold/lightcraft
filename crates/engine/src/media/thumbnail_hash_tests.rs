@@ -262,6 +262,7 @@ fn source_from_before_content_reload_is_not_accepted() {
             height: 4000,
             file_size: 99,
             content_hash: Some("replacement".into()),
+            sha256: None,
             preview_only: None,
             preview_checked: String::new(),
         })
@@ -580,4 +581,42 @@ fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_onl
     cache.put(super::quick::embedded_thumb_key(key), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
     assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
+}
+
+/// Issue #5232: a photo catalogued before its SHA-256 was kept gets it later. While it still has its older hash,
+/// every cache key is made from that, so the photo's thumbnail, renders and Smart Preview are the ones it had: found
+/// again, not made again (`library.upgradeContentHashes` renames them before the older hash goes).
+#[test]
+fn a_photo_that_gains_its_sha256_keeps_every_cache_key() {
+    let mut s = session();
+    let id = PhotoId(1);
+    let old = s.catalog.photo(id).unwrap().clone();
+    let content = Op::SetContent {
+        id,
+        width: old.width,
+        height: old.height,
+        file_size: 123,
+        content_hash: Some("00112233445566778899aabbccddeeff".into()),
+        sha256: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.catalog.apply(content).unwrap();
+    let keys = |s: &mut crate::Session| {
+        let p = s.catalog.photo(id).unwrap().clone();
+        (
+            content_key(&p),
+            quick::source_identity(&p),
+            s.thumb_job(id, 256).map(|job| job.key),
+            s.view_key(&p, true),
+            crate::Session::variant_key(&p, &p.develop, 512, 0),
+            crate::smart::file_name(&p),
+        )
+    };
+    let before = keys(&mut s);
+    assert!(before.2.is_some());
+    let content_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+    s.apply_digests(vec![Op::SetHashes { id, content_hash, sha256: Some("ab".repeat(32)) }]);
+    assert_eq!(s.catalog.photo(id).unwrap().sha256, Some("ab".repeat(32)));
+    assert_eq!(keys(&mut s), before);
 }

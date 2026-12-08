@@ -383,9 +383,16 @@ pub struct Photo {
     /// Raw files: the camera's as-shot white balance (Kelvin, tint).
     #[serde(default)]
     pub as_shot_wb: Option<(f64, f64)>,
-    /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
+    /// The hash (hex) a photo catalogued before the SHA-256 was kept is known by: what its cached
+    /// previews are named after, and what a file is matched with it by, until its file has been
+    /// read again and it is known by `sha256` alone. `None` for a photo catalogued since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// SHA-256 of the file's bytes (64 lowercase hex digits): the photo's content. Two photos, or
+    /// a photo and a file, are the same content when it is the same. `None` for a photo
+    /// catalogued before it was kept, until its file has been read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +533,7 @@ impl Photo {
             duration: None,
             as_shot_wb: None,
             content_hash: None,
+            sha256: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,
@@ -663,6 +671,11 @@ impl Photo {
             }
         }
         out
+    }
+    /// Known only by the hash of before the SHA-256 was kept: a photo of the library (not one only browsed in Local)
+    /// with a content hash and no SHA-256.
+    pub fn on_older_hash(&self) -> bool {
+        !self.local && self.content_hash.is_some() && self.sha256.is_none()
     }
     /// In the library: not deleted and not only browsed (Local).
     pub fn in_library(&self) -> bool {

@@ -52,6 +52,46 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
     if legacy.exists() { legacy } else { sharded }
 }
 
+/// Give `old`'s proxy the name `new` has for it too (the same photo, its content known by another name), in the
+/// layout it is in: a second name for the same file where the disk has those, else a copy. Returns the proxy's path
+/// under the old name (`None`: it has none, or the two names are one), to remove once the catalog says `new`.
+pub(crate) fn also_named(dir: &Path, old: &Photo, new: &Photo) -> std::io::Result<Option<PathBuf>> {
+    let (from, to) = (sharded_file_path(dir, old), sharded_file_path(dir, new));
+    if from == to {
+        return Ok(None);
+    }
+    // (a proxy made by an older release lies flat in the folder, and stays so)
+    let flat = (dir.join(file_name(old)), dir.join(file_name(new)));
+    // (a link planted in the folder is not a proxy: nothing is read or written through one)
+    let is_real_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let (from, to) = if is_real_file(&from) { (from, to) } else { flat };
+    if !is_real_file(&from) {
+        return Ok(None);
+    }
+    if is_real_file(&to) {
+        return Ok(Some(from));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::hard_link(&from, &to).is_err() {
+        // (a disk without hard links: a copy, complete before it has the name)
+        let tmp = to.with_extension("rename.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let copied = (|| {
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            std::io::copy(&mut std::fs::File::open(&from)?, &mut dst)?;
+            drop(dst);
+            std::fs::rename(&tmp, &to)
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        copied?;
+    }
+    Ok(Some(from))
+}
+
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
 

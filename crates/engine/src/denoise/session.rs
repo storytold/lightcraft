@@ -154,6 +154,23 @@ impl Session {
         Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
     }
 
+    /// Give `old`'s denoised picture the name `new` has for it too (the same photo, its content known by another
+    /// name; the picture by the model its settings resolve to). Returns the file under the old name (`None`: it has
+    /// none), to remove once the catalog says `new`; the index is then made again ([`Self::denoise_reindex`]).
+    pub(crate) fn denoise_also_named(&self, old: &Photo, new: &Photo) -> Result<Option<PathBuf>, String> {
+        if !eligible(old) {
+            return Ok(None);
+        }
+        let (Some(dir), Ok(active)) = (self.denoise_products_dir(), self.denoise_resolve(&old.develop)) else { return Ok(None) };
+        let (from, to) = (product_key(&active.fingerprint, old), product_key(&active.fingerprint, new));
+        let (from_path, to_path) = (product_path(&dir, &from), product_path(&dir, &to));
+        if from == to || !from_path.is_file() {
+            return Ok(None);
+        }
+        let named = product::is_current(&to_path, &to) || product::copy_rekeyed(&from_path, &to_path, &from, &to).map_err(|e| e.to_string())?;
+        Ok(named.then_some(from_path))
+    }
+
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
     /// opened). Pictures that appeared or vanished drop the decoded sources they affect. The photo being made is its
     /// job's to report (see [`Self::denoise_check_photo`]).

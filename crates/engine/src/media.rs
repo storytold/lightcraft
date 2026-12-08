@@ -70,6 +70,10 @@ pub struct MediaCache {
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
+    /// Whether probes take a file's older hash beside its SHA-256 ([`crate::Session::older_hash_wanted`]): set while
+    /// the library has photos known by that hash alone, which a file is matched with by it. Shared with the probe,
+    /// which runs on other threads.
+    pub older_hash: Arc<std::sync::atomic::AtomicBool>,
     pub preview_loader: Option<PreviewLoader>,
     /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
     /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).

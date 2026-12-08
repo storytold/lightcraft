@@ -23,6 +23,9 @@ use serde_json::Value;
 const MAX_TEXT: usize = 200;
 /// The most tasks waiting in line, in all lanes.
 pub const MAX_WAITING: usize = 100;
+/// Kinds of task that go on by themselves, from where they were, the next time the library opens: quitting cuts
+/// nothing short, so it does not ask about them ([`Activity::running_cancellable`]).
+pub const GOES_ON_LATER: &[&str] = &["contentHashes"];
 
 /// Jobs that must not run side by side: one waits for those ahead of it to end. Kinds without a lane run as they
 /// always did (and are refused while one of their kind runs, where that is the rule).
@@ -332,9 +335,11 @@ impl Activity {
         lock(&self.inner.tasks).iter().any(|e| kinds.contains(&e.kind))
     }
 
-    /// Tasks that quitting would cut short: cancellable ones not already stopping.
+    /// Tasks that quitting would cut short: cancellable ones not already stopping. A task that goes on by itself
+    /// from where it was the next time ([`GOES_ON_LATER`]) loses nothing, and is not one.
     pub fn running_cancellable(&self) -> Vec<TaskInfo> {
-        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && !e.is_cancelled()).map(|e| e.info()).collect()
+        let cut_short = |e: &&Arc<Entry>| e.is_cancellable() && !e.is_cancelled() && !GOES_ON_LATER.contains(&e.kind);
+        lock(&self.inner.tasks).iter().filter(cut_short).map(|e| e.info()).collect()
     }
 
     /// Put a task of `kind` in line behind the others of its lane; it runs `request` when its turn comes. Returns
@@ -537,6 +542,18 @@ mod tests {
         h.set_cancellable(false);
         assert!(a.cancel(h.id()).is_err());
         assert!(!h.is_cancelled());
+    }
+
+    /// Quitting does not ask about a task that goes on later from where it was; its ✕ still stops it.
+    #[test]
+    fn a_task_that_goes_on_later_is_not_cut_short_by_quitting() {
+        let a = Activity::default();
+        let upgrade = a.start("contentHashes", "Upgrading content hashes", Cancel::Yes);
+        assert!(a.running_cancellable().is_empty());
+        let _export = a.start("export", "E", Cancel::Yes);
+        assert_eq!(a.running_cancellable().iter().map(|t| t.kind).collect::<Vec<_>>(), vec!["export"]);
+        a.cancel(upgrade.id()).unwrap();
+        assert!(upgrade.is_cancelled());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::import_move::{Fault, inject};
+use crate::import_move::{Expected, Fault, inject};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-move-{tag}-{}", std::process::id()));
@@ -295,16 +295,16 @@ fn copy_is_verified_against_the_probe_hash() {
     let bytes: Vec<u8> = (0..(3 << 20) + 12_345u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     std::fs::write(&src, &bytes).unwrap();
     let good = lightcraft_preview::hash_bytes(&bytes);
-    copy_verified(&src, &base.join("ok.bin"), Some(good)).unwrap();
+    copy_verified(&src, &base.join("ok.bin"), Some(&Expected::Hash(good))).unwrap();
     assert_eq!(std::fs::read(base.join("ok.bin")).unwrap(), bytes);
     // a hash that doesn't match: refused (a byte compare with the source would have passed)
     let stale = lightcraft_preview::hash_bytes(b"what the probe read earlier");
-    let e = copy_verified(&src, &base.join("stale.bin"), Some(stale)).unwrap_err();
+    let e = copy_verified(&src, &base.join("stale.bin"), Some(&Expected::Hash(stale))).unwrap_err();
     assert!(e.to_string().contains("differs"), "{e}");
     assert!(!base.join("stale.bin").exists(), "the refused copy is removed");
     // a copy that comes out different: caught by the hash
     inject(Fault::Corrupt);
-    let r = copy_verified(&src, &base.join("bad.bin"), Some(good));
+    let r = copy_verified(&src, &base.join("bad.bin"), Some(&Expected::Hash(good)));
     inject(Fault::None);
     assert!(r.is_err());
     assert!(!base.join("bad.bin").exists());
@@ -503,7 +503,7 @@ fn write_policy_timing() {
         copy_verified(&src, &base.join(format!("bytes-{i}.raw")), None).unwrap();
         bytewise += t.elapsed();
         let t = Instant::now();
-        copy_verified(&src, &base.join(format!("hash-{i}.raw")), Some(*h)).unwrap();
+        copy_verified(&src, &base.join(format!("hash-{i}.raw")), Some(&Expected::Hash(*h))).unwrap();
         hashed += t.elapsed();
     }
     println!("copy {n} × {} MB: byte compare with the source {bytewise:?}, probe hash {hashed:?}", size >> 20);

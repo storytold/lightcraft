@@ -347,6 +347,7 @@ impl Op {
             | Op::SetFile { id, .. }
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }
+            | Op::SetHashes { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {

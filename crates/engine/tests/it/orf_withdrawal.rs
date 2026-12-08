@@ -81,6 +81,7 @@ fn mark_orf_preview_only(s: &mut Session) {
             height: p.height,
             file_size: p.file_size,
             content_hash: p.content_hash.clone(),
+            sha256: None,
             preview_only: Some("Olympus compressed ORF".into()),
             preview_checked: lightcraft_catalog::APP_VERSION.into(),
         })
