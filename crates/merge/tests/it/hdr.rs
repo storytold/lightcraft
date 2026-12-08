@@ -318,6 +318,12 @@ fn a_jpeg_bracket_is_merged_in_linear_light_once_its_camera_curve_is_recovered()
     let (with, without) = (scaled_log_error(&recovered.radiance, &t), scaled_log_error(&assumed_linear.radiance, &t));
     eprintln!("median scaled log error: {with:.4} with the recovered curve, {without:.4} taken as linear");
     assert!(with < 0.5 * without, "recovered curve {with}, linear assumption {without}");
+    // the middle level keeps the brightness the linear assumption gave it, so the merge opens about as bright as before
+    // (scaled at the top level instead, this one opened 1.4 EV darker)
+    let median = |r: &Rgb32f| pct(r.data.iter().map(|p| p[1]).collect(), 0.5);
+    let brightness = (median(&recovered.radiance) / median(&assumed_linear.radiance)).log2();
+    eprintln!("median brightness with the curve: {brightness:+.3} EV");
+    assert!(brightness.abs() < 0.5, "the merge opens {brightness:+.2} EV off the linear assumption's brightness");
 }
 
 /// A display-referred bracket that is already linear once its transfer function is undone (an sRGB PNG rendered from
@@ -384,4 +390,31 @@ fn an_hdr_avif_is_not_taken_for_a_display_encoding() {
     let bytes: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 8) as u8; 3]).collect();
     let sdr = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default()).unwrap();
     assert!(lightcraft_merge::load_frame(&sdr, None, false).unwrap().display_referred, "an 8-bit PNG is");
+}
+
+/// Each channel's curve was scaled so that its top level is 1.0, but no sample weighs the top level: it is extrapolated,
+/// and differently for a channel whose samples stop short of it. All channels are scaled at the middle level instead,
+/// so a neutral grey stays neutral (wanikhawar on #4854).
+#[test]
+fn a_neutral_grey_stays_neutral_when_one_channel_never_reaches_the_highlights() {
+    // left: a neutral ramp that stays below the highlights in every frame; right: an orange whose red and green reach
+    // them in the brighter frames while its blue stays dark
+    let (tw, th) = (W + 2 * M, H + 2 * M);
+    let scene = Rgb32f::from_fn(tw, th, |x, y| {
+        let t = y as f32 / th as f32;
+        if x < tw / 2 { [0.002 + 0.054 * t; 3] } else { [0.02 + 1.2 * t, 0.01 + 0.5 * t, 0.003] }
+    });
+    let bracket = |display_referred: bool| -> Vec<Frame> {
+        [0.25f32, 1.0, 4.0].iter().map(|k| Frame { display_referred, ..shoot_display(&scene, *k, camera_curve) }).collect()
+    };
+    let r = merge_hdr(bracket(true), &NO_ALIGN, &no_progress).unwrap();
+    assert!(r.response.is_some(), "a curve is recovered");
+    let cast: Vec<f32> = (0..H)
+        .flat_map(|y| (8..W / 2 - M - 8).map(move |x| (x, y)))
+        .map(|(x, y)| r.radiance.get(x, y))
+        .filter(|p| p[2] > 0.0)
+        .map(|p| (p[0] / p[2]).ln().abs())
+        .collect();
+    let cast = pct(cast, 0.5);
+    assert!(cast < 0.02, "a neutral grey comes out with a cast of {cast} (ln red/blue)");
 }

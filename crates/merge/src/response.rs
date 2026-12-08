@@ -23,8 +23,10 @@
 //!   of samples are used instead of the paper's hand-picked fifty, taken on a grid where every frame is flat in a 3 × 3
 //!   neighbourhood (an edge sampled a pixel off would disagree with itself).
 //! - `λ` is scaled by the data's weight per level, so the same value holds for any number of samples.
-//! - The curve is made non-decreasing, level 0 means no light, and it is scaled so the top level is 1.0 (the frames
-//!   keep "1.0 = the white level").
+//! - The curve is made non-decreasing and level 0 means no light. All three channels are scaled at the middle level,
+//!   which keeps the value the sRGB curve gives it, not each at its own top level: the top level carries no weight, so
+//!   it is extrapolated and can come out differently for each channel. The top level can then be above 1.0; the
+//!   frame's clip level moves with the curve.
 //! - No curve is fitted when the samples cover too few distinct levels (a bracket of flat patches): a smooth curve
 //!   through a few levels fits them almost exactly and says nothing about the levels between.
 //! - The curve is used only when it explains the samples clearly better than the linear assumption does
@@ -60,7 +62,8 @@ pub const MIN_GAIN: f64 = 0.5;
 /// The response recovered for a bracket: for each channel, the linear value of each level of `Z`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponseCurve {
-    /// `levels[c][z]`: non-decreasing, `0.0` at level 0 and `1.0` at the top.
+    /// `levels[c][z]`: non-decreasing, `0.0` at level 0, and at the middle level the value the sRGB curve gives it, the
+    /// same for every channel.
     pub levels: [Vec<f32>; 3],
     /// Squared residual of the samples under the fitted curve over that under the linear assumption (below
     /// [`MIN_GAIN`]; smaller is a bigger improvement).
@@ -118,12 +121,17 @@ pub fn recover(frames: &[Frame], valid: &[Option<Vec<bool>>], ln_dt: &[f64]) -> 
     let mut levels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let (mut fitted, mut linear) = (0.0, 0.0);
     let lin_g: Vec<f64> = (0..LEVELS).map(|z| f64::from(srgb_to_linear(z as f32 / (LEVELS - 1) as f32)).ln()).collect();
+    // One anchor for every channel: the middle level, which the fit pins and the data weigh most, keeps the value the
+    // sRGB curve gives it. The top level has no weight, so it is extrapolated and can differ from channel to channel:
+    // scaling each channel by its own top gave neutral greys a cast. This also keeps the mid-tones as bright as the
+    // linear assumption left them.
+    let anchor = lin_g.get(MID)?.exp();
     for (c, out) in levels.iter_mut().enumerate() {
         let g = fit_channel(&samples, c, ln_dt)?;
         fitted += residual(&samples, c, ln_dt, &g);
         linear += residual(&samples, c, ln_dt, &lin_g);
-        let top = *g.last()?;
-        *out = g.iter().enumerate().map(|(z, v)| if z == 0 { 0.0 } else { (v - top).exp() as f32 }).collect();
+        let mid = *g.get(MID)?;
+        *out = g.iter().enumerate().map(|(z, v)| if z == 0 { 0.0 } else { (anchor * (v - mid).exp()) as f32 }).collect();
     }
     let residual_ratio = fitted / linear;
     (residual_ratio.is_finite() && residual_ratio < MIN_GAIN).then_some(ResponseCurve { levels, residual_ratio })
