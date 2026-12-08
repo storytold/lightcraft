@@ -1667,15 +1667,17 @@ impl Session {
                 // newest import first, whatever the sort direction (the grid groups by import day);
                 // a batch stays in file order (name, then id)
                 let cat = &self.catalog;
-                visible.sort_by(|a, b| {
-                    let key = |id: &PhotoId| cat.photo(*id).map(|p| p.imported.clone()).unwrap_or_default();
-                    let name = |id: &PhotoId| cat.photo(*id).map(|p| p.file_name.as_str());
-                    let by_name = match (name(a), name(b)) {
-                        (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(x, y),
+                let mut entries: Vec<_> = visible.iter().map(|&id| (id, cat.photo(id))).collect();
+                entries.sort_unstable_by(|(a, pa), (b, pb)| {
+                    fn date(photo: Option<&lightcraft_catalog::Photo>) -> &str { photo.map_or("", |p| p.imported.as_str()) }
+                    date(*pb).cmp(date(*pa)).then_with(|| match (pa, pb) {
+                        (Some(x), Some(y)) => lightcraft_catalog::query::cmp_name(&x.file_name, &y.file_name),
                         _ => std::cmp::Ordering::Equal,
-                    };
-                    key(b).cmp(&key(a)).then(by_name).then(a.cmp(b))
+                    }).then(a.cmp(b))
                 });
+                for (id, (sorted, _)) in visible.iter_mut().zip(entries) {
+                    *id = sorted;
+                }
             }
             if self.source == LibrarySource::Missing {
                 // only the photos the query kept (library photos, not Local browse records) are checked
