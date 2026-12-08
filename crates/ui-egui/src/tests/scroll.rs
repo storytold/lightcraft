@@ -60,6 +60,19 @@ fn grid_pages_scroll_without_changing_the_selection() {
         assert_eq!(h.app.session.selection.ids, selection.ids);
         assert_eq!(h.app.session.selection.active, selection.active);
     }
+    // A stalled frame can receive the initial press and an OS repeat together.
+    for repeat in [false, true] {
+        h.events.push(egui::Event::Key {
+            key: egui::Key::PageDown,
+            physical_key: Some(egui::Key::PageDown),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    idle(&mut h, 5);
+    assert!((grid_y(&h) - 2.0 * height).abs() < 1.0, "two page presses: {}", grid_y(&h));
+    assert_eq!(h.app.session.selection.ids, selection.ids);
 }
 
 #[test]
