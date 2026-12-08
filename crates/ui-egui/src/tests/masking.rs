@@ -1987,6 +1987,10 @@ fn ai_masks_without_the_model_offer_the_download() {
     if !Segmenter::AVAILABLE {
         let prompt = h.request("ui.clickWidget", json!({"id": "maskNew:prompt"}), T);
         assert_eq!(prompt["ok"], false, "{prompt}");
+        for (reply, kind) in [(&r, "object"), (&prompt, "prompt")] {
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(error.contains(&format!("no widget `maskNew:{kind}` on screen")), "{reply}");
+        }
         assert_eq!(h.app.ui.dialog, None);
         return;
     }
