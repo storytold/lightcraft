@@ -10,7 +10,10 @@ impl LightcraftApp {
         if self.headless_host {
             theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
         } else {
-            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref());
+            #[cfg(not(target_arch = "wasm32"))]
+            theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
+            #[cfg(target_arch = "wasm32")]
+            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
         }
     }
 

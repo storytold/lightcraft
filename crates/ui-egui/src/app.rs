@@ -122,6 +122,8 @@ impl LightcraftApp {
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,

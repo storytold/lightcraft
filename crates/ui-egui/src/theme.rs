@@ -339,23 +339,29 @@ pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<Font
 /// Install the app's fonts together with on-demand OS system font fallback (non-WASM) so Indic
 /// and other scripts not covered by `CRAFT_FONTS` still render without boxes on desktop.
 ///
+/// `candidates` names the files to try: `SystemCandidates` in the app, a fixed list in tests.
+///
 /// Note: on-demand faces register asynchronously over a couple of UI passes (and after Linux's
 /// fontconfig scan for CJK), because `craft::ui::fonts` does not expose a pending-face query.
-pub fn install_fonts_with_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
-    install_fonts_with_craft_and_os_fallback(ctx, chinese, lightcraft_engine::CRAFT_FONTS);
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_fonts_with_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>, candidates: Arc<dyn craft::ui::fonts::FontCandidates>) {
+    install_fonts_with_craft_and_os_fallback(ctx, chinese, lightcraft_engine::CRAFT_FONTS, candidates);
 }
 
-fn install_fonts_with_craft_and_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>, craft: &'static [lightcraft_engine::CraftFont]) {
+#[cfg(not(target_arch = "wasm32"))]
+fn install_fonts_with_craft_and_os_fallback(
+    ctx: &egui::Context,
+    chinese: Option<&Arc<FontData>>,
+    craft: &'static [lightcraft_engine::CraftFont],
+    candidates: Arc<dyn craft::ui::fonts::FontCandidates>,
+) {
+    use craft::ui::fonts::{OnDemandFonts, han_for_locale};
     let definitions = font_definitions_with_chinese(craft, chinese);
     ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
     ctx.set_fonts(definitions);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use craft::ui::fonts::{OnDemandFonts, SystemCandidates, han_for_locale};
-        let os_locale = craft::i18n::Region::system();
-        let han = han_for_locale(crate::i18n::language().code(), Some(os_locale.time.as_str()));
-        OnDemandFonts::new(Arc::new(SystemCandidates), han).install(ctx);
-    }
+    let os_locale = craft::i18n::Region::system();
+    let han = han_for_locale(crate::i18n::language().code(), Some(os_locale.time.as_str()));
+    OnDemandFonts::new(candidates, han).install(ctx);
 }
 
 fn installed_fonts_id() -> egui::Id {
@@ -1058,20 +1064,43 @@ mod tests {
         }
     }
 
-    /// With OS system font fallback installed via [`install_fonts_with_craft_and_os_fallback`]
-    /// and no embedded `CRAFT_FONTS`, Hindi text starts uncovered and loads a Devanagari system
-    /// face on demand so it renders without missing-glyph boxes in every UI font family.
+    /// A fixed "system": one font file, offered for one script. The fallback then behaves the same
+    /// on every host, whatever fonts it has installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct OneFile {
+        script: &'static str,
+        file: std::path::PathBuf,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl craft::ui::fonts::FontCandidates for OneFile {
+        fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+            if script == self.script { vec![self.file.clone()] } else { vec![] }
+        }
+        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+            craft::ui::fonts::SystemCandidates.covers(data, c)
+        }
+    }
+
+    /// With the OS fallback installed via [`install_fonts_with_craft_and_os_fallback`] and no
+    /// embedded `CRAFT_FONTS`, Hindi text starts uncovered and loads a Devanagari face from the
+    /// fallback's candidates on demand, so it renders without missing-glyph boxes in every UI font
+    /// family. The candidate is craft-fonts' Devanagari face written to a file, so the assertions
+    /// run on every host with craft-fonts, not only on hosts with a Devanagari system font.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hindi_renders_without_boxes_even_without_craft_fonts() {
-        use craft::ui::fonts::{FontCandidates as _, SystemCandidates, on_demand_registered};
-        if SystemCandidates.files("Deva", None).is_empty() {
-            lightcraft_testkit::skip!(System, "no Devanagari system font installed on this host");
+        use craft::ui::fonts::on_demand_registered;
+        let Some(face) = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers("Deva")) else {
+            lightcraft_testkit::skip!(Fonts, "no Devanagari face in craft-fonts to offer as a system font");
             return;
-        }
+        };
+        let file = std::env::temp_dir().join(format!("lightcraft-os-fallback-deva-{}.ttf", std::process::id()));
+        std::fs::write(&file, face.bytes).expect("write the Devanagari face");
+        let candidates = OneFile { script: "Deva", file: file.clone() };
         set_language(Locale::En);
         let ctx = egui::Context::default();
-        install_fonts_with_craft_and_os_fallback(&ctx, None, &[]);
+        install_fonts_with_craft_and_os_fallback(&ctx, None, &[], Arc::new(candidates));
         let text = "नमस्ते दुनिया";
         let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
         // Pass 1 initializes egui's fonts; OnDemandFonts skips this pass (`skip_pass`), so
@@ -1104,7 +1133,9 @@ mod tests {
                 break;
             }
         }
-        assert!(!on_demand_registered(&ctx).is_empty(), "OS fallback registered at least one face");
+        let registered = on_demand_registered(&ctx);
+        let _ = std::fs::remove_file(&file);
+        assert!(registered.iter().any(|(_, path, _)| *path == file), "OS fallback registered the offered face: {registered:?}");
         ctx.fonts_mut(|fonts| {
             for family in &families {
                 let id = FontId::new(13.0, family.clone());
