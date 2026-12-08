@@ -3008,3 +3008,20 @@ fn the_histogram_clipping_buttons_stay_clear_of_the_hovered_scroll_bar() {
     // and the shadow one keeps the same inset from its edge
     assert!(((low.left() - hist.left()) - (hist.right() - high.right())).abs() < 0.5, "{low:?} {high:?} in {hist:?}");
 }
+
+#[test]
+fn kde_recovery_hint_fits_the_visible_sidebar() {
+    let mut h = folders_app(&["/run/user/1000/kio-fuse-test/smb/nas/missing.jpg"]);
+    click(&mut h, "source:missing");
+    h.settle(SETTLE);
+    let (text, clip) = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount") => Some((t, s.clip_rect)),
+            _ => None,
+        })
+        .expect("missing KDE photo shows recovery guidance");
+    assert!(text.visual_bounding_rect().right() <= clip.right(), "the full hint fits without scrolling sideways");
+}

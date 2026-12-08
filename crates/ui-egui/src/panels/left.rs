@@ -103,9 +103,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 }
             }
             if src == LibrarySource::Missing && missing > 0 && kde_mount {
-                ui.add(egui::Label::new(crate::i18n::tr(
-                    "Some missing originals were on a temporary KDE mount. Open File → Find Missing Photos… and select the matching folder on a permanent mount of the same share.",
-                )).wrap());
+                ui.scope(|ui| {
+                    ui.set_max_width(viewport.width());
+                    ui.add(egui::Label::new(crate::i18n::tr(
+                        "Some missing originals were on a temporary KDE mount. Open File → Find Missing Photos… and select the matching folder on a permanent mount of the same share.",
+                    )).wrap());
+                });
             }
             // the album just made: the folders down to it open, once (also when the section is shut)
             let reveal = app.ui.reveal_album.take();
