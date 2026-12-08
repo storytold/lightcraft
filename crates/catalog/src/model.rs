@@ -390,9 +390,9 @@ pub struct Photo {
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
-    /// The lens database (its content hash, the engine's `lens_profiles::stamp`) a library-wide lens-profile lookup
-    /// last read this raw's file against and found no profile in; empty when it never did. The lookup that runs when
-    /// a library opens skips the photo while the database is the same (issue #3767: a lens the database knows by
+    /// The lens database (its content hash, the engine's `lens_profiles::stamp`) a lens-profile lookup (the library-wide
+    /// one, or one asked for by photo) last read this raw's file against and found no profile in; empty when it never
+    /// did. The lookup that runs when a library opens skips the photo while the database is the same (issue #3767: a lens the database knows by
     /// name may still give no profile for this file, which was read again at every start).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,

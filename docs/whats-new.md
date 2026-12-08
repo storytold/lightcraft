@@ -61,8 +61,9 @@
   a Nikon DSLR raw names only its lens's range ("50.0 mm f/1.8"), which matches some maker's profile by name, but its
   file gets only a profile named exactly by that range. Such a photo found nothing and was picked again at the next
   start. A lookup that found nothing is now remembered with the database it used, so the photo is read again only
-  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, or when an agent
-  asks for every photo (`library.refreshLensProfiles` with `all`).
+  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
+  for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
+  Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
 - The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
   library, older versions refuse it, as with every format change.
 

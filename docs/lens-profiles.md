@@ -39,7 +39,9 @@ file named no lens at import. Ticking **Enable Lens Corrections** on a photo wit
 too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
 have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
 is remembered with that database's content hash, and isn't read again when a library opens until the database
-changes (issue #3767). When the database changes, those raws are read again.
+changes (issue #3767). Those raws are also read again when the database changes, when **Enable Lens Corrections** is
+ticked on one, or when its file changed or was replaced (Reload from Disk, relinking, Find Missing Photos, Locate
+Folder, Convert to DNG).
 `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 
