@@ -75,6 +75,11 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The White Balance Selector picks the spot you click on a corrected photo
+- With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
+  one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
+  strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
 ## 2026-12-01
 
 ### A new preset no longer takes another preset's place
