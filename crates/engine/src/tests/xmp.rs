@@ -2447,13 +2447,10 @@ fn lossy_dng_export_scales_and_shrinks() {
     let id = s.catalog.photos().next().unwrap().id;
     let mut export = |p: serde_json::Value| {
         let o = crate::export::ExportOptions::from_json(&p);
-        let mut out = Vec::new();
-        let mut write = |_: &str, b: &[u8]| {
-            out = b.to_vec();
-            Ok(())
-        };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
-        out
+        let result = crate::export::export_photo(&mut s, id, &o, 1).unwrap();
+        let written = lightcraft_raw::decode(&result.bytes).unwrap();
+        assert_eq!((result.width, result.height), (written.width, written.height));
+        result.bytes
     };
     let lossless = export(json!({"format": "dng"}));
     let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": 32}));
