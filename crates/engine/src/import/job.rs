@@ -156,7 +156,13 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        captured_is_file_date: info.captured_is_file_date,
+                        orientation: info.orientation,
+                        sidecar,
+                    })),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
@@ -540,9 +546,10 @@ impl ImportJob {
             if info.captured.is_none() {
                 info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
             }
-            // no date in the file or its sidecar: the file's own date, as Lightroom does
+            // With no stated capture time, use the file date for the catalog and leave it out of XMP.
             if info.captured.is_none() {
                 info.captured = info.file_modified.clone();
+                info.captured_is_file_date = info.captured.is_some();
             }
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
@@ -551,7 +558,13 @@ impl ImportJob {
                     existing,
                     reason: "content",
                     hash: Some(hash),
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        captured_is_file_date: info.captured_is_file_date,
+                        orientation: info.orientation,
+                        sidecar,
+                    })),
                 }));
                 continue;
             }

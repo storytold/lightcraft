@@ -1416,6 +1416,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let capture_time = text(&src.image, "captureTime");
         if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
             p.captured = Some(capture_time.into());
+            p.captured_from = lightcraft_catalog::CaptureProvenance::FromFile;
         } else if !capture_time.is_empty() {
             warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
         }
@@ -1472,13 +1473,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
                 warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
                 p.captured = None;
+                p.captured_from = lightcraft_catalog::CaptureProvenance::FromFile;
             }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },
                 Op::SetFlag { id: p.id, flag: p.flag },
                 Op::SetLabel { id: p.id, label: p.label },
                 Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
-                Op::SetCaptured { id: p.id, captured: p.captured.clone() },
+                Op::SetCaptured { id: p.id, captured: p.captured.clone(), from: p.captured_from },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
         } else {
