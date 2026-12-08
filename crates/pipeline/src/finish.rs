@@ -26,7 +26,7 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 /// Parametric region curve (encoded domain) composed with the master point curve.
-fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
+pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
     let master = !ToneCurve::point_curve_is_identity(&c.master);
     let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
@@ -60,6 +60,51 @@ pub struct Vig {
     pub power: f32,
     pub highlights: f32,
     pub style: VignetteStyle,
+}
+
+/// A vignette's falloff over the summed per-axis terms, with the band edges raised to the power once.
+#[derive(Clone, Copy, Debug)]
+struct VigFalloff {
+    power: f32,
+    kx: f32,
+    ky: f32,
+    start: f32,
+    end: f32,
+    s0: f32,
+    s1: f32,
+}
+
+impl VigFalloff {
+    fn new(v: &Vig, aspect: f32) -> Self {
+        let sx = 1.0 + (aspect - 1.0) * v.aspect_mix;
+        let sy = 1.0 + (1.0 / aspect - 1.0) * v.aspect_mix;
+        let m = sx.max(sy);
+        let end = v.start + v.width;
+        Self { power: v.power, kx: sx.max(1.0) / m, ky: sy.max(1.0) / m, start: v.start, end, s0: term(v.start, v.power), s1: term(end, v.power) }
+    }
+
+    /// One axis's share of the distance for a normalised coordinate `c` in -1..1 (`horizontal` picks the axis).
+    fn axis(&self, c: f32, horizontal: bool) -> f32 {
+        term((c * if horizontal { self.kx } else { self.ky }).abs(), self.power)
+    }
+
+    /// The vignette strength 0..1 from the summed axis terms.
+    fn falloff(&self, s: f32) -> f32 {
+        if s <= self.s0 {
+            0.0
+        } else if s >= self.s1 {
+            1.0
+        } else {
+            let dist = if self.power == 2.0 { s.sqrt() } else { s.powf(1.0 / self.power) };
+            smooth(self.start, self.end, dist)
+        }
+    }
+}
+
+/// `a` raised to the vignette power, for `a >= 0`.
+#[inline]
+fn term(a: f32, p: f32) -> f32 {
+    if p == 2.0 { a * a } else { a.powf(p) }
 }
 
 fn vignette(s: &DevelopSettings) -> Option<Vig> {
@@ -103,10 +148,10 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 if draft => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 if draft => {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
             }
-            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 => {
+            Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 => {
                 crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal)
             }
         }
@@ -126,6 +171,41 @@ fn crystal_row(fp: &FinishParams, y: usize, w: usize) -> Vec<f32> {
         out.clear();
     }
     out
+}
+
+/// Film grain on display-encoded colour `e` at output pixel `(x, y)`, the model of the photo's
+/// process ([`GrainModel`]). `crystal_row`: that row's crystal grain ([`crystal_row`]; empty: the
+/// pixel takes it alone).
+#[inline]
+fn add_grain(fp: &FinishParams, crystal_row: &[f32], x: usize, y: usize, mut e: [f32; 3], hdr: bool) -> [f32; 3] {
+    let (out_to_norm, long) = (fp.out_to_norm, fp.ow.max(fp.oh));
+    match &fp.grain {
+        Some(GrainModel::Value(g)) => {
+            // V1/V2 (frozen): exactly the arithmetic those processes always had
+            let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+            let (gx, gy) = ((n.x * fp.ow) as f32 / long as f32, (n.y * fp.oh) as f32 / long as f32);
+            let sc = fp.px_per_long as f32 / g.cell;
+            let mut v = grain_noise(gx * sc, gy * sc, g.seed);
+            v = v * (1.0 - g.rough * 0.5) + grain_noise(gx * sc * 2.3, gy * sc * 2.3, g.seed ^ 0x55) * g.rough * 0.7;
+            let mut lum = 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2];
+            if hdr {
+                lum = lum.clamp(0.0, 1.0);
+            }
+            let k = g.amt * v * (0.35 + 2.6 * lum * (1.0 - lum));
+            if k.is_finite() {
+                e = e.map(|v| v + k);
+            }
+        }
+        Some(GrainModel::Crystal(g)) => match crystal_row.get(x) {
+            Some(&f) => e = g.apply_field(e, f),
+            None => {
+                let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                e = g.apply(e, (n.x * fp.ow / long) as f32, (n.y * fp.oh / long) as f32);
+            }
+        },
+        None => {}
+    }
+    e
 }
 
 /// Number of per-mask terms in [`mask_terms`].
@@ -179,6 +259,12 @@ pub struct FinishParams {
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
+    /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
+    /// CPU and GPU use its tables in place of the normal tone map.
+    pub proraw: Option<crate::proraw::ProRawMap>,
+    /// Highlights / Shadows as Lightroom applies them there, after the tone map; the base plane is
+    /// then the neighbourhood blur ([`crate::proraw::LR_CONTEXT_SIGMA`]) and `hl` / `sh` are 0.
+    pub lr_hs: Option<crate::proraw::LrHs>,
     pub ops: ColorOps,
     /// Calibration: primaries matrix (row-major, linear Rec.2020) and shadows tint (−1..1).
     pub calib: Option<[[f32; 3]; 3]>,
@@ -264,6 +350,10 @@ impl FinishParams {
         let grain = if effects && finite_frame { GrainModel::new(s, px_per_long, draft) } else { None };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
+        let l = &s.light;
+        let lr = crate::proraw::active(s, info);
+        let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
+        let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
         FinishParams {
             peak,
             calib: if calibration { crate::colorops::calibration_matrix(&s.calibration) } else { None },
@@ -279,8 +369,10 @@ impl FinishParams {
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
-            hl: (s.light.highlights / 100.0) as f32,
-            sh: tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()),
+            hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
+            sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
+            proraw,
+            lr_hs,
             clar,
             tex,
             dehaze,
@@ -383,13 +475,20 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V4, with a raw's tone curve rolling off into white in stops: a camera curve past its last
         // knot, the generic curve from half a stop below its white point instead of clipping (issue #1632)
-        Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V10 | Process::V13 | Process::V14 => {
-            match info.camera_tone.as_ref().filter(|_| info.raw) {
-                Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, l.whites, 0.0, peak),
-                None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
-                None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
-            }
-        }
+        Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V10
+        | Process::V13
+        | Process::V14
+        | Process::V15
+        | Process::V16
+        | Process::V17 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+            Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, l.whites, 0.0, peak),
+            None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
+            None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
+        },
     }
 }
 
@@ -413,7 +512,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         fp.for_display(d, proof);
     }
     let trc = fp.out_trc;
-    let data = finish_with(p, &fp, false, |x, y, e| {
+    let data = finish_with(p, &fp, false, false, |x, y, e| {
         let d = bayer_dither_offset(x, y);
         match trc {
             OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
@@ -446,18 +545,18 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
     let trc = fp.out_trc;
     let samples = match depth {
         OutputDepth::F32Linear => {
-            let v = finish_with(p, &fp, true, |_x, _y, e| e.map(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
             DeepSamples::F32(v.into_flattened())
         }
         OutputDepth::F32Hdr => {
             // the sRGB curve extended past 1 (it is unbounded), so values up to `peak` survive
             let peak = fp.peak;
-            let v = finish_with(p, &fp, true, |_x, _y, e| e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
             DeepSamples::F32(v.into_flattened())
         }
         _ => {
             let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            let v = finish_with(p, &fp, true, |_x, _y, e| match trc {
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| match trc {
                 OutputTrc::Srgb => e.map(q),
                 t => e.map(|v| q(t.encode(srgb_to_linear(v.clamp(0.0, 1.0))))),
             });
@@ -474,14 +573,13 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     p: &Prepared,
     fp: &FinishParams,
     exact: bool,
+    stop_after_curves: bool,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
     let p_lut = fp.lut.clone();
-    let FinishParams { light, curves, vig, to_out, out_luma, grain, .. } = fp;
+    let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
-    let out_to_norm = fp.out_to_norm;
-    let long = fp.ow.max(fp.oh);
     let [vx, vy, vw, vh] = fp.view;
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);
     // the vignette belongs to the whole output frame, not to the window being drawn
@@ -492,7 +590,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let peak = fp.peak;
     let hdr = peak > 1.0;
     let mut out = vec![T::default(); w * h];
+    // the vignette splits into a column term and a row term, so each is computed once
+    let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
+    let vig_cols: Vec<f32> =
+        vig_fall.as_ref().map_or_else(Vec::new, |f| (0..w).map(|x| f.axis((vx + x as f32 + 0.5) / vw * 2.0 - 1.0, true)).collect());
     for_rows(&mut out, w, |y, row| {
+        let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
         let crystal_row = crystal_row(fp, y, row.len());
         for (x, px) in row.iter_mut().enumerate() {
@@ -519,19 +622,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
             }
 
-            // --- tone map on luminance, highlight desaturation
-            let yl = luminance_2020(c);
-            let o = fp.tone.apply(yl);
-            let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
-            let k = fp.tone.chroma_scale(o);
-            if k != 1.0 {
-                d = d.map(|v| o + (v - o) * k);
-            }
-            let mx = d[0].max(d[1]).max(d[2]);
-            if mx > peak {
-                let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
-                d = d.map(|v| v + (o - v) * t);
-            }
+            // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
+            // Lightroom's chain (per channel, with its Highlights / Shadows)
+            let mut d = match &fp.proraw {
+                Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
+                None => luminance_tone(&fp.tone, c, peak),
+            };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
             d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
@@ -544,14 +640,8 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
 
             // --- vignette (display linear, post-crop)
-            if let Some(v) = vig {
-                let u = (vx + x as f32 + 0.5) / vw * 2.0 - 1.0;
-                let vv = (vy + y as f32 + 0.5) / vh * 2.0 - 1.0;
-                let sx = 1.0 + (aspect - 1.0) * v.aspect_mix;
-                let sy = 1.0 + (1.0 / aspect - 1.0) * v.aspect_mix;
-                let (ax, ay) = ((u * sx.max(1.0) / sx.max(sy)).abs(), (vv * sy.max(1.0) / sx.max(sy)).abs());
-                let dist = (ax.powf(v.power) + ay.powf(v.power)).powf(1.0 / v.power);
-                let t = smooth(v.start, v.start + v.width, dist);
+            if let (Some(v), Some(f)) = (vig, &vig_fall) {
+                let t = f.falloff(vig_cols.get(x).copied().unwrap_or(0.0) + vig_row);
                 if t > 0.0 {
                     let lum = luminance_2020(d).clamp(0.0, 1.0);
                     if v.amount < 0.0 {
@@ -629,32 +719,13 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
             }
-            match grain {
-                Some(GrainModel::Value(g)) => {
-                    // V1/V2 (frozen): exactly the arithmetic those processes always had
-                    let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    let (gx, gy) = ((n.x * fp.ow) as f32 / long as f32, (n.y * fp.oh) as f32 / long as f32);
-                    let sc = fp.px_per_long as f32 / g.cell;
-                    let mut v = grain_noise(gx * sc, gy * sc, g.seed);
-                    v = v * (1.0 - g.rough * 0.5) + grain_noise(gx * sc * 2.3, gy * sc * 2.3, g.seed ^ 0x55) * g.rough * 0.7;
-                    let mut lum = 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2];
-                    if hdr {
-                        lum = lum.clamp(0.0, 1.0);
-                    }
-                    let k = g.amt * v * (0.35 + 2.6 * lum * (1.0 - lum));
-                    if k.is_finite() {
-                        e = e.map(|v| v + k);
-                    }
-                }
-                Some(GrainModel::Crystal(g)) => match crystal_row.get(x) {
-                    Some(&f) => e = g.apply_field(e, f),
-                    None => {
-                        let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                        e = g.apply(e, (n.x * fp.ow / long) as f32, (n.y * fp.oh / long) as f32);
-                    }
-                },
-                None => {}
+            if stop_after_curves {
+                // A diagnostic supplies only the selected curve's predecessors. Do not include
+                // grain, a LUT profile, proof warning colours or final output re-encoding.
+                *px = store(vx_u + x, vy_u + y, e);
+                continue;
             }
+            e = add_grain(fp, &crystal_row, x, y, e, hdr);
             let e = match &p_lut {
                 Some((l, k)) if hdr => {
                     // the LUT sees SDR values; the part above SDR white is carried over
@@ -769,6 +840,45 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     let l0 = p.log_l.data[index] + fp.ev;
     let log_luminance = if dehaze != 0.0 || l_exp != 0.0 { log_lum(color) } else { l0 };
     (color, log_luminance)
+}
+
+/// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+    let yl = luminance_2020(c);
+    let o = tone.apply(yl);
+    let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    let k = tone.chroma_scale(o);
+    if k != 1.0 {
+        d = d.map(|v| o + (v - o) * k);
+    }
+    let mx = d[0].max(d[1]).max(d[2]);
+    if mx > peak {
+        let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
+        d = d.map(|v| v + (o - v) * t);
+    }
+    d
+}
+
+/// Apple ProRAW's tone in Lightroom's chain on scene-linear `c` ([`crate::proraw::ProRawMap`]),
+/// with Highlights / Shadows as Lightroom applies them there: a luminance gain read at the pixel's
+/// and its neighbourhood's display luminance (`base`: the base plane, log2 relative to grey after
+/// exposure), before Whites / Blacks (inside the map when those are set) and Contrast.
+#[inline]
+fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrHs>, c: [f32; 3], base: f32) -> [f32; 3] {
+    let Some(lr) = lr_hs else {
+        return map.apply_hdr(c, map.apply_rgb(c));
+    };
+    let ctx = map.apply_context(crate::tone::GREY * base.exp2()).max(1e-6).log2();
+    if map.hs_inside() {
+        return map.apply_hdr(c, map.apply_contrast_rgb(map.apply_rgb_hs(c, |y| lr.gain(y.max(1e-6).log2(), ctx))));
+    }
+    let mut d = map.apply_rgb(c);
+    let k = lr.gain(luminance_2020(d).max(1e-6).log2(), ctx);
+    if k != 0.0 {
+        let g = k.exp2();
+        d = d.map(|v| v * g);
+    }
+    map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
 fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
@@ -893,14 +1003,14 @@ const BAYER_8X8: [u8; 64] = [
 
 /// Returns the ordered Bayer 8×8 dither threshold offset in `0..1` for pixel `(x, y)`.
 #[inline]
-fn bayer_dither_offset(x: usize, y: usize) -> f32 {
+pub(crate) fn bayer_dither_offset(x: usize, y: usize) -> f32 {
     let idx = (y & 7) * 8 + (x & 7);
     (BAYER_8X8[idx] as f32 + 0.5) / 64.0
 }
 
 /// Quantizes display-curve-encoded value `v` (0..1) to 8-bit integer with 8×8 ordered Bayer dithering.
 #[inline]
-fn enc(v: f32, dither: f32) -> u8 {
+pub(crate) fn enc(v: f32, dither: f32) -> u8 {
     let y = v.clamp(0.0, 1.0) * 255.0;
     // Guard against floating point rounding error (e.g. sRGB <-> Rec.2020 matrix conversion)
     // where numerical white (1.0) evaluates to ~254.95.
@@ -918,6 +1028,36 @@ mod tests {
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
         Process::ALL.into_iter().filter(|p| *p < Process::V13)
+    }
+
+    #[test]
+    fn separable_vignette_matches_the_direct_formula() {
+        let (vx, vy, vw, vh) = (0.0f32, 0.0f32, 61.0f32, 41.0f32);
+        let (mut zero, mut mid, mut one) = (false, false, false);
+        let vigs = [(2.0, 1.0, 0.25, 0.6), (2.0, 0.5, 0.3, 0.8), (5.0, 1.0, 0.3, 0.5), (5.0, 0.0, 0.4, 0.7)];
+        for aspect in [1.5f32, 0.6] {
+            for (power, aspect_mix, start, width) in vigs {
+                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default() };
+                let f = VigFalloff::new(&v, aspect);
+                for y in 0..vh as usize {
+                    for x in 0..vw as usize {
+                        let u = (vx + x as f32 + 0.5) / vw * 2.0 - 1.0;
+                        let vv = (vy + y as f32 + 0.5) / vh * 2.0 - 1.0;
+                        let sx = 1.0 + (aspect - 1.0) * v.aspect_mix;
+                        let sy = 1.0 + (1.0 / aspect - 1.0) * v.aspect_mix;
+                        let (ax, ay) = ((u * sx.max(1.0) / sx.max(sy)).abs(), (vv * sy.max(1.0) / sx.max(sy)).abs());
+                        let dist = (ax.powf(v.power) + ay.powf(v.power)).powf(1.0 / v.power);
+                        let t_ref = smooth(v.start, v.start + v.width, dist);
+                        let t = f.falloff(f.axis(u, true) + f.axis(vv, false));
+                        assert!((t - t_ref).abs() < 1e-4, "{power} {aspect} at {x},{y}: {t} vs {t_ref}");
+                        zero |= t == 0.0;
+                        one |= t == 1.0;
+                        mid |= t > 0.0 && t < 1.0;
+                    }
+                }
+            }
+        }
+        assert!(zero && mid && one, "the grid covers the whole falloff");
     }
 
     #[test]
