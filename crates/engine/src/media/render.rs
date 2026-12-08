@@ -505,7 +505,7 @@ impl RenderJob {
                     None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu),
                 };
                 // HDR display: the HDR rendition too, for the window to show (see `hdr_display.rs`)
-                if render_hdr {
+                if render_hdr && !lightcraft_gpu::shutting_down() {
                     let (deep, fallback) =
                         super::hdr_display::rendition(src, &info, &self.settings, &request, self.stages.as_deref(), self.display_fit, gpu);
                     rendered.deep = deep;
