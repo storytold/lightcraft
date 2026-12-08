@@ -44,14 +44,14 @@ pub(super) fn crop_overlay(
     } else {
         frame_crop_quad(d, frame).iter().map(|q| map.screen(*q)).collect()
     };
-    // hold âŒ˜ and drag: draw a straighten line without leaving the crop tool
+    // hold ⌘ and drag: draw a straighten line without leaving the crop tool
     let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
-    // denser guides while straightening â€” a rotate drag or a level line drawn by hand: judge the
-    // level against a 4Ã—4 grid inside the selection (the overlay guides are not on by default)
+    // denser guides while straightening — a rotate drag or a level line drawn by hand: judge the
+    // level against a 4×4 grid inside the selection (the overlay guides are not on by default)
     let straighten_active =
         app.ui.tool == "straighten" || cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. } | Gesture::CropRotate { .. }));
     if straighten_active && pts.len() == 4 {
-        let p = ui.painter();
+        let p = loupe_painter(app, ui);
         let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
         let g = Stroke::new(1.0, Color32::from_white_alpha(200));
         for t in [0.25, 0.5, 0.75] {
@@ -71,7 +71,7 @@ pub(super) fn crop_overlay(
     if resp.hovered() && ui.input(|i| i.modifiers.command) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
-    let p = ui.painter();
+    let p = loupe_painter(app, ui);
     // darken outside the crop: around the rotated box in Photoshop; in Lightroom around the
     // axis-aligned one, over the turned image's bounding box (the corners reach into the margin)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
@@ -252,7 +252,7 @@ impl CropView<'_> {
                     Gesture::CropHandle { handle: 8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle }
                 }
             }
-            // Lightroom style: a press in the strip around the box rotates â€” the straighten zone
+            // Lightroom style: a press in the strip around the box rotates — the straighten zone
             // sits next to the selection, not only in the margin beyond the photo
             None if self.lr && dist_to_quad(&self.pts, q) < ROTATE_BAND => rotate(),
             // Lightroom style, over the dimmed image: draw a new box from the press point. The press
@@ -337,7 +337,7 @@ impl CropView<'_> {
     fn interact(&mut self) {
         self.expire();
         let rotating = self.rotating();
-        // with âŒ˜ held a drag draws a level line (the straighten crosshair, set above), not a rotation
+        // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
         let straightening = !rotating && self.ui.input(|i| i.modifiers.command);
         if let Some(q) = self.pointer().filter(|_| !straightening) {
             self.set_cursor(q);
@@ -364,6 +364,14 @@ impl CropView<'_> {
         if let Some(at) = readout_at {
             // the canvas (the loupe's own rect), not the photo: rotating happens in the margin around it
             angle_readout(self.ui, at, shown_angle, self.resp.rect);
+        }
+        // resizing (a corner or an edge, not a move of the whole box): the size the crop gives, in pixels,
+        // next to the pointer, from this frame's crop (issue #4106)
+        if let Some(Gesture::CropHandle { handle: 0..=7, .. }) = self.app.gesture
+            && let Some(at) = self.resp.interact_pointer_pos().or_else(|| self.ui.input(|i| i.pointer.latest_pos()))
+            && let Some(text) = crop_size_text(self.app, self.id)
+        {
+            size_readout(self.ui, at, &text, self.resp.rect);
         }
     }
 }
@@ -472,6 +480,13 @@ pub(crate) fn readout_rect(at: Pos2, size: egui::Vec2, bounds: Rect) -> Rect {
 }
 
 /// On top of everything (the tooltip layer), so neither the photo nor a panel covers it.
+/// A painter clipped to the loupe: zoomed in, the crop box reaches past it, and the filmstrip
+/// below shares this `ui` (#3966: the box and its handles were painted over the filmstrip).
+fn loupe_painter(app: &LightcraftApp, ui: &egui::Ui) -> egui::Painter {
+    let clip = app.canvas_rect.map_or(ui.clip_rect(), |c| c.intersect(ui.clip_rect()));
+    ui.painter().with_clip_rect(clip)
+}
+
 fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
     ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(name)))
 }
@@ -518,6 +533,32 @@ fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
     p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
     p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
     register(ui, "cropAngleReadout", rect);
+}
+
+/// The size photo `id` comes out at with its crop, at its full resolution (what an export at full size
+/// gives), as "W × H px". While the crop tool shows the remembered ratio's box on an untouched photo,
+/// that box's size. `None` without the photo.
+pub(crate) fn crop_size_text(app: &LightcraftApp, id: PhotoId) -> Option<String> {
+    let p = app.session.catalog.photo(id)?;
+    let mut d = DevelopSettings::clone(&*app.session.develop_of(id)?);
+    if let Some(geometry) = app.crop_tool_preview().filter(|_| app.session.active() == Some(id)) {
+        d.crop.geometry = geometry;
+    }
+    let (w, h) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &d);
+    // rounded as an export rounds them
+    Some(format!("{} × {} px", w.round().max(1.0) as u64, h.round().max(1.0) as u64))
+}
+
+/// While resizing the crop: its size in pixels next to the pointer, kept inside `bounds` like the
+/// angle readout.
+fn size_readout(ui: &egui::Ui, at: Pos2, text: &str, bounds: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let p = top_painter(ui, "crop-size-readout");
+    let galley = p.layout_no_wrap(text.to_string(), t.font(12.5), Color32::WHITE);
+    let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
+    p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
+    p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    register(ui, "cropSizeReadout", rect);
 }
 
 /// Guided Upright: draw up to four guides along lines that should be vertical or horizontal. Guides are
@@ -814,7 +855,7 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     }
     let Some(Gesture::StraightenLine { a }) = app.gesture.clone() else { return };
     let Some(b) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return };
-    let p = ui.painter();
+    let p = loupe_painter(app, ui);
     p.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(140)));
     p.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
     if resp.drag_stopped() {
