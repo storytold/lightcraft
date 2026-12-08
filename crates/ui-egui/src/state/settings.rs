@@ -178,7 +178,9 @@ pub struct AppSettings {
     #[serde(deserialize_with = "lenient")]
     pub background_prep: lightcraft_engine::prep::PrepSettings,
     /// The crop tool's saved aspect ratios and the built-in ones hidden (issue #1854), app-wide: handed to the session
-    /// at launch and kept in step with it, as `background_prep` is. Only what the commands would accept is kept.
+    /// at launch and kept in step with it, as `background_prep` is. Only what the commands would accept is kept; read
+    /// leniently, so a value that isn't a list of them never loses the other settings.
+    #[serde(deserialize_with = "lenient")]
     pub crop_aspects: lightcraft_engine::cmd::crop_aspects::CropAspects,
     /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
     pub keymap: crate::shortcuts::Keymap,
@@ -465,6 +467,17 @@ mod loupe_info_tests {
         let read: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(read.background_prep, lightcraft_engine::prep::PrepSettings::default());
         assert!(!read.film_names);
+    }
+
+    /// A crop aspect list that isn't one (a hand-edited ui.json) reads as none and keeps the rest of the settings.
+    #[test]
+    fn a_crop_aspect_list_that_isnt_one_costs_nothing_else() {
+        assert!(serde_json::to_value(AppSettings::default()).unwrap().get("cropAspects").is_some(), "the key it is saved under");
+        for bad in [serde_json::json!(5), serde_json::json!("4x5"), serde_json::json!([["A", 4, 5]])] {
+            let read: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false, "cropAspects": bad})).unwrap();
+            assert!(read.crop_aspects.custom.is_empty() && read.crop_aspects.hidden.is_empty());
+            assert!(!read.film_names, "the rest of the settings are still read");
+        }
     }
 
     /// The lines chosen in View Options are saved with the app's settings; a settings file from
