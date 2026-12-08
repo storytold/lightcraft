@@ -91,8 +91,13 @@ pub extern "C" fn start_winit_app() {
             // Apps built with Xcode 27 can only hide the status bar from their view controller.
             #[cfg(target_os = "ios")]
             if let Some(window) = cc.winit_window() {
-                use winit::platform::ios::WindowExtIOS as _;
+                use winit::platform::ios::{ScreenEdge, WindowExtIOS as _};
                 window.set_prefers_status_bar_hidden(true);
+                // Give the app's controls priority at the top and bottom edges.
+                // iPadOS still allows its system gestures after the follow-up gesture.
+                window.set_preferred_screen_edges_deferring_system_gestures(
+                    ScreenEdge::TOP | ScreenEdge::BOTTOM,
+                );
             }
             native::set_context(cc.egui_ctx.clone());
             let (session, problem) = library::open();
