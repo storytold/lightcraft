@@ -1107,9 +1107,11 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
     let painter = p.with_clip_rect(v.clip);
     match v.turn {
         // the image turns with the crop angle; the frame around it stays put
-        Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.tex.id(), image_rect.translate(pan), angle),
+        // (`tex.id()`, not `tex.tex.id()`: a render that stayed on the GPU is shown from its
+        // native texture, and the egui texture is then a 1 × 1 black placeholder)
+        Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
         None => {
-            painter.image(tex.tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
     what
