@@ -549,3 +549,38 @@ fn crop_aspect_disabled_sizing_and_measurement_cannot_open_commit_or_replay() {
         }
     }
 }
+
+/// Issue #1854: the rows for saved ratios are reached by Tab like the Custom row. Return in the name field saves the
+/// Custom ratio under it and applies it; Edit List and an edited row's Delete are reached and work from the keyboard.
+#[test]
+fn crop_aspect_keyboard_saves_a_named_ratio_and_edits_the_list() {
+    const NAME: &str = "field:cropCustomName";
+    let mut f = Fixture::new(Presentation::AspectLeaf);
+    let saved = |f: &Fixture| f.app.session.crop_aspects.custom.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    f.tab_to(OPEN);
+    f.key(Key::Enter);
+    f.tab_to(WIDTH);
+    f.key_mod(Key::A, Modifiers::COMMAND);
+    f.frame(vec![Event::Text("4".into())]);
+    f.tab_to(HEIGHT);
+    f.key_mod(Key::A, Modifiers::COMMAND);
+    f.frame(vec![Event::Text("5".into())]);
+    f.tab_to(NAME);
+    f.frame(vec![Event::Text("Portrait".into())]);
+    assert!(saved(&f).is_empty(), "typing a name saves nothing");
+    f.key(Key::Enter);
+    assert_eq!(saved(&f), ["Portrait"]);
+    assert_eq!(f.aspect(), Some((400, 500)), "and the crop is locked to it");
+    assert_eq!(f.app.ui.crop_aspect_picked.as_deref(), Some("Portrait"));
+    f.assert_menu_closed();
+    f.tab_to(OPEN);
+    f.key(Key::Space);
+    assert!(f.menu_open());
+    f.tab_to("button:cropCustomSave");
+    f.tab_to("button:cropAspectEdit");
+    f.key(Key::Enter);
+    f.tab_to("button:cropAspectDelete-0");
+    f.key(Key::Enter);
+    assert!(saved(&f).is_empty(), "deleted from the keyboard");
+    assert!(f.menu_open(), "editing the list keeps the menu open");
+}
