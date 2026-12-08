@@ -220,10 +220,16 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
 
 /// [`move_file_with`] for a file that stands to the sidecar of its stem as `share` says.
 pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare) -> std::result::Result<(), MoveError> {
-    move_recorded(fs, from, to, share).map(|_| ())
+    move_recorded(fs, from, to, share, &HashMap::new()).map(|_| ())
 }
 
-fn move_recorded(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare) -> std::result::Result<CompletedSidecars, MoveError> {
+fn move_recorded(
+    fs: &dyn MoveFs,
+    from: &str,
+    to: &str,
+    share: StemShare,
+    delivered: &HashMap<String, Vec<PathBuf>>,
+) -> std::result::Result<CompletedSidecars, MoveError> {
     if Path::new(from) == Path::new(to) {
         return Ok(CompletedSidecars::default());
     }
@@ -239,7 +245,14 @@ fn move_recorded(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare) -> std
     let present = |(sc, _, upper): &(PathBuf, SidecarNaming, bool)| fs.is_file(sc) && (!*upper || fs.listed(sc));
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
     // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
-    let all = sidecars(from);
+    // A previous photo in this batch may just have installed a packet at this
+    // stem. It stays with that photo; another case spelling may name it too.
+    let mut all = sidecars(from);
+    if !delivered.is_empty() {
+        all.retain(|(sc, _, _)| {
+            !delivered.get(&folded_path(&sc.to_string_lossy())).is_some_and(|paths| paths.iter().any(|p| p == sc || fs.same_file(p, sc)))
+        });
+    }
     let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
     let mut own: Vec<(PathBuf, SidecarNaming, bool)> =
@@ -459,6 +472,7 @@ pub(super) fn move_all_guarded(
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done = Vec::new();
+    let mut delivered: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for m in moves {
         let result = if displaces.contains(&m.1) && !crate::sidecar::same_stem(&m.0, &m.1) && has_stem_packet(disk, &m.1) {
             Err(MoveError {
@@ -467,10 +481,13 @@ pub(super) fn move_all_guarded(
                 pending_sidecars: Vec::new(),
             })
         } else {
-            move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1))
+            move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered)
         };
         let e = match result {
             Ok(sidecars) => {
+                for op in &sidecars.done {
+                    delivered.entry(folded_path(&op.to.to_string_lossy())).or_default().push(op.to.clone());
+                }
                 done.push((m, sidecars));
                 continue;
             }

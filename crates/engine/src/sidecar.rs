@@ -900,7 +900,7 @@ fn sidecar_contents(path: &Path, fresh: String, stamp: &str, gps_owned: bool) ->
 /// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
 /// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
 /// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
-pub(crate) fn stem_key(original: &str) -> String {
+fn stem_key(original: &str) -> String {
     sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 

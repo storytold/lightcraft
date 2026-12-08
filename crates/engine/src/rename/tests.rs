@@ -1654,3 +1654,20 @@ fn a_departing_raw_never_takes_a_packet_delivered_earlier_in_the_batch() {
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_batch_without_a_delivery_keeps_the_raws_new_packet_on_undo() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-no-packet-delivered",
+        &[("x.dng", "X raw", Some(Raw)), ("x.jpg", "X jpeg", Some(Image)), ("b.cr3", "B raw", Some(Raw))],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    s.apply_rename_with(&RealFs, &[plan(2, "x.jpg", "b.jpg"), plan(3, "b.cr3", "c.cr3")]).unwrap();
+    std::fs::write(root.join("c.xmp"), "external RAW edits").unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"external RAW edits");
+    assert!(!root.join("c.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -360,18 +360,8 @@ impl Session {
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
         let mut shares = StemShares::new();
-        let mut earlier_destinations = HashSet::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
-            // An earlier move can deliver a packet to this file's old stem. If this file
-            // has none of its own before the batch, leave the delivered packet with its owner.
-            if matches!(share, StemShare::Owner | StemShare::Alone)
-                && earlier_destinations.contains(&crate::sidecar::stem_key(a))
-                && !has_stem_packet(fs, a)
-            {
-                share = StemShare::Sibling;
-            }
-            earlier_destinations.insert(crate::sidecar::stem_key(b));
             if matches!(share, StemShare::Owner | StemShare::Alone)
                 && !crate::sidecar::same_stem(a, b)
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
