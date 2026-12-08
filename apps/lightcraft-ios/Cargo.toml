@@ -17,3 +17,6 @@ lightcraft-ui-egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
 egui = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+winit = { version = "0.30", default-features = false }
