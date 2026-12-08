@@ -236,6 +236,9 @@ pub struct PrepState {
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
+    /// The last tick would have looked at the view but for the library's denoise index, which
+    /// isn't made yet ([`Session::prep_waits_for_denoise_index`]).
+    index_wait: bool,
 }
 
 /// A view a background build finished on, as `prefs.json` keeps it.
@@ -428,6 +431,14 @@ impl Session {
         (!wait.is_zero()).then_some(wait)
     }
 
+    /// Whether the last [`Self::prep_tick`] would have looked at the view but waited for the
+    /// library's denoise index (made by the next `denoise.pump`): the app asks for a pass after
+    /// that pump, so an idle window doesn't leave the view waiting for the next input. `false`
+    /// once the view was looked at, and without a library.
+    pub fn prep_waits_for_denoise_index(&self) -> bool {
+        self.prep.index_wait && self.library.is_some()
+    }
+
     /// The background preparation settings in use (this library's own, else the app-wide ones).
     pub fn prep_settings(&self) -> PrepSettings {
         self.prep.settings()
@@ -436,6 +447,7 @@ impl Session {
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
+        self.prep.index_wait = false;
         let settings = self.prep.settings();
         let want = settings.mode(mode);
         // the whole view's build follows its own row (Culling, or Library also while editing): its
@@ -512,12 +524,15 @@ impl Session {
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
-            // the library's denoised pictures not indexed yet (it was just opened): every key would
-            // be worked out without them, so a prepared view would look changed and be built again
-            // for nothing; looked at again once the denoise pump has indexed them (a flag: nothing
-            // is gone over meanwhile)
-            || self.denoise_index_pending()
         {
+            return;
+        }
+        // the library's denoised pictures not indexed yet (it was just opened): every key would be
+        // worked out without them, so a prepared view would look changed and be built again for
+        // nothing; looked at again once the denoise pump has indexed them (a flag: nothing is gone
+        // over meanwhile). The app asks for a pass then, as nothing else may draw a frame.
+        if self.denoise_index_pending() {
+            self.prep.index_wait = true;
             return;
         }
         let ids: Vec<u64> = match want.scope {

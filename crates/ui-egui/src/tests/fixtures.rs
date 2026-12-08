@@ -56,6 +56,11 @@ impl SyntheticLibrary {
         SyntheticLibrary { dir, photos, size }
     }
 
+    /// The fixture's photo files, in name order.
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.photos
+    }
+
     /// A session whose library holds only the fixture photos, the first active and selected, with
     /// the file system loaders installed so Detail really decodes the PNGs.
     pub(crate) fn app(&self) -> LightcraftApp {
