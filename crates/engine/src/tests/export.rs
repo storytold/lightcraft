@@ -1170,6 +1170,55 @@ fn export_writes_camera_make_and_lens_make_to_exif() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #5085: Metadata None governs what a rendered file embeds, not the XMP of an Original
+/// or DNG export. With `metadata: none`, `rights` still reaches an Original's sidecar (the copied file
+/// unchanged) and a DNG's own XMP, while a rendered export is refused as one where `rights` does
+/// nothing, and a rendered file holding both (a preset read without checks) embeds neither.
+#[test]
+fn rights_with_metadata_none_reach_original_and_dng_but_no_rendered_file() {
+    let dir = temp_dir("export-rights-none");
+    let src = dir.join("Shot.dng");
+    let own = lightcraft_meta::Metadata { artist: Some("Catalogue Person".into()), copyright: Some("(c) Catalogue".into()), ..Default::default() };
+    let source = synthetic_dng_with(None, own);
+    std::fs::write(&src, &source).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let rights = json!({"creator": "Studio X", "copyright": ""});
+    let rights_of = |xmp: &str| {
+        let m = lightcraft_meta::parse_xmp(xmp).unwrap().metadata;
+        (m.artist, m.copyright)
+    };
+    let sidecar = |e: &crate::export::Exported| rights_of(std::str::from_utf8(&e.sidecars[0].1).unwrap());
+    let plain = sidecar(&export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "original"})), 1).unwrap());
+    assert_eq!(plain.0.as_deref(), Some("Catalogue Person"), "the fixture's creator is the catalogue's: {plain:?}");
+
+    let o = ExportOptions::from_params(&json!({"format": "original", "metadata": "none", "rights": rights}))
+        .expect("an Original export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    assert_eq!(e.bytes, source, "the original is copied as it is");
+    let over = sidecar(&e);
+    assert_eq!(over, (Some("Studio X".into()), None), "the override is in the sidecar");
+    assert_ne!(over, plain);
+
+    let o = ExportOptions::from_params(&json!({"format": "dng", "metadata": "none", "rights": rights}))
+        .expect("a DNG export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let xmp = lightcraft_meta::embedded(&e.bytes).xmp.expect("the DNG embeds its XMP");
+    assert_eq!(rights_of(&xmp), (Some("Studio X".into()), None), "the override is in the DNG");
+
+    for format in ["jpeg", "tiff", "rendereddng"] {
+        let err = ExportOptions::from_params(&json!({"format": format, "metadata": "none", "rights": rights})).unwrap_err().to_string();
+        assert!(err.contains("no effect"), "{format}: {err}");
+    }
+    let unchecked = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 64, "metadata": "none", "rights": rights}));
+    assert!(unchecked.rights.is_some());
+    let back = lightcraft_meta::extract(&export_photo(&mut s, id, &unchecked, 1).unwrap().bytes);
+    assert!(back.artist.is_none() && back.copyright.is_none() && back.model.is_none(), "metadata none embeds nothing: {back:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.creator, "Catalogue Person", "the catalogue is not changed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An original raw whose own metadata holds GPS is refused under "Remove location info".
 #[test]
 fn remove_location_refuses_a_raw_that_embeds_gps() {
