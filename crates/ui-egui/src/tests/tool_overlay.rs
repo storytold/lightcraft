@@ -200,8 +200,6 @@ fn view_menu_and_remove_panel_choose_the_tool_overlay() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.tool_overlay, ToolOverlay::Always);
     // the Remove panel's dropdown
-    let r = h.request("ui.clickWidget", json!({"id": "section:removeAdvanced"}), T);
-    assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.clickWidget", json!({"id": "dropdown:toolOverlay"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.clickWidget", json!({"id": "toolOverlay:selected"}), T);

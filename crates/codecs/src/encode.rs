@@ -140,18 +140,46 @@ fn shared_image(img: &EncodeImage, refuse_float: Option<&str>) -> Result<craft_i
 
 /// Encode PNG (8- or 16-bit; float input is rejected — quantize first).
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    encode_png_with(img, meta, PngCompression::Fast)
+}
+
+/// Encode PNG like [`encode_png`], with a chosen zlib effort.
+pub fn encode_png_with(img: &EncodeImage, meta: &EncodeMeta, compression: PngCompression) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, Some("PNG needs 8- or 16-bit samples"))?;
     ic_img.icc = meta.icc.map(|b| b.to_vec());
     ic_img.meta.exif = meta.exif.map(|b| b.to_vec());
     ic_img.meta.xmp = meta.xmp.map(|x| x.to_string());
     ic_img.meta.dpi = meta.ppi.filter(|p| *p > 0).map(|p| (p as f32, p as f32));
-    let ic_opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let ic_opts = craft_image_codecs::EncodeOptions { png_compression: compression.to_shared(), ..Default::default() };
     let mut out = craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Png, &ic_opts).map_err(|e| Error::Encode(e.to_string()))?;
     if let Some(exif) = meta.exif {
         craft_image_codecs::raw_metadata::replace_png_exif(&mut out, exif).map_err(|e| Error::Encode(e.to_string()))?;
     }
     Ok(out)
+}
+
+/// PNG compression (zlib effort). Fast is the default (fastest export); Best gives smaller files
+/// with identical pixels and takes longer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PngCompression {
+    None,
+    #[default]
+    Fast,
+    Default,
+    Best,
+}
+
+impl PngCompression {
+    fn to_shared(self) -> craft_image_codecs::PngCompression {
+        match self {
+            Self::None => craft_image_codecs::PngCompression::None,
+            Self::Fast => craft_image_codecs::PngCompression::Fast,
+            Self::Default => craft_image_codecs::PngCompression::Default,
+            Self::Best => craft_image_codecs::PngCompression::Best,
+        }
+    }
 }
 
 /// TIFF compression.
@@ -321,7 +349,7 @@ pub fn encode_avif_hdr(width: u32, height: u32, rgb: &[f32], quality: u8, speed:
 /// levels the HDR AVIF records). EXIF and XMP are embedded; an ICC profile is not (`cICP`
 /// describes the colour, and readers prefer it). Readers without `cICP` support show the PQ
 /// samples as if they were sRGB (flat, washed out): expected for a PQ PNG, there is no fallback.
-pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta) -> Result<Vec<u8>> {
+pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta, compression: PngCompression) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     let n = w.checked_mul(h).ok_or_else(|| Error::Encode("image too large".into()))?;
     let samples = n.checked_mul(3).ok_or_else(|| Error::Encode("image too large".into()))?;
@@ -338,7 +366,7 @@ pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta) ->
     image.meta.exif = meta.exif.map(ToOwned::to_owned);
     image.meta.xmp = meta.xmp.map(ToOwned::to_owned);
     image.meta.dpi = meta.ppi.filter(|&ppi| ppi > 0).map(|ppi| (f32::from(ppi), f32::from(ppi)));
-    let options = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let options = craft_image_codecs::EncodeOptions { png_compression: compression.to_shared(), ..Default::default() };
     craft_image_codecs::encode_png_pq(&image, &options).map_err(|e| Error::Encode(e.to_string()))
 }
 
@@ -411,5 +439,117 @@ mod hlg_tests {
         assert_eq!((header.width, header.height, header.orientation), (1, 1, 1));
         let decoded = crate::decode(&webp, crate::DecodeOptions::default()).unwrap();
         assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
+    }
+
+    #[test]
+    fn jpeg_export_preserves_app_order_original_exif_and_orientation() {
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let exif = crate::exif::minimal_exif(6);
+        let xmp = "<xmp/>";
+        let icc = b"icc-profile";
+        let meta = EncodeMeta { ppi: Some(300), exif: Some(&exif), xmp: Some(xmp), icc: Some(icc) };
+        let jpeg = encode_jpeg(&img, 90, ChromaSubsampling::S444, &meta).unwrap();
+
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let mut pos = 2usize;
+        let mut apps = Vec::new();
+        while pos + 4 <= jpeg.len() && jpeg[pos] == 0xFF {
+            let marker = jpeg[pos + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+            let payload = &jpeg[pos + 4..pos + 2 + len];
+            if (0xE0..=0xEF).contains(&marker) {
+                apps.push((marker, payload));
+            }
+            pos += 2 + len;
+        }
+        let markers: Vec<u8> = apps.iter().map(|(m, _)| *m).collect();
+        assert_eq!(markers, vec![0xE0, 0xE1, 0xE1, 0xE2]);
+        assert!(apps[0].1.starts_with(b"JFIF\0"));
+        assert_eq!(apps[1].1, [b"Exif\0\0".as_slice(), exif.as_slice()].concat());
+        assert_eq!(apps[2].1, [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), xmp.as_bytes()].concat());
+        assert_eq!(apps[3].1, [b"ICC_PROFILE\0\x01\x01".as_slice(), icc.as_slice()].concat());
+
+        assert_eq!(crate::sniff(&jpeg), Some(crate::Format::Jpeg));
+        let header = crate::read_header(&jpeg).unwrap();
+        assert_eq!((header.format, header.width, header.height, header.orientation), (crate::Format::Jpeg, 2, 2, 6));
+        let decoded = crate::decode(&jpeg, crate::DecodeOptions::default()).unwrap();
+        assert_eq!(decoded.orientation, 6);
+        assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
+        assert_eq!(decoded.xmp.as_deref(), Some(xmp));
+        assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+    }
+
+    #[test]
+    fn png_export_preserves_original_exif_orientation_and_crc() {
+        let pixels = [10u8, 120, 230, 80, 40, 20];
+        let img = EncodeImage::new(2, 1, 3, Samples::U8(&pixels));
+        let exif = crate::exif::minimal_exif(6);
+        let xmp = "<xmp/>";
+        let meta = EncodeMeta { exif: Some(&exif), xmp: Some(xmp), ..Default::default() };
+        let png = encode_png(&img, &meta).unwrap();
+
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let mut chunks = &png[8..];
+        let mut exif_chunks = 0usize;
+        while !chunks.is_empty() {
+            let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+            let (chunk, rest) = chunks.split_at(12 + len);
+            if &chunk[4..8] == b"eXIf" {
+                assert_eq!(&chunk[8..8 + len], exif.as_slice());
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in &chunk[4..8 + len] {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                    }
+                }
+                assert_eq!(&chunk[8 + len..12 + len], &(!crc).to_be_bytes());
+                exif_chunks += 1;
+            }
+            chunks = rest;
+        }
+        assert_eq!(exif_chunks, 1);
+
+        assert_eq!(crate::sniff(&png), Some(crate::Format::Png));
+        let header = crate::read_header(&png).unwrap();
+        assert_eq!((header.format, header.width, header.height, header.orientation), (crate::Format::Png, 2, 1, 6));
+        let decoded = crate::decode(&png, crate::DecodeOptions::default()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.orientation, 6);
+        assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
+        assert_eq!(decoded.xmp.as_deref(), Some(xmp));
+        assert_eq!(decoded.to_srgb8().data, [[10, 120, 230, 255], [80, 40, 20, 255]]);
+    }
+
+    #[test]
+    fn metadata_and_encoder_error_limits_unchanged() {
+        let ok_exif = vec![0u8; 65_527];
+        assert!(jpeg_app_segments(&EncodeMeta { exif: Some(&ok_exif), ..Default::default() }).is_ok());
+        let too_big_exif = vec![0u8; 65_528];
+        assert!(jpeg_app_segments(&EncodeMeta { exif: Some(&too_big_exif), ..Default::default() }).is_err());
+
+        let ok_xmp = "a".repeat(65_504);
+        assert!(xmp_segment(&ok_xmp).is_ok());
+        let too_big_xmp = "a".repeat(65_505);
+        assert!(xmp_segment(&too_big_xmp).is_err());
+        assert!(jpeg_app_segments(&EncodeMeta { xmp: Some(&too_big_xmp), ..Default::default() }).is_err());
+
+        let too_big_icc = vec![0u8; 255 * 65_519 + 1];
+        assert!(jpeg_app_segments(&EncodeMeta { icc: Some(&too_big_icc), ..Default::default() }).is_err());
+
+        let u16_img = EncodeImage::new(1, 1, 3, Samples::U16(&[0; 3]));
+        assert!(encode_jpeg(&u16_img, 85, ChromaSubsampling::S444, &EncodeMeta::default()).is_err());
+        assert!(encode_webp_lossless(&u16_img, &EncodeMeta::default()).is_err());
+
+        let f32_img = EncodeImage::new(1, 1, 3, Samples::F32(&[0.0; 3]));
+        assert!(encode_png(&f32_img, &EncodeMeta::default()).is_err());
+
+        let wide_pixels = vec![0u8; (u16::MAX as usize + 1) * 3];
+        let wide_img = EncodeImage::new(u16::MAX as u32 + 1, 1, 3, Samples::U8(&wide_pixels));
+        assert!(encode_jpeg(&wide_img, 85, ChromaSubsampling::S444, &EncodeMeta::default()).is_err());
     }
 }
