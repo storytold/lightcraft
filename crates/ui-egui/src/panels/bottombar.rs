@@ -54,8 +54,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     second_window_button(app, ui);
-                    // The seven view buttons, divider, Sort and spacing must fit before the slider.
-                    if ui.available_width() >= 291.0 {
+                    // Keep the rating/flag pill and its gap beside the full view/sort row;
+                    // otherwise the compact View menu preserves those culling controls.
+                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
@@ -657,6 +658,44 @@ mod visual_regressions {
             }
         }
     }
+    #[test]
+    fn rating_and_flags_remain_visible_when_the_view_row_crowds_them() {
+        // These widths fit the pill beside the view row before Second Window was added.
+        // Survey and Map have narrower controls on the right than the thumbnail views.
+        for (view, width) in [
+            (ViewMode::PhotoGrid, 660.0),
+            (ViewMode::PhotoGrid, 680.0),
+            (ViewMode::PhotoGrid, 691.0),
+            (ViewMode::PhotoGrid, 692.0),
+            (ViewMode::PhotoGrid, 700.0),
+            (ViewMode::SquareGrid, 690.0),
+            (ViewMode::People, 660.0),
+            (ViewMode::Reference, 680.0),
+            (ViewMode::Survey, 590.0),
+            (ViewMode::Map, 590.0),
+        ] {
+            for scale in [1.0, 1.5, 2.0] {
+                let ctx = egui::Context::default();
+                crate::theme::install_fonts(&ctx);
+                crate::theme::apply(&ctx);
+                let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+                app.ui.view = view;
+                let mut output = ctx.run_ui(scaled_input(vec2(width, 100.0), scale), |ui| show(&mut app, ui));
+                output.textures_delta.clear();
+                let controls = crate::widgets::take_registry(&ctx);
+                for id in ["star:bottom:1", "flag:unflag", "flag:pick", "flag:reject", "icon:secondWindow"] {
+                    assert!(controls.iter().any(|(name, _)| name == id), "{view:?} at {width} ({scale}x): {id} remains visible");
+                }
+                for (index, (id, rect)) in controls.iter().enumerate() {
+                    assert!(rect.left() >= 0.0 && rect.right() <= width, "{view:?} at {width}: {id} outside viewport: {rect:?}");
+                    for (other_id, other) in controls.iter().skip(index + 1) {
+                        assert!(!rect.intersect(*other).is_positive(), "{view:?} at {width}: {id} overlaps {other_id}: {rect:?} / {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_view_menu_opens_and_changes_view_by_keyboard() {
         use egui_kittest::kittest::Queryable;
