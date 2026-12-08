@@ -52,51 +52,6 @@ pub fn host_dir() -> Option<PathBuf> {
     HOST_DIR.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Tests that change the lens database folder in use ([`use_dir`]) take turns through
-/// [`DirGuard`]: the folder is one for the whole test process and tests run at the same
-/// time, so one test's switch would otherwise land under another's assertions (round 2
-/// on #3867).
-#[cfg(test)]
-static CHANGING_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Held while a test changes the lens database folder in use: the other tests that change
-/// it wait, and the folder is put back as it was found when the guard drops — also when
-/// the test fails, so a panicked test cannot leave the whole process reading its folder.
-#[cfg(test)]
-pub(crate) struct DirGuard {
-    // fields drop in order: the folder is put back and the scratch folder removed
-    // before the next test may take its turn
-    _restore: RestoreDir,
-    _turn: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl DirGuard {
-    /// Wait for the other tests that change the folder, then remember the folder as it
-    /// is now. `root` is the test's scratch folder, removed when the guard drops.
-    pub(crate) fn hold(root: PathBuf) -> DirGuard {
-        // poisoned: a test failed holding it, and its guard put the folder back on unwind
-        let turn = CHANGING_DIR.lock().unwrap_or_else(PoisonError::into_inner);
-        DirGuard { _restore: RestoreDir { before: host_dir(), root }, _turn: turn }
-    }
-}
-
-/// Puts the lens database folder back to what it was when made, and removes the test's
-/// scratch folder.
-#[cfg(test)]
-struct RestoreDir {
-    before: Option<PathBuf>,
-    root: PathBuf,
-}
-
-#[cfg(test)]
-impl Drop for RestoreDir {
-    fn drop(&mut self) {
-        use_dir(self.before.clone());
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 /// Read the database again (after a download or an update): the next lookup sees the new data.
 pub fn reload() {
     // under the cache lock, so a load of the old files that finishes meanwhile can't be published ([`database`])
@@ -199,17 +154,6 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
     let p = db.find_lens(None, lens, cam)?;
     let model = p.models.first()?;
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
-}
-
-/// Bump when [`lookup`] (or the readers that feed it) would find a profile for a file it found none for before, so
-/// photos remembered as "nothing found" ([`stamp`]) are read again once. A different database does that by itself.
-const LOOKUP_RULES: u32 = 1;
-
-/// What a photo whose file a lookup read against `db` and found no profile for is stamped with
-/// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
-/// [`LOOKUP_RULES`].
-pub fn stamp(db: &LensDb) -> String {
-    format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)))
 }
 
 /// Identity of exactly the database this process uses, not files that may have changed since it

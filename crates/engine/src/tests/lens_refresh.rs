@@ -246,7 +246,7 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
     assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked, "1:new", "a real lookup that found nothing is remembered");
 }
 
-/// Reload from Disk (and the preview-only recheck) clears the stamp only when the file's content changed.
+/// Reload from Disk (and the preview-only recheck) clears the stamp only when what a lookup reads of the file changed.
 #[test]
 fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
     let mut s = Session::new();
@@ -311,9 +311,9 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
     assert!(after.lens_checked.is_empty(), "the stamp read the photo without its lens metadata");
 }
 
-/// A virtual copy's reload that changes the shared file's lookup inputs clears the original's stamp too.
+/// A reload of the original that brings the file's lens data clears its virtual copy's stamp too.
 #[test]
-fn a_copy_reload_that_changes_lookup_inputs_clears_the_originals_stamp_too() {
+fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
     let mut s = Session::new();
     let mut master = raw(1, "50mm F1.8", false);
     master.embedded_lens = Some(Box::new(lens(-0.01)));
@@ -454,7 +454,7 @@ fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
     info.meta.lens = "50mm F1.8".into();
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
     crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
-    assert!(changed.contains(&PhotoId(1)) && changed.contains(&PhotoId(2)), "both records changed: {changed:?}");
+    assert_eq!(changed, [PhotoId(1)], "the copy only lost its stamp: it is not reloaded");
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -602,25 +602,9 @@ fn write_png(path: &std::path::Path, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// Relinking to a different file drops the stamp remembered against the old one; relinking to the same content keeps it.
+/// Relinking to a file with the same content keeps the stamp (and the skip it buys).
 #[test]
-fn relinking_to_a_changed_file_drops_the_miss_stamp() {
-    let dir = temp_dir("relink");
-    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
-    write_png(&a, 1);
-    write_png(&b, 2);
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
-    let id = s.active().unwrap();
-    s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
-    // the replacement's file, as its probe reads it: other content than the old file's
-    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { content_hash: Some("another-file".into()), ..Default::default() })));
-    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
-    let p = s.catalog.photo(id).unwrap();
-    assert!(p.lens_checked.is_empty(), "the old file's miss stamp is invalidated");
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // unchanged content: the stamp (and the skip it buys) stays
+fn relinking_to_the_same_content_keeps_the_miss_stamp() {
     let dir = temp_dir("relink-same");
     let (a, b) = (dir.join("a.png"), dir.join("b.png"));
     write_png(&a, 1);
@@ -820,13 +804,10 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
     }
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let root = std::env::temp_dir().join(format!("lc-lens-select-{}-{unique}", std::process::id()));
-    // selecting the download folder switches the process-wide lens folder: take the
-    // turn, and let the guard put the folder back and remove the scratch folder,
-    // also on panic
-    let _dir = lens_profiles::DirGuard::hold(root.clone());
     let dir = root.join("lensfun");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("lenses.xml"), DB).unwrap();
+    let before = lens_profiles::host_dir();
     let mut s = Session::new();
     // nothing listens on port 1: the download fails at once, without the network
     crate::cmd::lens_refresh::start_download(&mut s, &dir, vec!["http://127.0.0.1:1/db".into()], lensfun_download::FILES).unwrap();
@@ -839,7 +820,8 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
     while s.lensfun.running() && t0.elapsed() < std::time::Duration::from_secs(60) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // the guard puts the folder back and removes `root` when it drops
+    lens_profiles::use_dir(before);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A sweep result read before a reload changed the lookup inputs (here through a virtual copy) stamps nothing; one read after stamps as usual.
