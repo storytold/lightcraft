@@ -892,9 +892,11 @@ impl Session {
                 {
                     denoise_changed.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push((*id, true)),
-                Op::AddPhoto { photo } => invalidated.push((photo.id, true)),
-                Op::SetAsShotWb { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
+                Op::SetFile { id, .. } | Op::Relink { id, .. } => invalidated.push((*id, true)),
+                // Removing or restoring a photo does not change its file. Pending reads re-check
+                // membership at completion, so a restored same-file copy can use the result.
+                Op::RemovePhoto { id } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, false)),
+                Op::AddPhoto { photo } => invalidated.push((photo.id, false)),
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }

@@ -34,7 +34,7 @@ pub struct Item {
 }
 
 impl Item {
-    /// Find a still-current representative without recording the read before its batch commits.
+    /// Find a representative of the still-matching targets, including implicit same-file copies.
     pub(crate) fn current_representative(&mut self, s: &Session) -> Option<PhotoId> {
         if self.library != s.library_generation() {
             return None;
@@ -45,8 +45,38 @@ impl Item {
                     !p.deleted && p.copy_of.unwrap_or(p.id) == self.family && matches!(&p.source, Source::File { path } if *path == self.path)
                 })
         });
-        let id = *self.source_targets.first()?;
-        s.reload_tickets.applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket).then_some(id)
+        self.source_targets.first().copied()
+    }
+
+    fn source_is_current(&self, tickets: &Tickets) -> bool {
+        tickets.applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
+    }
+
+    /// Newer source facts win for the whole family. A verified older read may still fill gaps in
+    /// the independently selected metadata if it read the bytes recorded for that photo.
+    pub(crate) fn read_ops(&mut self, s: &Session, id: PhotoId, info: &ProbeInfo, ops: &mut Vec<Op>, changed: &mut Vec<PhotoId>) -> bool {
+        self.metadata_targets
+            .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
+        if self.source_is_current(&s.reload_tickets) {
+            crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, changed, self.source_targets.iter().copied(), |id| {
+                self.metadata_targets.contains(&id)
+            });
+            return true;
+        }
+
+        self.metadata_targets.retain(|id| {
+            let Some(photo) = s.catalog.photo(*id) else { return false };
+            if info.content_hash.is_none() || photo.content_hash != info.content_hash {
+                return false;
+            }
+            let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
+            if !metadata.is_empty() {
+                changed.push(*id);
+                ops.extend(metadata);
+            }
+            true
+        });
+        false
     }
 }
 
@@ -56,6 +86,7 @@ impl Item {
 pub struct Tickets {
     last: u64,
     applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    metadata_applied: std::collections::BTreeMap<PhotoId, u64>,
     invalidated: std::collections::BTreeMap<PhotoId, u64>,
 }
 
@@ -106,6 +137,12 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
         }
         let latest = tickets.applied.entry((item.family, item.path)).or_default();
         *latest = (*latest).max(item.ticket);
+        for id in item.metadata_targets {
+            if retained.as_ref().is_none_or(|ids| ids.contains(&id)) {
+                let latest = tickets.metadata_applied.entry(id).or_default();
+                *latest = (*latest).max(item.ticket);
+            }
+        }
     }
     result
 }
@@ -240,6 +277,9 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         let info = match info {
             Ok(info) => info,
             Err(error) => {
+                if !item.source_is_current(&s.reload_tickets) {
+                    continue;
+                }
                 let before = out.failed.len();
                 let report = |id| ReadFailure { id, path: item.path.clone(), error: error.clone() };
                 out.failed.extend(item.metadata_targets.into_iter().filter(|id| item.source_targets.contains(id)).map(report));
@@ -249,11 +289,11 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
                 continue;
             }
         };
-        let selected: HashSet<_> = std::mem::take(&mut item.metadata_targets).into_iter().collect();
-        crate::cmd::convert::reload_ops(&s.catalog, id, &info, &mut ops, &mut out.reloaded, item.source_targets.iter().copied(), |id| {
-            selected.contains(&id)
-        });
-        out.checked.extend(item.source_targets.iter().copied());
+        if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
+            out.checked.extend(item.source_targets.iter().copied());
+        } else {
+            out.checked.extend(item.metadata_targets.iter().copied());
+        }
         accepted.push(item);
     }
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };

@@ -2,7 +2,7 @@
 //! variant couldn't be decoded keeps [`lightcraft_catalog::Photo::preview_only`] until something re-reads its file.
 //! Each flag is stamped with the app version that set it ([`lightcraft_catalog::Photo::preview_checked`]);
 //! when a library opens with another version, its stale preview-only photos are probed again and get
-//! exactly what Reload from Disk would give them: a file that decodes now loses the flag, one that
+//! the source facts Reload from Disk would give them: a file that decodes now loses the flag, one that
 //! still doesn't gets the new reason and a fresh stamp, so it isn't probed again.
 //! ORF records are rechecked even when previously sensor-decodable: compressed sensor support
 //! was withdrawn after #3775. Supported uncompressed ORFs also keep a stamp to avoid repeat work.
@@ -25,15 +25,21 @@ pub use super::reload::Item as Stale;
 /// The library's preview-only photos and ORFs whose support another app version checked (or
 /// every such photo, with `all`), grouped by family and path under a new source-read ticket. Every
 /// same-file member retains its ticket so a copy can use the result if its representative relinks.
-/// Local browsing records are included. No file-system calls.
+/// Only library photos are listed. No file-system calls.
 pub fn stale(s: &mut Session, all: bool) -> Vec<Stale> {
     let ids = s
         .catalog
         .photos()
+        .filter(|p| p.library_file().is_some())
         .filter(|p| p.preview_only_stale() || (all && (p.preview_only.is_some() || p.format.eq_ignore_ascii_case("orf"))))
         .map(|p| p.id)
         .collect();
-    super::reload::plan_ids(s, ids)
+    let mut items = super::reload::plan_ids(s, ids);
+    for item in &mut items {
+        // Copies can recover their pixels, but their independent metadata may have been cleared.
+        item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.copy_of.is_none()));
+    }
+    items
 }
 
 /// The session's file probe, to [`probe`] with on a worker thread; `None` when the session has no
@@ -63,7 +69,7 @@ impl Rechecked {
     }
 }
 
-/// Apply [`probe`]'s results: each photo gets the ops Reload would give it, all in one batch that is
+/// Apply [`probe`]'s results as Reload would, keeping copies' independent metadata, in one batch that is
 /// journaled but isn't an undo step. A file that can't be read (missing, offline) changes nothing,
 /// so it is tried again next time. Relink, removal and source history invalidate pending reads;
 /// a completed older read leaves newer pending reads usable.
@@ -76,10 +82,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
         let first = out.updated.len();
-        let selected: std::collections::HashSet<_> = std::mem::take(&mut item.metadata_targets).into_iter().collect();
-        crate::cmd::convert::reload_ops(&s.catalog, id, &info, &mut ops, &mut out.updated, item.source_targets.iter().copied(), |id| {
-            selected.contains(&id)
-        });
+        item.read_ops(s, id, &info, &mut ops, &mut out.updated);
         if info.preview_only.is_none() {
             out.cleared.extend(out.updated[first..].iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some())));
         }
@@ -112,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again preview-only raws and ORFs whose support another app version checked (the app does this in the background when a library opens; `all` rechecks every preview-only raw and ORF), and bring each up to date as Reload from Disk would; not an undo step, develop settings and history are kept; files that can't be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
+        "{all?: bool} — probe again preview-only raws and ORFs whose support another app version checked (the app does this in the background when a library opens; `all` rechecks every preview-only raw and ORF in the library), and refresh their source facts; not an undo step, virtual-copy metadata, develop settings, and history are kept; files that can't be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
         always,
         recheck
     )]

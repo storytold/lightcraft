@@ -154,6 +154,9 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     };
     let undo_before = s.undo.len();
     let request = job.request;
+    let mut concurrent = job.clone();
+    concurrent.level = SourceLevel::Full;
+    let concurrent = concurrent.run();
     let r = job.run();
     let new = r.rendered.as_ref().unwrap().image.data.clone();
     // the old pipeline: the same settings against the relative-scale source facts of an older build
@@ -167,6 +170,8 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_eq!(p.as_shot_wb, Some((4986.0, -2.0)));
     assert_eq!(*p.develop, d);
     assert_eq!(s.undo.len(), undo_before);
+    s.accept(&concurrent);
+    assert!(s.media.has_source(id, SourceLevel::Full), "learning as-shot WB leaves a concurrent decode current");
     assert!(s.pending_log.iter().any(|op| matches!(op, Op::SetAsShotWb { id: i, wb: Some((4986.0, -2.0)) } if *i == id)));
     assert!(!p.is_edited() || p.develop.wb.mode == WbMode::Custom);
     // the panel reads the white balance in effect in Kelvin: the value the relative edit renders as

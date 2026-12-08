@@ -378,7 +378,7 @@ fn review_stale_copies_share_one_probe_when_the_parent_is_current() {
     let r = x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
     assert_eq!(r["checked"], 1, "same-file siblings share a probe even without an eligible parent");
     for id in &copies {
-        assert_eq!(x.s.catalog.photo(*id).unwrap().meta.camera, "Camera from shared source");
+        assert!(x.s.catalog.photo(*id).unwrap().meta.camera.is_empty(), "automatic recheck preserves independently cleared metadata");
     }
     assert!(x.s.catalog.photo(x.id).unwrap().meta.camera.is_empty(), "the current parent was only an implicit target");
     let mut expected = vec![x.id.0];
@@ -417,7 +417,70 @@ fn review_recheck_keeps_a_listed_copy_after_its_parent_moves() {
             assert_eq!(out.cleared, vec![copy]);
             let photo = x.s.catalog.photo(copy).unwrap();
             assert!(photo.develops_raw());
-            assert_eq!(photo.meta.camera, "Camera from the listed copy’s source");
+            assert!(photo.meta.camera.is_empty(), "a recovered copy keeps its independent metadata");
+        }
+    }
+}
+
+#[test]
+fn preview_support_rechecks_skip_local_browse_history() {
+    let mut x = library("browsed");
+    x.s.apply_system(Op::SetLocal { id: x.id, local: true }).unwrap();
+    assert!(recheck::stale(&mut x.s, false).is_empty());
+    assert!(recheck::stale(&mut x.s, true).is_empty());
+    assert!(x.s.catalog.photo(x.id).unwrap().preview_only_stale(), "promotion can still recheck it");
+}
+
+#[test]
+fn a_restored_copy_joins_its_same_file_probe() {
+    use crate::cmd::reload;
+    let mut x = checked_orf("restored-copy");
+    let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
+    replace_checked_orf(&x.file);
+    let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
+    x.s.execute("edit.redo", &json!({})).unwrap();
+    assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, probe.content_hash);
+    let hash = probe.content_hash.clone();
+    let completed = reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap();
+    assert!(completed.reloaded.contains(&copy));
+    assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn overlapping_reloads_keep_distinct_metadata_targets_for_the_same_bytes() {
+    use crate::cmd::reload;
+    for changed_file in [false, true] {
+        let mut x = checked_orf(&format!("overlapping-targets-{changed_file}"));
+        let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+        for id in [x.id, copy] {
+            let mut meta = Box::new(x.s.catalog.photo(id).unwrap().meta.clone());
+            meta.camera.clear();
+            x.s.apply_system(Op::SetMeta { id, meta }).unwrap();
+        }
+        let older = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+        let probe = reload::file_probe(&x.s).unwrap();
+        let mut old = probe(&x.file.to_string_lossy()).unwrap();
+        old.meta.camera = "Old probe".into();
+        if changed_file {
+            replace_checked_orf(&x.file);
+        }
+        let newer = reload::plan(&mut x.s, &json!({"ids": [copy.0]})).unwrap();
+        let mut new = probe(&x.file.to_string_lossy()).unwrap();
+        new.meta.camera = "New probe".into();
+        let current_hash = new.content_hash.clone();
+        reload::apply(&mut x.s, newer, vec![Ok(new)]).unwrap();
+        let out = reload::apply(&mut x.s, older, vec![Ok(old)]).unwrap();
+        let original = x.s.catalog.photo(x.id).unwrap();
+        assert_eq!(original.content_hash, current_hash);
+        assert_eq!(x.s.catalog.photo(copy).unwrap().meta.camera, "New probe");
+        if changed_file {
+            assert!(out.checked.is_empty());
+            assert!(original.meta.camera.is_empty(), "the older probe read different bytes");
+        } else {
+            assert_eq!(out.checked, [x.id]);
+            assert_eq!(original.meta.camera, "Old probe");
         }
     }
 }

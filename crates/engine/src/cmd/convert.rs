@@ -680,9 +680,10 @@ mod tests {
     }
 
     #[test]
-    fn reload_with_new_source_metadata_leaves_the_old_render_and_source_behind() {
+    fn reload_refreshes_offline_wb_without_changing_online_cache_keys() {
         use crate::SourceLevel;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let mut s = Session::new();
         let id = PhotoId(1);
@@ -694,26 +695,42 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
         s.selection.ids = vec![id];
         s.selection.active = Some(id);
-        let before = s.catalog.photo(id).unwrap().clone();
-        let render_key = s.loupe_job(id, 64, 64, true).unwrap().key;
-        let quick_key = s.quick_view_job(id, 64, true).unwrap().key;
-        let view_key = s.view_key(&before, true);
-        s.media.rendered.put(view_key, Arc::new(lightcraft_raster::Rgba8::new(64, 64)));
+        s.media.smart_dir = Some(std::path::PathBuf::from("smart-preview-key-test"));
+        let online = Arc::new(AtomicBool::new(true));
+        let source_online = online.clone();
+        s.media.availability.set_probe(Arc::new(move |_| source_online.load(Ordering::Relaxed)));
+        let keys = |s: &mut Session| {
+            let ph = s.catalog.photo(id).unwrap().clone();
+            (
+                s.loupe_job(id, 64, 64, true).unwrap().key,
+                s.quick_view_job(id, 64, true).unwrap().key,
+                s.thumb_job(id, 64).unwrap().cache.unwrap().1,
+                s.variant_job(id, &ph.develop, 64).unwrap().key,
+                s.view_key(&ph, true),
+            )
+        };
+        let original_keys = keys(&mut s);
+        online.store(false, Ordering::Relaxed);
+        let proxy_keys = keys(&mut s);
+        online.store(true, Ordering::Relaxed);
         s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));
 
-        let info = crate::media::ProbeInfo { width: before.width, height: before.height, as_shot_wb: Some((4986.0, -2.0)), ..Default::default() };
+        let info = crate::media::ProbeInfo { width: 64, height: 64, as_shot_wb: Some((4986.0, -2.0)), ..Default::default() };
         s.media.file_probe = Some(Arc::new(move |_| Ok(info.clone())));
         assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
-        let after = s.catalog.photo(id).unwrap();
-        assert_eq!(after.content_hash, before.content_hash);
-        assert_eq!(after.as_shot_wb, Some((4986.0, -2.0)));
-        assert!(s.media.rendered.get(s.view_key(after, true)).is_none(), "the old view render no longer matches");
-        assert_ne!(s.loupe_job(id, 64, 64, true).unwrap().key, render_key);
-        assert_ne!(s.quick_view_job(id, 64, true).unwrap().key, quick_key);
-        assert!(!s.media.has_source(id, SourceLevel::Thumb), "Reload discards the old decoded source");
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((4986.0, -2.0)));
+        assert_eq!(keys(&mut s), original_keys);
+        assert!(s.media.has_source(id, SourceLevel::Thumb), "learning WB does not change the decoded source");
 
+        online.store(false, Ordering::Relaxed);
+        let updated = keys(&mut s);
+        assert_ne!(updated.0, proxy_keys.0);
+        assert_ne!(updated.1, proxy_keys.1);
+        assert_ne!(updated.2, proxy_keys.2);
+        assert_ne!(updated.3, proxy_keys.3);
+        assert_ne!(updated.4, proxy_keys.4);
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.view_key(s.catalog.photo(id).unwrap(), true), view_key);
+        assert_eq!(keys(&mut s), proxy_keys);
     }
 
     /// End to end on a public Panasonic raw (skipped without the corpus): a catalog from before the lens data was read
