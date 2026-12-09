@@ -256,7 +256,8 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
         },
     );
     // Kept for a pass that replays the row: its parts that have no egui response of their own borrow this one's layer.
-    ui.ctx().data_mut(|data| data.insert_temp(id.with("response"), out.response.clone()));
+    // Only the layer is kept: a stored `Response` holds its `Context`, which would then hold it in its own memory.
+    ui.ctx().data_mut(|data| data.insert_temp(id.with("layer"), out.response.layer_id));
     props.events.send(out.edit.events);
 }
 
@@ -313,14 +314,11 @@ fn publish(
         let rect = record.stop_rect(index).unwrap_or(element.rect);
         // The recorded element is the actual framework owner, also for an arena child with no egui response of its
         // own: the alias names it, it is no second widget.
-        let response = match ctx.read_response(element.id) {
-            Some(response) => response,
+        let hit = match ctx.read_response(element.id) {
+            Some(response) => super::WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect },
             None => {
-                let Some(mut response) = ctx.data(|data| data.get_temp::<egui::Response>(id.with("response"))) else { continue };
-                response.id = element.id;
-                response.rect = rect;
-                response.interact_rect = rect.intersect(ui.clip_rect());
-                response
+                let Some(layer_id) = ctx.data(|data| data.get_temp::<egui::LayerId>(id.with("layer"))) else { continue };
+                super::WidgetHit { id: element.id, layer_id, interact_rect: rect.intersect(ui.clip_rect()) }
             }
         };
         let focus = focused.as_ref().filter(|focused| focused.stop.id == element.id);
@@ -364,10 +362,10 @@ fn publish(
                 hint(ui, element.id, rect, row.enabled.then_some(reset_hint.as_str()));
             }
         }
-        super::register_response(format!("{prefix}:{}", spec.id), target, &response);
+        super::register_hit(ctx, format!("{prefix}:{}", spec.id), target, hit);
         // `sliderField:` is the editor: it is there while a value is being typed, as the old field was
         if prefix == "sliderValue" && focus.is_some_and(|focus| focus.stop.text) && !giving_back {
-            super::register_response(format!("sliderField:{}", spec.id), target, &response);
+            super::register_hit(ctx, format!("sliderField:{}", spec.id), target, hit);
         }
     }
     // The readout goes back to showing the value once a typed edit ends (Return, a step): a field kept
