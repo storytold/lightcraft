@@ -2372,9 +2372,23 @@ fn the_selection_bar_spans_the_row() {
     let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
     let mut h = folders_app_with_services(&[&format!("{deep}/x/1.jpg"), &format!("{deep}/y/2.jpg")], [1400.0, 1000.0], services);
     let chosen = "/a/b/c/d/e/f/g/h/i/j/k/l";
+    // Reveal the row before measuring selection width; fonts can place it at the viewport edge.
+    h.app.ui.reveal_folder = Some(chosen.to_owned());
+    h.step();
+    h.step();
     let panel = widget(&h, "panel:left_panel");
     let row = widget(&h, &format!("source:libfolder:{chosen}"));
     let toggle = widget(&h, &format!("libraryFolderToggle:{chosen}"));
+    assert!(row.height() + 0.5 >= toggle.height(), "revealed row {row:?}, disclosure {toggle:?}");
+    let (clip, pinned) = h.view.ctx.data(|d| {
+        (
+            d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")),
+            d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten(),
+        )
+    });
+    let clip = clip.expect("the sidebar scroll viewport was drawn");
+    let visible_top = pinned.map_or(clip.top(), |header| clip.top().max(header.bottom()));
+    assert!(row.top() >= visible_top - 0.5 && row.bottom() <= clip.bottom() + 0.5, "row {row:?}, viewport {clip:?}, pinned header {pinned:?}");
     assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
     click(&mut h, &format!("source:libfolder:{chosen}"));
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
@@ -3007,4 +3021,21 @@ fn the_histogram_clipping_buttons_stay_clear_of_the_hovered_scroll_bar() {
     assert!(high.right() <= bar_left, "the highlight clipping button {high:?} is under the scroll bar (from x = {bar_left})");
     // and the shadow one keeps the same inset from its edge
     assert!(((low.left() - hist.left()) - (hist.right() - high.right())).abs() < 0.5, "{low:?} {high:?} in {hist:?}");
+}
+
+#[test]
+fn kde_recovery_hint_fits_the_visible_sidebar() {
+    let mut h = folders_app(&["/run/user/1000/kio-fuse-test/smb/nas/missing.jpg"]);
+    click(&mut h, "source:missing");
+    h.settle(SETTLE);
+    let (text, clip) = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount") => Some((t, s.clip_rect)),
+            _ => None,
+        })
+        .expect("missing KDE photo shows recovery guidance");
+    assert!(text.visual_bounding_rect().right() <= clip.right(), "the full hint fits without scrolling sideways");
 }
