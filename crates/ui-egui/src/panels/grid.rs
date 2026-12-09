@@ -1640,8 +1640,8 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
         let _ = app.run("dialog.export", json!({}));
     }
     Menu::submenu_row(ui, crate::i18n::tr("Export with Preset"), |ui, _| {
-        for (p, _) in app.session.all_export_presets() {
-            let mut row = Row::new(p.name.clone());
+        for (p, builtin) in app.session.all_export_presets() {
+            let mut row = Row::new(crate::i18n::builtin_label(&p.name, builtin));
             if let Some(note) = crate::dialogs::preset_lzw_note(&p.params) {
                 row = row.tooltip(crate::i18n::tr(note));
             }
