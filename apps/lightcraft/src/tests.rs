@@ -1,5 +1,39 @@
 use super::*;
 
+mod settings_keyboard_contract;
+
+/// #2643: a GPU-resident view is registered with the sampler the renderer chose: nearest
+/// magnification and linear minification for a native-resolution photo past 100 %, linear
+/// otherwise (before, the window used one linear sampler for every view).
+#[test]
+fn gpu_views_use_the_sampler_the_renderer_chose() {
+    let nearest = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+    let s = view_sampler(nearest);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Nearest, eframe::wgpu::FilterMode::Linear));
+    let s = view_sampler(egui::TextureOptions::LINEAR);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Linear, eframe::wgpu::FilterMode::Linear));
+    assert_eq!(s.address_mode_u, eframe::wgpu::AddressMode::ClampToEdge);
+}
+
+#[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
 #[test]
 fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     let mut app = App(
@@ -43,6 +77,71 @@ fn the_launch_profile_hands_files_over_after_a_double_dash() {
     assert_eq!(app_command(&["--version".to_string()], true).unwrap(), AppCommand::Version);
     assert_eq!(app_command(&["-h".to_string()], true).unwrap(), AppCommand::Help);
     assert!(app_command(&["--bogus".to_string()], true).unwrap_err().contains("unknown option `--bogus`"));
+}
+
+/// Regression test for the Launcher hand-off from `launch_profile::prepare` through `app_command`:
+/// forwarded filenames spelled like options (`--library`, `--memory`, `--control`, etc.) must stay
+/// positional file paths, while direct Nightly launches keep normal CLI option parsing.
+#[test]
+fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command() {
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let root = base.join(format!("lc-launcher-forwarded-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root_str = root.to_string_lossy().into_owned();
+
+    let launcher_argv = [
+        "--launch-profile",
+        craft_nightly::NIGHTLY_V1_CONTRACT,
+        "--profile-root",
+        &root_str,
+        "--",
+        "--library",
+        "--memory",
+        "--control",
+        "--version",
+        "-h",
+        "photo with spaces.dng",
+    ]
+    .map(std::ffi::OsString::from);
+
+    let launch = launch_profile::prepare(launch_profile::BuildFlavor::NightlyV1, launcher_argv).unwrap();
+    assert!(launch.has_launcher_separator());
+    let args = launch_app_args(&launch);
+    assert_eq!(args.first().map(String::as_str), Some("--"));
+    assert_eq!(
+        app_command(&args, launch.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: ["--library", "--memory", "--control", "--version", "-h", "photo with spaces.dng"].map(String::from).to_vec(),
+            library: None,
+            in_memory: false,
+            control: None,
+            seed_demo: true,
+            skip_update_check: false,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Direct Nightly launches (no Launcher `--` header) still parse CLI options normally.
+    let direct_argv = ["--library", "/tmp/custom-lib", "--no-demo", "--memory", "photo.dng"].map(std::ffi::OsString::from);
+    let direct = craft_nightly::parse_startup(
+        launch_profile::BuildFlavor::NightlyV1,
+        &profile_root::app_profile_spec(),
+        direct_argv,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(!direct.has_launcher_separator());
+    assert_eq!(
+        app_command(&launch_app_args(&direct), direct.profile.is_nightly()).unwrap(),
+        AppCommand::Start(AppOptions {
+            files: vec!["photo.dng".to_string()],
+            library: Some(std::path::PathBuf::from("/tmp/custom-lib")),
+            in_memory: true,
+            control: None,
+            seed_demo: false,
+            skip_update_check: false,
+        })
+    );
 }
 
 fn dir(tag: &str) -> std::path::PathBuf {
@@ -425,8 +524,8 @@ fn docking_survives_native_settings_file_reload() {
     restored_app.ui = restored.unwrap();
     restored_app.run("ui.dock", serde_json::json!({"operation":"open", "panel":"tools"})).unwrap();
     assert_eq!(
-        restored_app.ui.docking.as_ref().unwrap().layout.floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
-        [70.0, 80.0, 310.0, 500.0]
+        restored_app.ui.docking.as_ref().unwrap().layout().floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
+        egui::Rect::from_min_size(egui::pos2(70.0, 80.0), egui::vec2(310.0, 500.0))
     );
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -606,6 +705,104 @@ fn windows_links_open_in_the_browser() {
     assert_eq!(c.get_program(), "rundll32");
     let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
     assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+}
+
+/// A scratch directory this test owns: created exclusively under a name no other test or earlier run has used,
+/// and removed when dropped, so a failed assertion leaves no handshake files behind.
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                // only a name collision is retried; an unwritable or full temp directory fails the test at once
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create the scratch directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The desktop `open_url` handler starts the link opener and leaves it to run: it returns while the opener still
+/// waits (an `xdg-open` that stays attached to the browser froze the window; review of #3694), hands the opener the
+/// link, and refuses a link that is not `https://` without starting anything. An opener that can't start is an error.
+#[test]
+#[cfg(unix)]
+fn a_link_opener_is_not_waited_for() {
+    use crate::platform::{launch, open_url_with};
+    let dir = Scratch::new();
+    let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
+    let url = "https://github.com/storytold/lightcraft";
+    // a fake opener that records the link it was given, then waits at a gate this test opens only after the
+    // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
+    // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
+    let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
+    let fake = move |link: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf %s "$3" > "$2"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; : > "$4""#)
+            .arg("opener")
+            .arg(&g)
+            .arg(&se)
+            .arg(link)
+            .arg(&pa);
+        c
+    };
+    // a refused link starts no opener
+    let built = std::cell::Cell::new(false);
+    for refused in ["http://example.com", "file:///etc/passwd"] {
+        let r = open_url_with(refused, |_| {
+            built.set(true);
+            std::process::Command::new("true")
+        });
+        assert!(r.is_err(), "{refused} is refused");
+    }
+    assert!(!built.get(), "an opener was built for a refused link");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_url_with(url, fake));
+    });
+    // (a watchdog, not a timing check: an opener that was waited for never returns at all)
+    let returned = rx.recv_timeout(std::time::Duration::from_secs(120));
+    let still_gated = !passed.exists();
+    std::fs::write(&gate, b"").unwrap();
+    assert_eq!(returned, Ok(Ok(())), "the handler returned while its opener still waited at the gate");
+    assert!(still_gated, "the opener had not got past its gate when the handler returned");
+    // and the opener was left running: it gets through the gate afterwards
+    for _ in 0..2400 {
+        if passed.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(passed.exists(), "the opener kept running after the handler returned");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), url, "the opener was given the link");
+    let missing = launch(std::process::Command::new("lc-no-such-opener"));
+    assert!(missing.as_ref().is_err_and(|e| e.starts_with("lc-no-such-opener: ")), "{missing:?}");
+}
+
+/// The desktop `open_url` service is the system's browser command started by `launch`: an `https://` link only,
+/// handed to the browser command as its last argument.
+#[test]
+fn open_url_hands_https_links_to_the_browser_command() {
+    assert!(crate::platform::open_url("http://example.com").is_err(), "only https links");
+    assert!(crate::platform::open_url("file:///etc/passwd").is_err());
+    let url = "https://github.com/storytold/lightcraft";
+    let c = crate::platform::open_url_command(url);
+    assert_eq!(c.get_args().last().map(|a| a.to_string_lossy().to_string()), Some(url.to_string()));
 }
 
 /// Issue #272: Explorer gets the file to select quoted after `/select,`, with backslashes and
@@ -812,4 +1009,101 @@ fn on_exit_removes_the_lock_owner_note() {
     assert!(!dir.join("catalog.lock.owner").exists(), "the owner note was left behind");
     assert!(lightcraft_engine::Session::new().open_library(&dir, false).is_ok(), "the library is still locked");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
+/// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
+/// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
+/// process-wide. (`shutdown`, not `on_exit`: this runs on macOS too, where `on_exit` ends the process.)
+#[test]
+fn quitting_waits_for_a_warm_up_past_the_exit_wait() {
+    if std::env::var_os("LIGHTCRAFT_TEST_QUIT_WARM_UP").is_some() {
+        let hold = lightcraft_engine::gpu::hold_warm_up_for_test().expect("the warm-up gate is open");
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let quitting = std::thread::spawn(move || {
+            // (built here: the app is not `Send`)
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            tx.send("quitting").unwrap();
+            // no time at all for renders: only the warm-up wait can hold this up
+            app.shutdown(std::time::Duration::ZERO);
+            tx.send("quit").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quitting");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "quitting returned while a warm-up was in flight"
+        );
+        drop(hold);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "quit");
+        quitting.join().unwrap();
+        println!("quit after the warm-up");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::quitting_waits_for_a_warm_up_past_the_exit_wait", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_QUIT_WARM_UP", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{:?}\n{stdout}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("quit after the warm-up"), "the child didn't run the test: {stdout}");
+}
+
+/// The host reports an ordinary render still running at its deadline, but an idle shutdown is quiet.
+#[test]
+fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
+    use lightcraft_engine::media::SourceRef;
+    use lightcraft_ui_egui::render::Slot;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const TEST: &str = "tests::quit_warns_when_an_ordinary_render_outlasts_the_deadline";
+    const CHILD: &str = "LIGHTCRAFT_TEST_QUIT_RENDER_TIMEOUT";
+    if std::env::var_os(CHILD).is_some() {
+        // The app shutdown gate and logger are process-global. No driver is used: a real
+        // render-pool worker waits in its source loader and is released before this child returns.
+        logging::install().expect("logger in a fresh test child").no_file();
+        let mut session = Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let mut job = session.render_job(id, 32, 32, false, false).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        job.source = SourceRef::File {
+            path: "held-render-fixture".into(),
+            max_edge: 32,
+            loader: Some(Arc::new(move |_, _, _| {
+                entered_tx.send(()).unwrap();
+                // The sender also drops during unwinding, so a failed assertion won't strand the worker.
+                let _ = release_rx.lock().unwrap().recv();
+                Err("fixture render released".into())
+            })),
+            fallback: None,
+            denoise: None,
+            camera_profile: None,
+            outliers: false,
+            reduced: None,
+        };
+        app.renderer.request(Slot::Main, job, 1);
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the real render worker entered its loader");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        drop(release_tx);
+        assert!(app.renderer.shutdown(Duration::from_secs(30)), "released render drained");
+        stop_background_work_at_exit(&mut app, Duration::ZERO);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .env("LIGHTCRAFT_GPU", "0")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .env("LIGHTCRAFT_LOG", "warn")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }

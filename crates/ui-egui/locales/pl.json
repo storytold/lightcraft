@@ -196,6 +196,7 @@
   "Characters not allowed in file names (/ \\ : * ? \" < > |) become -; an existing name gets -1, -2….": "Znaki niedozwolone w nazwach plików (/ \\ : * ? \" < > |) są zastępowane myślnikiem; jeśli nazwa już istnieje, dodawane są przyrostki -1, -2….",
   "Check All": "Zaznacz wszystko",
   "Check Output Path": "Sprawdź ścieżkę wyjściową",
+  "Check for updates at start": "Sprawdzaj aktualizacje przy uruchomieniu",
   "Check the files of this type": "Sprawdź pliki tego typu",
   "Checking names…": "Sprawdzanie nazw…",
   "Choose Another Library…": "Wybierz inną bibliotekę…",

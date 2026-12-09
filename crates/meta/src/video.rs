@@ -525,6 +525,13 @@ pub fn extract_video_xmp(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// A packet's full property inventory with LightCraft's `lc:` namespace recognised, so a place in
+/// `lc:location` counts wherever the packet binds that namespace to another prefix.
+fn parse_xmp_inventory(packet: &str) -> Result<craft_metadata::XmpData, crate::XmpError> {
+    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: crate::LC_NS }];
+    crate::xmp::parse_xmp_with(packet, &namespaces)
+}
+
 /// Establish that a supported video has no embedded location before copying it unchanged.
 /// Unlike probing for display, incomplete boxes, exhausted budgets and malformed XMP fail closed.
 pub fn verify_video_location_absent(bytes: &[u8]) -> Result<(), String> {
@@ -636,7 +643,7 @@ fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize
             b"XMP_" | b"uuid" if &b.kind == b"XMP_" || b.uuid == Some(XMP_UUID) => {
                 let packet = std::str::from_utf8(b.body).map_err(|_| "can't verify video location: invalid XMP encoding")?;
                 verify_xmp_structure(packet)?;
-                let xmp = crate::parse_xmp(packet).map_err(|e| format!("can't verify video location: invalid XMP: {e}"))?;
+                let xmp = parse_xmp_inventory(packet).map_err(|e| format!("can't verify video location: invalid XMP: {e}"))?;
                 // The flattened map gives up properties once their key text passes a limit: it can
                 // no longer prove that a location is absent, so the packet is unverifiable.
                 if xmp.properties_truncated {
@@ -646,7 +653,13 @@ fn verify_location_boxes(bytes: &[u8], top_level: &mut usize, nested: &mut usize
                     )
                     .into());
                 }
-                if xmp.metadata.gps.is_some() || xmp.has_location_metadata() {
+                // The shared inventory knows the standard place properties; our own
+                // `lc:location` is a place too, and a blank one is no location.
+                let lc_location = xmp
+                    .properties
+                    .iter()
+                    .any(|(key, values)| key.split('/').any(|part| part == "lc:location") && values.iter().any(|value| !value.trim().is_empty()));
+                if xmp.metadata.gps.is_some() || xmp.has_location_metadata() || lc_location {
                     return Err(
                         "can't remove embedded GPS or embedded location metadata from an original video; export without Remove Location only to share the unchanged clip"
                             .into(),
@@ -993,7 +1006,7 @@ mod tests {
                 ),
             ] {
                 let packet = format!(r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">{property}</rdf:RDF>"#);
-                let parsed = crate::parse_xmp(&packet).unwrap();
+                let parsed = parse_xmp_inventory(&packet).unwrap();
                 assert!(parsed.metadata.gps.is_none());
                 assert!(parsed.properties.keys().any(|key| key.split('/').any(|part| part == canonical)));
                 for uuid in [false, true] {
@@ -1017,7 +1030,7 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:place="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"><rdf:Description><place:LocationCreated rdf:parseType="Resource"><place:CountryName>Italy</place:CountryName></place:LocationCreated></rdf:Description></rdf:RDF>"#,
         ];
         for packet in packets {
-            let parsed = crate::parse_xmp(packet).expect("valid IPTC Extension XMP");
+            let parsed = parse_xmp_inventory(packet).expect("valid IPTC Extension XMP");
             assert!(parsed.has_location_metadata(), "the IPTC location structure is inventoried");
             for uuid in [false, true] {
                 let mut bytes = clean.clone();
@@ -1033,7 +1046,7 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:place="urn:unrelated">"#,
             r#"<rdf:Description><place:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><place:City>Rome</place:City></rdf:li></rdf:Bag></place:LocationShown></rdf:Description></rdf:RDF>"#
         );
-        assert!(!crate::parse_xmp(unrelated).expect("valid unrelated XMP").has_location_metadata());
+        assert!(!parse_xmp_inventory(unrelated).expect("valid unrelated XMP").has_location_metadata());
     }
 
     #[test]
@@ -1074,7 +1087,7 @@ mod tests {
         }
         packet.push_str(r#"exif:GPSLatitude="37,46.494N" exif:GPSLongitude="122,15.120W"/></rdf:RDF>"#);
 
-        let parsed = crate::parse_xmp(&packet).unwrap();
+        let parsed = parse_xmp_inventory(&packet).unwrap();
         assert!(parsed.properties_truncated, "the fixture really exhausts the key budget");
         assert!(parsed.metadata.gps.is_none(), "the budget hides the coordinates from the map");
         assert!(!parsed.properties.keys().any(|key| key.contains("GPS")), "no GPS property survives the budget");

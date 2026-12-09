@@ -55,6 +55,10 @@ fn masking_tile_labels_fit_without_eliding_at_supported_panel_widths() {
             for scale in [1.0, 2.0] {
                 let (texts, widgets) = panel(width, scale, locale, false);
                 for (kind, label) in [("background", "Background"), ("luminanceRange", "Luminance"), ("prompt", "Describe")] {
+                    if kind == "prompt" && !lightcraft_engine::segment::Segmenter::AVAILABLE {
+                        assert!(!widgets.iter().any(|(id, _)| id == "maskNew:prompt"));
+                        continue;
+                    }
                     crate::i18n::set_language(locale);
                     let label = crate::i18n::tr(label).to_string();
                     crate::i18n::set_language(Locale::En);

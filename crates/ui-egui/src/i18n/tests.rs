@@ -29,7 +29,7 @@ fn languages_switch_persist_and_keep_user_values() {
         let saved = serde_json::to_string(&app.ui).unwrap();
         assert!(saved.contains(&format!(r#""language":"{}""#, locale.code())), "{saved}");
         assert_eq!(serde_json::from_str::<crate::state::UiState>(&saved).unwrap().language, locale);
-        let ctx = egui::Context::default();
+        let ctx = app_ctx();
         for tag in tags {
             assert_eq!(Locale::parse_tag(tag), Some(locale), "{tag}");
             let (request, _) = ControlRequest::new("ui.set", serde_json::json!({"language": tag}));
@@ -652,7 +652,7 @@ fn source_strings_use_paintable_symbols() {
     // What's New as the dialog shows it
     for line in crate::panels::dialogs::WHATS_NEW.lines().map(str::trim) {
         let line = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line);
-        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_line(line)));
+        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_glyphs(crate::i18n::tr(line))));
     }
     let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
     let mut missing: Vec<String> = Vec::new();
@@ -998,6 +998,7 @@ fn german_ukrainian_italian_and_finnish_buttons_fit_the_bottom_bar_and_export_di
                 bounds.push((shape.galley.job.text.clone(), egui::Rect::from_min_size(shape.pos, shape.galley.size())))
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, bounds)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, bounds)),
             _ => {}
         }
     }
@@ -1064,6 +1065,7 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
                 text.push('\n');
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, text)),
             _ => {}
         }
     }
@@ -1071,7 +1073,10 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
     app.ui.language = language;
     let mut text = String::new();
     for frame in 0..4 {
-        let input = crate::headless::HeadlessView::raw_input(egui::vec2(1600.0, 1000.0), 1.0, frame as f64 / 60.0, vec![]);
+        let mut input = crate::headless::HeadlessView::raw_input(egui::vec2(1600.0, 1000.0), 1.0, frame as f64 / 60.0, vec![]);
+        // as the app's host does before each frame: the framework's frame input (its root values and the language's
+        // words) is set before the pass
+        app.raw_input_hook(ctx, &mut input);
         let mut out = ctx.run_ui(input, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -1090,7 +1095,7 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
 /// (their CJK fallback order follows the language), and command ids never change with it.
 #[test]
 fn every_language_is_painted_and_menu_ids_stay_the_same() {
-    let ctx = egui::Context::default();
+    let ctx = app_ctx();
     crate::theme::install_fonts(&ctx);
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
     app.ui.left_panel = true;
@@ -1107,9 +1112,16 @@ fn every_language_is_painted_and_menu_ids_stay_the_same() {
     set_language(Locale::En);
 }
 
+/// A context for the real window: the framework runtime installed before its first pass, as the app's host does.
+fn app_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs on a fresh context");
+    ctx
+}
+
 /// The UI families, after one frame so the font definitions are loaded.
 fn fonts_ctx(craft: &'static [lightcraft_engine::CraftFont]) -> egui::Context {
-    let ctx = egui::Context::default();
+    let ctx = app_ctx();
     ctx.set_fonts(crate::theme::font_definitions(craft));
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
     out.textures_delta.clear();
@@ -1246,9 +1258,11 @@ fn date_headings_in_every_language() {
 /// shares a stock preset's name.
 #[test]
 fn traditional_chinese_presets_and_panel_headers_are_painted() {
-    let ctx = egui::Context::default();
+    let ctx = app_ctx();
     crate::theme::install_fonts(&ctx);
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+    // The docked Presets panel sends dock commands, which need the framework runtime installed before the first pass.
+    app.install_framework(&ctx);
     app.ui.presets = true;
     let builtin = app.session.presets.iter().find(|p| p.name == "Warm Glow").unwrap().clone();
     app.session.presets.push(lightcraft_develop::Preset { id: "user.test".into(), builtin: false, ..builtin });
@@ -1379,6 +1393,7 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
     labels.extend([rules::bool_label(true), rules::bool_label(false)]);
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
+    labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers
@@ -1585,7 +1600,7 @@ fn polish_switches_formats_dates_and_reads_every_count() {
     assert_eq!(tr_format!("Added {n} photo{} to “{}”", "s", name, n = 22), format!("Dodano do „{name}”: 22"));
     let saved = serde_json::to_string(&app.ui).unwrap();
     assert_eq!(serde_json::from_str::<crate::state::UiState>(&saved).unwrap().language, Locale::Pl);
-    let ctx = egui::Context::default();
+    let ctx = app_ctx();
     assert_polish_selected_by_tags(&mut app, &ctx);
     let text = painted_text(&ctx, &mut app, Locale::Pl);
     assert!(text.contains("Plik") && text.contains("Ekspozycja"), "{text}");
@@ -1601,4 +1616,25 @@ fn perspective_labels_are_translated_in_every_shipped_locale() {
             assert!(!locale.tr(source).contains("Upright"), "{}: {source}", locale.code());
         }
     }
+}
+
+/// The framework's own words read in LightCraft's language: its catalogs, as craft-i18n reads them, translate the
+/// framework's English text, and a word with `{app}` reads as LightCraft's catalogs write the app's name.
+#[test]
+fn framework_words_follow_the_language() {
+    let i18n = framework_catalogs();
+    assert!(i18n.check_all().is_empty(), "every row given to craft-i18n reads: {:?}", i18n.check_all());
+    for language in [Locale::De, Locale::Uk, Locale::Fi, Locale::It, Locale::Vi] {
+        let lang = framework_lang(language).unwrap_or_else(|| panic!("{language:?} is offered"));
+        let about = language.tr("About LightCraft");
+        assert_ne!(about, "About LightCraft", "{language:?} translates the About title");
+        assert_eq!(i18n.t(lang, "About {app}").replace("{app}", "LightCraft"), about);
+        assert_eq!(i18n.t(lang, "Settings"), language.tr("Settings"));
+        assert_eq!(i18n.t(lang, "no catalog has this text"), "no catalog has this text");
+        // one host per language: the framework sees the same generation every frame
+        let host = framework_host(language).expect("a translated language has a host");
+        assert!(std::sync::Arc::ptr_eq(&host, &framework_host(language).expect("again")));
+        assert_eq!(host.lang(), lang);
+    }
+    assert!(framework_host(Locale::En).is_none(), "English keeps the framework's own words");
 }
