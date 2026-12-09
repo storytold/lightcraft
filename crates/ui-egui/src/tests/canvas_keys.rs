@@ -160,6 +160,13 @@ fn gradient_handles_and_pins_move_by_keyboard() {
     assert!(rx(&h) > rx0, "{rx0} -> {}", rx(&h));
 }
 
+/// The shape `mask.add` gives a new `kind` mask on a fresh photo.
+fn placed_by_mask_add(kind: &str) -> MaskShape {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": kind}));
+    develop(&h).masks[0].components[0].shape.clone()
+}
+
 /// #2311: a pointer draws a picked gradient by dragging, but by keyboard it is placed at once where `mask.add` puts
 /// one: Space on the Create New Mask tile, or Return on the canvas stand-in once L / R picked the tool.
 #[test]
@@ -178,8 +185,7 @@ fn gradients_are_placed_by_keyboard() {
     key(&mut h, "space", false);
     let d = develop(&h);
     assert_eq!(d.masks.len(), 1, "Space on the tile places the gradient");
-    let MaskShape::Linear { start, end } = d.masks[0].components[0].shape.clone() else { panic!("linear") };
-    assert_eq!((start.x, start.y, end.x, end.y), (0.5, 0.25, 0.5, 0.6), "where mask.add puts it");
+    assert_eq!(d.masks[0].components[0].shape, placed_by_mask_add("linear"), "where mask.add puts it");
     assert!(h.app.ui.tool.is_empty(), "no tool left waiting for a drag");
     // Radial Gradient armed for drawing (`draw`, as a pointer pick in the panel does) places nothing; Return on its
     // stand-in places the ellipse
@@ -190,8 +196,7 @@ fn gradients_are_placed_by_keyboard() {
     key(&mut h, "enter", false);
     let d = develop(&h);
     assert_eq!(d.masks.len(), 2, "Return places it");
-    let MaskShape::Radial { center, rx, ry, .. } = d.masks[1].components[0].shape.clone() else { panic!("radial") };
-    assert_eq!((center.x, center.y, rx, ry), (0.5, 0.5, 0.22, 0.16));
+    assert_eq!(d.masks[1].components[0].shape, placed_by_mask_add("radial"), "where mask.add puts it");
     assert!(h.app.ui.tool.is_empty());
     // Return on the + menu's Linear Gradient row places a component at once, and puts down a gradient picked before
     exec(&mut h, "tool.linear", json!({"draw": true}));
