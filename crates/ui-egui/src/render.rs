@@ -934,7 +934,9 @@ impl Renderer {
             return;
         }
         let key = lightcraft_engine::import::candidate_thumb_key(candidate, edge);
-        if self.quick_tried.get(&slot) == Some(&key) {
+        // (a source smaller than the bucket gives a smaller texture: it is still the one this bucket makes,
+        // also once its memo went with the tile scrolled away)
+        if self.quick_tried.get(&slot) == Some(&key) || self.textures.get(&slot).is_some_and(|tex| tex.key == key) {
             return;
         }
         #[cfg(test)]
