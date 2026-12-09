@@ -715,6 +715,20 @@ mod in_the_loupe {
         assert_eq!(h.app.renderer.textures[&Slot::Main].hdr.as_ref().unwrap().key, upload, "a repaint reuses the upload");
     }
 
+    #[test]
+    fn a_small_hdr_photo_uses_the_pixel_grid_at_explicit_zoom() {
+        let fixture = crate::tests_fixtures::SyntheticLibrary::new("hdr-pixel-zoom");
+        let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
+        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
+        h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), T);
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        for (zoom, hdr) in [(crate::state::Zoom::Fit, true), (crate::state::Zoom::Percent(200.0), false), (crate::state::Zoom::Fit, true)] {
+            h.app.ui.zoom = zoom;
+            assert!(h.settle(SETTLE));
+            assert_eq!(h.app.loupe_hdr_drawn, hdr, "{zoom:?}");
+        }
+    }
+
     // A fitted HDR edit returns to sharp SDR tiles at high zoom, including both sides of a comparison.
     #[test]
     fn an_hdr_edit_keeps_sharp_sdr_tiles_at_high_zoom() {
