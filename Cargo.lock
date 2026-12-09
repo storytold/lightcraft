@@ -5985,6 +5985,7 @@ dependencies = [
  "eframe",
  "egui",
  "lightcraft-catalog",
+ "lightcraft-develop",
  "lightcraft-engine",
  "lightcraft-ui-egui",
  "log",
