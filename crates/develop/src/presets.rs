@@ -149,6 +149,17 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     Value::Object(out)
 }
 
+/// Leaves Lens Blur's focus area, brushes and focus mask out of a preset's `settings`: they are drawn on, or point
+/// into, the photo they were set on, so a preset keeps its Amount, Boost, Transition and shape and leaves each photo
+/// its own.
+pub fn keep_lens_blur_per_photo(settings: &mut Value) {
+    if let Some(lens_blur) = settings.get_mut("lens_blur").and_then(Value::as_object_mut) {
+        for k in ["area", "focus_strokes", "blur_strokes", "focus_mask"] {
+            lens_blur.remove(k);
+        }
+    }
+}
+
 /// Recursively merge `patch` into `base` (objects merge; everything else replaces).
 pub fn deep_merge(base: &mut Value, patch: &Value) {
     match (base, patch) {
@@ -235,7 +246,8 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
 ///   profile or LUT id or a style, or the object's `enabled` switch), its `amount` is the strength of
 ///   that choice, not of the base's: from half amount up, where the preset's choice applies, the
 ///   amount fades in from 0 (a new profile at 50 % has half the preset's strength, and a profile at
-///   0 % is no look at all); below half amount the base's choice keeps its own amount.
+///   0 % is no look at all); below half amount the base's choice keeps its own amount. Lens Blur's focus shape
+///   is not such a choice: its Amount blends from the base's.
 /// - **White balance on another scale.** `temp` / `tint` on a different [`crate::WbScale`] than the
 ///   base's (Kelvin against the older relative scale; a partial that names no scale is on the
 ///   relative one, as [`DevelopSettings::merged`] reads it) are in other units and are never
@@ -243,7 +255,8 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
 ///   preset's, as for any other choice.
 fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64) -> Map<String, Value> {
     let get = |k: &str| base.and_then(|b| b.get(k));
-    let choice_changed = patch.iter().any(|(k, pv)| (pv.is_string() || (k == "enabled" && pv.is_boolean())) && get(k) != Some(pv));
+    // (Lens Blur's `shape` is where the focus is, not a look its `amount` is the strength of)
+    let choice_changed = patch.iter().any(|(k, pv)| ((pv.is_string() && k != "shape") || (k == "enabled" && pv.is_boolean())) && get(k) != Some(pv));
     let scale_of = |o: Option<&Map<String, Value>>| o.and_then(|o| o.get("scale")).and_then(Value::as_str).unwrap_or("legacy").to_string();
     let other_scale = (patch.contains_key("temp") || patch.contains_key("tint")) && scale_of(Some(patch)) != scale_of(base);
     let mut out = Map::new();
@@ -354,7 +367,9 @@ pub struct Preset {
 
 impl Preset {
     pub fn from_settings(id: &str, name: &str, group: &str, s: &DevelopSettings, groups: &[SettingsGroup]) -> Preset {
-        Preset { id: id.into(), name: name.into(), group: group.into(), settings: extract_groups(s, groups), favorite: false, builtin: false }
+        let mut settings = extract_groups(s, groups);
+        keep_lens_blur_per_photo(&mut settings);
+        Preset { id: id.into(), name: name.into(), group: group.into(), settings, favorite: false, builtin: false }
     }
     /// Apply at `amount` (1.0 = 100 %), with `s` as both the photo's current and its original
     /// settings (see [`Preset::apply_on`]): right for the import default preset and for scratch
@@ -970,5 +985,44 @@ mod tests {
         let mut ids: Vec<u32> = p.apply(&s, 1.0).masks.iter().map(|m| m.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3, u32::MAX]);
+    }
+
+    /// A preset with Lens Blur takes its Amount, Boost, Transition and shape, defaults included, and leaves each photo
+    /// its own focus area, brushes and focus mask.
+    #[test]
+    fn a_lens_blur_preset_leaves_the_photos_own_area_brushes_and_focus_mask() {
+        let mut source = DevelopSettings::default();
+        source.lens_blur.enabled = true;
+        source.lens_blur.amount = 60.0;
+        let mut target = source.clone();
+        let b = &mut target.lens_blur;
+        b.boost = 40.0;
+        b.transition = 90.0;
+        b.focus_mask = Some(3);
+        b.focus_strokes = vec![crate::BrushStroke::default()];
+        b.blur_strokes = vec![crate::BrushStroke::default()];
+        b.shape = crate::FocusShape::Round;
+        b.area = Some(crate::FocusArea { center: lightcraft_geom::Point::new(0.3, 0.4), rx: 0.1, ry: 0.1 });
+        let p = Preset::from_settings("p", "P", "User", &source, &[SettingsGroup::LensBlur]);
+        let out = p.apply(&target, 1.0).lens_blur;
+        let preset = |b: &crate::LensBlur| (b.amount, b.boost, b.transition, b.shape);
+        assert_eq!(preset(&out), preset(&source.lens_blur));
+        let own = |b: &crate::LensBlur| (b.area, b.focus_strokes.clone(), b.blur_strokes.clone(), b.focus_mask);
+        assert_eq!(own(&out), own(&target.lens_blur));
+    }
+
+    /// Lens Blur's shape is no look with a strength of its own: a preset that changes it blends Amount from the
+    /// photo's, as one that leaves the shape alone does.
+    #[test]
+    fn a_lens_blur_preset_blends_amount_also_where_it_changes_the_shape() {
+        let mut photo = DevelopSettings::default();
+        photo.lens_blur.enabled = true;
+        photo.lens_blur.amount = 40.0;
+        let mut source = photo.clone();
+        source.lens_blur.amount = 60.0;
+        let p = Preset::from_settings("p", "P", "User", &source, &[SettingsGroup::LensBlur]);
+        let mut round = photo.clone();
+        round.lens_blur.shape = crate::FocusShape::Round;
+        assert_eq!(p.apply(&round, 0.6).lens_blur.amount, p.apply(&photo, 0.6).lens_blur.amount);
     }
 }
