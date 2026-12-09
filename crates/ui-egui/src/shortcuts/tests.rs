@@ -579,6 +579,8 @@ fn parses_shortcuts() {
     assert!(m.command && m.shift && !m.alt);
     assert_eq!(k, Key::Z);
     assert_eq!(parse("Right").unwrap().1, Key::ArrowRight);
+    assert_eq!(parse("Page Up"), Some((Modifiers::NONE, Key::PageUp)));
+    assert_eq!(parse("Page Down"), Some((Modifiers::NONE, Key::PageDown)));
     assert_eq!(parse("\\").unwrap().1, Key::Backslash);
     // every declared shortcut parses
     for (id, _, sc, _) in crate::menus::ui_commands() {

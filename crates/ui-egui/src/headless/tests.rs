@@ -3521,6 +3521,7 @@ fn add_folder_opens_the_import_review() {
         match shape {
             egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
             _ => {}
         }
     }
@@ -5696,6 +5697,80 @@ fn export_sizes_keep_the_pixels_typed() {
     type_value(&mut h, "sliderValue:export.sizeW", "1080");
     type_value(&mut h, "sliderValue:export.sizeH", "1350");
     assert_eq!((resize(&h).value, resize(&h).height), (1080.0, 1350));
+}
+
+/// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
+#[cfg(not(target_arch = "wasm32"))]
+const BENGALI: &str = "নমস্কার পৃথিবী";
+
+/// Stands in for the system's fonts: offers no files and records which scripts the OS fallback asked
+/// for, so the routing tests behave the same on every host, whatever fonts it has installed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct AskedScripts(std::sync::Mutex<Vec<String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AskedScripts {
+    fn asked(&self, script: &str) -> bool {
+        self.0.lock().is_ok_and(|asked| asked.iter().any(|s| s == script))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft::ui::fonts::FontCandidates for AskedScripts {
+    fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+        if let Ok(mut asked) = self.0.lock() {
+            asked.push(script.to_owned());
+        }
+        vec![]
+    }
+    fn covers(&self, _data: &[u8], _c: char) -> Option<u32> {
+        None
+    }
+}
+
+/// A host whose app draws Bengali in the search field, with the OS fallback's candidates replaced by a
+/// recorder. `None` when craft-fonts covers Bengali, so the fallback would never be asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn bengali_search(headless_host: bool) -> Option<(Headless, std::sync::Arc<AskedScripts>)> {
+    if lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.covers("Beng")) {
+        lightcraft_testkit::skip!(Fonts, "craft-fonts covers Bengali, so no OS fallback face is asked for");
+        return None;
+    }
+    let mut h = demo([1200.0, 760.0]);
+    assert!(h.app.headless_host);
+    h.app.headless_host = headless_host;
+    let asked = std::sync::Arc::new(AskedScripts::default());
+    h.app.os_font_candidates = asked.clone();
+    h.app.ui.search = BENGALI.into();
+    Some((h, asked))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_host_does_not_register_os_fallback_fonts() {
+    use craft::ui::fonts::on_demand_registered;
+    let Some((mut h, asked)) = bengali_search(true) else { return };
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(!asked.asked("Beng"), "headless hosts must not ask the OS for fallback fonts");
+    assert!(on_demand_registered(&h.view.ctx).is_empty(), "headless hosts must not load OS fallback fonts");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_host_asks_the_os_fallback_for_bengali() {
+    let Some((mut h, asked)) = bengali_search(false) else { return };
+    for _ in 0..10 {
+        h.step();
+        if asked.asked("Beng") {
+            break;
+        }
+    }
+    assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
+    assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
 
 mod hdr_display;

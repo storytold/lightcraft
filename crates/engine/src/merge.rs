@@ -108,15 +108,25 @@ fn err(e: impl std::fmt::Display) -> String {
 impl MergeJob {
     fn load(&self, orient: bool, progress: &ProgressFn, span: (f32, f32)) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
-        let done = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let done = AtomicUsize::new(0);
+        // set once a progress call asked to cancel: the photos not yet read are then skipped
+        let stopped = AtomicBool::new(false);
         let n = self.sources.len();
+        let at = |k: usize| span.0 + (span.1 - span.0) * k as f32 / n as f32;
         let one = |(_, path): &(PhotoId, String)| {
+            if stopped.load(Relaxed) || !progress(at(done.load(Relaxed)), "Reading photos") {
+                stopped.store(true, Relaxed);
+                return Err("cancelled".to_string());
+            }
             let bytes = (self.read)(path)?;
             // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
             let f = lightcraft_merge::load_frame_with(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags)
                 .map_err(|e| format!("{path}: {e}"));
-            let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            progress(span.0 + (span.1 - span.0) * k as f32 / n as f32, "Reading photos");
+            let k = done.fetch_add(1, Relaxed) + 1;
+            if !progress(at(k), "Reading photos") {
+                stopped.store(true, Relaxed);
+            }
             f
         };
         // Full-size photos are decoded one at a time (the demosaic is parallel inside): decoding several 60 MP raws at
