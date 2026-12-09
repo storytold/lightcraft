@@ -1665,6 +1665,86 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session whose one photo is `<dir>/shot.nef` as a NEF, selected (the bytes there are a synthetic DNG).
+fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
+    let raw = dir.join("shot.nef");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id,
+            file_name: "shot.nef".into(),
+            source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
+            format: Some("NEF".into()),
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    (s, id)
+}
+
+/// A matching DNG is found past a number nothing has.
+#[test]
+fn converting_reuses_a_matching_dng_past_a_missing_number() {
+    let dir = temp_dir("todng-gap");
+    std::fs::write(dir.join("shot.dng"), synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::rename(dir.join("shot-2.dng"), dir.join("shot-3.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot-3.dng").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "{r}");
+    assert!(!dir.join("shot-2.dng").exists(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-named DNG with the same samples but other black levels is not reused: it would develop differently.
+#[test]
+fn converting_does_not_reuse_a_dng_with_other_sensor_levels() {
+    let dir = temp_dir("todng-levels");
+    let mut other = lightcraft_raw::decode(&synthetic_dng_with(None, Default::default())).unwrap();
+    other.black = lightcraft_raw::BlackLevel::uniform(0.0);
+    std::fs::write(dir.join("shot.dng"), lightcraft_raw::write_dng(&other, &Default::default()).unwrap()).unwrap();
+    let (mut s, _) = shot_nef_session(&dir);
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], false, "{r}");
+    assert!(dir.join("shot-2.dng").exists(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG another photo uses under another name for the same file (here a hard link) is not taken a second time.
+#[test]
+fn converting_skips_a_dng_another_photo_uses_under_another_name() {
+    let dir = temp_dir("todng-alias");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let other = dir.join("other.nef");
+    std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let id2 = s.catalog.photos().find(|p| p.file_name == "other.nef").unwrap().id;
+    let alias = dir.join("alias.dng");
+    std::fs::hard_link(dir.join("shot.dng"), &alias).unwrap();
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id: id2,
+            file_name: "alias.dng".into(),
+            source: lightcraft_catalog::Source::File { path: alias.to_string_lossy().to_string() },
+            format: Some("DNG".into()),
+        })
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("already in the library"), "{r}");
+    let want = lightcraft_catalog::Source::File { path: dir.join("shot.nef").to_string_lossy().to_string() };
+    assert_eq!(s.catalog.photo(id).unwrap().source, want, "not relinked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
