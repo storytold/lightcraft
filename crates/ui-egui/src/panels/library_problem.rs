@@ -1459,6 +1459,20 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod completion_tests {
     #[test]
+    fn newer_library_error_is_recognized_with_or_without_a_path_prefix() {
+        let message = format!(
+            "{}0.24.0{}",
+            super::NEWER_LIBRARY_ERROR_PREFIX,
+            super::NEWER_LIBRARY_ERROR_SUFFIX
+        );
+        let expected = "this library was written by a newer version of LightCraft (0.24.0); update LightCraft to open it. The library was left unchanged.";
+        assert_eq!(super::localized_library_error(&message), expected);
+        assert_eq!(
+            super::localized_library_error(&format!("C:\\Photos: {message}")),
+            format!("C:\\Photos: {expected}")
+        );
+    }
+
     fn own_draw_and_shield_survive_delayed_completion_but_hidden_window_does_not_settle() {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
