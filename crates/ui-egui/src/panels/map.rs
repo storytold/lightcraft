@@ -511,6 +511,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let show_film = app.ui.filmstrip && !app.ui.fullscreen && full.height() - t.film_h >= 2.0 * TOOLBAR_H;
     let film_h = if show_film { t.film_h } else { 0.0 };
     let rect = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
+    // a hover the Detail view's strip left, or one from a strip that isn't drawn here, doesn't pulse a pin
+    app.film_hover = None;
     if show_film {
         crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max));
     }
@@ -609,6 +611,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the pins
     locations::draw(app, &painter, canvas_rect, &vp, &map_ui);
     tracks::draw(app, &painter, &t, canvas_rect, &vp);
+    if let Some(r) = map_ui.zoom_rect {
+        painter.rect_filled(r, 0.0, t.map_edge_hover.gamma_multiply(0.11));
+        painter.rect_stroke(r, 0.0, Stroke::new(1.5, t.map_edge_hover), egui::StrokeKind::Inside);
+    }
 
     // the hovered pin's thumbnail, else the focused one's (not while something is carried)
     // (the focused one's not when its loupe is drawn: the card already shows it)
@@ -724,14 +730,12 @@ fn navigate(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
 
-    // the zoom box: drawn while dragged, zoomed to when let go
+    // the zoom box: its rectangle is drawn by show() over the tiles and pins, and zoomed to when let go
+    map_ui.zoom_rect = None;
     if let Some(a) = map_ui.zoom_box {
         if let Some(p) = pointer {
             let r = Rect::from_two_pos(a, p).intersect(canvas_rect);
-            let painter = ui.painter_at(canvas_rect);
-            let t = Tokens::get(ui.ctx());
-            painter.rect_filled(r, 0.0, t.map_edge_hover.gamma_multiply(0.11));
-            painter.rect_stroke(r, 0.0, Stroke::new(1.5, t.map_edge_hover), egui::StrokeKind::Inside);
+            map_ui.zoom_rect = Some(r);
             if canvas_response.drag_stopped() {
                 let top = if map_ui.show_filter_bar { f64::from(FILTER_BAR_H) } else { 0.0 };
                 vp = zoomed_to_box(vp, (local(r.min), local(r.max)), top, max_zoom);

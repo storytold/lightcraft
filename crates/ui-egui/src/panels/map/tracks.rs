@@ -44,6 +44,9 @@ pub struct TrackState {
     lines_for: Option<(u64, u8, [u64; 5])>,
     /// Fit the track on the next frame (it was loaded before the map had a size).
     pub fit_pending: bool,
+    /// Whether each recent tracklog's file is there, checked once as Recent Tracklogs opens. Not
+    /// checked every frame: a dropped network share would stall each call.
+    recent_there: Option<Vec<bool>>,
     /// The selected photos' positions on the track, and what for (generation, catalog revision,
     /// selection).
     ticks: Vec<(u64, LatLon)>,
@@ -88,8 +91,8 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // not remembered: a browser file doesn't survive a reload, so Recent Tracklogs couldn't reopen it
         let t = lightcraft_engine::tracklog::prepare_file(&path)?;
-        remember(app, path);
         let r = lightcraft_engine::tracklog::install(&mut app.session, t);
         fit(app);
         Ok(r)
@@ -113,10 +116,12 @@ fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut load = None;
     let mut clear = false;
     let menu = ui.menu_button(crate::i18n::tr("Recent Tracklogs"), |ui| {
+        let there = app.map_tracks.recent_there.get_or_insert_with(|| {
+            app.ui.map.recent_tracks.iter().map(|path| cfg!(target_arch = "wasm32") || std::path::Path::new(path).is_file()).collect()
+        });
         for (i, path) in app.ui.map.recent_tracks.iter().enumerate() {
             let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            let there = cfg!(target_arch = "wasm32") || std::path::Path::new(path).is_file();
-            let b = ui.add_enabled(there, egui::Button::new(name)).on_hover_text(path.as_str());
+            let b = ui.add_enabled(there.get(i).copied().unwrap_or(false), egui::Button::new(name)).on_hover_text(path.as_str());
             register(ui, format!("map:tracklog:recent:{i}"), b.rect);
             if b.clicked() {
                 load = Some(path.clone());
@@ -128,6 +133,10 @@ fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         clear = c.clicked();
     });
     register(ui, "map:tracklog:recent", menu.response.rect);
+    // checked again the next time the menu opens
+    if menu.inner.is_none() {
+        app.map_tracks.recent_there = None;
+    }
     if let Some(path) = load {
         if let Err(e) = app.run("map.loadTrackLog", json!({"path": path})) {
             app.toast(ui.ctx(), e);

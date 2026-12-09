@@ -263,7 +263,9 @@ fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
     let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
     menu_pick(&mut h, eiffel, "copyCoordinates");
     assert_eq!(h.app.ui.map.copied_gps, Some(PLACES[0]));
-    assert_eq!(h.view.clipboard, "48.858400, 2.294500");
+    // parsed back, so the format's digits aren't pinned
+    let coords: Vec<f64> = h.view.clipboard.split(", ").filter_map(|v| v.parse().ok()).collect();
+    assert!(coords.len() == 2 && close((coords[0], coords[1]), LatLon::new(PLACES[0].0, PLACES[0].1).unwrap()), "{}", h.view.clipboard);
     // (on an empty spot: the photos placed above have a pin at `at` now)
     let elsewhere = canvas(&state(&mut h)).center() + egui::vec2(-150.0, -120.0);
     menu_pick(&mut h, elsewhere, "pasteCoordinates");
