@@ -102,6 +102,12 @@
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
 
+### Choose a lens profile by hand
+- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses for your camera's mount, and typing narrows
+  the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read again
+  (issue #1049).
+
 ## 2026-12-01
 
 ### LUT profiles move with their library
@@ -185,12 +191,6 @@
   it: a press there, where a text selection often starts, dragged the whole window instead. The whole box is now
   the search field's. A click anywhere in it puts the cursor in the field, and only the bar's empty space moves the
   window (#2807).
-
-### Choose a lens profile by hand
-- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
-  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses for your camera's mount, and typing narrows
-  the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read again
-  (issue #1049).
 
 ### One capture time for several photos
 - Edit Capture Time with several photos selected moves them all by the same amount, as before; tick "Give every
