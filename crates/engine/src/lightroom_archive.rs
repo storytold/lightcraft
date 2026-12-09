@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(decoded["photos"][0]["history"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["photos"][0]["history"][0]["curve"], serde_json::json!([0, 128, 255]));
         assert_eq!(decoded["photos"][0]["snapshots"].as_array().unwrap().len(), 1);
-        // the caption from Lightroom's IPTC table, read back as the photo had it (review of #4293)
+        // the caption from Lightroom's IPTC table, read back as the photo had it (#4043)
         let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
         assert_eq!(photo.caption, "Only in IPTC");
         assert_eq!(decoded["collections"].as_array().unwrap().len(), 1);
@@ -789,26 +789,17 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    /// Review of #4293: an archive written before captions were archived has no `caption` field. A captionless catalog
-    /// stored again reuses that copy (deduplication compares bytes) instead of adding one that retires another, and
-    /// the older copy still reads, with an empty caption.
+    /// An archive written before captions were archived has no `caption` field. A captionless catalog still archives
+    /// without one, so storing it again reuses that copy (deduplication compares bytes) instead of adding one that
+    /// retires another, and it reads back with an empty caption (#4043).
     #[test]
     fn a_captionless_catalog_reuses_its_archive_from_before_captions() {
         let path = tempdir();
         let mut input = rich_data();
         input.photos[0].caption.clear();
-        // the copy an earlier version wrote: the same archive without a caption field
-        let json = serde_json::to_string(&ArchiveRef(&input, true)).unwrap().replace(r#","caption":"""#, "");
-        let older = next_destination(&path, 0).unwrap();
-        let mut file = File::create(&older).unwrap();
-        let mut bounded = BoundedWriter { inner: &mut file, total: 0 };
-        bounded.write_all(HEADER).unwrap();
-        let mut compressor = ZlibWriter::new(&mut bounded);
-        compressor.write_all(json.as_bytes()).unwrap();
-        compressor.finish().unwrap();
-        drop(file);
+        let older = store(&path, &input).unwrap();
         let decoded = crate::lightroom_fixture::read_archive(&older);
-        assert!(decoded["photos"][0].get("caption").is_none());
+        assert!(decoded["photos"][0].get("caption").is_none(), "an empty caption is left out, as before captions were archived");
         let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
         assert_eq!(photo.caption, "", "an archive without captions reads as captionless");
         assert_eq!(photo.uuid, "uuid-7");
