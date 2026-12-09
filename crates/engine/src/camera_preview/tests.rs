@@ -2861,6 +2861,133 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
+/// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
+fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    let camera = |p: [f32; 3]| {
+        let y = luminance_2020(p);
+        let o = 1.0 - (-2.5 * y).exp();
+        p.map(|v| (v * o / y).clamp(0.0, 0.97))
+    };
+    let white = known.inverse().unwrap().apply_f32([1.5; 3]);
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < w * h / 4 {
+            let level = 0.9 + 0.2 * next();
+            *src = [white[0] * level * 1.08, white[1] * level * 0.92, white[2] * level * 1.12];
+            *dst = camera([1.5 * level; 3]);
+        } else {
+            let ev = 0.02 + next() * 0.4;
+            *src = [ev * (0.6 + next() * 0.8), ev, ev * (0.5 + next() * 0.8)];
+            *dst = camera(known.apply_f32(*src));
+        }
+    }
+    (sensor, reference, vec![false; w * h])
+}
+
+/// A file's baseline exposure doesn't change what its fitted look makes of a pale sky. The fit's pairs come from a
+/// fixed sensor range, so a baseline gain on the proxy pushed the brightest unclipped pixels out of it: the chroma
+/// curve never saw the sky go white in the camera's JPEG and left it tinted (an X-T50 frame, +0.72 EV, rendered
+/// its sky 8 b* too blue). The look is fitted and rendered at unit gain; a photo with no look keeps the baseline.
+#[test]
+fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let sky = |baseline: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, t, look) = starting_colour_with(
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        let gain = 2f64.powf(t.baseline_exposure);
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        let sky = &sensor.data[..sensor.data.len() / 4];
+        let chroma = sky
+            .iter()
+            .map(|x| {
+                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let y = luma(p);
+                p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
+            })
+            .sum::<f64>()
+            / sky.len() as f64;
+        (chroma, t.baseline_exposure)
+    };
+    let (plain, _) = sky(0.0);
+    let (with_baseline, gain_used) = sky(0.72);
+    assert_eq!(gain_used, 0.0, "a fitted look is rendered at unit gain");
+    assert!((with_baseline - plain).abs() < 0.01, "sky chroma {with_baseline} with the baseline, {plain} without");
+
+    // no fitted look: the baseline stays
+    let color = lightcraft_raw::ColorData { baseline_exposure: 0.72, ..Default::default() };
+    let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+    let (_, t, look) = starting_colour_with(&mut raw, |_, _| (None, false), |_, _| None, |_, _| None);
+    assert!(look.is_none());
+    assert_eq!(t.baseline_exposure, 0.72);
+}
+
+/// An imported camera profile without a tone curve keeps the tone of the look fitted to the camera's JPEG
+/// (`files::load`), and its render keeps the file's baseline exposure on the sensor. That tone is fitted with the
+/// baseline on too ([`starting_colour_at_file_gain`]): fitted at unit gain, it met input 0.72 EV brighter than it
+/// was fitted on (an X-T50 frame with a chart-made profile) and the render came out about that much too bright.
+#[test]
+fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let baseline = 0.72;
+    let error = |keep_baseline: bool| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, _, look) = starting_colour_at(
+            keep_baseline,
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the transform's baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
+        // fitted with), then the kept tone; against the camera's JPEG
+        let gain = 2f64.powf(baseline);
+        let foliage = sensor.data.len() / 4..sensor.data.len();
+        let off: f64 = foliage
+            .clone()
+            .map(|i| {
+                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
+            })
+            .sum();
+        off / foliage.len() as f64
+    };
+    let (kept, unit) = (error(true), error(false));
+    assert!(kept < 0.05, "a tone fitted with the baseline renders {kept:.3} stops from the camera's JPEG");
+    assert!(unit > 10.0 * kept, "fitted without it: {unit:.3} stops, against {kept:.3}");
+}
+
 /// Quantile matching is tried first; the conditional-median fit is the fallback and is used
 /// only where the quantile look misses the acceptance gates, so no photo loses its look.
 #[test]

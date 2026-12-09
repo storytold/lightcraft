@@ -881,30 +881,82 @@ fn resource_templates_read_any_photo_without_changing_the_selection() {
     }
 }
 
-/// Every top-level key of `schema.required` is in `value`, and each present key has the declared JSON type.
+/// Check the subset used by our output schemas: type (including unions), properties, required,
+/// and items. Extra keys are allowed, and a node without a type can hold any JSON value.
 fn conforms(schema: &Value, value: &Value) -> Result<(), String> {
-    let obj = value.as_object().ok_or("structuredContent is not an object")?;
-    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        if !obj.contains_key(key) {
-            return Err(format!("missing required `{key}`"));
+    fn matches_type(ty: &str, value: &Value) -> bool {
+        match ty {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            other => panic!("unchecked output schema type {other}"),
         }
     }
-    for (key, prop) in schema["properties"].as_object().into_iter().flatten() {
-        let (Some(v), Some(ty)) = (obj.get(key), prop["type"].as_str()) else { continue };
-        let ok = match ty {
-            "object" => v.is_object(),
-            "array" => v.is_array(),
-            "string" => v.is_string(),
-            "boolean" => v.is_boolean(),
-            "integer" => v.is_i64() || v.is_u64(),
-            "number" => v.is_number(),
-            other => return Err(format!("unchecked type {other}")),
-        };
-        if !ok {
-            return Err(format!("`{key}` is not a {ty}: {v}"));
+
+    fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+        if let Some(ty) = schema.get("type") {
+            let matches = match ty {
+                Value::String(ty) => matches_type(ty, value),
+                Value::Array(types) => types.iter().any(|ty| matches_type(ty.as_str().expect("type union member is a string"), value)),
+                _ => panic!("invalid output schema type at {path}: {ty}"),
+            };
+            if !matches {
+                return Err(format!("{path}: expected {ty}, got {value}"));
+            }
         }
+        if let Some(obj) = value.as_object() {
+            if let Some(required) = schema["required"].as_array() {
+                for key in required {
+                    let key = key.as_str().expect("required key is a string");
+                    if !obj.contains_key(key) {
+                        return Err(format!("{path}.{key}: missing required key"));
+                    }
+                }
+            }
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, prop) in properties {
+                    if let Some(value) = obj.get(key) {
+                        check(prop, value, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+        }
+        if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+            for (i, value) in values.iter().enumerate() {
+                check(items, value, &format!("{path}[{i}]"))?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    if !value.is_object() {
+        return Err("structuredContent is not an object".into());
+    }
+    check(schema, value, "structuredContent")
+}
+
+/// The `set_develop` output contract checks each control, not just the array that contains them.
+#[test]
+fn set_develop_output_schema_checks_each_control() {
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "set_develop").unwrap();
+    let schema = tool.get("outputSchema").expect("set_develop advertises an output schema");
+    let valid = json!({"ok": true, "controls": [{"id": "light.exposure", "value": 0.5}, {"id": "light.exposure", "value": null, "extra": true}]});
+    assert_eq!(conforms(schema, &valid), Ok(()));
+    for (control, field) in [
+        (json!({"id": 7, "value": 0.5}), "id"),
+        (json!({"id": "light.exposure", "value": "bad"}), "value"),
+        (json!({"id": "light.exposure"}), "value"),
+    ] {
+        let invalid = json!({"ok": true, "controls": [valid["controls"][0].clone(), control]});
+        let error = conforms(schema, &invalid).expect_err("an invalid nested control passes the output contract check");
+        assert!(error.starts_with(&format!("structuredContent.controls[1].{field}:")), "{error}");
+    }
 }
 
 /// A tool that declares `outputSchema` returns `structuredContent` that conforms to it.

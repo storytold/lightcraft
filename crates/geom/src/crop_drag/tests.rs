@@ -364,3 +364,41 @@ fn given_straightened_photo_when_a_free_corner_moves_inside_then_it_follows_and_
         crossed.rect
     );
 }
+
+#[test]
+fn given_off_center_locked_crop_when_bottom_dragged_to_image_edge_then_it_fills_the_image() {
+    let size = 1024.0;
+    let start = geo(132.0 / size, 0.0, 644.0 / size, 0.5);
+    let x = start.rect.center().x;
+    let r = drag_crop(start, Bottom, p(x, 0.5), p(x, 1.0), size, size, Some(1.0)).rect;
+    assert!(near(r.x0, 0.0) && near(r.y0, 0.0) && near(r.x1, 1.0) && near(r.y1, 1.0), "expected the crop to fill the image: {r:?}");
+}
+
+#[test]
+fn rotated_locked_edges_reach_the_largest_fitting_crop() {
+    let a = W / H;
+    for angle in [-9.0, 9.0] {
+        let fit = crate::crop_fit_angle(W, H, angle, Some(a));
+        let r = fit.rect;
+        // Start in one corner of a known maximal frame. Recovering its size requires
+        // sliding along the anchor as well as extending the dragged edge.
+        for hd in [Top, Bottom, Left, Right] {
+            let (width, height) = (0.37 * r.width(), 0.37 * r.height());
+            let x = if hd == Left { r.x1 - width } else { r.x0 };
+            let y = if hd == Top { r.y1 - height } else { r.y0 };
+            let start = CropGeometry { rect: Rect::new(x, y, x + width, y + height), angle };
+            let target = if matches!(hd, Left | Top) { p(-2.0, -2.0) } else { p(2.0, 2.0) };
+            let g = drag(start, hd, start.rect.center(), target, Some(a));
+            assert!(g.is_within_image(W, H) && near(px_aspect(&g), a));
+            let anchored = match hd {
+                Top => near(g.rect.y1, r.y1),
+                Bottom => near(g.rect.y0, r.y0),
+                Left => near(g.rect.x1, r.x1),
+                Right => near(g.rect.x0, r.x0),
+                _ => false,
+            };
+            assert!(anchored, "{hd:?}: {:?}", g.rect);
+            assert!(g.rect.width() >= r.width() - EPS, "{hd:?} {angle}: {:?} should reach {r:?}", g.rect);
+        }
+    }
+}

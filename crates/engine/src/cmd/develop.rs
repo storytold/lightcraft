@@ -804,6 +804,10 @@ pub fn specs() -> Vec<CommandSpec> {
             if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
                 return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
             }
+            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+            }
             edit(s, "develop.profile", "Profile", |d| {
                 d.profile.id = id.clone();
                 d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);

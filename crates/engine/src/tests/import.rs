@@ -1780,6 +1780,77 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library moved to another folder keeps its imported LUTs: they are found in its own Profiles
+/// folder and still render (#4902). A LUT whose file is gone is kept in the list but refused by
+/// `develop.profile`, instead of rendering as no profile.
+#[test]
+fn cube_profiles_follow_a_moved_library() {
+    let src = temp_dir("cubemovesrc");
+    let old = temp_dir("cubemovelib");
+    let new = old.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&new);
+    let mut cube = String::from("TITLE \"Move Test\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                // red up, blue down
+                cube.push_str(&format!("{} {g} {}\n", (r as f32 * 0.6 + 0.4), b as f32 * 0.25));
+            }
+        }
+    }
+    std::fs::create_dir_all(src.join("Move Looks")).unwrap();
+    std::fs::write(src.join("Move Looks/move.cube"), &cube).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&old, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    // a new process: nothing registered until the library is opened
+    lightcraft_pipeline::lut::unregister(&id);
+    std::fs::rename(&old, &new).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT is found in the moved library");
+    let file = s.lut_profiles.iter().find(|p| p.id == id).map(|p| PathBuf::from(&p.file)).unwrap();
+    assert!(file.starts_with(&new), "the saved path follows the library: {}", file.display());
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let looked = s.render_now(photo, 48, 32).unwrap().image;
+    s.execute("develop.profile", &json!({"id": id, "amount": 0})).unwrap();
+    let plain = s.render_now(photo, 48, 32).unwrap().image;
+    assert_ne!(looked.data, plain.data, "the photo still renders with its LUT");
+    // a path saved on Windows or on macOS / Linux: the copy is found under its name on either
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    for saved in [format!(r"C:\Old\Lib\Profiles\{name}"), format!("/old/lib/Profiles/{name}")] {
+        s.lut_profiles.iter_mut().find(|p| p.id == id).unwrap().file = saved.clone();
+        s.save_prefs().unwrap();
+        s.close_library().unwrap();
+        lightcraft_pipeline::lut::unregister(&id);
+        s.open_library(&new, false).unwrap();
+        assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT saved as {saved} is found");
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    // the copy is gone, and the library is opened again in the same process (the LUT loaded above is still in the
+    // registry): the entry stays, but choosing it is refused rather than rendering with what was loaded before
+    std::fs::remove_file(&file).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&new, false).unwrap();
+    assert!(s.lut_profiles.iter().any(|p| p.id == id), "the entry is kept");
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let err = s.execute("develop.profile", &json!({"id": id})).unwrap_err();
+    assert!(err.to_string().contains("missing or damaged"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&new);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]
@@ -1806,6 +1877,76 @@ fn cube_import_without_a_library_leaves_no_temp_copy() {
     assert!(!leak.exists(), "{} left behind", leak.display());
     lightcraft_pipeline::lut::unregister(&id);
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Importing a LUT that is already imported (same name, group and table) returns the profile
+/// there is, with no second entry or copy (#4901), also from a file without a TITLE line named
+/// like the title; a changed table under the same title is a new profile.
+#[test]
+fn cube_imported_twice_is_one_profile() {
+    let src = temp_dir("cubetwice");
+    let lib = temp_dir("cubetwicelib");
+    let untitled = |red: f32| {
+        let mut c = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    c.push_str(&format!("{} {g} {b}\n", r as f32 * red));
+                }
+            }
+        }
+        c
+    };
+    let cube = |red: f32| format!("TITLE \"Twice Test\"\n{}", untitled(red));
+    std::fs::create_dir_all(src.join("Twice Looks")).unwrap();
+    std::fs::write(src.join("Twice Looks/look.cube"), cube(1.0)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy()]})).unwrap();
+    let copies = || {
+        std::fs::read_dir(lib.join("Profiles"))
+            .unwrap()
+            .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cube")))
+            .count()
+    };
+    let first = import(&mut s);
+    let id = first["imported"][0]["id"].as_str().unwrap().to_string();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    // the same table in a file without a TITLE line, named like the title, in a folder of the same name
+    let bare = src.join("bare/Twice Looks");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join("Twice Test.cube"), untitled(1.0)).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [bare.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], id.as_str(), "the profile there is: {r}");
+    assert_eq!(s.lut_profiles.len(), 1, "one entry: {:?}", s.lut_profiles);
+    assert_eq!(copies(), 1, "one copy in Profiles/");
+    // a different table under the same title and group is another profile
+    std::fs::write(src.join("Twice Looks/look.cube"), cube(0.5)).unwrap();
+    let changed = import(&mut s);
+    let other = changed["imported"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(other, id, "{changed}");
+    assert_eq!((s.lut_profiles.len(), copies()), (2, 2));
+    // the library's copy deleted: importing again writes it back instead of reporting the profile as there
+    let gone = s.lut_profiles.iter().find(|p| p.id == other).map(|p| p.file.clone()).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let before = copies();
+    let redone = import(&mut s);
+    assert_ne!(redone["imported"][0]["existing"], true, "{redone}");
+    assert!(copies() > before, "a copy in Profiles/ again");
+    // the same LUT twice in one batch is one entry
+    let batch = s
+        .execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy(), src.join("Twice Looks").to_string_lossy()]}))
+        .unwrap();
+    assert_eq!(batch["imported"].as_array().map(Vec::len), Some(1), "{batch}");
+    let redone_id = redone["imported"][0]["id"].as_str().unwrap().to_string();
+    drop(s);
+    lightcraft_pipeline::lut::unregister(&id);
+    lightcraft_pipeline::lut::unregister(&other);
+    lightcraft_pipeline::lut::unregister(&redone_id);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and
