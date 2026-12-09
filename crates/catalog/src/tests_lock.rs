@@ -253,6 +253,7 @@ fn a_link_at_the_lock_file_is_never_created_or_locked_through() {
     }
     let l = LibraryLock::acquire(&dir, "LightCraft").unwrap();
     assert!(!l.held(), "locked through the link");
+    assert!(l.refused_entry(), "the link isn't named as the reason");
     assert!(std::fs::File::open(&victim).unwrap().try_lock().is_ok(), "the link's target is locked");
     drop(l);
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep");

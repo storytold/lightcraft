@@ -30,7 +30,8 @@
 //!   warning — refusing it would lock the user out of their own library. Locks over SMB/NFS are
 //!   advisory and depend on the server; the owner file is then the only hint.
 //! - A `catalog.lock` that is a link, or anything else that isn't a regular file, is never created
-//!   or locked through (issue #2552): the library opens unlocked, with a warning, as above.
+//!   or locked through (issue #2552): the library opens unlocked, with a warning that says to remove
+//!   it ([`LibraryLock::refused_entry`]).
 //! - Browser storage (OPFS) has no file locks: see the web host for its own guard.
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -126,6 +127,8 @@ pub struct LibraryLock {
     folder: Option<OpenedFolder>,
     /// The owner note as this lock wrote it (`None`: it wrote none).
     note: Option<Vec<u8>>,
+    /// Not held because `catalog.lock` is a link, a folder or anything else that isn't a regular file.
+    refused_entry: bool,
 }
 
 impl LibraryLock {
@@ -134,7 +137,9 @@ impl LibraryLock {
         let folder = OpenedFolder::at(dir).ok();
         let unlocked = |why: io::Error| {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None }
+            // what is at the name now, not the error's kind, which a file system can give for other reasons too
+            let refused_entry = std::fs::symlink_metadata(dir.join(LOCK)).is_ok_and(|m| !m.file_type().is_file());
+            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry }
         };
         // never through a link at the name, which would create or lock a file elsewhere (issue #2552)
         let file = match crate::safe_file::open_or_create_regular(&dir.join(LOCK), OpenOptions::new().read(true).write(true)) {
@@ -162,12 +167,18 @@ impl LibraryLock {
                 None
             }
         });
-        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note })
+        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false })
     }
 
     /// The OS lock is held (`false`: the file system can't lock; opened unprotected).
     pub fn held(&self) -> bool {
         self.held
+    }
+
+    /// Not held because `catalog.lock` is a link, a folder or anything else that isn't a regular file
+    /// (issue #2552), rather than because the file system can't lock: removing it fixes it.
+    pub fn refused_entry(&self) -> bool {
+        self.refused_entry
     }
 
     pub fn dir(&self) -> &Path {

@@ -1171,10 +1171,18 @@ impl Session {
 }
 
 /// The warning for a library opened without its one-program-at-a-time lock (issue #171): its
-/// file system can't lock `catalog.lock` (some network shares). It opens anyway, as documented —
-/// refusing would lock the user out — but the user must learn that a second program could open it.
+/// file system can't lock `catalog.lock` (some network shares), or a link or a folder is at that
+/// name (issue #2552). It opens anyway, as documented — refusing would lock the user out — but the
+/// user must learn that a second program could open it, and in the second case what to remove.
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
-    lock.filter(|l| !l.held()).map(|_| {
+    lock.filter(|l| !l.held()).map(|l| {
+        if l.refused_entry() {
+            return "This library is open without protection against a second program: its catalog.lock is a link, a folder \
+                    or something else that isn't a regular file, so LightCraft won't lock it. Remove it and open the library \
+                    again. Until then, use it in one LightCraft app or command at a time, or changes made in one of them can \
+                    be lost."
+                .to_string();
+        }
         "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
          shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
          a time, or changes made in one of them can be lost."
