@@ -872,12 +872,7 @@ fn ipad_mac_command_modifier_matches_cmd_shortcuts() {
             ..Default::default()
         },
         |ctx| {
-            matched = matches_with(
-                &ctx.input(|input| input.clone()),
-                &[],
-                Modifiers::COMMAND,
-                Key::Z,
-            );
+            matched = ctx.input(|input| matches_with(input, &[], Modifiers::COMMAND, Key::Z));
         },
     );
     assert!(matched, "a physical Command+Z chord should match Cmd+Z");
