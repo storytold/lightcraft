@@ -2728,11 +2728,17 @@ fn gradient_shortcuts_and_components_wait_for_a_drag() {
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).masks[0].components.len(), 1, "one undo step");
 
-    // a bad op, and one that isn't a string at all, are refused before the tool changes
-    for op in [json!("xor"), json!(5), json!(true)] {
-        let r = h.request("engine.execute", json!({"command": "tool.radial", "params": {"op": op, "draw": true}}), T);
-        assert_eq!(r["ok"], false, "{op}: {r}");
-        assert!(h.app.ui.tool.is_empty(), "{op}: a bad op picks nothing");
+    // a bad op, and one that isn't a string at all, are refused before the tool changes: with nothing picked, and
+    // with another gradient picked, which stays
+    for picked in ["", "draw:linear"] {
+        if !picked.is_empty() {
+            exec(&mut h, "tool.linear", json!({"draw": true}));
+        }
+        for op in [json!("xor"), json!(5), json!(true)] {
+            let r = h.request("engine.execute", json!({"command": "tool.radial", "params": {"op": op, "draw": true}}), T);
+            assert_eq!(r["ok"], false, "{op}: {r}");
+            assert_eq!(h.app.ui.tool, picked, "{op}: a bad op changes no tool");
+        }
     }
 }
 
@@ -3389,4 +3395,27 @@ fn a_drag_on_the_before_pane_draws_no_gradient() {
     assert_eq!(drag(&mut h, a - shift, b - shift), 0, "the Before pane draws nothing");
     exec(&mut h, "tool.none", json!({}));
     assert_eq!(drag(&mut h, a, b), 1, "the After pane draws the gradient");
+}
+
+/// A gradient picked for drawing while a Brush stroke is still held (its key mid-stroke) draws nothing with that
+/// press: the stroke's drag goes on and is let go without a gradient, and the next drag on the photo draws one.
+#[test]
+fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
+    let masks = develop(&h).masks.len();
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    assert_eq!(h.app.ui.tool, "draw:linear");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.4, "y": 0.6}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]));
+    assert_eq!(develop(&h).masks.len(), masks, "the held press drew no gradient");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the gradient is still picked");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.4, "y": 0.4}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]),
+    );
+    assert_eq!(develop(&h).masks.len(), masks + 1, "the next drag draws it");
+    h.settle(SETTLE);
 }

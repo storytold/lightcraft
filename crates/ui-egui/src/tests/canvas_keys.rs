@@ -211,6 +211,25 @@ fn gradients_are_placed_by_keyboard() {
     assert!(h.app.ui.tool.is_empty(), "no gradient left waiting for a drag: {}", h.app.ui.tool);
 }
 
+/// While a gradient is picked for drawing, the arrows don't move a handle of the selected mask that had the focus:
+/// the drawn gradient, not the old one, is what the next input makes.
+#[test]
+fn a_picked_gradient_keeps_the_arrows_off_other_handles() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    focus(&mut h, &format!("mask:{mid}:0:2"));
+    let photo = h.app.session.active().expect("active photo");
+    let shape = |h: &Headless| h.app.session.develop_of(photo).map(|d| d.masks[0].components[0].shape.clone());
+    let before = shape(&h);
+    exec(&mut h, "tool.radial", json!({"draw": true}));
+    h.step();
+    key(&mut h, "down", false);
+    key(&mut h, "down", true);
+    assert_eq!(shape(&h), before, "the handle stayed");
+}
+
 /// Arrow presses that move a gradient's end off the pane keep it the focused control: it is no
 /// longer drawn or grabbable there, but its stand-in stays, under the same name, kept on the pane,
 /// and the arrows bring it back.
