@@ -725,9 +725,11 @@ fn explorer_select_quotes_the_path() {
 }
 
 /// A native absolute path under the temp dir that nothing creates: `/photos/...` is rooted but
-/// not absolute on Windows, where the helpers would prepend the current drive.
+/// not absolute on Windows, where the helpers would prepend the current drive. The temp dir is
+/// taken as UTF-8 (lossy) because the tests pass these paths on as `String`s; the native-byte
+/// case is covered by `file_uri_keeps_non_utf8_bytes_of_the_base_directory`.
 fn reveal_fixture(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(name)
+    std::path::PathBuf::from(std::env::temp_dir().to_string_lossy().into_owned()).join(name)
 }
 
 /// Issue #4652: reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file manager

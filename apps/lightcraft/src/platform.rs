@@ -46,7 +46,8 @@ pub(crate) fn explorer_select_command(path: &str) -> std::process::Command {
 /// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`; a relative path is
 /// resolved against the working directory first, so Help ▸ Open Log Folder with a relative
 /// `LIGHTCRAFT_CONFIG_DIR` (`settings/logs/lightcraft.log`) never mints `file://settings/...`
-/// with `settings` as the URI authority.
+/// with `settings` as the URI authority. A non-absolute path is never passed in by the reveal
+/// helpers: when the working directory can't be read they open a folder instead.
 pub(crate) fn file_uri(path: impl AsRef<std::path::Path>) -> String {
     encode_file_uri(&absolute_for_reveal(path.as_ref()))
 }
@@ -103,11 +104,29 @@ fn absolute_in(path: &std::path::Path, base: &std::path::Path) -> std::path::Pat
     if path.is_absolute() { path.to_path_buf() } else { base.join(path) }
 }
 
+/// How long a reveal waits for `ShowItems`, connecting to the session bus included.
+#[cfg(target_os = "linux")]
+const SHOW_ITEMS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// `ShowItems` on the running file manager via D-Bus (Linux only: `zbus` is a Linux dependency).
 /// When no installed file manager provides `org.freedesktop.FileManager1`, or the call fails or
-/// times out, this returns an error and the caller falls back to `xdg-open`.
+/// times out, this returns an error and the caller falls back to `xdg-open`. The call runs on its
+/// own thread because zbus's method timeout does not cover the connect and handshake; a thread
+/// still stuck there at the deadline is left behind.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_show_items(uris: &[String]) -> Result<(), String> {
+    let uris = uris.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(show_items_on_bus(uris));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(SHOW_ITEMS_DEADLINE).map_err(|_| "the session bus did not answer".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+fn show_items_on_bus(uris: Vec<String>) -> Result<(), String> {
     let connection = zbus::blocking::connection::Builder::session()
         .map_err(|e| e.to_string())?
         .method_timeout(std::time::Duration::from_secs(2))
@@ -137,7 +156,8 @@ fn xdg_open_dir(dir: &std::path::Path) -> Result<(), String> {
 const REVEAL_OPEN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Poll `child` for up to `grace`: a non-zero exit in that time is an error, a zero exit or a
-/// child still running is `Ok`. A child still running is reaped on a helper thread.
+/// child still running is `Ok`. A child still running, or one that can't be polled, is reaped on
+/// a helper thread.
 fn wait_briefly(mut child: std::process::Child, grace: std::time::Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + grace;
     loop {
@@ -146,14 +166,22 @@ fn wait_briefly(mut child: std::process::Child, grace: std::time::Duration) -> R
             Ok(Some(status)) => return Err(format!("opening the folder failed: {status}")),
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
             Ok(None) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                reap_in_background(child);
                 return Ok(());
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                reap_in_background(child);
+                return Err(e.to_string());
+            }
         }
     }
+}
+
+/// Wait for `child` on its own thread, so it doesn't stay a zombie.
+fn reap_in_background(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// The folder a reveal falls back to opening when selection fails (issue #4652): the file's
@@ -165,13 +193,17 @@ pub(crate) fn parent_dir_for(path: impl AsRef<std::path::Path>) -> std::path::Pa
 
 /// Reveal one path with the backends injected, so tests count `ShowItems` attempts without a
 /// session bus. A folder opens itself (before #4652 its parent opened); a file is selected once,
-/// and when that fails its parent opens.
+/// and when that fails its parent opens. A path that stays relative (no working directory) has
+/// no `file://` URI, so its parent opens without a `ShowItems` call.
 pub(crate) fn reveal_one_with(
     path: &str,
     show_items: impl Fn(&[String]) -> Result<(), String>,
     open_dir: impl Fn(&std::path::Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let resolved = absolute_for_reveal(std::path::Path::new(path));
+    if !resolved.is_absolute() {
+        return open_dir(&parent_dir_for(&resolved));
+    }
     if resolved.is_dir() {
         return open_dir(&resolved);
     }
@@ -201,9 +233,12 @@ pub(crate) fn reveal_files_with(
         return reveal_one_with(&paths[0], show_items, open_dir).map(|()| Revealed::All);
     }
     let resolved: Vec<std::path::PathBuf> = paths.iter().map(|path| absolute_for_reveal(std::path::Path::new(path))).collect();
-    let uris: Vec<String> = resolved.iter().map(file_uri).collect();
-    if show_items(&uris).is_ok() {
-        return Ok(Revealed::All);
+    // a path that stays relative (no working directory) has no `file://` URI
+    if resolved.iter().all(|path| path.is_absolute()) {
+        let uris: Vec<String> = resolved.iter().map(file_uri).collect();
+        if show_items(&uris).is_ok() {
+            return Ok(Revealed::All);
+        }
     }
     let folder = if resolved[0].is_dir() { resolved[0].clone() } else { parent_dir_for(&resolved[0]) };
     open_dir(&folder)?;
