@@ -97,9 +97,11 @@ public func photoLightSyncNativeSlider(
     }
 
     slider.frame = CGRect(
-        x: CGFloat(x),
+        // UISlider keeps roughly half a thumb-width at each end of its frame.
+        // Compensate so its thumb travel lines up with egui's actual track endpoints.
+        x: CGFloat(x) - 14,
         y: CGFloat(y) + CGFloat(height) / 2 - 22,
-        width: CGFloat(width),
+        width: CGFloat(width) + 28,
         height: 44
     )
     slider.minimumValue = Float(minimum)
