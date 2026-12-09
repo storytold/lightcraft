@@ -623,7 +623,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     app.map_drawn.hovered = hovered;
     // the photo hovered in the filmstrip: its pin (or cluster) pulses
-    app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| app.map_drawn.pins.iter().find(|p| p.ids.contains(&id)).map(|p| (id, p.at)));
+    // the world repeats at low zoom: the copy on the canvas, not an offscreen one (min_by_key keeps the first on a tie)
+    app.map_drawn.strip_hover = app
+        .film_hover
+        .take()
+        .and_then(|id| app.map_drawn.pins.iter().filter(|p| p.ids.contains(&id)).min_by_key(|p| !canvas_rect.contains(p.at)).map(|p| (id, p.at)));
     if let Some((_, at)) = app.map_drawn.strip_hover {
         let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
         painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, t.map_edge_hover));
