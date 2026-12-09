@@ -317,3 +317,49 @@ fn the_buttons_wait_for_a_middle_button_drag_to_end() {
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "after the release Forward steps again");
 }
+
+/// A context menu is open: an egui popup, or a framework layer that takes keys.
+fn menu_open(h: &Headless) -> bool {
+    egui::Popup::is_any_open(&h.view.ctx) || craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// While a photo's context menu is open, Back / Forward keep the photo: the menu's actions are for
+/// the photo it was opened on. Once the menu is closed, Forward steps again (review of #3324).
+#[test]
+fn the_buttons_wait_while_a_context_menu_is_open() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let (first, second) = (ids[2], ids[3]);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    // right-click the photo in the loupe
+    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's context menu is open");
+    assert_eq!(h.app.session.active(), Some(first));
+    for button in [egui::PointerButton::Extra2, egui::PointerButton::Extra1] {
+        press(&mut h, button);
+        assert_eq!(h.app.session.active(), Some(first), "the open menu keeps {button:?}");
+        assert!(menu_open(&h), "{button:?} leaves the menu as it was");
+    }
+    let esc = |pressed| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    h.app.synthetic.extend([esc(true), esc(false)]);
+    h.settle(SETTLE);
+    assert!(!menu_open(&h), "Esc closed the menu");
+    press(&mut h, egui::PointerButton::Extra2);
+    assert_eq!(h.app.session.active(), Some(second), "with the menu closed Forward steps again");
+}

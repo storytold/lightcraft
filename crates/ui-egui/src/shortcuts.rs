@@ -655,11 +655,14 @@ fn pressed_commands(
     // an open popup (a menu, a date picker's calendar) closes on Esc itself: Esc's command (Back,
     // which also closes dialogs) waits until nothing is open
     // (the in-window menu bar's menus are the framework's, not egui popups)
-    let popup_open = egui::Popup::is_any_open(ctx)
+    let menu_open = egui::Popup::is_any_open(ctx)
         || craft::ui::menu::bar::is_open(ctx)
         || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+    // the mouse's Back / Forward buttons wait while a menu is open (its actions are for the photo it was
+    // opened on) and while photos, an album or a keyword are carried
+    let nav_buttons_wait = menu_open || app.ui.drag_active();
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
-    let popup_open = popup_open || app.text_focus;
+    let popup_open = menu_open || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
     let popup_open = popup_open || app.ui.drag_active();
@@ -710,8 +713,8 @@ fn pressed_commands(
         // (`raw_input_hook` keeps their presses out of egui, so no widget under the pointer sees them);
         // one step per press, in the order pressed, however many arrived in one frame; none for a press
         // made while another button was held, nor while one is (a slider, handle or pan drag would go
-        // on with the next photo)
-        for (button, _) in app.nav_buttons.iter().filter(|(_, held)| !held && !i.pointer.any_down()) {
+        // on with the next photo), nor while a menu is open or something is carried (`nav_buttons_wait`)
+        for (button, _) in app.nav_buttons.iter().filter(|(_, held)| !held && !i.pointer.any_down() && !nav_buttons_wait) {
             fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
         }
         h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
