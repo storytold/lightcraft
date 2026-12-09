@@ -161,6 +161,21 @@ fn classic_grids_keep_the_quick_collection_on_b_and_the_brush_on_k() {
     assert_eq!(h.app.session.catalog.album_count(q), 1, "K (the brush) never toggles the album");
 }
 
+/// In the Classic profile H is the tool overlay, so the Masking panel's pin toggle (H in the
+/// shipped profile) steps aside: the key belongs to the command the profile gave it to.
+#[test]
+fn the_classic_profiles_h_belongs_to_the_tool_overlay() {
+    let mut h = demo();
+    h.app.run("app.setKeymapProfile", json!({"profile": "classic"})).unwrap();
+    h.app.run("panel.masking", json!({})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.right, RightPanel::Masking, "the Masking panel is open");
+    let before = h.app.ui.tool_overlay;
+    key(&mut h, "H", false);
+    assert_ne!(h.app.ui.tool_overlay, before, "H cycles the tool overlay in Classic");
+    assert!(h.app.ui.mask_pins, "and the pin toggle steps aside");
+}
+
 /// The profile selector at the top of Help ▸ Keyboard Shortcuts switches the profile both ways.
 #[test]
 fn the_keymap_panel_switches_profiles() {

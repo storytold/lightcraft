@@ -8,7 +8,7 @@ use egui::{Key, Modifiers};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
-use crate::keymap_profiles::{CLASSIC_ALIASES, KeyProfile, profile_default};
+use crate::keymap_profiles::{CLASSIC_ALIASES, CLASSIC_OVERRIDES, KeyProfile, profile_default};
 
 /// The user's changes to the keymap: command id → shortcut (`""` = no shortcut). Saved with the
 /// app settings (`ui.json`); commands not listed keep their declared shortcut.
@@ -96,6 +96,23 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
     ("dialog.newAlbum", "version.create"),
     ("dialog.newFolder", "dialog.createPreset"),
 ];
+
+/// The keys the active profile moved to a command that the declared keymap gave to another (the
+/// Classic table): the fixed bindings yield to them, and the key a command left is free again.
+/// The shipped profile moves nothing.
+fn profile_moved_keys(profile: KeyProfile) -> Vec<(Modifiers, Key)> {
+    if profile != KeyProfile::Classic {
+        return vec![];
+    }
+    CLASSIC_OVERRIDES
+        .iter()
+        .filter_map(|(id, sc)| {
+            let declared = find_bindable(id).and_then(|b| b.default).and_then(parse);
+            let moved = if sc.is_empty() { None } else { parse(sc) };
+            (moved != declared).then_some(moved).flatten()
+        })
+        .collect()
+}
 
 /// Commands other than `id` whose shortcut is the key `sc` under `profile` (contextual partners
 /// excepted).
@@ -695,9 +712,12 @@ fn pressed_commands(
     // for a command the build doesn't know is not a binding and claims nothing
     let user_keys: Vec<(Modifiers, Key)> = saved_keys(keymap).map(|(_, k)| k).collect();
     // keys a binding owns — the user's and the active profile's: the fixed bindings below
-    // (aliases, ratings) yield to them
+    // (the ratings, the grid's album key) yield to them
     let taken: Vec<(Modifiers, Key)> =
         user_keys.iter().copied().chain(bindable().iter().filter_map(|b| binding(profile, keymap, b.id, b.default).and_then(parse))).collect();
+    // the keys the profile moved to another command (the Classic table): the mask-pin toggle
+    // yields to them, as it yields to an explicit assignment of H
+    let moved = profile_moved_keys(profile);
     // an open popup (a menu, a date picker's calendar) closes on Esc itself: Esc's command (Back,
     // which also closes dialogs) waits until nothing is open
     // (the in-window menu bar's menus are the framework's, not egui popups)
@@ -768,10 +788,9 @@ fn pressed_commands(
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
                 && !(k == Key::Escape && popup_open)
                 && !(k == Key::Space && space_repeat)
-                // the event, not the tuple: on Windows/Linux Cmd is the physical Ctrl, so one
-                // press reads both module aliases — and a user's own key on either reading owns
-                // the event. One event fires an alias's command once.
-                && !taken.iter().any(|(tm, tk)| matches(i, *tm, *tk))
+                // the user's own key owns the event, on either module reading (on Windows/Linux
+                // Cmd is the physical Ctrl): the chord itself, and the event it was pressed as
+                && !user_keys.iter().any(|(tm, tk)| (*tm, *tk) == (m, k) || matches_with(i, &window_edits, *tm, *tk))
                 && (matches_with(i, &window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
                 && !aliased.iter().any(|(a, _)| *a == *id)
             {
@@ -779,7 +798,13 @@ fn pressed_commands(
             }
         }
         fixed_photo_keys(i, &native, &taken, grid, grid_navigation, &mut fire);
-        h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
+        // H is the mask-pin toggle's own key while Masking is open: only an explicit assignment of
+        // H (or a profile that gives H to another command) takes the toggle away — the command
+        // that declares H (Remove) is disambiguated by the panel, not by the key.
+        h_press = matches(i, Modifiers::NONE, Key::H)
+            && !native("H")
+            && !user_keys.contains(&(Modifiers::NONE, Key::H))
+            && !moved.contains(&(Modifiers::NONE, Key::H));
     });
     (fire, aliased, h_press)
 }
