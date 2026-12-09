@@ -8,6 +8,38 @@ use lightcraft_develop::{ControlSpec, Track};
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 
+/// Geometry and value for the iOS native-slider proof of concept.
+#[derive(Clone, Debug)]
+pub struct NativeSlider {
+    pub id: String,
+    pub label: String,
+    pub min: f64,
+    pub max: f64,
+    pub value: f64,
+    pub rect: Rect,
+    pub enabled: bool,
+}
+
+fn native_slider_frame_id() -> egui::Id {
+    egui::Id::new("photolight-native-slider-frame")
+}
+
+/// Start collecting native slider geometry for the next real UI pass.
+pub fn begin_native_slider_frame(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(native_slider_frame_id(), Vec::<NativeSlider>::new()));
+}
+
+/// Take the native slider geometry collected during the just-finished UI pass.
+pub fn take_native_sliders(ctx: &egui::Context) -> Vec<NativeSlider> {
+    ctx.data_mut(|data| data.remove_temp::<Vec<NativeSlider>>(native_slider_frame_id())).unwrap_or_default()
+}
+
+pub(crate) fn register_native_slider(ctx: &egui::Context, slider: NativeSlider) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<NativeSlider>>(native_slider_frame_id()).push(slider);
+    });
+}
+
 /// Whether this run draws nothing the user can reach: a sizing or measuring run registers no automation name and
 /// takes no pick.
 fn measuring(ui: &Ui) -> bool {
