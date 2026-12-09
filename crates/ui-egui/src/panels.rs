@@ -116,7 +116,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     painter.galley(r.center() - galley.size() / 2.0, galley, foreground);
     // A new toast has a new expiry, but its live node stays the same during the fade.
     // Unlike a focusable widget, the paint's accessible label does not intercept any input.
-    ctx.accesskit_node_builder(egui::Id::new(("lc-toast", until.to_bits())), |node| {
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);
         node.set_live(egui::accesskit::Live::Polite);
