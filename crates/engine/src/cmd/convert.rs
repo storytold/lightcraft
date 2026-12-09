@@ -199,6 +199,29 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
                     continue;
                 }
+                // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
+                // this batch, so undo brings it back; one that holds something of the person's (a rating, an edit, a
+                // place in an album) is kept, and then the DNG is not taken: two records would save to one sidecar.
+                if reused {
+                    let browsed: std::collections::HashSet<String> = s
+                        .catalog
+                        .photos()
+                        .filter(|o| o.local && !o.deleted && o.id != id && o.copy_of != Some(id))
+                        .filter_map(|o| match &o.source {
+                            Source::File { path } if same_dng_path(path, &out) => Some(path.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let local = s.catalog.local_records_of(&browsed);
+                    if !local.kept.is_empty() {
+                        skipped.push(json!([
+                            id.0,
+                            format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken")
+                        ]));
+                        continue;
+                    }
+                    ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
+                }
                 // virtual copies of this photo follow it to the DNG
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
                     ops.push(Op::Relink {

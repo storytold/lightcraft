@@ -1761,6 +1761,37 @@ fn converting_reuses_a_dng_that_was_only_browsed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The browsed record of the DNG gives way when its file is reused, in the conversion's undo step: no file has two
+/// records. One the person rated while browsing keeps the DNG from being taken.
+#[test]
+fn converting_reuses_a_browsed_dng_without_leaving_two_records() {
+    let dir = temp_dir("todng-browsed-gone");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let on_dng = |s: &Session| {
+        s.catalog.photos().filter(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path.ends_with("shot.dng"))).count()
+    };
+    assert_eq!(on_dng(&s), 1, "the browsed record");
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(on_dng(&s), 1, "only the converted photo");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(on_dng(&s), 1, "undo brings the browsed record back, and the photo is on its raw");
+    // rated while browsing: it holds something of the person's, so the DNG is not taken
+    let browsed = s.catalog.photos().find(|p| p.local && p.file_name == "shot.dng").unwrap().id;
+    s.execute("library.select", &json!({"ids": [browsed.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(on_dng(&s), 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
