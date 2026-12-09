@@ -90,7 +90,7 @@ pub fn sync_sliders(sliders: &[lightcraft_ui_egui::widgets::NativeSlider]) {
                 swift::photolight_sync_native_slider(
                     id.as_ptr(), slider.min, slider.max, slider.value,
                     slider.rect.min.x, slider.rect.min.y, slider.rect.width(), slider.rect.height(),
-                    i32::from(slider.enabled),
+                    if slider.enabled { 1 } else { 0 },
                 );
             }
             return;
