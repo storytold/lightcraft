@@ -1111,6 +1111,15 @@ impl Painter {
 
                 &capture_state.texture
             } else if let Some(output_frame) = &output_frame {
+                // Direct presentation skips CaptureState::update. Release an old-size texture
+                // here as well when a resize coincides with a return to direct output.
+                if surface_state
+                    .capture
+                    .as_ref()
+                    .is_some_and(|cache| cache.texture.size() != output_frame.texture.size())
+                {
+                    surface_state.capture = None;
+                }
                 &output_frame.texture
             } else {
                 // Unreachable: without a frame to present to, and with nothing to capture,
