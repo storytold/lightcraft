@@ -304,13 +304,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // an edited photo has no stand-in for Before (#2248): an empty Before pane says why (its own
         // render's failure, or that it is rendering), as the loupe does without Before
         let before_shown = draw(Slot::Before, br, areas[0]);
-        none_message(app, &p, &t, areas[0], id, (Slot::Before, before_shown));
+        none_message(app, &p, &t, areas[0], id, Slot::Before, before_shown);
         shown = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
         shown = draw(Slot::Before, img_rect, canvas);
         // an edited photo has no stand-in for Before (#2248): say why the view is empty
-        none_message(app, &p, &t, canvas, id, (Slot::Before, shown));
+        none_message(app, &p, &t, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -322,7 +322,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         shown = "hover";
     } else {
         shown = draw(Slot::Main, img_rect, canvas);
-        none_message(app, &p, &t, canvas, id, (Slot::Main, shown));
+        none_message(app, &p, &t, canvas, id, Slot::Main, shown);
     }
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(img_rect, canvas);
@@ -618,12 +618,16 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 }
 
 /// What the canvas says when `slot` drew nothing (`shown` is "none"): why its render failed, or
-/// that it is rendering.
-fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId, (slot, shown): (Slot, &str)) {
+/// that it is rendering. A failed Before render shows only its error: the photo itself may open
+/// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main.
+fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
     if shown != "none" {
         return;
     }
     match app.renderer.failure_of(slot, id) {
+        Some(e) if slot == Slot::Before => {
+            p.text(canvas.center(), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
+        }
         Some(e) => {
             p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
             p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
@@ -1004,7 +1008,8 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
 }
 
 /// What a view slot shows: its own render of this photo, else the stand-ins (no blank frame
-/// between photos, and the full render replaces them in place). Returns what it drew.
+/// between photos, and the full render replaces them in place). Before takes only a stand-in shown
+/// to be a render of its settings ([`before_stand_in`]), else draws nothing. Returns what it drew.
 fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot: Slot, r: Rect, clip: Rect) -> &'static str {
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     let (tex, what) = if let Some(t) = mine(slot) {

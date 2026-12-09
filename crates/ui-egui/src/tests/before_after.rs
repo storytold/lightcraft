@@ -489,7 +489,8 @@ fn an_empty_before_view_says_it_is_rendering() {
 }
 
 /// Review of #3993: in Side by Side and Top/Bottom, a Before render that fails while the After one succeeds shows
-/// its error in the Before pane, and no edited stand-in takes its place.
+/// its error in the Before pane, and no edited stand-in takes its place. There and in the Before view alone, the
+/// photo opens fine, so the error comes without the "can't be opened" heading.
 #[test]
 fn a_failed_before_render_says_so_in_its_pane() {
     use crate::render::RenderOffload;
@@ -511,7 +512,7 @@ fn a_failed_before_render_says_so_in_its_pane() {
         }
     }
     let text = |h: &Headless, want: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == want));
-    for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom] {
+    for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom, BeforeAfter::Original] {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
         let id = h.app.session.visible_cloned()[2];
@@ -526,7 +527,8 @@ fn a_failed_before_render_says_so_in_its_pane() {
             "{mode:?}: the Before render failed and the After one landed"
         );
         h.step();
+        // (the pane paints its message only when it drew nothing: no edited stand-in took its place)
         assert!(text(&h, "the test's Before render fails"), "{mode:?}: the Before pane shows its error");
-        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{mode:?}: no Before image of the photo");
+        assert!(!text(&h, crate::i18n::tr("This photo can't be opened")), "{mode:?}: no \"can't be opened\" for a photo that opens");
     }
 }
