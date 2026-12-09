@@ -23,41 +23,98 @@ use crate::{Result, Session};
 pub struct Missing {
     pub id: PhotoId,
     pub path: String,
+    /// The database it is looked up in ([`crate::lens_profiles::stamp`]): what the photo is stamped with when its
+    /// file gives no profile ([`Photo::lens_checked`]); empty = not stamped.
+    pub checked: String,
+    /// What a lookup of this file keys on when it is listed ([`lookup_key`]): a result read before that changed
+    /// (a reload of the photo or of a virtual copy) is stale and stamps nothing.
+    pub lookup: String,
+}
+
+/// Each photo's virtual copies, gathered in one pass over the catalog.
+fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> {
+    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
+    for p in cat.photos() {
+        if let Some(original) = p.copy_of {
+            copies.entry(original).or_default().push(p.id);
+        }
+    }
+    copies
+}
+
+/// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (`copies`, from
+/// [`copies_of`]; they share the file, and a reload of either clears the stamps): the file's content and size, the
+/// camera, lens and focal length, and whether embedded lens data is there. A change to any of them makes a lookup
+/// that read the file before it stale.
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<PhotoId, Vec<PhotoId>>) -> String {
+    let mut family: Vec<&Photo> =
+        std::iter::once(p).chain(copies.get(&p.id).into_iter().flatten().filter_map(|id| cat.photo(*id)).map(|c| &**c)).collect();
+    family.sort_by_key(|p| p.id);
+    family
+        .iter()
+        .map(|p| {
+            let m = &p.meta;
+            format!("{}|{:?}|{}|{}|{}|{:?}|{}", p.id.0, p.content_hash, p.file_size, m.camera, m.lens, m.focal_mm, p.embedded_lens.is_some())
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name (`ids`: only these; virtual
 /// copies follow the photo they were copied from). With `again` (the database's files were replaced, or an agent
 /// asked for every photo), also the raws whose profile came from the database (the new data may give another one, or
 /// none) and the raws whose file named no lens when they were imported (a newer LightCraft may read their lens).
+///
+/// A library-wide listing (`ids` `None`, not `again`) leaves out the photos whose file was already read against
+/// this database and gave no profile ([`Photo::lens_checked`], issue #3767): knowing a lens by name here doesn't
+/// mean the file's lookup finds a profile (a Nikon DSLR's lens specification needs a profile named exactly by it,
+/// a shot needs a focal length, a profile a usable calibration, ...), and such a file would otherwise be read again
+/// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
-    missing_with(cat, ids, again, |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
+    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
 }
 
-/// [`missing`], with `known(camera, lens)` saying whether the database knows a lens by name. `known` is asked once
-/// per distinct (camera, lens) pair in a call, hit or miss, and its answer reused for every photo with that pair,
-/// virtual copies included: each search scores every lens in the database, and a large library shares a handful
-/// of pairs (#3999). The answers live only for this call, so the next call (a database loaded or replaced
-/// meanwhile) asks again.
-pub(crate) fn missing_with(cat: &Catalog, ids: Option<&[PhotoId]>, again: bool, mut known: impl FnMut(&str, &str) -> bool) -> Vec<Missing> {
+/// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
+/// whether the database knows a lens by name. `known` is asked once per distinct (camera, lens) pair in a call, hit or
+/// miss, and its answer reused for every photo with that pair, virtual copies included: each search scores every lens
+/// in the database, and a large library shares a handful of pairs (#3999). The answers live only for this call, so
+/// the next call (a database loaded or replaced meanwhile) asks again.
+pub(crate) fn missing_with(
+    cat: &Catalog,
+    ids: Option<&[PhotoId]>,
+    again: bool,
+    checked: &str,
+    mut known: impl FnMut(&str, &str) -> bool,
+) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
     let mut seen = std::collections::HashSet::new();
     let mut pairs: std::collections::HashMap<(&str, &str), bool> = std::collections::HashMap::new();
     let from_database = |p: &Photo| p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
+    let sweep = ids.is_none() && !again;
+    let copies = copies_of(cat);
     cat.photos()
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id) || p.copy_of.is_some_and(|c| ids.contains(&c))))
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
         .filter(|p| p.develops_raw())
+        .filter(|p| seen.insert(p.id))
         .filter(|&p| {
             let (camera, lens) = (p.meta.camera.as_str(), p.meta.lens.trim());
             match &p.embedded_lens {
                 None if lens.is_empty() => again,
+                None if sweep && p.lens_checked == checked => false,
                 None => *pairs.entry((camera, lens)).or_insert_with(|| known(camera, lens)),
                 Some(_) => again && from_database(p),
             }
         })
-        .filter_map(|p| p.library_file().map(|path| Missing { id: p.id, path: path.to_string() }))
-        .filter(|m| seen.insert(m.id))
+        .filter_map(|p| {
+            p.library_file().map(|path| Missing {
+                id: p.id,
+                path: path.to_string(),
+                checked: checked.to_string(),
+                lookup: lookup_key(cat, p, &copies),
+            })
+        })
         .collect()
 }
 
@@ -69,25 +126,25 @@ pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result
 
 /// Apply [`probe`]'s results: each photo and its virtual copies get the lens data their file gives now, in one batch
 /// that is journaled but isn't an undo step: a profile found (or a different one from a replaced database), a
-/// database profile the database no longer gives removed, and the lens's name where the catalog had none. Returns
-/// the photos that gained or changed a profile.
+/// database profile the database no longer gives removed, and the lens's name where the catalog had none. A file read
+/// whole that gave no profile stamps its photos with the database it was read against ([`Missing::checked`]); a
+/// result that couldn't be read stamps nothing (it is tried again next time). Returns the photos that gained or
+/// changed a profile.
 pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeInfo, String>)>) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
     let mut found = Vec::new();
     let mut changed = Vec::new();
     // each photo's virtual copies, gathered once for the whole batch (the catalog doesn't change until it's applied)
-    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
-    for p in s.catalog.photos() {
-        if let Some(original) = p.copy_of {
-            copies.entry(original).or_default().push(p.id);
-        }
-    }
+    let copies = copies_of(&s.catalog);
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
         if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
             continue;
         }
+        // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
+        // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
+        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, &copies) != item.lookup) && !item.lookup.is_empty();
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
@@ -108,6 +165,17 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
                 let mut meta = p.meta.clone();
                 meta.lens = named.to_string();
                 ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            }
+            // read against this database: remembered when it gave nothing, so the next start doesn't read it again.
+            // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
+            // database): it stamps nothing, so the file is read again once it can be decoded.
+            // A copy relinked to another file wasn't read: its stamp is left as it is.
+            if p.library_file() != Some(item.path.as_str()) {
+                continue;
+            }
+            let checked = if info.embedded_lens.is_none() && info.preview_only.is_none() && !stale { item.checked.as_str() } else { "" };
+            if p.lens_checked != checked {
+                ops.push(Op::SetLensChecked { id, checked: checked.to_string() });
             }
         }
     }
@@ -196,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Look Up Lens Profiles Again",
             [],
             None,
-            "{ids?: [photo ids], all?: bool} — library raws without a lens profile whose lens the lens database knows are read again and get their profile (the correction is switched on where the photo's settings are still as imported); with all, also raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import; the app does this by itself when the database arrives (all: when its files were replaced) and when Enable Lens Corrections is ticked; not an undo step → {checked, found: [ids], database: bool}",
+            "{ids?: [photo ids], all?: bool} — Reads again the files of library raws that have no lens profile but whose lens the lens database knows. Each gets the profile its file gives; the correction is switched on where the photo's settings are still as imported. Without ids or all, photos whose file was already read against this database and gave no profile are skipped. With all, also reads raws whose profile came from the database (it may give another, or none) and raws whose file named no lens at import. The app runs this by itself when the database arrives (with all when its files were replaced) and when Enable Lens Corrections is ticked. Not an undo step. → {checked, found: [ids], database: bool}",
             always,
             refresh
         ),

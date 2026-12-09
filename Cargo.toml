@@ -50,6 +50,8 @@ craft-gainmap = { git = "https://github.com/storytold/craft-libs", rev = "c2f755
 # PSD/PSB: the header, colour mode data and image resources (craft-libs#885).
 craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
 craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
+# File-name templates (rename, import and export naming), moved out of crates/engine (photocraft#21758).
+craft-naming = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # internal

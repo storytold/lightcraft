@@ -2063,6 +2063,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-naming"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=c2f7555a160550a0e837d02c9bf5c19dced5f55d#c2f7555a160550a0e837d02c9bf5c19dced5f55d"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "craft-nightly"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=c2f7555a160550a0e837d02c9bf5c19dced5f55d#c2f7555a160550a0e837d02c9bf5c19dced5f55d"
@@ -5838,6 +5846,7 @@ dependencies = [
  "craft-heif",
  "craft-jxl",
  "craft-mime",
+ "craft-naming",
  "craft-pdf",
  "craft-plist",
  "craft-sqlite",
