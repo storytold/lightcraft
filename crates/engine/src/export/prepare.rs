@@ -456,11 +456,10 @@ impl crate::Session {
     /// when it asks for Apple Photos and this platform or session has no way to reach it, or
     /// another import is reserved or running. For Photos the import slot is reserved from now on.
     pub fn after_export(&self, o: &ExportOptions) -> Result<AfterExport, String> {
+        // one list of refusals for both: an export that waits its turn is refused for the same reasons
+        self.check_after_export(o)?;
         if !o.add_to_photos {
             return Ok(AfterExport::default());
-        }
-        if let Some(why) = apple_photos_unsupported() {
-            return Err(why.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
