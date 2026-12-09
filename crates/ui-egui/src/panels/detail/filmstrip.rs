@@ -157,7 +157,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     p.text(pos2(cr.right() - 8.0, cr.top() + 10.0), Align2::RIGHT_CENTER, &ph.format, t.semibold(8.5), t.text_dim);
                 }
                 let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
-                crate::panels::grid::request_thumb(app, *id, (256.0 * ppp.min(2.0) / 2.0) as usize * 2, 8);
+                // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
+                let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
+                crate::panels::grid::request_thumb(app, *id, px, 8);
                 let mut badge = None;
                 if let Some(photo) = app.session.catalog.photo(*id).cloned() {
                     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(*id) {

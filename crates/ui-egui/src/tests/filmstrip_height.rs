@@ -13,8 +13,12 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 fn loupe() -> Headless {
+    loupe_in([1200.0, 800.0])
+}
+
+fn loupe_in(window: [f32; 2]) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let mut h = Headless::new(app, window, 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let first = h.app.session.visible_cloned()[0].0;
@@ -73,6 +77,21 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
     h.settle(SETTLE);
     assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
     assert!((widget(&h, "filmstrip").height() - strip0.height()).abs() < 0.5);
+}
+
+/// A taller filmstrip's thumbnails are drawn bigger, so it asks for bigger pictures of them: they stay sharp
+/// instead of the usual-size picture stretched.
+#[test]
+fn a_taller_filmstrip_asks_for_bigger_thumbnails() {
+    // a tall window, so the strip can grow past what a usual-size thumbnail covers
+    let mut h = loupe_in([1200.0, 1100.0]);
+    let id = h.app.session.visible_cloned()[0];
+    let long_edge = |h: &Headless| h.app.renderer.thumb(id).map(|t| t.size[0].max(t.size[1])).expect("a thumbnail");
+    let before = long_edge(&h);
+    drag_edge(&mut h, -(FILM_HEIGHT_MAX - FILM_HEIGHT_MIN));
+    assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew");
+    let after = long_edge(&h);
+    assert!(after > before, "a bigger picture for the bigger thumbnail: {before} → {after} px");
 }
 
 /// A stored height out of range (an edited or old `ui.json`) is brought back into it.
