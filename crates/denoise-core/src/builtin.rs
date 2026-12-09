@@ -49,6 +49,7 @@ pub fn manifest() -> DenoiserManifest {
         tile: TILE,
         overlap: OVERLAP,
         gain: Gain::None,
+        format: Default::default(),
     }
 }
 

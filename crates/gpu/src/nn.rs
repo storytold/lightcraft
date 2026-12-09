@@ -134,20 +134,20 @@ pub fn adapter() -> Result<String, String> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ConvParams {
-    h: u32,
-    w: u32,
-    c0: u32,
-    c1: u32,
-    n: u32,
-    npad: u32,
-    k: u32,
-    mode: u32,
-    cout: u32,
-    leaky: u32,
-    alpha: f32,
+pub(crate) struct ConvParams {
+    pub(crate) h: u32,
+    pub(crate) w: u32,
+    pub(crate) c0: u32,
+    pub(crate) c1: u32,
+    pub(crate) n: u32,
+    pub(crate) npad: u32,
+    pub(crate) k: u32,
+    pub(crate) mode: u32,
+    pub(crate) cout: u32,
+    pub(crate) leaky: u32,
+    pub(crate) alpha: f32,
     /// Always 0: the kernel steps its output stores by `1 + zero`, so FXC cannot merge them (`nn_conv.wgsl`).
-    zero: u32,
+    pub(crate) zero: u32,
 }
 
 #[repr(C)]
@@ -204,7 +204,7 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T, String> {
 }
 
 /// The kernel shape for `n` output columns: 64 × 64 blocks when `n` is a multiple of 64, else 128 × 32.
-fn blocks(n: usize, cin: usize) -> (u32, u32, u32) {
+pub(crate) fn blocks(n: usize, cin: usize) -> (u32, u32, u32) {
     let bn = if n.is_multiple_of(64) { 64 } else { 32 };
     let bk = if cin.is_multiple_of(16) {
         16
@@ -216,7 +216,7 @@ fn blocks(n: usize, cin: usize) -> (u32, u32, u32) {
     (4096 / bn, bn, bk)
 }
 
-fn round_up(v: usize, to: usize) -> usize {
+pub(crate) fn round_up(v: usize, to: usize) -> usize {
     v.div_ceil(to) * to
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn pipeline(d: &Dev, label: &str, src: &str, layout: &wgpu::BindGroup
     })
 }
 
-fn conv_source(bm: u32, bn: u32, bk: u32) -> String {
+pub(crate) fn conv_source(bm: u32, bn: u32, bk: u32) -> String {
     include_str!("wgsl/nn_conv.wgsl")
         .replace("{{BM}}", &bm.to_string())
         .replace("{{BN}}", &bn.to_string())
@@ -515,7 +515,7 @@ fn conv_source(bm: u32, bn: u32, bk: u32) -> String {
         .replace("{{B_VECS}}", &(bk * bn / 4).to_string())
 }
 
-fn conv_bgl(d: &Dev) -> wgpu::BindGroupLayout {
+pub(crate) fn conv_bgl(d: &Dev) -> wgpu::BindGroupLayout {
     use wgpu::BufferBindingType::{Storage, Uniform};
     d.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -647,14 +647,14 @@ struct Slots<T> {
 
 /// Up to `cap` workspaces shared by the threads that run tiles. The free list and the count share one lock, so a caller
 /// that finds none free and waits cannot miss one being given back or forgotten in between (issue #2577).
-struct Workspaces<T> {
+pub(crate) struct Workspaces<T> {
     slots: Mutex<Slots<T>>,
     wake: Condvar,
     cap: usize,
 }
 
 impl<T> Workspaces<T> {
-    fn new(first: T, cap: usize) -> Self {
+    pub(crate) fn new(first: T, cap: usize) -> Self {
         Workspaces { slots: Mutex::new(Slots { free: vec![first], made: 1 }), wake: Condvar::new(), cap }
     }
 
@@ -664,7 +664,7 @@ impl<T> Workspaces<T> {
 
     /// A free workspace, a new one from `make` when fewer than `cap` exist, else wait for one to come back or be
     /// forgotten.
-    fn take(&self, make: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn take(&self, make: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
         let mut s = self.lock();
         loop {
             if let Some(w) = s.free.pop() {
@@ -683,13 +683,13 @@ impl<T> Workspaces<T> {
         }
     }
 
-    fn give(&self, w: T) {
+    pub(crate) fn give(&self, w: T) {
         self.lock().free.push(w);
         self.wake.notify_one();
     }
 
     /// One workspace fewer exists: a waiting caller may make another.
-    fn forget(&self) {
+    pub(crate) fn forget(&self) {
         let mut s = self.lock();
         s.made = s.made.saturating_sub(1);
         drop(s);
@@ -797,7 +797,7 @@ impl NetRunner {
     }
 
     /// A workspace is gone (dropped after a failure): room for a new one, and a waiting caller may make it.
-    fn forget(&self) {
+    pub(crate) fn forget(&self) {
         self.workspaces.forget();
     }
 
@@ -1096,6 +1096,7 @@ mod tests {
             tile: 512,
             overlap: 64,
             gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
+            format: Default::default(),
         };
         let cpu = CpuRunner::load(std::path::Path::new(&model), &manifest).unwrap();
         // a gradient with noise, in the model's input range
