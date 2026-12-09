@@ -214,7 +214,10 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let init = rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc(2, "tools/list", json!({}));
-    assert!(tools["result"]["tools"].as_array().unwrap().len() > 50);
+    // By default only the helper tools are listed; commands run through `command_run`.
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    assert!(names.contains(&"command_run") && names.contains(&"command_list"), "{names:?}");
     let base = tmp("base.png");
     let bright = tmp("bright.png");
     let r = rpc(3, "tools/call", json!({"name": "render_photo", "arguments": {"path": base.to_str().unwrap()}}));
@@ -229,6 +232,64 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let (a, b) = (mean(&base), mean(&bright));
     println!("cli mcp: mean sRGB exposure 0 → {a:.1}, +1 → {b:.1}");
     assert!(b > a + 10.0, "{a} → {b}");
+}
+
+/// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
+/// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
+/// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
+/// only, and `--connect` works without a deprecation notice.
+#[test]
+fn mcp_window_options() {
+    let config = tmp("mcp-window-config");
+    let _ = std::fs::create_dir_all(&config);
+    let mcp = |args: &[&str], flags: &str| {
+        Command::new(binary())
+            .arg("mcp")
+            .args(args)
+            .env("CRAFT_FLAGS", flags)
+            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let r = mcp(&["--when-closed", "later"], "AI-MCP");
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("launch, headless or error"), "{r:?}");
+    for (args, flags) in [(&["--headless", "--when-closed", "launch"][..], "AI-MCP"), (&["--when-closed", "launch"][..], "-AI-MCP")] {
+        let r = mcp(args, flags);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
+    }
+    let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+    // no settings folder: no window to look for, so it works without one, as before
+    let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
+    assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--when-closed", "error", "--command-tools"])
+        .env("CRAFT_FLAGS", "AI-MCP")
+        .env("LIGHTCRAFT_CONFIG_DIR", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
+    let tools = rpc(2, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
+    assert_eq!(r["result"]["structuredContent"]["confined"], json!(false), "{r}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[cfg(unix)]
@@ -296,6 +357,22 @@ fn render_subcommand() {
         assert!(!o.status.success(), "{bad} must be refused");
         assert!(String::from_utf8_lossy(&o.stderr).contains("not a finite number"), "{bad}");
     }
+}
+
+/// Issue #5036: `render DIR` imported the whole folder, exported only the first photo and exited 0.
+#[test]
+fn render_refuses_a_folder() {
+    let dir = tmp("r-dir-in");
+    std::fs::create_dir_all(&dir).unwrap();
+    gradient_png(&dir.join("a.png"));
+    gradient_png(&dir.join("b.png"));
+    let out = tmp("r-folder-out.jpg");
+    let _ = std::fs::remove_file(&out);
+    let o = Command::new(binary()).args(["render", dir.to_str().unwrap(), "-o", out.to_str().unwrap()]).output().unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("is a folder") && err.contains("app.export"), "{err}");
+    assert!(!out.exists());
 }
 
 /// Issue #1730: `render --settings` took a `.lcpreset` from `preset.export`, ignored its wrapper
@@ -379,11 +456,14 @@ fn render_export_options() {
     assert_eq!(d.space.named, Some(lightcraft_codecs::NamedSpace::DisplayP3));
     // original + sidecar named after the output
     let out = tmp("o-copy.png");
-    let st = Command::new(binary())
+    let result = Command::new(binary())
         .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["path"], json!(out));
+    assert_eq!(report["sidecars"], json!([out.with_extension("xmp")]));
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
@@ -487,7 +567,8 @@ fn snapshot_script_failure_exits_non_zero() {
     std::fs::write(
         &script,
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
+            json!({"id": 47, "command": "catalog.query"}),
             json!({"method": "ui.set", "params": {"view": "grid"}}), // not a view: `photoGrid`, `detail`, …
             json!({"method": "ui.set", "params": {"view": "photoGrid"}}),
         ),
@@ -500,12 +581,15 @@ fn snapshot_script_failure_exits_non_zero() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "a failed scripted request must fail the run\n{stderr}");
-    assert!(stderr.contains("1 scripted request(s) failed"), "{stderr}");
+    assert!(stderr.contains("2 scripted request(s) failed"), "{stderr}");
     let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0]["id"], 47);
+    assert!(replies[0]["error"].as_str().unwrap_or("").contains("engine.execute"));
+    assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[0]["ok"], false, "{replies:?}");
-    assert!(replies[0]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
-    assert_eq!(replies[1]["ok"], true, "{replies:?}");
+    assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
+    assert_eq!(replies[2]["ok"], true, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (320, 200));
