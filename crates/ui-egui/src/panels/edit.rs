@@ -551,8 +551,7 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
                 .ok()
                 .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
                 .unwrap_or_default();
-            let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-            let shown: Vec<&String> = names.iter().filter(|n| words.iter().all(|w| n.to_lowercase().contains(w))).take(200).collect();
+            let (shown, more) = lens_names_matching(&names, &query, LENS_PROFILE_ROWS);
             if shown.is_empty() {
                 ui.label(egui::RichText::new(crate::i18n::tr("No lens matches")).color(t.text_dim));
             }
@@ -576,9 +575,24 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
                         ui.close();
                     }
                 }
+                // a cut list says so: the lenses past it are found by typing
+                if more > 0 {
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} more: type to narrow the list", n = more)).color(t.text_dim));
+                }
             });
         });
     });
+}
+
+/// How many lenses the Lens Profile list shows at most.
+const LENS_PROFILE_ROWS: usize = 200;
+
+/// The first `cap` of `names` that hold every word typed in `query` (any case), and how many more match.
+fn lens_names_matching<'a>(names: &'a [String], query: &str, cap: usize) -> (Vec<&'a String>, usize) {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut matching = names.iter().filter(|n| words.iter().all(|w| n.to_lowercase().contains(w)));
+    let shown: Vec<&String> = matching.by_ref().take(cap).collect();
+    (shown, matching.count())
 }
 
 #[cfg(test)]
@@ -591,3 +605,19 @@ mod vignette_style_flow_tests;
 #[cfg(test)]
 #[path = "edit/camera_local_tone_flow_tests.rs"]
 mod camera_local_tone_flow_tests;
+
+#[cfg(test)]
+mod lens_profile_list_tests {
+    /// The Lens Profile list is cut at its row limit, and says how many matching lenses are past it (issue #1049).
+    #[test]
+    fn a_cut_lens_list_counts_the_lenses_left_out() {
+        let names: Vec<String> = (0..250).map(|i| format!("Lens {i:03}mm")).chain(["Zoom 18-55mm".to_string()]).collect();
+        let (shown, more) = super::lens_names_matching(&names, "", 200);
+        assert_eq!((shown.len(), more), (200, 51));
+        let (shown, more) = super::lens_names_matching(&names, "lens 24", 5);
+        assert_eq!(shown, ["Lens 024mm", "Lens 124mm", "Lens 224mm", "Lens 240mm", "Lens 241mm"]);
+        assert_eq!(more, 8, "Lens 242mm to Lens 249mm");
+        let (shown, more) = super::lens_names_matching(&names, "ZOOM 18", 200);
+        assert_eq!((shown.len(), more), (1, 0), "every word, any case");
+    }
+}
