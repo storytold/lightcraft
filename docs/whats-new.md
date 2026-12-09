@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
@@ -128,6 +135,12 @@
   then acted as one, and the second was lost when the library was opened again. A new preset now always gets an id
   of its own, and a library whose preset file already holds two presets with one id keeps both when it opens, the
   second under a new id (#4903).
+
+### Importing a LUT profile again keeps the one there is
+- Importing a `.cube` profile that was already imported added it a second time, with a second copy in the library's
+  Profiles folder and a second entry of the same name in the profile browser. The same LUT (same profile name, group
+  and table) now returns the profile already there, as camera profiles do; a changed table under the same name is
+  still imported as a new profile (#4901).
 
 ### Print shows the photo with its latest edits
 - The Print dialog's page could show a photo as it was before its latest edits, for example still in colour after

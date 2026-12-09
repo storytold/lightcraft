@@ -10,8 +10,13 @@ use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
+    let path = match &p.source {
+        lightcraft_catalog::Source::File { path } => Some(path),
+        lightcraft_catalog::Source::Demo { .. } => None,
+    };
     json!({
         "id": p.id.0,
+        "path": path,
         "fileName": p.file_name,
         "format": p.format,
         "kind": p.kind,
