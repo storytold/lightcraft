@@ -120,7 +120,11 @@ The profile is read for each photo's own focal length and aperture (a photo that
 prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),
 the Lens column and the Lens filter say which lens it is. A chosen profile is kept when the file is read again (Reload
 from Disk) or the database is looked up again, and it is used even over the file's own correction. Choosing is one undo
-step. It isn't written to XMP yet.
+step. It isn't written to XMP yet. A virtual copy shares its original's choice: choosing on either gives it to both.
+
+Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
+correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
+Choosing another profile replaces the first.
 
 ## Limits
 
