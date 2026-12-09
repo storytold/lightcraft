@@ -557,13 +557,13 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     t.text,
                 );
             } else if app.merge.retiring.is_some() {
-                ui.painter().text(
-                    rect.center_bottom() - egui::vec2(0.0, 14.0),
-                    egui::Align2::CENTER_CENTER,
-                    crate::i18n::tr("Updating preview…"),
-                    t.font(12.0),
-                    t.text,
-                );
+                // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
+                let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
+                let text = egui::RichText::new(crate::i18n::tr("Updating preview…")).font(t.font(12.0)).color(t.text);
+                let status = ui.place(at, egui::Label::new(text).selectable(false));
+                if target.is_some() {
+                    crate::widgets::announce_live(&status);
+                }
             }
             if let Some(e) = &app.merge.error {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
