@@ -104,9 +104,9 @@
 
 ### Choose a lens profile by hand
 - When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
-  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses for your camera's mount, and typing narrows
-  the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read again
-  (issue #1049).
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
+  narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
+  again (issue #1049).
 
 ## 2026-12-01
 
