@@ -181,6 +181,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     content_hash,
                     xmp,
                     orientation: m.orientation,
+                    stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
                     ..Default::default()
                 });
@@ -217,6 +218,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
+            stated_orientation: Some(raw.orientation),
             preview_only: None,
             duration: None,
         });
@@ -256,6 +258,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             preview_only: None,
             duration: v.duration,
             proraw_local_tone: false,
+            stated_orientation: None,
         });
     }
     let fmt = fmt.ok_or("unrecognized file format")?;
@@ -280,7 +283,13 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(&mut meta.regions, drawn_on, o, (header.width, header.height));
+        lightcraft_meta::upright_regions(
+            &mut meta.regions,
+            lightcraft_meta::RegionFrame::Detect,
+            Some(drawn_on),
+            o,
+            Some((header.width, header.height)),
+        );
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),
@@ -304,6 +313,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         proraw_local_tone: false,
         xmp,
         orientation: m.orientation,
+        stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
         duration: None,
     })

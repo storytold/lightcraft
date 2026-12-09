@@ -41,6 +41,12 @@ pub fn file_tag_rows(bytes: &[u8]) -> Vec<TagRow> {
     craft_metadata::file_tag_rows(bytes)
 }
 
+/// The orientation the Exif in `bytes` states in its first IFD, leaving out one only an XMP packet states: the photo
+/// is shown by the Exif alone ([`extract`] still reports the XMP's).
+pub fn exif_orientation(bytes: &[u8]) -> Option<Orientation> {
+    embedded(bytes).exif.as_deref().and_then(exif::ifd0_orientation)
+}
+
 /// Sniff the container and collect its metadata blocks. Unknown containers yield an empty result.
 pub fn embedded(bytes: &[u8]) -> Embedded {
     if bytes.starts_with(b"8BPS") {
@@ -59,7 +65,7 @@ pub use focus::FocusPoint;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
 pub use video::{VideoMeta, probe_video, verify_video_location_absent};
-pub use xmp::{CRS_NS, LC_NS, XmpData, XmpError, XmpValue, parse_xmp, parse_xmp_inventory, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, parse_xmp_inventory, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
@@ -321,10 +327,16 @@ impl Metadata {
 /// Read everything we understand from a whole file (JPEG, PNG, WebP, TIFF-based incl. DNG/raw).
 /// Precedence: EXIF, then IPTC fills gaps, then XMP overrides user fields and fills the rest.
 pub fn extract(bytes: &[u8]) -> Metadata {
+    extract_with(bytes, RegionFrame::Detect)
+}
+
+/// [`extract`], reading face regions that don't say how the photo was turned in the frame `frame` says
+/// ([`RegionFrame`]).
+pub fn extract_with(bytes: &[u8], frame: RegionFrame) -> Metadata {
     let e = embedded(bytes);
     let exif = e.exif.as_deref().map(read_exif).unwrap_or_default();
     let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
-    extract_embedded(e, exif, xmp)
+    extract_embedded(e, exif, xmp, frame)
 }
 
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
@@ -342,10 +354,10 @@ pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
         Some(xmp) => parse_xmp(xmp).ok(),
         None => None,
     };
-    Ok(extract_embedded(e, exif, xmp))
+    Ok(extract_embedded(e, exif, xmp, RegionFrame::Detect))
 }
 
-fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metadata {
+fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>, frame: RegionFrame) -> Metadata {
     // the size the Exif states: a size only the XMP states may be the upright one, so it can't tell how the photo is stored
     let stored = m.width.zip(m.height);
     // and the orientation the Exif states: the photo is displayed by that alone, so an orientation only the XMP
@@ -358,29 +370,47 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
         m.overlay_user_fields(&xmp.metadata);
         m.fill_missing(&xmp.metadata);
         // boxes another app drew on the photo as stored go where the upright photo has them (#2674)
-        if let (Some(drawn_on), Some(orientation), Some(stored)) = (xmp.regions_drawn_on(), exif_orientation, stored) {
-            upright_regions(&mut m.regions, drawn_on, orientation, stored);
+        if let (Some(drawn_on), Some(orientation)) = (xmp.region_frame_hint(), exif_orientation) {
+            upright_regions(&mut m.regions, frame, drawn_on, orientation, stored);
         }
     }
     m
 }
 
 /// Turn regions drawn on a photo as it is stored onto the upright photo. MWG gives each box as a fraction of
-/// `AppliedToDimensions` (`drawn_on`); for a photo whose Exif `orientation` turns it a quarter turn, some apps give the
-/// stored, sideways size there and boxes on the stored pixels to match (Lightroom says so per box with
-/// `mwg-rs:Rotation` instead, which [`parse_xmp`] reads). When `drawn_on` has the shape of the photo as stored
-/// (`stored`, before `orientation`) rather than the upright one, every box is turned with `orientation`. Returns
-/// whether they were. A square photo or `drawn_on` looks the same both ways, and a half turn or a mirror doesn't
-/// change the shape: their boxes are left as they are.
-pub fn upright_regions(regions: &mut [Region], drawn_on: (f64, f64), orientation: Orientation, stored: (u32, u32)) -> bool {
-    let ((dw, dh), (sw, sh)) = (drawn_on, stored);
-    if regions.is_empty() || !orientation.swaps_axes() || sw == sh || dw == dh || (dw > dh) != (sw > sh) {
+/// `AppliedToDimensions` (`drawn_on`); some apps draw on the photo as stored and give the stored size there (Lightroom
+/// says how it turned the photo per box with `mwg-rs:Rotation` instead, which [`parse_xmp`] reads). Whether a box
+/// without that is on the stored photo is `frame`'s call; `stored` is the photo's size before `orientation` turns it,
+/// when known. Returns whether the boxes were turned with `orientation`.
+///
+/// - [`RegionFrame::Detect`]: only for a quarter turn whose `drawn_on` has the shape of the stored photo rather than
+///   the upright one. A square photo or `drawn_on`, a missing size, a half turn or a mirror (which don't change the
+///   shape) leave the boxes as they are.
+/// - [`RegionFrame::Stored`]: for every orientation but [`Orientation::Normal`], with or without `drawn_on`, except a
+///   quarter turn whose `drawn_on` has the shape of the upright photo, which says the boxes are upright.
+pub fn upright_regions(
+    regions: &mut [Region],
+    frame: RegionFrame,
+    drawn_on: Option<(f64, f64)>,
+    orientation: Orientation,
+    stored: Option<(u32, u32)>,
+) -> bool {
+    if regions.is_empty() || orientation == Orientation::Normal {
         return false;
     }
-    for r in regions.iter_mut() {
-        r.rect = orientation.map_norm_rect(r.rect);
+    // wider than tall, for a size that isn't square
+    let wide = |w: f64, h: f64| (w != h).then_some(w > h);
+    let shapes = drawn_on.and_then(|(w, h)| wide(w, h)).zip(stored.and_then(|(w, h)| wide(f64::from(w), f64::from(h))));
+    let turn = match frame {
+        RegionFrame::Detect => orientation.swaps_axes() && shapes.is_some_and(|(d, s)| d == s),
+        RegionFrame::Stored => !(orientation.swaps_axes() && shapes.is_some_and(|(d, s)| d != s)),
+    };
+    if turn {
+        for r in regions.iter_mut() {
+            r.rect = orientation.map_norm_rect(r.rect);
+        }
     }
-    true
+    turn
 }
 
 /// A container-level error reported by [`try_extract`].
@@ -603,7 +633,7 @@ mod tests {
         };
         let turned = |o: Orientation, drawn_on: (f64, f64), stored: (u32, u32)| {
             let mut regions = [region()];
-            let did = upright_regions(&mut regions, drawn_on, o, stored);
+            let did = upright_regions(&mut regions, RegionFrame::Detect, Some(drawn_on), o, Some(stored));
             (did, regions[0].rect)
         };
         // drawn on the 6000 × 4000 photo as stored: every quarter turn and its mirror image land elsewhere
@@ -669,6 +699,60 @@ mod tests {
         // Lightroom's boxes say how the photo was turned: turned once, by that
         let lightroom = read(&regions_packet(6000, 4000, r#" mwg-rs:Rotation="-1.57080""#));
         assert!(near(lightroom, TURNED_6), "Lightroom's −π/2: {lightroom:?}");
+    }
+
+    /// A JPEG of 6000 × 4000 pixels as stored, with Exif orientation `orientation`, carrying `packet`.
+    fn jpeg_with_regions(orientation: u16, packet: &str) -> Vec<u8> {
+        let mut j = vec![0xff, 0xd8];
+        let mut seg = |payload: Vec<u8>| {
+            j.extend([0xff, 0xe1]);
+            j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            j.extend(payload);
+        };
+        let mut ifd0 = craft_tiff::IfdBuilder::new();
+        ifd0.set(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![6000]));
+        ifd0.set(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![4000]));
+        ifd0.set(craft_tiff::tags::ORIENTATION, craft_tiff::Value::Short(vec![orientation]));
+        let exif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        seg([b"Exif\0\0".as_slice(), &exif].concat());
+        seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
+        j.extend([0xff, 0xd9]);
+        j
+    }
+
+    /// The region frame setting: a half turn leaves no shape to tell the frame by, so it is the setting that says
+    /// whether boxes without `mwg-rs:Rotation` are on the stored photo.
+    #[test]
+    fn stored_frame_turns_a_half_turn_that_detection_leaves() {
+        let jpeg = jpeg_with_regions(3, &regions_packet(6000, 4000, ""));
+        let rect = |frame| {
+            let m = extract_with(&jpeg, frame);
+            assert_eq!(m.regions.len(), 1);
+            m.regions[0].rect
+        };
+        let written = rect(RegionFrame::Detect);
+        assert!(near(written, DRAWN), "detect: {written:?}");
+        assert_eq!(extract(&jpeg).regions, extract_with(&jpeg, RegionFrame::Detect).regions);
+        let upright = rect(RegionFrame::Stored);
+        assert_ne!(upright, written);
+        assert_eq!(upright, Orientation::Rotate180.map_norm_rect(written), "where the upright photo has the face");
+    }
+
+    /// Under the stored frame the size still says so when the boxes are upright, and a box that says how Lightroom
+    /// turned the photo is never turned again.
+    #[test]
+    fn stored_frame_keeps_boxes_the_size_or_a_rotation_says_are_upright() {
+        let rect_in = |orientation, packet: &str, frame| extract_with(&jpeg_with_regions(orientation, packet), frame).regions[0].rect;
+        let stored = |orientation, packet: &str| rect_in(orientation, packet, RegionFrame::Stored);
+        // the quarter turn's size has the upright shape: as written
+        assert!(near(stored(6, &regions_packet(4000, 6000, "")), DRAWN));
+        // the stored shape: turned, as detection does
+        assert!(near(stored(6, &regions_packet(6000, 4000, "")), TURNED_6));
+        // a box with a rotation says how it was turned: read the same either way
+        for (orientation, rotation) in [(6, "-1.57080"), (3, "3.14159")] {
+            let packet = regions_packet(6000, 4000, &format!(r#" mwg-rs:Rotation="{rotation}""#));
+            assert_eq!(stored(orientation, &packet), rect_in(orientation, &packet, RegionFrame::Detect), "orientation {orientation}");
+        }
     }
 
     /// A size only the XMP states can't tell how the photo is stored: `tiff:ImageWidth` and `tiff:ImageLength` of the
