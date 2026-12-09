@@ -190,7 +190,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 // another photo uses it already, in the library or earlier in this batch (nothing is committed yet)
                 if reused
                     && (s.catalog.photos().any(|o| {
-                        !o.deleted && o.id != id && o.copy_of != Some(id) && matches!(&o.source, Source::File { path } if same_dng_path(path, &out))
+                        o.in_library()
+                            && o.id != id
+                            && o.copy_of != Some(id)
+                            && matches!(&o.source, Source::File { path } if same_dng_path(path, &out))
                     }) || converted.iter().any(|c: &Value| c["path"].as_str().is_some_and(|p| same_dng_path(p, &out))))
                 {
                     skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));

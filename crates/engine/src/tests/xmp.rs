@@ -1745,6 +1745,22 @@ fn converting_skips_a_dng_another_photo_uses_under_another_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Browsing the folder after Convert then Undo records the DNG as a Local photo: that is not the library using it.
+#[test]
+fn converting_reuses_a_dng_that_was_only_browsed() {
+    let dir = temp_dir("todng-browsed");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert!(s.catalog.photos().any(|p| p.local && p.file_name == "shot.dng"), "browsing records the DNG");
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
