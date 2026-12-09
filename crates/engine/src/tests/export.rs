@@ -1942,3 +1942,22 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     assert_eq!((b["format"].as_str(), b["longEdge"].as_u64()), (Some("jpeg"), Some(2048)), "{b}");
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn a_damaged_locations_file_takes_the_location_out_of_exports() {
+    // the saved locations are unknown while locations.json is damaged, so no photo keeps its GPS
+    let dir = temp_dir("export-damaged-locations");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    let e = export_photo(&mut s, rid, &opts, 1).unwrap();
+    let m = lightcraft_meta::extract(&e.bytes);
+    assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
