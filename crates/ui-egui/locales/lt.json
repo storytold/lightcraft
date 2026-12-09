@@ -4861,8 +4861,8 @@
   "Right-click ▸ Locate Missing File… to find it again.": "Dešiniuoju pelės mygtuku spustelėkite ▸ Rasti trūkstamą failą… kad jį rastumėte.",
   "Right-click ▸ Reload from Disk to try again.": "Dešiniuoju pelės mygtuku spustelėkite ▸ Įkelti iš disko iš naujo, kad bandytumėte dar kartą.",
   "Album name (empty outside an album view)": "Albumo pavadinimas (tuščias, jei albumo rodinys neaktyvus)",
-  "Export date (YYYYMMDD)": "Eksportavimo data (MMMMDD)",
-  "Export time (HHMM)": "Eksportavimo laikas (VVMM)",
+  "Export date (YYYYMMDD)": "Eksportavimo data (YYYYMMDD)",
+  "Export time (HHMM)": "Eksportavimo laikas (HHMM)",
   "Insert variable": "Įterpti kintamąjį",
   "Insert…": "Įterpti…",
   "none  ({album}, {date}, {hour})": "nėra ({album}, {date}, {hour})"
