@@ -38,6 +38,19 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+    fn apply_metal_resize_state(&self) -> bool {
+        // SAFETY: the guard is scoped to this layer update, before swapchain configuration.
+        let Some(surface) = (unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() }) else {
+            return false;
+        };
+        surface
+            .render_layer()
+            .lock()
+            .setPresentsWithTransaction(self.resizing);
+        true
+    }
+
     fn request_next_paint(&mut self, ctx: &Context, viewport: ViewportId) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -51,17 +64,23 @@ impl SurfaceState {
             if !self.pending_captures.is_empty() && self.capture_wake.as_deref() != Some(&at) {
                 let ticket = Arc::new(at);
                 let weak = Arc::downgrade(&ticket);
-                let ctx = ctx.clone();
+                let wake_ctx = ctx.clone();
                 match std::thread::Builder::new()
                     .name("egui screenshot retry".into())
                     .spawn(move || {
                         std::thread::sleep(at.saturating_duration_since(web_time::Instant::now()));
                         if weak.upgrade().is_some() {
-                            Self::request_capture_paint(&ctx, viewport);
+                            Self::request_capture_paint(&wake_ctx, viewport);
                         }
                     }) {
                     Ok(_) => self.capture_wake = Some(ticket),
-                    Err(err) => log::warn!("Could not schedule screenshot retry: {err}"),
+                    Err(err) => {
+                        // Without a worker the host can wake for logic alone. Wait once for
+                        // the existing deadline, then enqueue the hidden paint on this thread.
+                        log::warn!("Could not start screenshot retry worker: {err}");
+                        std::thread::sleep(at.saturating_duration_since(web_time::Instant::now()));
+                        Self::request_capture_paint(ctx, viewport);
+                    }
                 }
             }
         } else if self.pending_captures.is_empty() {
@@ -771,28 +790,10 @@ impl Painter {
         //
         // See https://github.com/emilk/egui/issues/903
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+        if let Some(render_state) = self.render_state.as_ref()
+            && state.apply_metal_resize_state()
         {
-            // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
-            // Metal backend.
-            unsafe {
-                if let (Some(render_state), Some(hal_surface)) = (
-                    self.render_state.as_ref(),
-                    state.surface.as_hal::<wgpu::hal::api::Metal>(),
-                ) {
-                    hal_surface
-                        .render_layer()
-                        .lock()
-                        .setPresentsWithTransaction(resizing);
-
-                    drop(hal_surface);
-                    let _ = Self::configure_surface(
-                        viewport_id,
-                        state,
-                        render_state,
-                        &self.config.surface,
-                    );
-                }
-            }
+            let _ = Self::configure_surface(viewport_id, state, render_state, &self.config.surface);
         }
     }
 
@@ -883,6 +884,10 @@ impl Painter {
             match self.instance.create_surface(Arc::clone(window)) {
                 Ok(surface) => {
                     surface_state.surface = surface;
+                    #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+                    if surface_state.resizing {
+                        surface_state.apply_metal_resize_state();
+                    }
                     surface_state.output = None;
                     // The Wayland feedback object still belongs to this native window.
                     #[cfg(not(all(target_os = "linux", feature = "wayland-hdr")))]

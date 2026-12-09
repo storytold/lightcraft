@@ -106,7 +106,8 @@ impl WindowHdr {
         };
         self.headroom = headroom;
         self.white = output_white(space, white_nits, windows_scrgb);
-        changed
+        // SDR swapchains have no HDR metadata. Keep their new levels for the next HDR output.
+        changed && space.is_some()
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
