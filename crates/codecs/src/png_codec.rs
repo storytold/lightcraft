@@ -34,6 +34,12 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     })?;
     let (w, h) = (img.width(), img.height());
     check_size(F, w as u64, h as u64, opts)?;
+    // PQ or HLG (an HDR PNG, LightCraft's own HDR export among them): decoded to linear light as
+    // the shared decoders do for AVIF (1.0 = BT.2408's 203 cd/m² white, highlights above it), its
+    // `cICP` then naming linear light on its primaries
+    if let Some(c) = img.cicp.filter(|c| c.is_hdr()) {
+        img = craft_image_codecs::cicp::linearize(img, c).map_err(err)?;
+    }
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
     let alpha = img.layout().has_alpha();
     let cicp_hint = img.cicp.as_ref().and_then(|c| SourceSpace::from_cicp(c.primaries, c.transfer));
@@ -44,6 +50,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let (buf, bit_depth) = match img.sample_type() {
         craft_image_codecs::SampleType::U8 => (Buf::U8(img.into_data()), 8),
         craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
+        // (only HDR samples made linear above: the file held 16 bits)
+        craft_image_codecs::SampleType::F32 => (Buf::F32(img.to_f32_samples().ok_or_else(|| err("expected float samples"))?), 16),
         _ => return Err(err("expected 8-bit samples")),
     };
     let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth };
