@@ -469,13 +469,14 @@ impl SidecarData {
         }
         if other.regions.is_some() {
             self.regions = other.regions;
-            // Read as drawn on the photo as stored (either packet), what describes the regions goes with them: a
-            // replacement with a `mwg-rs:Rotation` or no `AppliedToDimensions` must not be turned by the earlier
-            // packet's size or orientation. Under `Detect` (neither packet is read as stored) the earlier packet's
-            // size and orientation stay, as they always have; that is left as it is here, not changed in passing.
+            // The size the regions were drawn on describes them, so it always goes with them: a replacement with a
+            // `mwg-rs:Rotation` or no `AppliedToDimensions` must not be turned by the earlier packet's size.
+            self.regions_drawn_on = other.regions_drawn_on;
+            // Read as drawn on the photo as stored (either packet), the orientation goes with them too. Under `Detect`
+            // (neither packet is read as stored) the earlier packet's orientation stays, as it always has: it is also
+            // the photo's own orientation.
             if self.stored_regions || other.stored_regions {
                 self.stored_regions = other.stored_regions;
-                self.regions_drawn_on = other.regions_drawn_on;
                 self.orientation = other.orientation;
             }
         }
@@ -1530,6 +1531,15 @@ mod tests {
         assert!(!base.stored_regions);
         assert!(base.regions_drawn_on.is_none());
         assert!(base.orientation.is_none());
+    }
+
+    /// Whatever the frame, replacing the regions replaces the size they were drawn on: a replacement that states none
+    /// is not turned by the packet it replaces.
+    #[test]
+    fn replacing_regions_drops_the_earlier_drawn_on_size_under_detect() {
+        let mut base = super::SidecarData { regions: Some(Vec::new()), regions_drawn_on: Some((32.0, 24.0)), ..Default::default() };
+        base.override_with(super::SidecarData { regions: Some(Vec::new()), ..Default::default() });
+        assert!(base.regions_drawn_on.is_none());
     }
 
     /// Issue #2674: a WebP keeps its EXIF and XMP chunks after the image data, a TIFF's first IFD can follow its strips

@@ -164,7 +164,7 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
   orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields
