@@ -16,6 +16,12 @@
   opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
   your library keep their settings: turn the option on in the Profile panel.
 
+### Apple ProRAW edits from Lightroom keep their local tone mapping
+- An Apple ProRAW edit made in Lightroom with the "Apple ProRaw" look (Lightroom's choice for these files) now brings
+  its own Profile ▸ Camera local tone mapping setting over, from a Lightroom Classic catalog, an XMP sidecar or a
+  preset: on when the look applies the camera's local tone map, off when the look's strength for it is 0. A strength
+  between 0 and 100 comes over as on, and the import report lists it, since LightCraft's option is on or off.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
