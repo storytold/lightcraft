@@ -99,6 +99,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     ui.spacing_mut().item_spacing.y = GAP;
                     let top = top_group(app, ui, &t, has_photo);
                     bottom_group(app, ui, &t, has_photo);
+                    // Tab to a button below the fold scrolls it into view
+                    super::scroll_focus::reveal_focus(ui, egui::Id::unique("tool-strip-scroll-focus"));
                     top
                 })
                 .inner
@@ -263,6 +265,50 @@ mod tests {
                 assert!(gap > 100.0, "{case}: Keywords stays at the bottom, {gap} below More");
             }
         }
+    }
+
+    /// In a strip too short for both groups, Tab to Keywords and Info scrolls them into view, so the keyboard
+    /// focus is never on a button out of sight.
+    #[test]
+    fn in_a_short_strip_tab_brings_the_focused_button_into_view() {
+        // (with a photo open, so every button takes the focus)
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        assert!(app.session.active().is_some(), "the demo opens a photo");
+        app.ui.settings.gpu = false;
+        let mut h = crate::headless::Headless::new(app, [900.0, 560.0], 1.0);
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!buttons(&h)[10].2, "Info starts out of view");
+        let mut reached = Vec::new();
+        for _ in 0..300 {
+            for pressed in [true, false] {
+                h.app.synthetic.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.step();
+            }
+            // (the scroll is animated)
+            for _ in 0..30 {
+                h.step();
+            }
+            let Some(focused) = craft::ui::runtime::focus::focused_rec(&h.view.ctx) else { continue };
+            for (id, _, shown) in buttons(&h) {
+                let hit = crate::control::widget_hit(&h.app, id).expect("registered");
+                if hit.id == focused.stop.id && !reached.contains(&id) {
+                    assert!(shown, "{id} has the keyboard focus but is out of view");
+                    reached.push(id);
+                }
+            }
+            if reached.contains(&"icon:info") {
+                break;
+            }
+        }
+        assert!(reached.contains(&"icon:keywords") && reached.contains(&"icon:info"), "Tab reaches Keywords and Info: {reached:?}");
     }
 }
 
