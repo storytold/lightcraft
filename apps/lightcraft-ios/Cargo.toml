@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 lightcraft-catalog = { workspace = true }
+lightcraft-develop = { workspace = true }
 lightcraft-engine = { workspace = true, features = ["sam"] }
 lightcraft-ui-egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
