@@ -33,7 +33,7 @@ fn click(h: &mut Headless, id: &str) {
 }
 
 fn binding<'a>(h: &'a Headless, id: &str) -> Option<&'a str> {
-    crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, id)
+    crate::shortcuts::shortcut_of(h.app.ui.settings.profile(), &h.app.ui.settings.keymap, id)
 }
 
 #[test]
