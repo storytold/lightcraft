@@ -238,6 +238,12 @@ fn a_named_photo_needs_no_selection() {
     // without a lens database (or a file to read) the choice can still fail here, but not for want of a selection
     let chose = s.execute("photo.chooseLensProfile", &json!({"ids": [1], "lens": "Testcam 50mm f/1.8"}));
     assert!(!matches!(chose, Err(EngineError::Disabled(..))), "{chose:?}");
+    // without a database the error says where to get one
+    if let Err(EngineError::BadParams { msg, .. }) = &chose
+        && msg.contains("no lens database")
+    {
+        assert!(msg.contains("Settings ▸ General ▸ Lens profiles"), "{msg}");
+    }
     for (cmd, params) in [("lens.profiles", json!({"id": 9})), ("photo.chooseLensProfile", json!({"ids": [1, 9], "lens": "Testcam 50mm f/1.8"}))] {
         match s.execute(cmd, &params) {
             Err(EngineError::BadParams { msg, .. }) => assert!(msg.contains("no such photo 9"), "{cmd}: {msg}"),

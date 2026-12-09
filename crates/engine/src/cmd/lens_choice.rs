@@ -106,7 +106,7 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(gone) = targets.iter().find(|id| s.catalog.photo(**id).is_none()) {
         return Err(bad(C, format!("no such photo {}", gone.0)));
     }
-    let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings ▸ Lens Corrections)"))?;
+    let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings ▸ General ▸ Lens profiles)"))?;
     choose_from(s, &db, name, &targets)
 }
 
