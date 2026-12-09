@@ -1820,12 +1820,13 @@ fn probing_a_dng_tells_whether_it_is_a_proraw_with_a_gain_table_map() {
         gamma: 1.0,
         gains: vec![2.0],
     });
-    raw.metadata.make = Some("Example Camera".into());
-    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    // each negative case differs from the ProRAW by one thing: the tone curve, or the camera's make
     raw.metadata.make = Some("Apple".into());
     let no_curve = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
     raw.color.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]] });
     let proraw = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.metadata.make = Some("Example Camera".into());
+    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
     assert!(probe_bytes("a.dng", &proraw).unwrap().proraw_local_tone, "Apple ProRAW");
     assert!(!probe_bytes("b.dng", &other_camera).unwrap().proraw_local_tone, "another camera's DNG with a map");
     assert!(!probe_bytes("c.dng", &no_curve).unwrap().proraw_local_tone, "Apple without the ProRAW tone curve");
