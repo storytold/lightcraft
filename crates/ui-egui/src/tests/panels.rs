@@ -2907,6 +2907,40 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
     }
 }
 
+/// The menus show Delete's key on Delete Permanently only where pressing it would do that: every
+/// selected photo is in Recently Deleted and no tool on screen takes the key (#4425).
+#[test]
+fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let (trashed, live) = (all[0], all[1]);
+    exec(&mut h, "photo.delete", json!({"ids": [trashed.0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let hint = |h: &Headless| -> Option<String> {
+        let bar = crate::menubar::menu_bar(&h.app);
+        let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
+        photo
+            .iter()
+            .find_map(|n| match n {
+                crate::menubar::MenuNode::Item { id, shortcut, .. } if id == "photo.deletePermanently" => Some(shortcut.clone()),
+                _ => None,
+            })
+            .expect("Delete Permanently")
+    };
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    assert_eq!(hint(&h).as_deref(), Some("Delete"));
+    exec(&mut h, "library.select", json!({"ids": [trashed.0, live.0]}));
+    assert_eq!(hint(&h), None, "a photo of the library is selected too");
+
+    exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
+    let r = h.request("ui.set", json!({"view": "detail", "right": "masking"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
 /// New Album's "Include selected photos" (as in Lightroom): on by default; unticked, the new album
 /// starts empty; with nothing selected the option isn't shown, and a folder never has it.
 #[test]

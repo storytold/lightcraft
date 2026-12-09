@@ -960,30 +960,43 @@ fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
     if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
 }
 
+/// Whether the tool on screen takes the Delete key, so it never reaches the photo.
+fn tool_takes_delete(app: &LightcraftApp) -> bool {
+    use crate::state::RightPanel as R;
+    match tool_panel(app) {
+        R::Masking | R::Remove | R::RedEye => true,
+        R::Crop => app.ui.tool == "guidedUpright",
+        _ => false,
+    }
+}
+
+/// Whether pressing Delete now would delete the selected photos permanently: the menus show the key
+/// on Delete Permanently only then.
+pub(crate) fn delete_key_deletes_permanently(app: &LightcraftApp) -> bool {
+    !tool_takes_delete(app) && trashed_selection(app).is_some()
+}
+
 /// Delete acts on what's being edited: the active mask in the Masking panel; never the photo while retouching (spots
 /// are removed from their own panel). Whether the key was used up. Only a tool that is on screen ([`tool_panel`])
 /// takes it: otherwise Delete is the photo's, in the grids and the full-screen preview too.
 fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     use crate::state::RightPanel as R;
-    match tool_panel(app) {
-        R::Masking => {
-            if app.session.active_mask.is_some() {
-                crate::panels::masking::delete_mask(app, None);
+    if tool_takes_delete(app) {
+        match tool_panel(app) {
+            R::Masking => {
+                if app.session.active_mask.is_some() {
+                    crate::panels::masking::delete_mask(app, None);
+                }
             }
-            return true;
-        }
-        R::Remove => {
-            if app.session.active_spot.is_some() {
-                let _ = app.run("spot.delete", json!({}));
+            R::Remove => {
+                if app.session.active_spot.is_some() {
+                    let _ = app.run("spot.delete", json!({}));
+                }
             }
-            return true;
+            R::Crop => delete_selected_guide(app),
+            _ => {}
         }
-        R::Crop if app.ui.tool == "guidedUpright" => {
-            delete_selected_guide(app);
-            return true;
-        }
-        R::RedEye => return true,
-        _ => {}
+        return true;
     }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
     // Delete Permanently does in their place, and a toast says how many (issue #4425)
