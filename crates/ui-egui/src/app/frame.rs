@@ -298,8 +298,8 @@ impl LightcraftApp {
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
-        // the Back / Forward presses were for this pass's shortcuts only, as a key press is
-        self.nav_buttons.clear();
+        // the side buttons' presses were for this pass's shortcuts only, as a key press is
+        self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
     }
 

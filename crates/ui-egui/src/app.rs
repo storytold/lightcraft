@@ -112,7 +112,7 @@ impl LightcraftApp {
             drawing_offscreen: false,
             drop_cancel_requested: false,
             synthetic: vec![],
-            nav_buttons: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],

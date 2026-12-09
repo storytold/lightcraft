@@ -252,11 +252,12 @@ pub struct LightcraftApp {
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
-    /// The mouse's Back / Forward buttons (`Extra1` / `Extra2`) pressed in this host frame's input.
+    /// The mouse's side buttons, Back / Forward (`Extra1` / `Extra2`), pressed in this host frame's
+    /// input with no other mouse button down (presses made mid-drag are left out). These are the
+    /// mouse's buttons, not the top bar's Back / Forward (`view.back`).
     /// [`Self::raw_input_hook`] takes their events out of egui's input, so no widget treats them
     /// as a press (a slider would jump to the pointer, issue #3303); the shortcuts read them here.
-    /// The flag says whether another mouse button was down when it was pressed (a drag).
-    pub(crate) nav_buttons: Vec<(egui::PointerButton, bool)>,
+    pub(crate) side_button_presses: Vec<egui::PointerButton>,
     /// A gesture was canceled after its synthetic pointer press reached egui. The next
     /// [`Self::raw_input_hook`] cancels that press before egui's next input pass, without a
     /// `PointerMoved` (which can start a drag) or a `PointerButton` release (which can become a
