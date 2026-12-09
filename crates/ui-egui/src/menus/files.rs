@@ -113,11 +113,13 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
         if !app.session.view_matches(photo) {
             return Err(filter_hides(app, ctx));
         }
-        let hidden = app.session.catalog.stack_of(photo).is_some_and(|st| st.collapsed && st.photos.first() != Some(&photo));
-        if hidden {
+        let mut shown: std::collections::HashSet<_> = app.session.visible_cloned().into_iter().collect();
+        // a collapsed stack shows its first member the view has, which isn't always its top: only a photo without
+        // a cell of its own opens the stack
+        if !shown.contains(&photo) && app.session.catalog.stack_of(photo).is_some_and(|st| st.collapsed) {
             app.run("stack.toggle", json!({"ids": [photo.0], "collapsed": false}))?;
+            shown = app.session.visible_cloned().into_iter().collect();
         }
-        let shown: std::collections::HashSet<_> = app.session.visible_cloned().into_iter().collect();
         if !shown.contains(&photo) {
             return Err(filter_hides(app, ctx));
         }

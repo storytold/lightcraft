@@ -2049,6 +2049,27 @@ fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }
 
+/// A collapsed stack shows its first member the view has: when the filter bar leaves the top out, the member under
+/// it already has the stack's cell, so Show in Folders makes it active without opening the stack or adding an undo
+/// step.
+#[test]
+fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.step();
+    let steps = h.app.session.undo.len();
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b));
+    assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+}
+
 /// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
 /// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
 /// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
