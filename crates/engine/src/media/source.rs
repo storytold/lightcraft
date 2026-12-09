@@ -401,6 +401,9 @@ pub struct ProbeInfo {
     pub content_hash: Option<String>,
     /// Lens corrections embedded in the file (DNG opcodes).
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
+    /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
+    /// local tone mapping on.
+    pub proraw_local_tone: bool,
     /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are

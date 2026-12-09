@@ -374,9 +374,12 @@ impl PreparedExport {
                         lightcraft_raw::DngCompression::LossyJpeg { tile: 256, quality: quality.clamp(1, 100), long_edge: lossy_edge }
                     }
                 };
-                let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
-                    .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes: dng, width: raw.width, height: raw.height, sidecars: Vec::new(), gpu_fallback: None })
+                let (bytes, (width, height)) = lightcraft_raw::write_dng_with_size(
+                    &raw,
+                    &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
             }
         }
     }
