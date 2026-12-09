@@ -1473,6 +1473,7 @@ mod completion_tests {
         );
     }
 
+    #[test]
     fn own_draw_and_shield_survive_delayed_completion_but_hidden_window_does_not_settle() {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
