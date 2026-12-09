@@ -19,7 +19,7 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Catalog, ColorLabel, DateRun, GroupBy, PhotoId, SortKey, StackId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -1650,18 +1650,32 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
                 row = row.tooltip(crate::i18n::tr(note));
             }
             if row.show(ui) {
-                match app.run("app.export", json!({"preset": p.name, "background": true})) {
-                    Ok(r) if r.get("background").is_some() => {}
-                    Ok(r) => {
-                        let n = r["files"].as_array().map_or(0, Vec::len);
-                        app.toast(ui.ctx(), crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n));
-                    }
-                    Err(e) => app.toast(ui.ctx(), e),
-                }
+                let r = app.run("app.export", json!({"preset": p.name, "background": true}));
+                preset_export_done(app, ui.ctx(), r);
             }
         }
     });
     divider(ui);
+}
+
+/// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
+/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace.
+pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+    match r {
+        Ok(r) if r.get("background").is_some() => {}
+        Ok(r) => {
+            let n = r["files"].as_array().map_or(0, Vec::len);
+            let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+            if let Some(w) = r["warning"].as_str() {
+                m += " · ";
+                m += crate::i18n::tr(w);
+                app.toast_for(ctx, m, 15.0);
+            } else {
+                app.toast(ctx, m);
+            }
+        }
+        Err(e) => app.toast(ctx, e),
+    }
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
