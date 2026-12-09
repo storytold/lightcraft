@@ -287,6 +287,42 @@ fn add_photo_and_set_history_are_bounded_and_invertible() {
     assert_eq!(c.to_snapshot(), before);
 }
 
+/// An Import step at the bottom stays when a whole History is trimmed to the limit (#4203); a cursor on a dropped step
+/// goes to the oldest step kept after it.
+#[test]
+fn trimming_keeps_the_import_step_and_moves_the_cursor_past_it() {
+    let mut c = Catalog::new();
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()) };
+    let import = || HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()) };
+    let mut add = |cursor: usize| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
+        p.history = std::iter::once(import()).chain((0..HISTORY_LIMIT + 5).map(step)).collect();
+        let label = p.history[cursor].label.clone();
+        p.history_cursor = Some(cursor);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id, label)
+    };
+    let (on_import, import_label) = add(0);
+    let (on_dropped, dropped_label) = add(3);
+    let (on_kept, kept_label) = add(50);
+    for id in [on_import, on_dropped, on_kept] {
+        let p = c.photo(id).unwrap();
+        assert_eq!(p.history.len(), HISTORY_LIMIT);
+        assert_eq!(p.history[0].label, IMPORT_STEP, "the Import step stays at the bottom");
+    }
+    let cursor = |id| {
+        let p = c.photo(id).unwrap();
+        p.history_cursor.map(|i| (i, p.history[i].label.clone()))
+    };
+    assert_eq!(cursor(on_import), Some((0, import_label)), "a cursor on the Import step stays on it");
+    let (i, label) = cursor(on_dropped).unwrap();
+    assert_ne!(label, dropped_label, "its step was dropped");
+    assert_eq!(i, 1, "the cursor goes to the oldest step kept after the Import step");
+    let (_, label) = cursor(on_kept).unwrap();
+    assert_eq!(label, kept_label, "a cursor on a kept step stays on it");
+}
+
 #[test]
 fn fs_store_roundtrip() {
     let dir = std::env::temp_dir().join(format!("lc-journal-{}", std::process::id()));

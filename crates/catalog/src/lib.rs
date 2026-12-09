@@ -90,7 +90,8 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 pub const HISTORY_LIMIT: usize = 200;
 
 /// The label of the History step a photo's first edit adds at the bottom of its History: the photo as it was before
-/// any edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it.
+/// any edit, to go back to (#4203). Trimming to [`HISTORY_LIMIT`] keeps it and drops the oldest edits after it. No
+/// ordinary edit carries this label (the engine refuses it as a caller's label), so History can tell the step by it.
 pub const IMPORT_STEP: &str = "Import";
 
 /// The History steps to drop so that `history` keeps [`HISTORY_LIMIT`]: the oldest, except an [`IMPORT_STEP`] at the

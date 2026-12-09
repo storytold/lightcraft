@@ -254,7 +254,27 @@ fn the_import_step_outlives_the_history_limit() {
     s.execute("history.restore", &json!({"index": 0})).unwrap();
     assert_eq!(s.develop_of(id).unwrap(), start, "and still brings back the photo before its first edit");
     s.execute("history.clear", &json!({})).unwrap();
-    assert!(s.catalog.photo(id).unwrap().history.len() <= 1, "Clear History clears it, the Import step included");
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert!(history.iter().all(|h| h.label != lightcraft_catalog::IMPORT_STEP), "Clear History clears it, the Import step included");
+}
+
+/// Review of #4216: History tells the Import step by its label, so an edit can't take that label: it would be dropped
+/// as a second Import step. A call naming it is refused and changes nothing.
+#[test]
+fn an_edit_cannot_take_the_import_label() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let steps = s.catalog.photo(id).unwrap().history.len();
+    let settings = s.develop_of(id).unwrap();
+    let merge = |label: &str| json!({"settings": {"light": {"exposure": 2.0}}, "label": label});
+    assert!(s.execute("develop.merge", &merge(lightcraft_catalog::IMPORT_STEP)).is_err(), "the label is refused");
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), steps, "no step was added");
+    assert_eq!(s.develop_of(id).unwrap(), settings, "and the settings are unchanged");
+    assert!(s.execute("develop.beginInteraction", &json!({"label": lightcraft_catalog::IMPORT_STEP})).is_err());
+    assert!(s.interaction.is_none(), "no interaction began");
+    s.execute("develop.merge", &merge("Exposure")).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history.len(), steps + 1, "another label adds its step");
 }
 
 /// Review of #4216: a batch that names the same untouched photo twice prepares both edits from the same empty

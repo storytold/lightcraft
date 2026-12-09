@@ -488,8 +488,9 @@ pub fn preview_stamp(preview_only: &Option<String>) -> String {
 }
 
 impl Photo {
-    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps; the cursor moves with
-    /// its step, or to the oldest step kept when its own is dropped. Returns how many were dropped.
+    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
+    /// ([`IMPORT_STEP`](crate::IMPORT_STEP)) at the bottom; the cursor moves with its step, or to the oldest step
+    /// kept after the Import step when its own is dropped. Returns how many were dropped.
     pub fn trim_history(&mut self) -> usize {
         let drop = crate::history_overflow(&self.history);
         let (from, n) = (drop.start, drop.len());
