@@ -854,3 +854,31 @@ mod issue4417 {
         }
     }
 }
+
+
+#[test]
+fn ipad_mac_command_modifier_matches_cmd_shortcuts() {
+    let ctx = egui::Context::default();
+    let mut matched = false;
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers { mac_cmd: true, ..Modifiers::NONE },
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            matched = matches_with(
+                &ctx.input(|input| input.clone()),
+                &[],
+                Modifiers::COMMAND,
+                Key::Z,
+            );
+        },
+    );
+    assert!(matched, "a physical Command+Z chord should match Cmd+Z");
+}
