@@ -158,7 +158,9 @@ fn import_thumbnail_previews_upgrade_for_density_and_stay_bounded_when_scrolling
     review.size(116.0);
     assert_eq!(review.h.app.renderer.textures[&Slot::Import(0)].key, sharp);
     review.size(320.0);
-    // Scrolling a large card retains only the nearby tiles and drops obsolete requests.
+    // Scrolling a large card retains only the nearby tiles and drops obsolete requests, once the
+    // thumbnails scrolled away no longer fit what is kept of them.
+    review.h.app.renderer.import_kept_override = Some(0);
     review.request("ui.hoverWidget", json!({"id": "import:0"}));
     review.request("ui.scroll", json!({"dy": -20000.0}));
     assert!(review.h.settle(T));
@@ -168,6 +170,24 @@ fn import_thumbnail_previews_upgrade_for_density_and_stay_bounded_when_scrolling
     for i in imports {
         assert!(review.h.app.widgets.iter().any(|(w, _)| w == &format!("import:{i}")));
     }
+}
+
+/// Scrolling back to tiles seen before shows their thumbnails again without reading the files again.
+#[test]
+fn import_thumbnails_scrolled_back_into_view_are_not_made_again() {
+    let mut review = Review::new(1.0);
+    let first = review.h.app.renderer.textures[&Slot::Import(0)].key;
+    let shown = |review: &Review| review.h.app.widgets.iter().any(|(w, _)| w == "import:0");
+    review.request("ui.hoverWidget", json!({"id": "import:0"}));
+    review.request("ui.scroll", json!({"dy": -20000.0}));
+    assert!(review.h.settle(T));
+    assert!(!shown(&review), "the first tile scrolled out of view");
+    let built = review.h.app.renderer.import_jobs_built;
+    review.request("ui.scroll", json!({"dy": 20000.0}));
+    assert!(review.h.settle(T));
+    assert!(shown(&review), "the first tile is back in view");
+    assert_eq!(review.h.app.renderer.textures.get(&Slot::Import(0)).map(|t| t.key), Some(first));
+    assert_eq!(review.h.app.renderer.import_jobs_built, built, "no preview is made again for tiles seen before");
 }
 
 /// A preview smaller than its requested bucket is still built only once while the grid is idle.
