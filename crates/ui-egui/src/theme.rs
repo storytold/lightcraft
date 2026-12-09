@@ -108,6 +108,16 @@ pub struct Tokens {
     /// A track log, and the casing that lifts it off the tiles.
     pub map_track: Color32,
     pub map_track_casing: Color32,
+    // The marks on face tiles. They are drawn on photos, which no theme changes, so every theme starts from the
+    // same colours; a theme that needs others sets them here.
+    /// The tint over a selected face, and its outline.
+    pub face_selected_tint: Color32,
+    pub face_selected_edge: Color32,
+    /// The backing of a check on a face that is selected or in use, and on one that is not.
+    pub face_check_on: Color32,
+    pub face_check_off: Color32,
+    /// The check itself: 3:1 or more against its backings.
+    pub face_check_mark: Color32,
     // metrics (points)
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
@@ -206,6 +216,11 @@ impl Default for Tokens {
             map_location_label: Color32::from_gray(20),
             map_track: Color32::from_rgb(0xff, 0x3d, 0x8b),
             map_track_casing: Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0),
+            face_selected_tint: Color32::from_rgba_unmultiplied(70, 130, 255, 55),
+            face_selected_edge: Color32::from_rgb(110, 160, 255),
+            face_check_on: Color32::from_rgb(70, 130, 255),
+            face_check_off: Color32::from_rgba_unmultiplied(30, 30, 30, 220),
+            face_check_mark: Color32::WHITE,
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
