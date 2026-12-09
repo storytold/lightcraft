@@ -1213,24 +1213,21 @@ fn the_report_says_whether_the_store_keeps_files() {
 
 /// A lens profile chosen by hand (#1049) is a value of `EmbeddedLens.source` that builds before format 17 can't read:
 /// a library from one is upgraded (its files kept, so the older build refuses the new one as newer instead of
-/// misreading it), and the chosen profile is there when the library is opened again.
+/// misreading it), and the chosen profile is there when the library is opened again. Format 16 is main's (#3767), not
+/// this branch's: it is tested here too when main is merged.
 #[test]
 fn a_library_before_chosen_lens_profiles_is_upgraded() {
     use lightcraft_develop::{EmbeddedLens, LensSource};
-    for older in [15, 16] {
-        let (base, _, _) = legacy_parts();
-        let m = MemStore::new();
-        m.set(
-            SNAPSHOT,
-            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
-        );
-        let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
-        assert_eq!(r.upgraded_from, Some(older), "v{older}");
-        assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
-        let id = c.photos().next().unwrap().id;
-        j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
-        drop(j);
-        let (_, c, _) = Journal::open(Box::new(m)).unwrap();
-        assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
-    }
+    let older = 15;
+    let (base, _, _) = legacy_parts();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(older), "v{older}");
+    assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
+    let id = c.photos().next().unwrap().id;
+    j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
+    drop(j);
+    let (_, c, _) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
 }
