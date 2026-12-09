@@ -527,15 +527,24 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     let t = Tokens::get(ui.ctx());
     let current = if chosen { p.meta.lens.trim().to_string() } else { crate::i18n::tr("Choose…").to_string() };
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Lens Profile")).size(11.5).color(t.text_dim));
+        let label = crate::i18n::tr("Lens Profile");
+        ui.label(egui::RichText::new(label).size(11.5).color(t.text_dim));
         // a long lens name is cut short: a wider row would widen the panel's content and push the sliders past its edge
         let max = ui.available_width();
         let r = crate::widgets::dropdown_within(ui, "lensProfileChoose", &current, t.font(11.5), t.text, max);
+        // screen readers hear the row's label as the dropdown's name and the profile as its value
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r.response));
+        ui.ctx().accesskit_node_builder(r.response.id, |node| {
+            node.set_role(egui::accesskit::Role::ComboBox);
+            node.set_label(label.to_owned());
+            node.set_value(current.clone());
+            node.set_expanded(open);
+        });
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let query_id = egui::Id::unique(("lensProfileQuery", id.0));
             let mut query = ui.data(|d| d.get_temp::<String>(query_id)).unwrap_or_default();
-            let edit = ui.add(egui::TextEdit::singleline(&mut query).hint_text(crate::i18n::tr("Search lenses")).desired_width(260.0));
-            crate::widgets::register(ui, "lensProfileSearch", edit.rect);
+            let search = crate::i18n::tr("Search lenses");
+            crate::text_field::TextField::singleline("lensProfileSearch", &mut query).hint(search).label(search).width(260.0).show(ui);
             ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             let names: Vec<String> = app
                 .run("lens.profiles", serde_json::json!({"id": id.0}))
