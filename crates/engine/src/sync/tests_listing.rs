@@ -213,10 +213,33 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
 
 #[test]
 fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup() {
-    let l = listing(&[("/offline", &[("known.jpg", File(Some(24))), ("unknown.jpg", File(None))], true)]);
-    assert!(l.size_changed(Path::new("/offline/known.jpg"), 20));
-    assert!(!l.size_changed(Path::new("/offline/known.jpg"), 24));
+    let dir = crate::tests_xmp::temp_dir("sync-offline-listing");
+    let contents = b"original photo";
+    // A dot-prefixed original also exercises a listing without hidden-attribute metadata on macOS and Windows.
+    for name in ["known.jpg", ".hidden.jpg"] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    let folder = dir.to_string_lossy().into_owned();
+    let mut l = Listing::default();
+    crate::import::expand_noting(
+        std::slice::from_ref(&folder),
+        None,
+        crate::walk::Limits::default(),
+        Some(&mut |d, entries, complete, _| {
+            l.note(d, entries, complete);
+            true
+        }),
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let recorded = contents.len() as u64;
+    for name in ["known.jpg", ".hidden.jpg"] {
+        let path = Path::new(&folder).join(name);
+        assert!(l.size_changed(&path, recorded - 1));
+        assert!(!l.size_changed(&path, recorded));
+    }
     assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert!(!l.size_changed(Path::new("/offline/unknown.jpg"), 20));
-    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let unknown = listing(&[(&folder, &[("unknown.jpg", File(None))], true)]);
+    assert!(!unknown.size_changed(&Path::new(&folder).join("unknown.jpg"), recorded));
+    assert_eq!(unknown.asked.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

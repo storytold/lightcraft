@@ -461,6 +461,15 @@ impl Listing {
                 Ok(name) => {
                     sure &= name.is_ascii();
                     lower.insert(name.to_ascii_lowercase());
+                    // Linux directory entries have no length. Capture it while this folder is still online,
+                    // and reuse any size the walk already read for the platform's hidden-file check.
+                    let kind = match kind {
+                        crate::walk::EntryKind::File(None) if crate::import::is_supported(Path::new(&name)) && !asks_the_disk(&name) => {
+                            let size = std::fs::symlink_metadata(folder.join(&name)).ok().filter(|m| m.is_file()).map(|m| m.len());
+                            crate::walk::EntryKind::File(size)
+                        }
+                        kind => kind,
+                    };
                     names.insert(name, kind);
                 }
                 // (a name that is no text is not one a photo's path can be compared with)
