@@ -2931,6 +2931,14 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
 
     exec(&mut h, "library.select", json!({"ids": [trashed.0]}));
     assert_eq!(hint(&h).as_deref(), Some("Delete"));
+    // a key of the row's own stays on it, also with Delete's unbound
+    let keymap = h.app.ui.settings.keymap.clone();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.delete", None).unwrap();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.deletePermanently", Some("Cmd+Shift+Delete")).unwrap();
+    let own = crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deletePermanently").map(str::to_string);
+    assert!(own.is_some());
+    assert_eq!(hint(&h), own);
+    h.app.ui.settings.keymap = keymap;
     exec(&mut h, "library.select", json!({"ids": [trashed.0, live.0]}));
     assert_eq!(hint(&h), None, "a photo of the library is selected too");
 
