@@ -570,8 +570,10 @@ impl Session {
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));
         self.legacy_locations = Vec::new();
         self.legacy_in_locations = false;
+        self.locations_incomplete = false;
         if exists {
             let read = settings.read::<LocationsFile>(files, FILE);
+            self.locations_incomplete = read.is_none();
             // damaged (it was set aside, so not blocked) while prefs.json still holds an older copy:
             // that copy is all there is, taken over below as when there is no file. A file written
             // later with only new locations must not be taken for one that holds them.
@@ -601,6 +603,7 @@ impl Session {
             })
             .collect();
         let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, ..LocationsFile::default() }, revision);
+        self.locations_incomplete |= dropped > 0;
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
@@ -645,6 +648,7 @@ impl Session {
         }
         let file = read.unwrap_or_default();
         let (locations, dropped) = SavedLocations::load(file, revision);
+        self.locations_incomplete |= dropped > 0;
         if dropped > 0 {
             settings.set_aside(
                 files,
