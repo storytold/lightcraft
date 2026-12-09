@@ -122,13 +122,23 @@ fn same(a: &str, b: &str) -> bool {
 pub type RunTile = Arc<dyn Fn(&[f32]) -> Result<Vec<f32>, Error> + Send + Sync>;
 
 /// A server's settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerOptions {
     /// Shared secret every request must carry (at least [`MIN_TOKEN`] characters).
     pub token: String,
     pub max_connections: usize,
     /// Idle and transfer limit per connection.
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("token", &"<redacted>")
+            .field("max_connections", &self.max_connections)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for ServerOptions {

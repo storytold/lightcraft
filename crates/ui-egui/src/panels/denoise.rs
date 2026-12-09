@@ -1030,3 +1030,7 @@ mod qualified_work_flow_tests;
 #[cfg(test)]
 #[path = "denoise_per_photo_qualified_flow_tests.rs"]
 mod per_photo_qualified_flow_tests;
+
+#[cfg(test)]
+#[path = "denoise_work_flow_tests.rs"]
+mod work_flow_tests;
