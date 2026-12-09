@@ -628,12 +628,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         hover_thumbnail(app, ui, &t, at, &ids);
     }
     app.map_drawn.hovered = hovered;
-    // the photo hovered in the filmstrip: its pin (or cluster) pulses
-    // the world repeats at low zoom: the copy on the canvas, not an offscreen one (min_by_key keeps the first on a tie)
-    app.map_drawn.strip_hover = app
-        .film_hover
-        .take()
-        .and_then(|id| app.map_drawn.pins.iter().filter(|p| p.ids.contains(&id)).min_by_key(|p| !canvas_rect.contains(p.at)).map(|p| (id, p.at)));
+    // the photo hovered in the filmstrip: its pin (or cluster) pulses, on the copy whose pulse shows
+    // most (the world repeats at low zoom; a toolbar or the legend can cover an on-canvas copy)
+    let mut covered = vec![Rect::from_min_max(pos2(canvas_rect.left(), canvas_rect.bottom() - TOOLBAR_H), canvas_rect.max)];
+    if map_ui.show_filter_bar {
+        covered.push(filter_bar_box(canvas_rect));
+    }
+    if map_ui.legend_open {
+        covered.push(legend_box(canvas_rect));
+    }
+    app.map_drawn.strip_hover = app.film_hover.take().and_then(|id| {
+        app.map_drawn
+            .pins
+            .iter()
+            .filter(|p| p.ids.contains(&id))
+            .map(|p| (id, p.at))
+            .reduce(|a, b| if pulse_shown(b.1, canvas_rect, &covered) > pulse_shown(a.1, canvas_rect, &covered) { b } else { a })
+    });
     if let Some((_, at)) = app.map_drawn.strip_hover {
         let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32;
         painter.circle_stroke(pos2(at.x, at.y - 12.0), 13.0 + 3.0 * pulse, Stroke::new(2.0, t.map_edge_hover));
@@ -1385,7 +1396,7 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
 
 fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, center: LatLon) {
     let t = Tokens::get(ui.ctx());
-    let bar_rect = Rect::from_min_size(pos2(canvas.left() + 16.0, canvas.top() + 14.0), vec2(canvas.width() - 32.0, 36.0));
+    let bar_rect = filter_bar_box(canvas);
     crate::widgets::register(ui, "map:filterBar", bar_rect);
 
     let bar_bg = t.chrome;
@@ -1515,10 +1526,37 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     fit_clicked
 }
 
+/// The legend's box: above the tile credit (which sits just above the toolbar and must stay visible).
+fn legend_box(canvas: Rect) -> Rect {
+    Rect::from_min_size(pos2(canvas.right() - 210.0, canvas.bottom() - TOOLBAR_H - 30.0 - 124.0), vec2(196.0, 124.0))
+}
+
+/// The top filter bar's box.
+fn filter_bar_box(canvas: Rect) -> Rect {
+    Rect::from_min_size(pos2(canvas.left() + 16.0, canvas.top() + 14.0), vec2(canvas.width() - 32.0, 36.0))
+}
+
+/// How much of a pin's pulse (a box above its point, see the strip hover) a user can see: the
+/// sample points of the box that are on the canvas and under no overlay.
+pub(crate) fn pulse_shown(at: Pos2, canvas: Rect, covered: &[Rect]) -> f32 {
+    const N: usize = 8;
+    let pulse = Rect::from_center_size(pos2(at.x, at.y - 12.0), vec2(32.0, 32.0));
+    let step = pulse.width() / N as f32;
+    let mut shown = 0;
+    for i in 0..N {
+        for j in 0..N {
+            let p = pos2(pulse.left() + (i as f32 + 0.5) * step, pulse.top() + (j as f32 + 0.5) * step);
+            if canvas.contains(p) && !covered.iter().any(|c| c.contains(p)) {
+                shown += 1;
+            }
+        }
+    }
+    shown as f32
+}
+
 fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    // above the tile credit (which sits just above the toolbar and must stay visible)
-    let legend_rect = Rect::from_min_size(pos2(canvas.right() - 210.0, canvas.bottom() - TOOLBAR_H - 30.0 - 124.0), vec2(196.0, 124.0));
+    let legend_rect = legend_box(canvas);
     let p = ui.painter();
 
     p.rect_filled(legend_rect, 6.0, t.chrome);
@@ -1928,5 +1966,20 @@ mod tests {
         let session = lightcraft_engine::Session::new();
         let offered: Vec<String> = session.map.offered().iter().map(|s| s.label().to_string()).collect();
         assert_eq!(offered, vec!["OpenStreetMap", "OpenTopoMap", "Offline (no tiles)"]);
+    }
+
+    #[test]
+    fn a_copy_under_the_legend_shows_less_of_its_pulse_than_one_partly_on_the_canvas() {
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 600.0));
+        let legend = legend_box(canvas);
+        let under_legend = pulse_shown(pos2(507.0, 460.0), canvas, &[legend]);
+        let partly_off_canvas = pulse_shown(pos2(-5.0, 460.0), canvas, &[legend]);
+        assert!(partly_off_canvas > under_legend, "{partly_off_canvas} vs {under_legend}");
+        // a short canvas, where the legend and the filter bar overlap: a partly shown pulse still beats a clipped one
+        let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 180.0));
+        let covered = [filter_bar_box(short), legend_box(short)];
+        let partly = pulse_shown(pos2(485.0, 53.0), short, &covered);
+        let clipped = pulse_shown(pos2(-27.0, 53.0), short, &covered);
+        assert!(partly > clipped, "{partly} vs {clipped}");
     }
 }

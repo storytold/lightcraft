@@ -101,6 +101,8 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
 
 /// A track log that loaded goes first in Recent Tracklogs (once; the oldest past the limit drops).
 fn remember(app: &mut LightcraftApp, path: String) {
+    // the cached availability is by position: a new list is checked again
+    app.map_tracks.recent_there = None;
     let recent = &mut app.ui.map.recent_tracks;
     recent.retain(|p| *p != path);
     recent.insert(0, path);
