@@ -602,8 +602,9 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, ..LocationsFile::default() }, revision);
-        self.locations_incomplete |= dropped > 0;
+        // a damaged locations.json (kept as a copy) may have held what these are missing
+        let file = LocationsFile { version: 1, locations: entries, incomplete: self.locations_incomplete, ..LocationsFile::default() };
+        let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
@@ -646,21 +647,26 @@ impl Session {
         if read.is_none() {
             self.legacy_locations = legacy;
         }
-        let file = read.unwrap_or_default();
+        // a damaged file was kept as a copy: what it held may have been private locations, so the
+        // file written in its place is marked incomplete
+        let damaged = read.is_none();
+        let mut file = read.unwrap_or_default();
+        file.incomplete |= damaged;
         let (locations, dropped) = SavedLocations::load(file, revision);
-        self.locations_incomplete |= dropped > 0;
         if dropped > 0 {
             settings.set_aside(
                 files,
                 FILE,
                 &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
             );
-            // the copy is safe: write the good ones back, so the next open doesn't set it aside again
-            if !settings.blocked.contains(&FILE)
-                && let Err(e) = files.write_atomic(FILE, &locations.to_file())
-            {
-                log::error!("library: {FILE}: {e}");
-            }
+        }
+        // the copy is safe: write the good ones back (marked incomplete, so exports stay protected
+        // after the next open, which no longer sees the dropped entries)
+        if (dropped > 0 || damaged)
+            && !settings.blocked.contains(&FILE)
+            && let Err(e) = files.write_atomic(FILE, &locations.to_file())
+        {
+            log::error!("library: {FILE}: {e}");
         }
         self.map.locations.replace(locations);
     }
