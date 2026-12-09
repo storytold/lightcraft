@@ -131,6 +131,7 @@ impl Surface {
             Mark::Copy => ("copy", "film:copy"),
             Mark::Preview => ("badge:previewOnly", "film:previewOnly"),
             Mark::Failed => ("badge:failed", "film:failed"),
+            Mark::Offline => ("badge:offline", "film:offline"),
         };
         format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
     }
@@ -142,6 +143,7 @@ enum Mark {
     Copy,
     Preview,
     Failed,
+    Offline,
 }
 
 // ------------------------------------------------------------------------ the marks row
@@ -457,8 +459,17 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     let stack = th.stack.and_then(|(sid, pos)| stack_badge(app, ui, th, &t, sid, pos));
     let stack_rect = stack.as_ref().map(|(r, _)| *r);
     let mut hard: Vec<Rect> = stack_rect.into_iter().collect();
+    let mut copy = None;
     if let Some(name) = &photo.copy_name {
-        hard.extend(copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width())));
+        copy = copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width()));
+        hard.extend(copy);
+    }
+    // a thumbnail that drew from the cache says nothing of its original: the mark does, as Lightroom's "!"
+    // (a failed one already says it in its failure mark)
+    if th.failure.is_none()
+        && let Some(smart) = offline_original(app, photo)
+    {
+        hard.extend(offline_mark(ui, th, &t, smart, copy, stack_rect));
     }
     if let Some(why) = &photo.preview_only {
         preview_pill(ui, th, &t, why, stack_rect, &hard, bar.as_slice());
@@ -485,6 +496,49 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let text = failure_text(offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
+}
+
+/// Whether the photo's original is offline (a cached answer, checked off the UI thread; unknown counts as
+/// online) and, when it is, whether a smart preview stands in for it.
+pub(crate) fn offline_original(app: &LightcraftApp, photo: &Photo) -> Option<bool> {
+    let lightcraft_catalog::Source::File { path } = &photo.source else { return None };
+    let avail = &app.session.media.availability;
+    if !avail.is_offline(path) {
+        return None;
+    }
+    Some(app.session.media.smart_dir.as_ref().is_some_and(|d| {
+        let shard = lightcraft_engine::smart::sharded_file_path(d, photo);
+        let legacy = d.join(lightcraft_engine::smart::file_name(photo));
+        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
+    }))
+}
+
+/// What the offline mark and the loupe say: the original is offline, and whether edits go to a smart preview.
+pub(crate) fn offline_headline(smart: bool) -> &'static str {
+    crate::i18n::tr(if smart { "Original offline · editing the smart preview" } else { "Original offline · no smart preview" })
+}
+
+/// The offline mark at the photo's top right (left of the virtual-copy tag), clear of the stack badge;
+/// returns where it is, when it fits.
+fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let m = th.surface.metrics();
+    let side = m.badge;
+    let right = copy.map_or(th.rect.right() - m.inset, |c| c.left() - 3.0);
+    let br = Rect::from_min_size(pos2(right - side, th.rect.top() + m.inset), vec2(side, side));
+    if !th.rect.contains_rect(br) || stack.is_some_and(|s| s.expand(2.0).intersects(br)) {
+        return None;
+    }
+    let p = clipped(ui, th);
+    p.rect_filled(br, side / 2.0, Color32::from_black_alpha(165));
+    let icon = side * 0.62;
+    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
+    let id = th.photo.id;
+    register(ui, th.surface.widget(Mark::Offline, id), br);
+    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."));
+    ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
+        .on_hover_text(&tip)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
+    Some(br)
 }
 
 /// Draws the marks row; returns the strip it covers, if it drew anything.
