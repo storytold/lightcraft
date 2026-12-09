@@ -282,6 +282,23 @@ fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Edit Capture Time is written to the sidecar with auto-write on, like every other change the
+/// sidecar carries: another app, or a library rebuilt from the sidecars, sees the corrected time.
+#[test]
+fn edit_capture_time_writes_the_sidecar_with_auto_write_on() {
+    let src = temp_dir("capture-time-autowrite");
+    write_png(&src.join("scan.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let r = s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "1987-06-05T04:03:02"})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    let xmp = std::fs::read_to_string(src.join("scan.xmp")).expect("the sidecar is written");
+    assert!(xmp.contains("1987-06-05T04:03:02"), "{xmp}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Issue #934, the round trip the write-back broke: after a read with auto-write on, another app
 /// changes `crs:Exposure2012` from 0.5 to 1.2 (keeping the rest of the file), and the next read
 /// takes 1.2.
