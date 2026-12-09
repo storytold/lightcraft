@@ -147,14 +147,18 @@ impl LightcraftApp {
     }
 
     /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
-    /// their presses for the next UI pass's shortcuts (issue #3303). egui treats any pressed
+    /// their presses for this host frame's UI pass's shortcuts (issue #3303). egui treats any pressed
     /// button as the start of a click or drag: left in, Back pressed over a slider would set it
     /// to the pointer, on the photo navigation is about to switch to. Each press keeps whether
     /// another button (primary, secondary or middle) was down at that point of the batch (`held`
     /// is their state before the batch): a press made mid-drag stays mid-drag even when the drag's
     /// release follows it in the same batch. `PointerGone` leaves that state as it is, as egui
     /// does: a slider held while the pointer leaves the window keeps dragging until the release.
+    ///
+    /// Presses an earlier call kept are dropped first: no UI pass took them (the host ran a hidden
+    /// logic-only tick), and a key pressed then is gone too, so they must not step the photo later.
     fn take_nav_buttons(&mut self, raw: &mut egui::RawInput, mut held: [bool; 3]) {
+        self.nav_buttons.clear();
         raw.events.retain(|event| match event {
             egui::Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
                 if *pressed {

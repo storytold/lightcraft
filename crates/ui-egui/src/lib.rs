@@ -252,7 +252,7 @@ pub struct LightcraftApp {
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
-    /// The mouse's Back / Forward buttons (`Extra1` / `Extra2`) pressed since the last UI pass.
+    /// The mouse's Back / Forward buttons (`Extra1` / `Extra2`) pressed in this host frame's input.
     /// [`Self::raw_input_hook`] takes their events out of egui's input, so no widget treats them
     /// as a press (a slider would jump to the pointer, issue #3303); the shortcuts read them here.
     /// The flag says whether another mouse button was down when it was pressed (a drag).

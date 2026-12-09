@@ -363,3 +363,37 @@ fn the_buttons_wait_while_a_context_menu_is_open() {
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "with the menu closed Forward steps again");
 }
+
+/// A press in the input of a hidden logic-only tick (the window minimized) is dropped, as a key
+/// pressed then is: the photo does not jump on the next visible frame, with no press in it. A
+/// press after that steps as usual (review of #3324).
+#[test]
+fn a_press_in_a_hidden_tick_does_not_step_later() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let (first, second) = (ids[2], ids[3]);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.fonts_ready, "the shortcut pass runs");
+    assert_eq!(h.app.session.active(), Some(first));
+    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    // the host's hidden tick: its input goes through the hook and `logic`, no UI pass follows
+    let events = [true, false]
+        .map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Extra2, pressed, modifiers: Default::default() })
+        .to_vec();
+    let mut raw = crate::headless::HeadlessView::raw_input(egui::vec2(1200.0, 800.0), 1.0, h.time(), events);
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    let ctx = h.view.ctx.clone();
+    h.app.raw_input_hook(&ctx, &mut raw);
+    let app = &mut h.app;
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first), "the hidden tick's press does not step on the next visible frame");
+    press(&mut h, egui::PointerButton::Extra2);
+    assert_eq!(h.app.session.active(), Some(second), "a press in a visible frame steps");
+}
