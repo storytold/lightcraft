@@ -49,6 +49,60 @@ fn ids_json(ids: &[PhotoId]) -> Vec<u64> {
     ids.iter().map(|i| i.0).collect()
 }
 
+#[test]
+fn a_built_thumbnail_serves_smaller_cells_without_the_original() {
+    let (mut s, root, ids) = library("thumb-smaller", 1);
+    let id = ids[0];
+    let r = s.execute("library.buildPreviews", &json!({"ids": [id.0], "size": "thumbnail", "wait": true})).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    drop(s);
+    std::fs::remove_file(root.join("shoot/p00.png")).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    let result = s.thumb_job(id, 128).unwrap().run();
+    let image = result.rendered.expect("the thumbnail is available without the photo's file").image;
+    assert!(image.width <= 128 && image.width > image.height);
+    assert!(result.loaded.is_none(), "the source was not decoded again");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// wanikhawar on #4923: the imported photos' thumbnail build follows the Library row's switch, as the
+/// whole view's build does: switched off, the running build stops, and photos imported while it
+/// is off are not built later when it is switched back on.
+#[test]
+fn switching_off_background_preparation_stops_the_imported_thumbnail_build() {
+    let (mut s, root, ids) = library("prep-import-off", 3);
+    let mode = crate::prep::Mode::Library;
+    let on = s.prep_settings();
+    let mut off = on;
+    off.library.previews = false;
+    // the build's lanes wait at their foreground check until released below
+    let hold = crate::prep::TestHold::new();
+    s.prepare_imported_thumbnails(&ids_json(&ids));
+    s.prep_tick(mode, None, false);
+    let b = s.preview_build.clone().expect("the imported photos' thumbnails are built with no photo opened");
+    assert!(b.running());
+    s.set_prep_settings(off, true).unwrap();
+    s.prep_tick(mode, None, false);
+    let stopped = b.cancel.load(Ordering::Relaxed);
+    drop(hold);
+    assert!(stopped, "switched off: the imported photos' build is stopped");
+    assert!(wait_finished(&b), "a cancelled build stops");
+
+    s.prepare_imported_thumbnails(&ids_json(&ids));
+    s.prep_tick(mode, None, false);
+    s.set_prep_settings(on, true).unwrap();
+    s.prep_tick(mode, None, false);
+    assert!(
+        s.preview_build.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &b)),
+        "photos imported while it was off are not built once it is back on"
+    );
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// FredApps on #3077: building previews (asked for, and the background preparation while culling)
 /// writes only into the library's own cache, never next to the photos: the shoot folder holds the
 /// same files afterwards, byte for byte.

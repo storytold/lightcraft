@@ -213,6 +213,10 @@ pub struct PrepState {
     pub library: Option<PrepSettings>,
     /// The background build this preparation started.
     build: Option<Arc<PreviewBuild>>,
+    /// Photos a desktop import added whose thumbnails are still to be built, and the build making them:
+    /// both follow the Library row's switch, as the whole view's build does.
+    imported: Vec<u64>,
+    import_build: Option<Arc<PreviewBuild>>,
     /// The view (its signature) whose build was started, or that the user stopped.
     started_for: Option<u64>,
     declined_for: Option<u64>,
@@ -364,9 +368,59 @@ impl Session {
         self.prep.settings()
     }
 
+    /// Prepare the grid and filmstrip for the photos committed by a desktop import: their
+    /// thumbnails are built in the background by [`Self::prep_tick`], once no other build runs, while
+    /// the Library row's background preparation stays on.
+    pub fn prepare_imported_thumbnails(&mut self, imported: &[u64]) {
+        if cfg!(target_arch = "wasm32") || self.library.as_ref().is_none_or(|l| !l.on_disk) {
+            return;
+        }
+        self.prep.imported.extend_from_slice(imported);
+    }
+
+    /// The imported photos' thumbnail build ([`Self::prepare_imported_thumbnails`]): started when no
+    /// other build runs, stopped (and the photos left to be built forgotten) when switched off.
+    fn tick_imported(&mut self) {
+        let want = self.prep.settings().library;
+        let wanted = want.previews && want.scope != Scope::OnScreen && self.library.as_ref().is_some_and(|l| l.on_disk);
+        if let Some(b) = self.prep.import_build.clone() {
+            if b.running() {
+                if !wanted {
+                    b.cancel.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            self.prep.import_build = None;
+        }
+        if !wanted {
+            self.prep.imported.clear();
+            return;
+        }
+        let busy = self.preview_build.as_ref().is_some_and(|b| b.running()) || self.activity.lane_waiting(crate::activity::Lane::Previews);
+        if self.prep.imported.is_empty() || busy {
+            return;
+        }
+        let ids: Vec<u64> = std::mem::take(&mut self.prep.imported)
+            .into_iter()
+            .filter(|id| {
+                let id = PhotoId(*id);
+                self.catalog.photo(id).is_some_and(|p| !p.deleted && !p.is_video()) && (want.scope != Scope::Marked || marked(self, id))
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        // (not started: the photos are built when the grid shows them, as before)
+        match self.execute("library.buildPreviews", &json!({"ids": ids, "size": "thumbnail", "background": true})) {
+            Ok(_) => self.prep.import_build = self.preview_build.clone(),
+            Err(e) => log::info!("background preparation: imported thumbnails: {e}"),
+        }
+    }
+
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
+        self.tick_imported();
         let settings = self.prep.settings();
         let want = settings.mode(mode);
         // the whole view's build follows its own row (Culling, or Library also while editing): its
