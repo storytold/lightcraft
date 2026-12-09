@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use lightcraft_catalog::PhotoId;
+
 use crate::headless::Headless;
 use crate::state::{Dialog, ViewMode};
 use crate::{LightcraftApp, Services};
@@ -11,9 +13,34 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+/// The demo session in a `size` window, in Loupe (`ui` adds to the `ui.set` request) with its third
+/// photo active, and the visible photos.
+fn detail_on_third(size: [f32; 2], ui: serde_json::Value) -> (Headless, Vec<PhotoId>) {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, size, 1.0);
+    let ids = h.app.session.visible_cloned();
+    let first = ids[2];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let mut set = json!({"view": "detail"});
+    if let (Some(set), Some(ui)) = (set.as_object_mut(), ui.as_object()) {
+        set.extend(ui.clone());
+    }
+    let r = h.request("ui.set", set, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(first)));
+    (h, ids)
+}
+
+/// The middle of the photo in the loupe.
+fn photo_center(h: &Headless) -> egui::Pos2 {
+    h.app.canvas_rect.expect("the photo is on screen").center()
+}
+
 /// Press and release one mouse button over the photo, with real egui pointer events.
 fn press(h: &mut Headless, button: egui::PointerButton) {
-    let pos = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let pos = photo_center(h);
     h.app.synthetic.push(egui::Event::PointerMoved(pos));
     h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers: Default::default() });
     h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers: Default::default() });
@@ -24,16 +51,8 @@ fn press(h: &mut Headless, button: egui::PointerButton) {
 /// dialog keeps them, as it keeps the keys.
 #[test]
 fn mouse_back_and_forward_buttons_step_through_the_photos() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(first)));
 
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "Forward shows the next photo");
@@ -52,16 +71,8 @@ fn mouse_back_and_forward_buttons_step_through_the_photos() {
 /// the case really was in force when the button was pressed (issue #3303).
 #[test]
 fn whatever_keeps_the_arrow_keys_keeps_the_buttons() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let first = ids[2];
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first));
     // with nothing in the way Forward steps on and Back comes back, so each case below starts on `first`
     let steps_again = |h: &mut Headless, case: &str| {
         press(h, egui::PointerButton::Extra2);
@@ -129,16 +140,9 @@ fn whatever_keeps_the_arrow_keys_keeps_the_buttons() {
 /// (issue #3303).
 #[test]
 fn presses_in_one_frame_step_once_each_in_order() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
-    let (first, third) = (ids[2], ids[4]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    let pos = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
+    let third = ids[4];
+    let pos = photo_center(&h);
     // the host's input for one frame, as a real host hands it over (`synthetic` would spread the
     // presses over several frames)
     let one_frame = |h: &mut Headless, buttons: &[egui::PointerButton]| {
@@ -164,7 +168,7 @@ fn presses_in_one_frame_step_once_each_in_order() {
 }
 
 /// The develop settings of photo `id`.
-fn develop(h: &Headless, id: lightcraft_catalog::PhotoId) -> lightcraft_develop::DevelopSettings {
+fn develop(h: &Headless, id: PhotoId) -> lightcraft_develop::DevelopSettings {
     (*h.app.session.develop_of(id).unwrap_or_default()).clone()
 }
 
@@ -173,15 +177,8 @@ fn develop(h: &Headless, id: lightcraft_catalog::PhotoId) -> lightcraft_develop:
 /// to the pointer, on the photo navigation switches to (issue #3303).
 #[test]
 fn forward_over_a_slider_changes_no_develop_setting() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+    let (mut h, ids) = detail_on_third([1400.0, 1000.0], json!({"right": "edit"}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
     let track = h.app.widgets.iter().rev().find(|(w, _)| w == "slider:light.exposure").map(|(_, r)| *r).expect("the Exposure slider is on screen");
     // well right of the slider's middle (0 EV): a drag the slider took would set about +3 EV
     let at = egui::pos2(track.left() + track.width() * 0.8, track.center().y);
@@ -202,17 +199,9 @@ fn forward_over_a_slider_changes_no_develop_setting() {
 /// Back / Forward pressed while a slider is being dragged do nothing: stepping to another photo mid-drag would
 /// hand the rest of the drag to that photo (review of #3324). Once the drag ends they step again.
 #[test]
-fn the_buttons_wait_for_a_slider_drag_to_end() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+fn the_buttons_do_nothing_during_a_slider_drag() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first));
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
     let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     // the drag: pressed on the slider and moving
@@ -237,7 +226,7 @@ fn the_buttons_wait_for_a_slider_drag_to_end() {
 /// A Back / Forward press that comes in the same host frame as the end of a slider drag, before the release, still
 /// counts as mid-drag: the photo stays (review of #3324). A later press steps again.
 #[test]
-fn a_press_before_the_drag_ends_in_the_same_frame_waits() {
+fn a_press_before_the_drag_ends_in_the_same_frame_does_nothing() {
     press_in_the_frame_the_drag_ends(false);
 }
 
@@ -245,7 +234,7 @@ fn a_press_before_the_drag_ends_in_the_same_frame_waits() {
 /// keeps the button down through `PointerGone` (the slider goes on dragging outside), so Forward
 /// pressed after the pointer is back is still mid-drag.
 #[test]
-fn a_press_after_the_pointer_left_and_came_back_mid_drag_waits() {
+fn a_press_after_the_pointer_left_and_came_back_mid_drag_does_nothing() {
     press_in_the_frame_the_drag_ends(true);
 }
 
@@ -253,16 +242,8 @@ fn a_press_after_the_pointer_left_and_came_back_mid_drag_waits() {
 /// first when `leave`), press and let go Forward, and let go of the slider: the photo stays, and a
 /// later Forward steps.
 fn press_in_the_frame_the_drag_ends(leave: bool) {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first));
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
     let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, at, true)]);
@@ -290,18 +271,10 @@ fn press_in_the_frame_the_drag_ends(leave: bool) {
 /// the zoomed photo), Forward keeps the photo, also when the middle release comes after it in the
 /// same host frame. Once the middle button is up, Forward steps again (review of #3324).
 #[test]
-fn the_buttons_wait_for_a_middle_button_drag_to_end() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+fn the_buttons_do_nothing_during_a_middle_button_drag() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first));
-    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let at = photo_center(&h);
     let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)]);
     h.settle(SETTLE);
@@ -332,18 +305,11 @@ fn menu_open(h: &Headless) -> bool {
 /// While a photo's context menu is open, Back / Forward keep the photo: the menu's actions are for
 /// the photo it was opened on. Once the menu is closed, Forward steps again (review of #3324).
 #[test]
-fn the_buttons_wait_while_a_context_menu_is_open() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+fn the_buttons_do_nothing_while_a_context_menu_is_open() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
     // right-click the photo in the loupe
-    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let at = photo_center(&h);
     h.app.synthetic.push(egui::Event::PointerMoved(at));
     for pressed in [true, false] {
         h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
@@ -370,23 +336,16 @@ fn the_buttons_wait_while_a_context_menu_is_open() {
     assert_eq!(h.app.session.active(), Some(second), "with the menu closed Forward steps again");
 }
 
-/// A press in the input of a hidden logic-only tick (the window minimized) is dropped, as a key
-/// pressed then is: the photo does not jump on the next visible frame, with no press in it. A
-/// press after that steps as usual (review of #3324).
+/// A press in the input of a hidden logic-only tick (the window minimized) is dropped: the photo
+/// does not jump on the next visible frame, with no press in it. A press after that steps as usual
+/// (review of #3324).
 #[test]
 fn a_press_in_a_hidden_tick_does_not_step_later() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
     assert!(h.app.fonts_ready, "the shortcut pass runs");
     assert_eq!(h.app.session.active(), Some(first));
-    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let at = photo_center(&h);
     // the host's hidden tick: its input goes through the hook and `logic`, no UI pass follows
     let events = [true, false]
         .map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Extra2, pressed, modifiers: Default::default() })
@@ -408,19 +367,11 @@ fn a_press_in_a_hidden_tick_does_not_step_later() {
 /// can take the drag's release before the app ends the drag, in that frame's UI pass after the
 /// shortcuts). Once nothing is carried, Forward steps again (review of #3324).
 #[test]
-fn the_buttons_wait_while_photos_are_carried() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    let ids = h.app.session.visible_cloned();
+fn the_buttons_do_nothing_while_photos_are_carried() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
     let (first, second) = (ids[2], ids[3]);
-    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let r = h.request("ui.set", json!({"view": "detail"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert_eq!(h.app.session.active(), Some(first));
     h.app.ui.dragging_photos = Some(vec![first.0]);
-    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let at = photo_center(&h);
     h.events.extend([true, false].map(|pressed| egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Extra2,
