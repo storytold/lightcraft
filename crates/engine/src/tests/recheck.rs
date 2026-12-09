@@ -47,6 +47,7 @@ fn library(name: &str) -> Lib {
         height: p.height,
         file_size: p.file_size,
         content_hash: p.content_hash.clone(),
+        sha256: None,
         preview_only: p.preview_only.clone(),
         preview_checked: OTHER.into(),
     })

@@ -69,6 +69,7 @@
 //! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
 //! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
+//! | 16 | A photo's content is known by its SHA-256 (#5232) | `Photo.sha256` (a photo may have it and no `content_hash`), `Op::SetContent.sha256`, `Op::SetHashes` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -99,8 +100,9 @@
 //!   later snapshot (compaction, or closing), which first keeps the files as they were at open
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
-//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
+//!   Until the new snapshot is written, ops carrying a denoiser pin or a photo's SHA-256 use a
+//!   journal tag older builds refuse. Otherwise they would accept the op and silently drop the
+//!   new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -122,7 +124,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -319,11 +321,33 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// A log-only tag for a change whose snapshot does not yet protect a field it carries: a denoiser
+/// pin (builds before v15 would drop it), or a photo's SHA-256 (builds before v16 would; they read
+/// `pinnedDenoise`, so a change with both takes the newer tag).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
     PinnedDenoise { change: T },
+    ContentSha256 { change: T },
+}
+
+impl<T> ProtectedOp<T> {
+    fn into_change(self) -> T {
+        match self {
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::ContentSha256 { change } => change,
+        }
+    }
+}
+
+fn has_sha256(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.sha256.is_some(),
+        Op::SetContent { sha256, .. } => sha256.is_some(),
+        // (an older build does not know the op at all)
+        Op::SetHashes { .. } => true,
+        Op::Batch { ops } => ops.iter().any(has_sha256),
+        _ => false,
+    }
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -369,7 +393,7 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(ProtectedOp::into_change)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -1025,7 +1049,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+            let line = if self.behind.is_some() && has_sha256(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::ContentSha256 { change: op }).unwrap_or_default())
+            } else if self.behind.is_some() && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)

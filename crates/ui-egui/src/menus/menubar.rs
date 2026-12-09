@@ -139,6 +139,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.restoreLibrary",
             "file.findMissing",
             "library.compact",
+            "library.upgradeContentHashes",
             "---",
             "dialog.newAlbum",
             "dialog.newFolder",

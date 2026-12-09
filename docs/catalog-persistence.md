@@ -55,3 +55,69 @@ the place of `catalog.log` like any kept log (the older version reads it up to t
 before), beside the kept snapshot when there is one. The older version opens the library as it was when it was upgraded (where the upgrade came
 from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
 back either); changes made since, in the newer version, are in the files that were moved away.
+
+## A photo's content: its SHA-256
+
+A photo's content is known by `sha256`: the SHA-256 of its original file's bytes, as 64 lowercase hex digits, which
+any tool can compute (issue #5232). It says whether two photos, or a photo and a file, are the same content (import
+duplicates, Find Missing Photos, Update Folder Location, Synchronize Folder, Reload from Disk, merge reuse), and
+everything made from the file is named after it (`media::content_key`): cached thumbnails and renders, Smart
+Previews, AI Denoise pictures, AI Defringe corrections.
+
+`content_hash` is what came before: a 128-bit SipHash of the same bytes. A photo catalogued by an older version has
+it, and what was made from its file is named after it. No new photo gets one. The rules while a library has both
+kinds:
+
+- **Names.** A photo that still has `content_hash` is named after it, whether or not it has a `sha256` too; a photo
+  without one is named after its `sha256`. So nothing is made again for an old photo because of the upgrade.
+- **Comparing.** Two contents are the same by `sha256` where both have one, else by `content_hash` where both have
+  that, else not: the two kinds are never compared with each other.
+- **Files that come in.** While any photo of the library is known by `content_hash` alone
+  (`Catalog::on_older_hash`, a maintained count), a file read for an import, a scan or a reload has its older hash
+  taken too, in the read that takes its SHA-256, so that it is matched with those photos. It is not stored for a
+  new photo. Once no such photo is left, only the SHA-256 is computed. A library with originals that can never be
+  read again stays in this mode; it costs the second hash on every incoming file (about 14 ms per 46 MB on an
+  Apple M4 Pro, where SHA-256 alone takes about 24 ms).
+- **A file whose content changed** (Reload from Disk, a relink to another file, Convert to DNG) gives its photo the
+  new content's `sha256` and no `content_hash`.
+
+### Upgrading a library made by an older version
+
+Nothing is hashed, renamed or made again when the library opens. Its photos are upgraded one by one by a background
+job at low priority (activity kind `contentHashes`; the app starts it once per library opening), and
+`library.upgradeContentHashes {wait?, ids?}` does the same now and reports
+`{upgraded, alreadyDone, skipped: [{id, reason}], remaining}`. `library.info` has the number of photos left as
+`onOlderContentHash`. The command is File ▸ Upgrade Content Hashes in the app. Quitting does not ask about the job
+(it loses nothing: `activity::GOES_ON_LATER`). Stopped with its ✕, it stays stopped on that computer, by an empty
+file `sha256-upgrade-stopped.<computer name>` beside the catalog, until the command is run. Upgrading a photo
+(`crates/engine/src/content_hashes.rs`):
+
+1. Its file is read once, taking both hashes. The `sha256` is stored only when the SipHash and the size are the
+   ones on record: a file edited since is another content, and the photo stays as it is (`changed`; it is listed in
+   `sha256-skipped.bin` beside the catalog so it is not read at every opening, and Reload from Disk takes the new
+   content). A file that is gone (`missing`), on a disk that isn't connected (`offline`), kept online only by a
+   cloud client (`notLocal`) or unreadable is not opened or not used, and looked at again next time. A SHA-256 is
+   never guessed.
+2. `sha256` is recorded beside `content_hash` (`Op::SetHashes`) and the log is flushed to disk.
+3. What the photo has gets the name made from the SHA-256 too, beside the old one: its Smart Preview a hard link (a
+   copy on a disk without them), its AI Denoise picture and AI Defringe correction a copy whose header says the new
+   key. Nothing is decoded or rendered.
+4. `content_hash` is cleared (`Op::SetHashes`) and the log is flushed again. From here the photo is named after its
+   `sha256`.
+5. The old names are removed (unless another photo still on `content_hash` has the same content) and the photo's
+   grid thumbnails in the disk cache are renamed.
+
+Stopped anywhere, by a crash too, every name the catalog asks for exists: the old ones before step 4, the new ones
+after it. A photo left with both hashes is taken up at step 3 by the next run without reading its file. What a crash
+between 4 and 5 can cost is the old names of that batch left behind (disk space, until the caches are cleared) and
+that batch's thumbnails, which are rendered when next shown. Not renamed, and made again when next wanted: full-size
+view renders in the disk cache, AI Denoise pictures made with a model other than the one the photo's settings resolve
+to now, and what is only held in memory (decoded sources, AI masks, a face scan in flight). The ops are bookkeeping:
+no undo step and no sidecar write.
+
+Both fields and `Op::SetHashes` came with catalog format 16. An older version refuses a format 16 library, so it
+cannot drop `sha256` or see a photo without `content_hash`. Going back to the older version by putting the kept
+`catalog.snap.v15-*` file back, as described above, opens the catalog as it was before the upgrade: its photos have
+their `content_hash` again, but what was renamed for the photos upgraded since is not found under the old names, so
+the older version makes their thumbnails, Smart Previews and AI results again as it needs them (the originals and
+edits are untouched).

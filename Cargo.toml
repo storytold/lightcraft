@@ -89,7 +89,7 @@ lightcraft-testkit = { path = "crates/testkit" }
 
 # foundation
 thiserror = "2"
-sha2 = "0.10"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 log = "0.4"

@@ -151,6 +151,28 @@ fn disk_cache_overwrite_accounts_for_replaced_jpeg_only_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture given another key is found under it without being rendered or written again; kept under the old key
+/// too when asked, gone from it otherwise; and the cache's size is what is on disk.
+#[test]
+fn disk_cache_gives_a_picture_another_key() {
+    let dir = temp_dir("rename");
+    let cache = DiskCache::new(&dir, 1 << 20);
+    let [a, b, c, d] = [b"rename-a", b"rename-b", b"rename-c", b"rename-d"].map(|k| hash_bytes(k));
+    cache.put(a, &gradient(80, 60, 4));
+    let (one, writes) = (cache.size(), cache.writes.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(cache.rename(a, b, true));
+    assert!(cache.get(a).is_some() && cache.get(b).is_some());
+    assert_eq!(cache.size(), 2 * one);
+    assert!(cache.rename(a, c, false));
+    assert!(cache.get(a).is_none() && cache.dims(c) == Some((80, 60)));
+    assert_eq!(cache.size(), 2 * one);
+    assert!(!cache.rename(a, d, false), "nothing is there under the old key any more");
+    assert!(cache.get(d).is_none());
+    assert_eq!(cache.writes.load(std::sync::atomic::Ordering::Relaxed), writes, "nothing was encoded again");
+    cache.clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn preview_cache_memory_then_disk() {
     let dir = temp_dir("pc");

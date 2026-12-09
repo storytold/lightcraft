@@ -152,7 +152,8 @@ fn a_browsed_file_replaced_since_is_read_again_before_it_joins_the_library() {
     s.execute("library.import", &json!({"paths": [b]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [a], "local": true})).unwrap();
     let id = r["imported"][0].as_u64().unwrap();
-    let old = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().content_hash.clone();
+    let old = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().sha256.clone();
+    assert!(old.is_some());
     let scan = s.execute("library.importPreview", &json!({"paths": [a]})).unwrap();
     assert_eq!(scan["candidates"][0]["duplicate"], "content", "the file is what was browsed, and the library has its bytes: {scan}");
     write_png_sized(&a, 9, 64, 40);
@@ -166,7 +167,7 @@ fn a_browsed_file_replaced_since_is_read_again_before_it_joins_the_library() {
     let p = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
     assert!(!p.local, "it is in the library now");
     assert_eq!((p.width, p.height, p.file_size), (64, 40, std::fs::metadata(&a).unwrap().len()), "the record describes the file it has now");
-    assert_ne!(p.content_hash, old, "and holds its content, not the old file's");
+    assert_ne!(p.sha256, old, "and holds its content, not the old file's");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -492,7 +493,7 @@ fn recursive_import_with_duplicates() {
     assert_eq!(r["duplicates"][0]["reason"], "content");
     assert_eq!(ids(&r, "failed"), 1, "{r}");
     assert_eq!(s.catalog.len(), 3);
-    assert!(s.catalog.photos().all(|p| p.content_hash.as_ref().is_some_and(|h| h.len() == 32) && p.width == 48));
+    assert!(s.catalog.photos().all(|p| p.sha256.as_deref().is_some_and(lightcraft_catalog::is_sha256) && p.width == 48));
 
     // importing again: everything is a duplicate (by path), one undo step for the first import
     let r2 = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
@@ -3935,7 +3936,7 @@ fn a_heic_is_dated_by_its_exif_and_not_by_the_file() {
     let path = src.join("IMG_0002.HEIC");
     std::fs::write(&path, &bytes).unwrap();
     // The probe reads the metadata in every build; only decoding the picture needs the feature.
-    let info = crate::files::probe_bytes("IMG_0002.HEIC", &bytes);
+    let info = crate::files::probe_bytes("IMG_0002.HEIC", &bytes, true);
     if lightcraft_codecs::Format::Heif.can_decode() {
         let info = info.unwrap();
         assert_eq!(info.captured.as_deref(), Some("2026-10-18T13:00:00-05:00"));
@@ -4574,14 +4575,14 @@ fn heic_exif_orientation_does_not_rotate_the_picture_twice() {
         if lightcraft_codecs::Format::Heif.can_decode() {
             let header = lightcraft_codecs::read_header(&bytes).unwrap();
             assert_eq!((header.width, header.height, header.orientation), (size.0, size.1, 1));
-            let info = crate::files::probe_bytes("rotated.HEIC", &bytes).unwrap();
+            let info = crate::files::probe_bytes("rotated.HEIC", &bytes, true).unwrap();
             assert_eq!((info.width, info.height), size);
             let (image, _) = crate::files::load_bytes(&bytes, 96).unwrap();
             let (without_exif, _) = crate::files::load_bytes(&plain, 96).unwrap();
             assert_eq!((image.width, image.height), (size.0 as usize, size.1 as usize));
             assert_eq!(image.data, without_exif.data, "Exif must not turn the decoded pixels again");
         } else {
-            assert!(crate::files::probe_bytes("rotated.HEIC", &bytes).unwrap_err().contains("isn't included in this build"));
+            assert!(crate::files::probe_bytes("rotated.HEIC", &bytes, true).unwrap_err().contains("isn't included in this build"));
             assert!(crate::files::load_bytes(&bytes, 96).unwrap_err().contains("isn't included in this build"));
         }
     }

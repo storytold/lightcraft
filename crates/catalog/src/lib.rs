@@ -229,6 +229,9 @@ pub enum Op {
         file_size: u64,
         #[serde(default)]
         content_hash: Option<String>,
+        /// The file's SHA-256 ([`Photo::sha256`]); `None` = not known for this content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
         /// Why the file can only be shown from its embedded preview (see [`Photo::preview_only`]);
         /// `None` = its raw data decodes (or it isn't a raw).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +240,17 @@ pub enum Op {
         /// retained for supported ORF files so their withdrawal recheck runs only once.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
+    },
+    /// What a photo's file is known by ([`Photo::sha256`], [`Photo::content_hash`]), where the file itself did not
+    /// change: a photo catalogued before the SHA-256 was kept gets it once its file is read again, and gives up the
+    /// older hash once what was named after that is named after the SHA-256. Bookkeeping, not an edit: nothing drawn
+    /// from the file (thumbnails, previews, faces) is made again, unlike after [`Op::SetContent`].
+    SetHashes {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
@@ -933,19 +947,30 @@ impl Catalog {
 
     fn apply_inner(&mut self, op: Op) -> Result<Op> {
         // a photo that comes, goes, is deleted or restored, is imported from Local or gets other content can change
-        // whether the photos with its content have the same content as another one (`index::content_key`), when
+        // whether the photos with its content have the same content as another one (`index::content_keys`), when
         // anything asks
         let photo = match &op {
             Op::AddPhoto { photo } => Some(photo.id),
-            Op::RemovePhoto { id } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::SetContent { id, .. } => Some(*id),
+            Op::RemovePhoto { id } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::SetContent { id, .. } | Op::SetHashes { id, .. } => {
+                Some(*id)
+            }
             _ => None,
-        }
-        .filter(|_| self.follows_contents());
+        };
+        let older = photo.map(|id| (id, self.photos.get(&id).is_some_and(|p| p.on_older_hash())));
+        let photo = photo.filter(|_| self.follows_contents());
         let albums = matches!(op, Op::AddAlbum { .. } | Op::RemoveAlbum { .. } | Op::SetAlbumRules { .. });
-        let before = photo.and_then(|id| self.content_of(id));
+        let hashes = matches!(op, Op::SetHashes { .. });
+        let before = photo.map(|id| self.content_of(id));
         let inv = self.apply_op(op)?;
-        if let Some(id) = photo {
+        if let Some((id, was)) = older {
+            self.older_hash_changed(id, was);
+        }
+        if let (Some(id), Some(before)) = (photo, before) {
             let after = self.content_of(id);
+            if hashes && before != after {
+                // (a smart album that asks about contents counts again; nothing else reads the hashes)
+                self.changes.now = Aspects::ALL;
+            }
             self.content_moved(id, before, after);
         }
         if albums {
@@ -979,6 +1004,9 @@ impl Catalog {
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            // (nothing counts, matches or sorts by the hashes, but "has the same content as another photo", which
+            // `apply_inner` sees to)
+            Op::SetHashes { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1247,7 +1275,8 @@ impl Catalog {
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
-            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
+            Op::SetContent { id, width, height, file_size, content_hash, sha256, preview_only, preview_checked } => {
+                check_sha256(sha256.as_deref())?;
                 let p = self.photo_mut(id)?;
                 Op::SetContent {
                     id,
@@ -1255,8 +1284,18 @@ impl Catalog {
                     height: std::mem::replace(&mut p.height, height),
                     file_size: std::mem::replace(&mut p.file_size, file_size),
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
+                    sha256: std::mem::replace(&mut p.sha256, sha256),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
                     preview_checked: std::mem::replace(&mut p.preview_checked, preview_checked),
+                }
+            }
+            Op::SetHashes { id, content_hash, sha256 } => {
+                check_sha256(sha256.as_deref())?;
+                let p = self.photo_mut(id)?;
+                Op::SetHashes {
+                    id,
+                    content_hash: std::mem::replace(&mut p.content_hash, content_hash),
+                    sha256: std::mem::replace(&mut p.sha256, sha256),
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {
@@ -1566,6 +1605,18 @@ impl Catalog {
     }
 }
 
+/// A SHA-256 digest as the catalog keeps it: 64 lowercase hex digits ([`Photo::sha256`]).
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn check_sha256(sha256: Option<&str>) -> Result<()> {
+    match sha256 {
+        Some(s) if !is_sha256(s) => Err(CatalogError::Invalid("not a SHA-256 digest (64 lowercase hex digits)".into())),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `op` changes which albums a smart album tests: it adds or removes an album, or changes
 /// rules (alone or in a batch).
 fn changes_what_albums_test(op: &Op) -> bool {
@@ -1578,6 +1629,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetDeleted { .. }
         | Op::SetLocal { .. }
         | Op::SetContent { .. }
+        | Op::SetHashes { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetRating { .. }

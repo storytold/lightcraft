@@ -250,6 +250,42 @@ pub fn is_current(path: &Path, key: &str) -> bool {
     check().unwrap_or(false)
 }
 
+/// Copy the product at `from`, made from `key`, to `to` as the product made from `new_key`: the same strips under
+/// another header, written through a temporary file next to `to`. For a photo whose content is known by another
+/// name than when the product was made (the pixels are what they were). `Ok(false)`: `from` is not a product made
+/// from `key`, and nothing is written.
+pub fn copy_rekeyed(from: &Path, to: &Path, key: &str, new_key: &str) -> Result<bool, ProductError> {
+    let mut f = std::io::BufReader::new(std::fs::File::open(from)?);
+    let start = read_start(&mut f)?;
+    if start.header.key != key {
+        return Ok(false);
+    }
+    let header = serde_json::to_vec(&Header { key: new_key.to_string(), ..start.header }).map_err(|e| ProductError::Format(e.to_string()))?;
+    let tmp = to.with_extension("rekey.tmp");
+    let result = (|| -> Result<(), ProductError> {
+        let _ = std::fs::remove_file(&tmp);
+        let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        out.write_all(MAGIC)?;
+        out.write_all(&[VERSION, 0, 0, 0])?;
+        out.write_all(&(header.len() as u32).to_le_bytes())?;
+        out.write_all(&header)?;
+        // (the strip table, as it was read, then the strips)
+        for (len, sum) in &start.table {
+            out.write_all(&(*len as u32).to_le_bytes())?;
+            out.write_all(&sum.to_le_bytes())?;
+        }
+        std::io::copy(&mut f, &mut out)?;
+        out.flush()?;
+        drop(out);
+        std::fs::rename(&tmp, to)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map(|()| true)
+}
+
 /// A rectangle of a product, in the product's pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -495,6 +531,24 @@ mod tests {
         assert_eq!(from_f16(to_f16(1e10)), 65504.0);
         assert_eq!(to_f16(f32::NAN), 0);
         assert_eq!(from_f16(to_f16(f32::NEG_INFINITY)), -65504.0);
+    }
+
+    /// A product copied for another key is the same picture under that key; a file made from another key than the
+    /// one asked about is left alone and gives nothing.
+    #[test]
+    fn a_product_copied_for_another_key_is_the_same_picture() {
+        let img = picture(40, 300);
+        let (from, to, other) = (temp("rekey-from"), temp("rekey-to"), temp("rekey-other"));
+        write(&from, &img, "the key it was made from").unwrap();
+        assert!(copy_rekeyed(&from, &to, "the key it was made from", "k2").unwrap());
+        assert!(is_current(&to, "k2") && !is_current(&to, "the key it was made from"));
+        assert_eq!(read(&to, "k2", 1).unwrap().data, read(&from, "the key it was made from", 1).unwrap().data);
+        assert!(is_current(&from, "the key it was made from"), "the product copied is as it was");
+        assert!(!copy_rekeyed(&from, &other, "not its key", "k3").unwrap());
+        assert!(!other.exists());
+        for p in [from, to] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

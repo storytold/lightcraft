@@ -466,14 +466,17 @@ impl Session {
     /// apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
-        let output_hash = lightcraft_preview::hash_bytes(&out.dng).to_string();
+        // (the older hash too while the library has photos known by nothing else: an earlier merge may be one)
+        let output = lightcraft_preview::content_id(&out.dng, self.older_hash_wanted());
+        let output_hash = output.legacy.map(|h| h.to_string());
+        let output_id = crate::content::Id::new(output_hash.as_deref(), Some(&output.sha256));
         // Import deduplicates by content. Reuse an existing merge only while its live source has
         // matching bytes; stale, missing or deleted rows fail before another file is published.
         let candidates: Vec<(PhotoId, String, bool)> = self
             .catalog
             .photos()
             .filter_map(|p| {
-                if p.content_hash.as_deref() != Some(output_hash.as_str()) {
+                if !crate::content::Id::of(p).same(output_id) {
                     return None;
                 }
                 let Source::File { path } = &p.source else { return None };
@@ -490,7 +493,7 @@ impl Session {
                     Some(read) => read(path).ok(),
                     None => std::fs::read(path).ok(),
                 };
-                bytes.is_some_and(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string() == output_hash)
+                bytes.is_some_and(|bytes| lightcraft_preview::content_id(&bytes, false).sha256 == output.sha256)
             })
             .cloned();
         let (id, path, reused) = if let Some((id, path, _)) = valid_existing {

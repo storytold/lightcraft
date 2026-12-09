@@ -205,6 +205,7 @@ fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
             height: 4000,
             file_size: 99,
             content_hash: Some("changed".into()),
+            sha256: None,
             preview_only: None,
             preview_checked: String::new(),
         })
@@ -1852,7 +1853,7 @@ fn curve_input_relink_retries_current_file_with_retained_content_hash() {
     let mut session = Session::new().with_fs();
     let imported = session.execute("library.import", &serde_json::json!({"paths": [original]})).unwrap();
     let id = PhotoId(imported["imported"][0].as_u64().unwrap());
-    let hash = session.catalog.photo(id).unwrap().content_hash.clone();
+    let hash = session.catalog.photo(id).unwrap().sha256.clone();
     assert!(hash.is_some(), "the real file probe must record content identity");
     std::fs::rename(&original, &replacement).unwrap();
 
@@ -1885,7 +1886,7 @@ fn curve_input_relink_retries_current_file_with_retained_content_hash() {
 
     app.session.execute("photo.relink", &serde_json::json!({"id": id.0, "path": replacement})).unwrap();
     app.renderer.poll(&ctx, &mut app.session);
-    assert_eq!(app.session.catalog.photo(id).unwrap().content_hash, hash);
+    assert_eq!(app.session.catalog.photo(id).unwrap().sha256, hash);
     let incoming = app.session.thumb_job(id, 256).unwrap();
     assert_eq!(incoming.key, old.key, "same content retains the render key");
     assert_eq!(incoming.source_key, old.source_key);

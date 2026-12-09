@@ -53,6 +53,8 @@ pub fn stale(cat: &Catalog, all: bool) -> Vec<Stale> {
 /// The session's file probe, to [`probe`] with on a worker thread; `None` when the session has no
 /// file access (a demo or browser session), where nothing can be rechecked.
 pub fn file_probe(s: &Session) -> Option<FileProbe> {
+    // (the older hash is taken with the SHA-256 while the library has photos known by it alone)
+    s.older_hash_wanted();
     s.media.file_probe.clone()
 }
 
@@ -91,6 +93,8 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
         }
         let first = out.updated.len();
         crate::cmd::convert::reload_ops(&s.catalog, item.id, &info, &mut ops, &mut out.updated);
+        // (not among `updated`: a photo that only gets its file's SHA-256 put on record did not change)
+        crate::cmd::convert::digest_ops(&s.catalog, item.id, &info, &mut ops);
         if info.preview_only.is_none() {
             out.cleared.extend(out.updated[first..].iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some())));
         }

@@ -44,8 +44,11 @@ pub struct ImportJob {
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
     /// it was browsed ([`super::files::browsed_files_changed`])
     local_sizes: HashMap<String, u64>,
-    /// content hash → the photo that has it (`None`: a file earlier in this import)
-    pub(super) by_hash: HashMap<String, Option<PhotoId>>,
+    /// content → the photo that has it (`None`: a file earlier in this import): by its hash, and not the content of
+    /// a file whose SHA-256 says it is another one (issue #5232)
+    pub(super) by_hash: crate::content::Known<Option<PhotoId>>,
+    /// path → the SHA-256 on record for a browsed (Local) file, where there is one
+    local_digests: HashMap<String, String>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
@@ -84,6 +87,9 @@ pub(super) enum PreparedItem {
         existing: Option<PhotoId>,
         reason: &'static str,
         hash: Option<String>,
+        /// The file's SHA-256, when it was read (`hash` is then its older hash, taken only for a library that
+        /// still has photos known by that alone).
+        sha256: Option<String>,
         /// What the file itself says, when it was read ([`Duplicate::file`]).
         file: Option<Box<FileFacts>>,
     },
@@ -129,14 +135,12 @@ impl Prepared {
     /// Preparation may have run while another import added the same path or content.
     pub fn revalidate_add(&mut self, s: &Session) {
         let mut paths = HashMap::new();
-        let mut hashes = HashMap::new();
+        let mut contents = crate::content::Known::default();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
+            contents.insert(crate::content::Id::of(photo), photo.id);
         }
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
@@ -146,7 +150,7 @@ impl Prepared {
             };
             let ReadyFile { path, stored, info, sidecar, placed, backup } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
-            let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
+            let existing_hash = contents.get(crate::content::Id::of_file(&info));
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
                     crate::import_move::rollback(placed);
@@ -156,6 +160,7 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
+                    sha256: info.sha256,
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
                 });
             } else {
@@ -245,8 +250,13 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
-            by_hash: HashMap::new(),
-            probe: s.media.file_probe.clone(),
+            by_hash: Default::default(),
+            local_digests: HashMap::new(),
+            probe: {
+                // (the older hash is taken with the SHA-256 while the library has photos known by it alone)
+                s.older_hash_wanted();
+                s.media.file_probe.clone()
+            },
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
@@ -328,13 +338,14 @@ impl ImportJob {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
                 if p.local {
                     self.local_sizes.insert(path.clone(), p.file_size);
+                    if let Some(sha256) = &p.sha256 {
+                        self.local_digests.insert(path.clone(), sha256.clone());
+                    }
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
-            if !p.local
-                && let Some(h) = &p.content_hash
-            {
-                self.by_hash.insert(h.clone(), Some(p.id));
+            if !p.local {
+                self.by_hash.insert(crate::content::Id::of(p), Some(p.id));
             }
         }
         Some(library)
@@ -367,7 +378,7 @@ impl ImportJob {
                     }
                 },
                 Some((id, _, _)) => {
-                    out.items.push(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None, file: None });
+                    out.items.push(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None, sha256: None, file: None });
                     self.done.fetch_add(1, Relaxed);
                 }
                 None => todo.push(f),
@@ -380,11 +391,13 @@ impl ImportJob {
     fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>) -> PreparedItem {
         // a library photo with the same content comes first, and a file promoted earlier
         // (here or in a previous batch) counts as the library's from then on
-        if let Some(h) = &hash {
-            if let Some(existing) = self.by_hash.get(h) {
-                return PreparedItem::Duplicate { path: f, existing: *existing, reason: "content", hash, file: None };
+        let sha256 = self.local_digests.get(&f).cloned();
+        let content = crate::content::Id::new(hash.as_deref(), sha256.as_deref());
+        if content.is_known() {
+            if let Some(existing) = self.by_hash.get(content) {
+                return PreparedItem::Duplicate { path: f, existing, reason: "content", hash, sha256, file: None };
             }
-            self.by_hash.insert(h.clone(), Some(id));
+            self.by_hash.insert(content, Some(id));
         }
         // a file that was only browsed (Local) joins the library when it is imported for real
         self.by_path.insert(f, (id, false, hash));
@@ -443,7 +456,7 @@ impl ImportJob {
         let known: std::collections::HashSet<&str> = todo
             .iter()
             .zip(&probed)
-            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
+            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| self.by_hash.get(crate::content::Id::of_file(i)).is_some()))
             .map(|(f, _)| f.as_str())
             .collect();
         let mut found =
@@ -469,7 +482,7 @@ impl ImportJob {
             let found_sidecar = found.next().flatten();
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
             if !opts.local
-                && let Some(h) = &info.content_hash
+                && let Some(h) = pending_content(&info)
                 && plan.pending_hashes.contains(h)
             {
                 self.run_plan(&mut plan, &mut out, cancel);
@@ -479,16 +492,13 @@ impl ImportJob {
             }
             // same bytes as a library photo: skipped below, once its capture time is known (and,
             // when the import makes a record of it, once it is read as a file import reads it)
-            let duplicate_of =
-                info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
+            let duplicate_of = (!opts.local).then(|| self.by_hash.get(crate::content::Id::of_file(&info))).flatten();
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
                 && let Some(id) = changed.remove(&path)
             {
-                if let Some(h) = &info.content_hash {
-                    self.by_hash.insert(h.clone(), Some(id));
-                }
+                self.by_hash.insert(crate::content::Id::of_file(&info), Some(id));
                 self.by_path.insert(path, (id, false, info.content_hash.clone()));
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Promote(id, Some(Box::new(info)))));
@@ -544,13 +554,14 @@ impl ImportJob {
             if info.captured.is_none() {
                 info.captured = info.file_modified.clone();
             }
-            if let Some((hash, existing)) = duplicate_of {
+            if let Some(existing) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
                     existing,
                     reason: "content",
-                    hash: Some(hash),
+                    hash: info.content_hash,
+                    sha256: info.sha256,
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
                 }));
                 continue;
@@ -609,7 +620,7 @@ impl ImportJob {
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
-                    plan.pending_hashes.extend(info.content_hash.clone());
+                    plan.pending_hashes.extend(pending_content(&info).map(str::to_string));
                     plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
                     continue;
                 }
@@ -620,9 +631,7 @@ impl ImportJob {
                 }
                 _ => path.clone(),
             };
-            if let Some(h) = &info.content_hash {
-                self.by_hash.insert(h.clone(), None);
-            }
+            self.by_hash.insert(crate::content::Id::of_file(&info), None);
             self.done.fetch_add(1, Relaxed);
             // (a file already inside the destination or the library is added where it is: nothing was copied to back up)
             let backup = self
@@ -649,10 +658,8 @@ impl ImportJob {
                     None => continue,
                 },
             };
-            if let PreparedItem::Ready(r) = &item
-                && let Some(h) = &r.info.content_hash
-            {
-                self.by_hash.insert(h.clone(), None);
+            if let PreparedItem::Ready(r) = &item {
+                self.by_hash.insert(crate::content::Id::of_file(&r.info), None);
             }
             out.items.push(item);
         }
@@ -739,3 +746,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+
+/// What a file whose transfer is pending is known by among the files of one import (they are all read the same
+/// way): its SHA-256, or the older hash of a probe that takes no other.
+fn pending_content(info: &ProbeInfo) -> Option<&str> {
+    info.sha256.as_deref().or(info.content_hash.as_deref())
+}

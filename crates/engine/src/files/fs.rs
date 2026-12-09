@@ -81,9 +81,15 @@ pub fn fs_pair_loader() -> PairLoader {
 /// interactive loads (the loupe, exports) never wait — they are counted, so background work
 /// yields to them.
 pub fn fs_hooks() -> (FileLoader, FileProbe) {
+    fs_hooks_for(Default::default())
+}
+
+/// [`fs_hooks`] for a session: its probe takes a file's older hash too while `older_hash` is set
+/// ([`crate::media::MediaCache::older_hash`]).
+pub fn fs_hooks_for(older_hash: Arc<std::sync::atomic::AtomicBool>) -> (FileLoader, FileProbe) {
     let loader: FileLoader =
         Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec(bytes, max_edge, with)));
-    let probe: FileProbe = Arc::new(|path: &str| {
+    let probe: FileProbe = Arc::new(move |path: &str| {
         // one open, then everything from the open file: its size and modification time are not
         // round trips of their own (on a network share each of them is one)
         let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -91,7 +97,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
         let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
         let _permit = crate::memory::work_gate().acquire(len);
         let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
-        let mut info = probe_bytes(path, &bytes)?;
+        let mut info = probe_bytes(path, &bytes, older_hash.load(std::sync::atomic::Ordering::Relaxed))?;
         info.file_modified = meta.as_ref().and_then(modified_iso);
         Ok(info)
     });
@@ -129,7 +135,7 @@ impl crate::Session {
     /// Install the filesystem file hooks (desktop, CLI, MCP headless), and on macOS the Apple Photos
     /// runner ([`crate::apple_photos::osascript`]; installed, not run).
     pub fn with_fs(mut self) -> Self {
-        let (l, p) = fs_hooks();
+        let (l, p) = fs_hooks_for(self.media.older_hash.clone());
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
         self.media.file_probe = Some(p);

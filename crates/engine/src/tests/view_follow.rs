@@ -115,6 +115,7 @@ fn edit(s: &mut Session, dice: &mut Dice, ids: &mut Vec<PhotoId>, album: u64) {
                     height: p.height,
                     file_size: p.file_size,
                     content_hash,
+                    sha256: None,
                     preview_only: p.preview_only.clone(),
                     preview_checked: p.preview_checked.clone(),
                 };

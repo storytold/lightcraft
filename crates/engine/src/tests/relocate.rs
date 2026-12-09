@@ -630,6 +630,7 @@ fn forget_sizes_and_contents(s: &mut Session) {
             height: p.height,
             file_size: 0,
             content_hash: None,
+            sha256: None,
             preview_only: None,
             preview_checked: String::new(),
         })
@@ -892,8 +893,8 @@ fn looking_that_was_stopped_found_nothing_out() {
 #[test]
 fn a_files_content_read_in_pieces_is_the_content_import_recorded() {
     let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    let pieces = crate::cmd::missing::hash_reader(&bytes[..]).unwrap();
-    assert_eq!(pieces, lightcraft_preview::hash_bytes(&bytes).to_string());
+    let pieces = crate::cmd::missing::hash_reader(&bytes[..], true).unwrap();
+    assert_eq!(pieces, lightcraft_preview::content_id(&bytes, true));
 }
 
 // ── Third review: files shared below the two folders, and a browsed file that is another picture ─
@@ -961,4 +962,23 @@ fn a_relative_place_with_dot_dot_is_told_to_be_written_in_full() {
     let mut s = library(&dir);
     let e = refused(&mut s, json!({"folder": dir.path("trip"), "path": ".."}));
     assert!(e.contains("full path"), "{e}");
+}
+
+/// Issue #5232: where only its content tells whose a file at the new place is, the photo's SHA-256 on record decides:
+/// a file that has the photo's hash and another digest is not the photo's.
+#[test]
+fn a_file_with_the_photos_hash_and_another_sha256_is_not_taken_for_the_photos() {
+    let dir = Scratch::new("nested-forged");
+    write_png(&dir.path("a/x.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("a")]})).unwrap();
+    let photo = at(&s, &dir.path("a/x.png"));
+    assert!(s.catalog.photo(photo).unwrap().sha256.is_some(), "import took it");
+    std::fs::create_dir_all(dir.0.join("a/b")).unwrap();
+    std::fs::rename(dir.0.join("a/x.png"), dir.0.join("a/b/x.png")).unwrap();
+    s.execute("library.browse", &json!({"path": dir.path("a/b")})).unwrap();
+    // (as if the file there had been made to have the photo's hash: the digest on record is not that file's)
+    s.apply_digests(vec![Op::SetHashes { id: photo, content_hash: None, sha256: Some("e".repeat(64)) }]);
+    let e = refused(&mut s, json!({"folder": dir.path("a"), "path": dir.path("a/b")}));
+    assert!(e.contains("another picture than the library recorded"), "{e}");
 }

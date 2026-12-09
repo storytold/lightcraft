@@ -115,7 +115,7 @@ fn copied_path(p: &Photo, library: &Path, expected: &[u8]) -> PathBuf {
     assert!(path.starts_with(library.join("Originals")));
     assert_eq!(std::fs::read(&path).unwrap(), expected, "copied original bytes for {}", p.file_name);
     assert_eq!((p.width, p.height), (64, 48));
-    assert!(p.content_hash.as_ref().is_some_and(|hash| hash.len() == 32));
+    assert!(p.sha256.as_ref().is_some_and(|sha256| sha256.len() == 64));
     path
 }
 

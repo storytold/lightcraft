@@ -908,7 +908,7 @@ fn corpus_colour_precedence() {
             );
         }
         // the same as the catalog decides from the probe (format and camera)
-        let probe = crate::files::probe_bytes(name, &bytes).unwrap();
+        let probe = crate::files::probe_bytes(name, &bytes, true).unwrap();
         let mut p = lightcraft_catalog::Photo::new(
             lightcraft_catalog::PhotoId(1),
             lightcraft_catalog::Source::File { path: name.into() },
@@ -2644,7 +2644,7 @@ fn corpus_raf_colour_and_white_balance() {
         [("raf-fuji-xt2-865.raf", true, true), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, true)]
     {
         let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
-        let header = crate::files::probe_bytes(name, &bytes).unwrap();
+        let header = crate::files::probe_bytes(name, &bytes, true).unwrap();
         let (_, small) = crate::files::load_bytes(&bytes, 400).unwrap();
         let (_, large) = crate::files::load_bytes(&bytes, 1200).unwrap();
         assert_eq!(small.camera_tone.is_some(), accepted, "{name}");
@@ -2674,7 +2674,7 @@ fn corpus_arw_white_balance_in_kelvin_through_the_presets() {
             eprintln!("skip: {name} absent");
             continue;
         };
-        let header = crate::files::probe_bytes(name, &bytes).unwrap();
+        let header = crate::files::probe_bytes(name, &bytes, true).unwrap();
         let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
         assert_eq!(header.as_shot_wb, Some((info.as_shot_temp, info.as_shot_tint)), "{name}");
         assert!(info.raw && !info.relative_wb && info.legacy_relative_wb, "{name}: {info:?}");

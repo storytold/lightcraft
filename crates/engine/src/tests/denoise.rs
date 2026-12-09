@@ -854,6 +854,7 @@ fn a_photo_whose_file_changed_has_no_picture_until_it_is_made_again() {
             height: p.height,
             file_size: p.file_size + 1,
             content_hash: Some("ffffffffffffffffffffffffffffffff".into()),
+            sha256: None,
             preview_only: None,
             preview_checked: String::new(),
         },

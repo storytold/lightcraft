@@ -571,6 +571,95 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
+/// A v15 library (before a photo's SHA-256 was kept, #5232) opens with no digest on its photos, is rewritten in the
+/// current format, and what it was is kept beside it.
+#[test]
+fn v15_library_loads_without_digests_and_is_upgraded() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 160, 120, "2026-01-01");
+    p.content_hash = Some("aa".into());
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let snap = c.to_snapshot();
+    assert!(!snap.contains("sha256"), "no digest isn't written");
+    let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":1,\"catalog\":{snap}}}\n").into_bytes();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, old.clone());
+    let (mut j, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(loaded.photo(id).unwrap().sha256, None);
+    assert_eq!(loaded.photo(id).unwrap().content_hash.as_deref(), Some("aa"));
+    assert_eq!(r.upgraded_from, Some(15));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!(m.get(&r.kept[0]), Some(old), "the library as the older version left it");
+    // the digest, once taken, is saved and read back
+    let op = Op::SetHashes { id, content_hash: None, sha256: Some("a".repeat(64)) };
+    loaded.apply(op.clone()).unwrap();
+    j.append(std::slice::from_ref(&op)).unwrap();
+    drop(j);
+    let (_, again, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (1, None));
+    assert_eq!(again.photo(id).unwrap().sha256, Some("a".repeat(64)));
+}
+
+/// A library left in its old format at open (its upgrade could not be written) takes this build's ops in its log. An
+/// older build would read a photo's SHA-256 in an op it knows (`SetContent`, `AddPhoto`) and drop it without a word,
+/// so such an op is written under a tag older builds refuse; an op without a digest stays readable.
+#[test]
+fn digest_ops_protect_a_library_until_its_current_snapshot_is_durable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FULL: AtomicBool = AtomicBool::new(true);
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    files.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && FULL.load(Ordering::SeqCst) };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None, "still in its old format");
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let digest = Some("a".repeat(64));
+    let content = |sha256: Option<String>| Op::SetContent {
+        id,
+        width: 4,
+        height: 3,
+        file_size: 9,
+        content_hash: Some("aa".into()),
+        sha256,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    let mut added = Photo::new(PhotoId(90), Source::File { path: "/p/n.jpg".into() }, "n.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.sha256 = digest.clone();
+    let ops = [
+        content(None),
+        content(digest.clone()),
+        Op::Batch { ops: vec![Op::SetHashes { id, content_hash: None, sha256: digest.clone() }] },
+        Op::AddPhoto { photo: Box::new(added) },
+        Op::SetHashes { id, content_hash: Some("aa".into()), sha256: None },
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    journal.append(&ops).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let lines: Vec<&str> = log.lines().rev().take(ops.len()).collect::<Vec<_>>().into_iter().rev().collect();
+    for (i, (line, op)) in lines.iter().zip(&ops).enumerate() {
+        assert_eq!(journal::decode_record(line), Some((seq + 1 + i as u64, op.clone())), "this build reads it back");
+        // (an older build checks the CRC, then reads the body as an op: a body that is exactly what was written and is
+        // no op it knows is a newer version's, and the library is refused untouched)
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        let tagged = body.starts_with("{\"op\":\"contentSha256\"");
+        assert_eq!(tagged, matches!(i, 1..=4), "op {i}: {body}");
+        assert_eq!(serde_json::from_str::<Op>(body).is_err(), tagged, "op {i}");
+    }
+    assert_eq!(lines[0], encode_record(seq + 1, &ops[0]), "a change with no digest stays readable");
+    // once the snapshot in this format is written, older builds refuse the library by it, and ops go in plain
+    FULL.store(false, Ordering::SeqCst);
+    journal.snapshot(&catalog).unwrap();
+    journal.append(std::slice::from_ref(&ops[1])).unwrap();
+    assert_eq!(String::from_utf8(files.get(LOG).unwrap()).unwrap(), encode_record(seq + 6, &ops[1]) + "\n");
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
 /// variant here under the new version. A version that only adds serialized fields raises
@@ -615,12 +704,13 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
+            Op::SetHashes { .. } => 16,
         }
     }
-    /// v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
+    /// v16: `Photo.sha256` and `Op::SetContent.sha256` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
     /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 15;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    const NEWEST_FIELDS: u32 = 16;
+    let newest = since(&Op::SetHashes { id: PhotoId(1), content_hash: None, sha256: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 

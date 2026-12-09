@@ -1558,6 +1558,8 @@ pub fn specs() -> Vec<CommandSpec> {
             s.poll_disk_space();
             let photos = s.catalog.len();
             let albums = s.catalog.albums().count();
+            // photos still named after the content hash of before SHA-256 (`library.upgradeContentHashes`)
+            let on_older_content_hash = s.catalog.photos().filter(|p| !p.local && p.content_hash.is_some()).count();
             let (rendered_n, rendered_bytes) = s.media.rendered.mem_usage();
             let (sources_n, sources_bytes) = s.media.source_usage();
             let disk = s.media.rendered.disk().map(|d| {
@@ -1576,7 +1578,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "disk": disk,
             });
             let Some(lib) = &s.library else {
-                return Ok(json!({"persistent": false, "photos": photos, "albums": albums, "cache": cache}));
+                return Ok(json!({"persistent": false, "photos": photos, "albums": albums, "onOlderContentHash": on_older_content_hash, "cache": cache}));
             };
             let j = lib.journal();
             Ok(json!({
@@ -1584,6 +1586,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "path": lib.dir.display().to_string(),
                 "photos": photos,
                 "albums": albums,
+                "onOlderContentHash": on_older_content_hash,
                 "seq": j.seq(),
                 "snapshotSeq": j.snapshot_seq(),
                 "logRecords": j.log_records(),

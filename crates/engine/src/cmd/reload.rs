@@ -52,6 +52,8 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<Vec<Item>> {
 /// The session's file probe, to [`probe`] with on a worker thread (`None` in a session without file
 /// access, where a reload reads nothing but the file name, as the command does).
 pub fn file_probe(s: &Session) -> Option<FileProbe> {
+    // (the older hash is taken with the SHA-256 while the library has photos known by it alone)
+    s.older_hash_wanted();
     s.media.file_probe.clone()
 }
 
@@ -89,6 +91,8 @@ pub fn probe(
 pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result<ProbeInfo, String>>) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
     let mut reloaded = Vec::new();
+    // (photos whose file is as it was, read here by a version that takes its SHA-256: see `Session::apply_digests`)
+    let mut digests = Vec::new();
     for (item, info) in items.into_iter().zip(results) {
         let Ok(info) = info else { continue };
         let current = s.catalog.photo(item.id).is_some_and(|ph| matches!(&ph.source, Source::File { path } if *path == item.path));
@@ -98,6 +102,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         }
         s.reload_tickets.applied.insert(item.id, item.ticket);
         crate::cmd::convert::reload_ops(&s.catalog, item.id, &info, &mut ops, &mut reloaded);
+        crate::cmd::convert::digest_ops(&s.catalog, item.id, &info, &mut digests);
     }
     for id in &reloaded {
         s.media.forget(*id);
@@ -105,6 +110,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     if !ops.is_empty() {
         s.commit("Reload Changed Files", Op::Batch { ops })?;
     }
+    s.apply_digests(digests);
     Ok(reloaded)
 }
 

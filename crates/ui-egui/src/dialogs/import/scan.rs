@@ -53,11 +53,11 @@ pub(crate) struct StoppingScans {
     from: std::collections::HashMap<String, (u64, ProbeMark)>,
 }
 
-/// What tells two probes of one file apart: a file that changed but kept its size has another content hash.
+/// What tells two probes of one file apart: a file that changed but kept its size has another SHA-256.
 type ProbeMark = (u64, Option<String>, Option<String>);
 
 fn mark(p: &lightcraft_engine::media::ProbeInfo) -> ProbeMark {
-    (p.file_size, p.content_hash.clone(), p.file_modified.clone())
+    (p.file_size, p.sha256.clone().or_else(|| p.content_hash.clone()), p.file_modified.clone())
 }
 
 /// Stop the running scan (if any) without waiting for its worker: the scan is closed at once, and its

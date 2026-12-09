@@ -253,22 +253,51 @@ fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
 /// file relinked), i.e. a change of [`lightcraft_catalog::Photo::preview_only`], and a
 /// preview-only photo this version hasn't checked yet: its stamp is refreshed so it isn't probed
 /// again (see [`lightcraft_catalog::Photo::preview_checked`]).
+///
+/// Whether the file is the content on record is [`crate::content::Id::same`] (issue #5232). A changed file's photo
+/// is known by the new content's SHA-256 alone from then on; an unchanged one keeps what it is known by, and gets
+/// its SHA-256, if it has none, from [`digest_ops`].
 pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: crate::media::ProbeInfo) -> Option<Op> {
     let preview_checked = ph.preview_stamp(&info.preview_only);
-    let same = info.content_hash == ph.content_hash
+    let (on_record, read) = (crate::content::Id::of(ph), crate::content::Id::of_file(&info));
+    // (a photo and a file of which nothing is known are as alike as they always were)
+    let same_content = on_record.same(read) || !(on_record.is_known() || read.is_known());
+    let same = same_content
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
+    // the same content keeps what it is known by (so what is named after it stays); another is known by its SHA-256,
+    // or by the hash of a probe that takes no other
+    let (content_hash, sha256) = match same_content {
+        true => (ph.content_hash.clone(), ph.sha256.clone().or(info.sha256)),
+        false => (info.content_hash.filter(|_| info.sha256.is_none()), info.sha256),
+    };
     (!same).then_some(Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash,
+        content_hash,
+        sha256,
         preview_only: info.preview_only,
         preview_checked,
     })
+}
+
+/// The ops that put the SHA-256 of their file on record for photo `id` and its virtual copies, where they are known
+/// by the older hash alone and the file is the one on record (`info`, a fresh probe: that hash and the size),
+/// appended to `fills`. They keep the older hash for now: what is named after it is renamed by
+/// `library.upgradeContentHashes`, which then takes it away. A file that changed is [`content_op`]'s. Bookkeeping
+/// for [`Session::apply_digests`], not part of an edit: a photo that only gets its digest was not reloaded.
+pub(crate) fn digest_ops(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId, info: &crate::media::ProbeInfo, fills: &mut Vec<Op>) {
+    let (Some(sha256), Some(hash)) = (&info.sha256, &info.content_hash) else { return };
+    let unread = |p: &lightcraft_catalog::Photo| {
+        p.sha256.is_none() && p.content_hash.as_deref().map(crate::content::base_hash) == Some(hash.as_str()) && p.file_size == info.file_size
+    };
+    for p in cat.photo(id).into_iter().chain(cat.photos().filter(|c| c.copy_of == Some(id))).filter(|p| unread(p)) {
+        fills.push(Op::SetHashes { id: p.id, content_hash: p.content_hash.clone(), sha256: Some(sha256.clone()) });
+    }
 }
 
 /// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
@@ -438,7 +467,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.id = new;
         q.source = Source::File { path: dst.to_string_lossy().to_string() };
         q.file_name = dst.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        // the same bytes, but its own photo: no duplicate-content clash, no shared history
+        // the same bytes, but its own photo: no duplicate-content clash, no shared history (a photo known by its
+        // SHA-256 alone has no hash to mark: its Duplicate has that SHA-256, which is what its file is)
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;

@@ -38,7 +38,8 @@ pub fn storage_key(hash: &str) -> String {
     format!("originals/{hash}")
 }
 
-/// Hash of a file's bytes (the same as the catalog's `content_hash`).
+/// Hash of a file's bytes, which names it in browser storage (and in its path). It is the store's own name for the
+/// bytes: the catalog knows a photo's content by its SHA-256 (`Photo::sha256`).
 pub fn content_hash(bytes: &[u8]) -> String {
     lightcraft_preview::hash_bytes(bytes).to_string()
 }
@@ -143,6 +144,12 @@ impl Originals {
 
     /// Engine hooks that decode/probe from memory.
     pub fn hooks(&self) -> (FileLoader, FileProbe) {
+        self.hooks_for(Default::default())
+    }
+
+    /// [`Self::hooks`] for a session: its probe takes a file's older hash too while `older_hash` is set
+    /// (`MediaCache::older_hash`).
+    fn hooks_for(&self, older_hash: Arc<std::sync::atomic::AtomicBool>) -> (FileLoader, FileProbe) {
         let s = self.clone();
         // (an imported camera profile is not applied on the web, as in the render worker: a raw keeps its own colour,
         // whether it decodes in a worker or inline when workers are unavailable)
@@ -153,14 +160,14 @@ impl Originals {
         let s = self.clone();
         let probe: FileProbe = Arc::new(move |path: &str| {
             let bytes = s.get(path).ok_or_else(|| format!("{path}: not loaded"))?;
-            probe_bytes(path, &bytes)
+            probe_bytes(path, &bytes, older_hash.load(std::sync::atomic::Ordering::Relaxed))
         });
         (loader, probe)
     }
 
     /// Install the hooks into a session.
     pub fn install(&self, session: &mut lightcraft_engine::Session) {
-        let (l, p) = self.hooks();
+        let (l, p) = self.hooks_for(session.media.older_hash.clone());
         session.media.file_loader = Some(l);
         session.media.file_probe = Some(p);
         let s = self.clone();
@@ -234,7 +241,9 @@ mod tests {
         let p = session.catalog.photo(id).unwrap();
         assert_eq!((p.width, p.height), (40, 30));
         assert_eq!(p.file_name, "tiny.png");
-        assert_eq!(p.content_hash.as_deref(), Some(hash.as_str()), "storage key = catalog content hash");
+        // (the catalog knows the photo by its SHA-256; the storage key is in its path)
+        assert!(p.sha256.is_some() && p.content_hash.is_none());
+        assert!(matches!(&p.source, lightcraft_engine::catalog::Source::File { path } if path.contains(hash.as_str())));
         let out = session.render_now(id, 20, 20).unwrap();
         assert_eq!(out.image.width, 20);
     }

@@ -1055,6 +1055,7 @@ mod imp {
                 height,
                 file_size: 1234,
                 content_hash: Some("edited".into()),
+                sha256: None,
                 preview_only: None,
                 preview_checked: String::new(),
             };

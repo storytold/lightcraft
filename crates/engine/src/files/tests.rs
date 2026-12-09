@@ -35,7 +35,7 @@ fn psd_probe_reads_embedded_capture_time_gps_and_title() {
         ..Default::default()
     };
     let bytes = crate::tests_xmp::synthetic_psd_with_metadata(&metadata);
-    let probe = probe_bytes("metadata.psd", &bytes).unwrap();
+    let probe = probe_bytes("metadata.psd", &bytes, true).unwrap();
     assert_eq!(probe.captured.as_deref(), Some("2023-05-14T14:40:39"));
     assert_eq!(probe.meta.gps, Some((45.0, 7.0)));
     assert_eq!(probe.meta.title, "PSD metadata");
@@ -59,7 +59,7 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
             continue;
         };
         assert!(lightcraft_meta::extract(&bytes).model.is_none(), "{name}: no Exif to read");
-        let info = probe_bytes(name, &bytes).unwrap();
+        let info = probe_bytes(name, &bytes, true).unwrap();
         assert_eq!(info.meta.camera, camera, "{name}");
         assert!(info.captured.is_some(), "{name}");
         assert_eq!(lightcraft_catalog::relative_wb_camera(&info.format, &info.meta.camera), !kelvin, "{name}");
@@ -525,7 +525,7 @@ fn image_probe_reads_headers_like_the_decode_did() {
         let jpeg = encode_jpeg(&img, 90, ChromaSubsampling::S420, &meta).unwrap();
         let png = lightcraft_codecs::encode_png(&img, &meta).unwrap();
         for (name, bytes) in [("a.jpg", &jpeg), ("a.png", &png)] {
-            let p = probe_bytes(name, bytes).unwrap();
+            let p = probe_bytes(name, bytes, true).unwrap();
             // what the probe computed from a decode before
             let d = lightcraft_codecs::decode(bytes, lightcraft_codecs::DecodeOptions::fit(64, 64)).unwrap();
             let swap = Orientation::from_exif(d.orientation).swaps_axes();
@@ -536,10 +536,10 @@ fn image_probe_reads_headers_like_the_decode_did() {
             assert_eq!(p.format, if name == "a.jpg" { "JPEG" } else { "PNG" });
             assert_eq!(p.file_size, bytes.len() as u64);
             assert!(p.content_hash.is_some());
-            assert!(probe_bytes(name, &bytes[..bytes.len() / 2]).is_err(), "{name}: truncated file accepted");
+            assert!(probe_bytes(name, &bytes[..bytes.len() / 2], true).is_err(), "{name}: truncated file accepted");
         }
     }
-    assert!(probe_bytes("x.jpg", b"not an image").is_err());
+    assert!(probe_bytes("x.jpg", b"not an image", true).is_err());
 }
 
 /// Issue #1212: a transparent PNG develops on white (what renders, previews, exports and contact sheets
@@ -987,7 +987,7 @@ fn corpus_rw2_distortion_matches_the_camera_jpeg() {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
         return;
     };
-    assert_eq!(probe_bytes("gh1.rw2", &gh1).unwrap().embedded_lens, None, "correction off: nothing to apply");
+    assert_eq!(probe_bytes("gh1.rw2", &gh1, true).unwrap().embedded_lens, None, "correction off: nothing to apply");
     assert_eq!(load_bytes(&gh1, 320).unwrap().1.lens, None);
 
     // (file, how far off (px) the uncorrected corners are at the least, if they match within ±R at all)
@@ -1004,13 +1004,13 @@ fn corpus_rw2_distortion_matches_the_camera_jpeg() {
     const R: i64 = 12;
     for (name, off_at_least) in files {
         let bytes = std::fs::read(dir.join(name)).unwrap();
-        let probed = probe_bytes(name, &bytes).unwrap();
+        let probed = probe_bytes(name, &bytes, true).unwrap();
         assert!(probed.embedded_lens.is_some_and(|l| l.warp.is_some()), "{name}: no distortion correction read");
         let (src, info) = load_bytes(&bytes, 2 * EDGE).unwrap();
         assert_eq!(info.lens, probed.embedded_lens, "{name}: probe and decode disagree");
         // Convert to DNG keeps it: the same correction, as the DNG's own `WarpRectilinear`
         let dng = lightcraft_raw::write_dng(&lightcraft_raw::decode(&bytes).unwrap(), &Default::default()).unwrap();
-        assert_eq!(probe_bytes("x.dng", &dng).unwrap().embedded_lens, probed.embedded_lens, "{name}: lost in the DNG");
+        assert_eq!(probe_bytes("x.dng", &dng, true).unwrap().embedded_lens, probed.embedded_lens, "{name}: lost in the DNG");
         let mut s = lightcraft_develop::DevelopSettings::default();
         let render = |s: &lightcraft_develop::DevelopSettings| {
             lightcraft_pipeline::render(&src, &info, s, &lightcraft_pipeline::RenderRequest::fit(EDGE, EDGE)).image
@@ -1094,7 +1094,7 @@ fn corrupt_cr3_falls_back_to_embedded_preview() {
     let b = cr3_with_corrupt_raw(48, 32);
     let err = lightcraft_raw::decode(&b).expect_err("the fixture's raw data is corrupt");
     assert!(!matches!(err, lightcraft_raw::RawError::Unsupported(_)), "{err}");
-    let p = probe_bytes("x.cr3", &b).unwrap();
+    let p = probe_bytes("x.cr3", &b, true).unwrap();
     assert_eq!((p.width, p.height, p.kind, p.format.as_str()), (48, 32, MediaKind::Raw, "CR3"));
     assert!(p.preview_only.is_some_and(|why| why.contains("CR3")));
     let (img, src) = load_bytes(&b, 24).unwrap();
@@ -1803,7 +1803,7 @@ fn dng_gain_table_map_renders_when_asked() {
 #[test]
 fn unsupported_raw_falls_back_to_embedded_preview() {
     let b = cr3_with_preview(48, 32);
-    let p = probe_bytes("x.cr3", &b).unwrap();
+    let p = probe_bytes("x.cr3", &b, true).unwrap();
     assert_eq!((p.width, p.height, p.kind, p.format.as_str()), (48, 32, MediaKind::Raw, "CR3"));
     let (img, src) = load_bytes(&b, 24).unwrap();
     assert_eq!((img.width, img.height), (24, 16));
@@ -1905,7 +1905,7 @@ fn tiff_shell(w: u32, h: u32, shell: bool) -> Vec<u8> {
 #[test]
 fn thumbnail_only_tiff_raw_is_preview_only_not_a_plain_image() {
     let b = tiff_shell(24, 16, true);
-    let p = probe_bytes("IMG_0001.IIQ", &b).unwrap();
+    let p = probe_bytes("IMG_0001.IIQ", &b, true).unwrap();
     assert_eq!((p.kind, p.format.as_str(), p.width, p.height), (MediaKind::Raw, "IIQ", 24, 16));
     let why = p.preview_only.expect("marked preview only");
     assert!(why.contains("600x400") && why.contains("24x16"), "{why}");
@@ -1913,7 +1913,7 @@ fn thumbnail_only_tiff_raw_is_preview_only_not_a_plain_image() {
     assert_eq!((img.width, img.height, src.raw), (12, 8, false));
     assert!(embedded_preview_srgb(&b, 12).is_some());
     // the same pixels without the private block are a small ordinary image
-    let plain = probe_bytes("small.tif", &tiff_shell(24, 16, false)).unwrap();
+    let plain = probe_bytes("small.tif", &tiff_shell(24, 16, false), true).unwrap();
     assert_eq!((plain.kind, plain.preview_only, plain.width, plain.height), (MediaKind::Image, None, 24, 16));
     assert!(lightcraft_raw::probe(&tiff_shell(24, 16, false)).is_none());
 
@@ -1931,7 +1931,7 @@ fn thumbnail_only_tiff_raw_is_preview_only_not_a_plain_image() {
         let px: Vec<u8> = (0..24 * 16).flat_map(|i| [(i % 251) as u8, 128, 200]).collect();
         ifd0.set_image(ImageData::Strips { rows_per_strip: 16, strips: vec![px] });
         let bytes = TiffWriter::default().write(&[ifd0]).unwrap();
-        let p = probe_bytes("photo.tif", &bytes).unwrap();
+        let p = probe_bytes("photo.tif", &bytes, true).unwrap();
         assert_eq!((p.kind, p.preview_only, p.width, p.height), (MediaKind::Image, None, 24, 16), "make: {make}");
         let (img, src) = load_bytes(&bytes, 24).unwrap();
         assert_eq!((img.width, img.height, src.raw), (24, 16, false), "make: {make}");
@@ -1949,13 +1949,13 @@ fn undecodable_container_with_a_preview_imports_as_preview_only() {
     f.extend(std::iter::repeat_n(0x11u8, 300));
     f.extend_from_slice(&jpeg);
     f.extend(std::iter::repeat_n(0x22u8, 300));
-    let p = probe_bytes("A.MRW", &f).unwrap();
+    let p = probe_bytes("A.MRW", &f, true).unwrap();
     assert_eq!((p.kind, p.format.as_str(), p.width, p.height), (MediaKind::Raw, "MRW", 40, 30));
     assert!(p.preview_only.is_some_and(|w| w.contains("Mrw")));
     let (img, src) = load_bytes(&f, 20).unwrap();
     assert_eq!((img.width, img.height, src.raw), (20, 15, false));
     // without a JPEG: a clear error
-    let e = probe_bytes("A.MRW", b"\0MRM\0\x01\0\0 nothing here").unwrap_err();
+    let e = probe_bytes("A.MRW", b"\0MRM\0\x01\0\0 nothing here", true).unwrap_err();
     assert!(e.contains("without an embedded preview"), "{e}");
 }
 
@@ -1980,13 +1980,13 @@ fn uncompressed_leaf_mos_imports_as_a_preview_only_raw() {
         }
         TiffWriter::default().write(&[ifd0]).unwrap()
     };
-    let p = probe_bytes("aptus22.mos", &mos(true)).unwrap();
+    let p = probe_bytes("aptus22.mos", &mos(true), true).unwrap();
     assert_eq!((p.kind, p.format.as_str(), p.width, p.height), (MediaKind::Raw, "MOS", 40, 30));
     assert!(p.preview_only.is_some_and(|why| !why.is_empty()));
     let (img, src) = load_bytes(&mos(true), 20).unwrap();
     assert_eq!((img.width, img.height, src.raw), (20, 15, false));
     // the same grey image without Leaf's block is an ordinary 16-bit TIFF
-    let plain = probe_bytes("grey.tif", &mos(false)).unwrap();
+    let plain = probe_bytes("grey.tif", &mos(false), true).unwrap();
     assert_eq!((plain.kind, plain.preview_only, plain.width, plain.height), (MediaKind::Image, None, 16, 12));
 }
 
@@ -2008,7 +2008,7 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
     ifd.set_image(ImageData::Tiles { tile_width: 32, tile_height: 16, tiles: vec![vec![0x5au8; 400]] });
     let f = TiffWriter::default().write(&[ifd]).unwrap();
-    let p = probe_bytes("GOPR0001.GPR", &f).unwrap();
+    let p = probe_bytes("GOPR0001.GPR", &f, true).unwrap();
     assert_eq!((p.kind, p.preview_only, p.width, p.height), (MediaKind::Raw, None, 32, 16));
     let e = load_bytes(&f, 16).unwrap_err();
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");

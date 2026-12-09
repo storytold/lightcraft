@@ -424,6 +424,7 @@ fn preview_only_survives_serde_and_set_content_undo() {
         height: 4000,
         file_size: 1,
         content_hash: None,
+        sha256: None,
         preview_only: Some("Nikon Huffman-compressed NEF".into()),
         preview_checked: "0.6.0".into(),
     };
@@ -431,8 +432,16 @@ fn preview_only_survives_serde_and_set_content_undo() {
     assert_eq!(c.photo(a).unwrap().preview_checked, "0.6.0");
     // Reload: the file decodes now → cleared, with its stamp; undo (through the journal's JSON)
     // restores both
-    let op =
-        Op::SetContent { id: a, width: 6016, height: 4000, file_size: 1, content_hash: None, preview_only: None, preview_checked: String::new() };
+    let op = Op::SetContent {
+        id: a,
+        width: 6016,
+        height: 4000,
+        file_size: 1,
+        content_hash: None,
+        sha256: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
     let inv = c.apply(op).unwrap();
     assert!(c.photo(a).unwrap().develops_raw());
     assert_eq!(c.photo(a).unwrap().preview_checked, "");
@@ -1334,4 +1343,64 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+/// Issue #5232: what a photo's file is known by is set on its own (`Op::SetHashes`, for a file that did not change)
+/// or with the rest of what its file is (`Op::SetContent`), undo brings back what was, and only a digest is taken.
+#[test]
+fn sha256_is_set_alone_or_with_the_content_and_undone() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 6, 4, "2026-01-01");
+    p.content_hash = Some("aa".into());
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let unset = c.apply(Op::SetHashes { id, content_hash: Some("aa".into()), sha256: Some(a.clone()) }).unwrap();
+    assert_eq!(c.photo(id).unwrap().sha256.as_deref(), Some(a.as_str()));
+    assert_eq!(c.photo(id).unwrap().content_hash.as_deref(), Some("aa"), "the older hash stays until it is given up");
+    // given up (what was named after it is named after the SHA-256 now), and taken back
+    assert_eq!(c.on_older_hash(), 0);
+    let kept = c.apply(Op::SetHashes { id, content_hash: None, sha256: Some(a.clone()) }).unwrap();
+    assert_eq!((c.photo(id).unwrap().content_hash.clone(), c.photo(id).unwrap().sha256.clone()), (None, Some(a.clone())));
+    let kept: Op = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+    c.apply(kept).unwrap();
+    // the file changed (Reload): the digest follows the content, and a content with no digest takes the old one away
+    let set = |hash: &str, sha256: Option<&String>| Op::SetContent {
+        id,
+        width: 6,
+        height: 4,
+        file_size: 9,
+        content_hash: Some(hash.into()),
+        sha256: sha256.cloned(),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    let back = c.apply(set("bb", Some(&b))).unwrap();
+    assert_eq!(c.photo(id).unwrap().sha256.as_deref(), Some(b.as_str()));
+    c.apply(set("cc", None)).unwrap();
+    assert_eq!(c.photo(id).unwrap().sha256, None, "never another content's digest");
+    c.apply(set("bb", Some(&b))).unwrap();
+    // undo, through the journal's JSON
+    let back: Op = serde_json::from_str(&serde_json::to_string(&back).unwrap()).unwrap();
+    c.apply(back).unwrap();
+    assert_eq!((c.photo(id).unwrap().content_hash.as_deref(), c.photo(id).unwrap().sha256.as_deref()), (Some("aa"), Some(a.as_str())));
+    c.apply(unset).unwrap();
+    assert_eq!(c.photo(id).unwrap().sha256, None);
+    assert_eq!(c.on_older_hash(), 1, "known by the older hash alone again");
+    // the count follows photos that come and go, and one only browsed in Local is not counted
+    let mut q = Photo::new(PhotoId(77), Source::File { path: "/p/b.jpg".into() }, "b.jpg", "JPEG", 6, 4, "2026-01-01");
+    q.content_hash = Some("bb".into());
+    let gone = c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(q) }] }).unwrap();
+    assert_eq!(c.on_older_hash(), 2);
+    c.apply(Op::SetLocal { id: PhotoId(77), local: true }).unwrap();
+    assert_eq!(c.on_older_hash(), 1);
+    c.apply(Op::SetLocal { id: PhotoId(77), local: false }).unwrap();
+    c.apply(gone).unwrap();
+    assert_eq!((c.on_older_hash(), c.photos().filter(|p| p.on_older_hash()).count()), (1, 1));
+    // what is not a digest is refused, and nothing changes
+    for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(65)] {
+        assert!(matches!(c.apply(Op::SetHashes { id, content_hash: None, sha256: Some(bad.to_string()) }), Err(CatalogError::Invalid(_))), "{bad}");
+        assert!(matches!(c.apply(set("dd", Some(&bad.to_string()))), Err(CatalogError::Invalid(_))), "{bad}");
+    }
+    assert_eq!((c.photo(id).unwrap().content_hash.as_deref(), c.photo(id).unwrap().sha256.as_deref()), (Some("aa"), None));
 }

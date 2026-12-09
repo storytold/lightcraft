@@ -311,6 +311,7 @@ pub fn launch_path_until(
 /// Probe files (headers + content hash) as an import would.
 pub(crate) fn probe_paths(s: &Session, paths: &[String]) -> Vec<Result<ProbeInfo, String>> {
     let progress = ScanProgress::default();
+    s.older_hash_wanted();
     probe_all(s.media.file_probe.as_ref(), paths, &progress.done, &progress.cancel)
 }
 
@@ -527,14 +528,13 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
 
 /// Copy `src` into `dir` as `name` (default: its own name), made unique with -1, -2…; returns the
 /// new path. The copy is verified ([`crate::import_move::copy_new`]: a new file, synced and
-/// checked against `probe_hash`, the content hash the probe computed — or compared byte for byte
+/// checked against `probe_hash`, what the probe found the file to be — or compared byte for byte
 /// with the source when there is none); a bad one is removed and the photo reported as failed.
-pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&str>) -> Result<String, String> {
+pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&crate::import_move::Expected>) -> Result<String, String> {
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into()));
-    let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    crate::import_move::copy_new(Path::new(src), dir, &name, expect).map(|p| p.to_string_lossy().to_string())
+    crate::import_move::copy_new(Path::new(src), dir, &name, probe_hash).map(|p| p.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

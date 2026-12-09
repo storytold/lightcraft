@@ -2517,6 +2517,7 @@ fn preview_only_raw_shows_badge_and_notices() {
             height: ph.height,
             file_size: ph.file_size,
             content_hash: ph.content_hash.clone(),
+            sha256: None,
             preview_only: Some("Nikon Huffman-compressed NEF (no clean-room description available)".into()),
             preview_checked: lightcraft_catalog::APP_VERSION.into(),
         })

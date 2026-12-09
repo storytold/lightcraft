@@ -313,19 +313,18 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
         == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited, &b.develop)
+        && a.sha256 == b.sha256
         && meta(a) == meta(b)
 }
 
-/// The content a hash stands for: a Duplicate's own hash is the original's plus `:dup<id>`.
-fn base_hash(h: &str) -> &str {
-    h.split(':').next().unwrap_or(h)
-}
+use crate::content::base_hash;
 
 /// Missing photos' files found elsewhere in the folder (old path → new path): the file was
 /// renamed or moved, and the photo (with its edits) follows it rather than going missing.
 ///
 /// By content first: each missing file's hash claims one file with that content (two missing
-/// files with the same content claim two). A photo with no hash on record (taken over from a
+/// files with the same content claim two), unless the SHA-256 on record for the missing file says
+/// the file found is another one (issue #5232). A photo with no hash on record (taken over from a
 /// Lightroom catalog) is matched by file size and dimensions, and only when exactly one missing
 /// file and exactly one unclaimed file of the folder agree on them.
 fn match_moved(
@@ -342,24 +341,37 @@ fn match_moved(
             files.push((m.path.as_str(), labels.photo(PhotoId(m.id)).map(|p| &**p)));
         }
     }
-    let mut by_hash: HashMap<&str, std::collections::VecDeque<&str>> = HashMap::new();
+    // the missing files by what their content is known by: the SHA-256, and the older hash (with whether the photo
+    // has a SHA-256 too: then only a file with none is its file by that hash)
+    let mut by_sha256: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut by_hash: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
     for (path, p) in &files {
-        if let Some(h) = p.and_then(|p| p.content_hash.as_deref()) {
-            by_hash.entry(base_hash(h)).or_default().push_back(path);
+        let Some(p) = p else { continue };
+        if let Some(s) = p.sha256.as_deref() {
+            by_sha256.entry(s).or_default().push(path);
+        }
+        if let Some(h) = p.content_hash.as_deref() {
+            by_hash.entry(base_hash(h)).or_default().push((path, p.sha256.is_some()));
         }
     }
     let usable = |c: &&ImportCandidate| c.error.is_none() && c.duplicate.as_deref() != Some("path") && !c.local;
     let mut moved: HashMap<String, String> = HashMap::new();
     for c in candidates.iter().filter(usable) {
-        let hash = probes.get(&c.path).and_then(|i| i.content_hash.as_deref());
-        if let Some(from) = hash.and_then(|h| by_hash.get_mut(base_hash(h))).and_then(std::collections::VecDeque::pop_front) {
+        let Some(info) = probes.get(&c.path) else { continue };
+        let free = |from: &str| !moved.contains_key(from);
+        let by_digest = info.sha256.as_deref().and_then(|s| by_sha256.get(s)).and_then(|missing| missing.iter().copied().find(|from| free(from)));
+        let by_older = || {
+            let missing = by_hash.get(base_hash(info.content_hash.as_deref()?))?;
+            missing.iter().filter(|(_, has_sha256)| !(*has_sha256 && info.sha256.is_some())).map(|(from, _)| *from).find(|from| free(from))
+        };
+        if let Some(from) = by_digest.or_else(by_older) {
             moved.insert(from.to_string(), c.path.clone());
         }
     }
     let key = |size: u64, w: u32, h: u32| (size > 0 && w > 0 && h > 0).then_some((size, w, h));
     let mut hashless: HashMap<(u64, u32, u32), Vec<&str>> = HashMap::new();
     for (path, p) in &files {
-        if let Some(p) = p.filter(|p| p.content_hash.is_none())
+        if let Some(p) = p.filter(|p| !crate::content::Id::of(p).is_known())
             && let Some(k) = key(p.file_size, p.width, p.height)
         {
             hashless.entry(k).or_default().push(path);
@@ -901,3 +913,7 @@ mod tests_listing;
 #[cfg(test)]
 #[path = "sync/tests_browsed.rs"]
 mod tests_browsed;
+
+#[cfg(test)]
+#[path = "sync/tests_moved.rs"]
+mod tests_moved;

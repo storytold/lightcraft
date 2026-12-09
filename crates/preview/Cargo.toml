@@ -11,5 +11,6 @@ workspace = true
 [dependencies]
 lightcraft-raster = { workspace = true }
 siphasher = { workspace = true }
+sha2 = { workspace = true }
 craft-image-codecs = { workspace = true }
 log = { workspace = true }
