@@ -8,7 +8,8 @@ Katalogy `crates/ui-egui/locales/cs.json` a `cs-formats.json` vznikly s pomocí 
 po celých frázích podle významu anglických zdrojových řetězců. Výchozí seznam klíčů vycházel
 z největšího, ukrajinského katalogu; doplnilo se sjednocení ostatních katalogů a položky
 používané kódem. Překlad byl porovnán s konvencemi rozhraní aplikace a prošel nezávislou
-revizí rozsahu a terminologie. Rodilý mluvčí ani profesionální překladatel jej zatím nekorigoval.
+revizí rozsahu a terminologie. Položky do 18. 10. 2026 rodilý mluvčí ani profesionální překladatel
+zatím nekorigoval; doplnění z 9. 12. 2026 korigoval rodilý mluvčí.
 
 ## Konvence a rozsah
 
@@ -33,6 +34,12 @@ texty HDR/exportu a obličejů a kontextové hodnoty Ano/Ne. Z toho 66 klíčů 
 v dalších katalozích a 149 doplňuje současné překladové lookupy. Doplnění z 18. 10. 2026
 přidalo texty novějších funkcí (prezentace, tisk, přednastavení efektů masek, zaostřovací
 body) a prošlo stejnou kontrolou.
+
+Doplnění z 9. 12. 2026 přidalo 350 běžných položek a 41 formátových šablon, tedy vše, co
+`i18n::tests::translation_gaps_report` pro češtinu hlásil mimo dialog Co je nového: mapu a záznamy
+tras, uložená místa, série z asistovaného třídění, přípravu na pozadí, aktualizace, výběr knihovny
+při spuštění, import katalogu Lightroom, odstranění barevných lemů a tiskové šablony. Překlad vznikl
+s pomocí AI a jazykově jej korigoval rodilý mluvčí. Hot pixels se píší počeštěně a skloňují (hot pixely, hot pixelů).
 
 Řádkové fragmenty poznámek k vydáním byly odstraněny, včetně 163 fragmentů převzatých
 ze sdílených katalogů; text poznámek v dialogu Co je nového používá anglický fallback.
