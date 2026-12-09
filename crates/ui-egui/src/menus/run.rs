@@ -475,6 +475,69 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.view = ViewMode::People;
             Ok(json!({"people": app.session.catalog.people().len()}))
         }
+        "view.map" | "panel.map" => {
+            app.ui.view = ViewMode::Map;
+            Ok(json!({"view": "map"}))
+        }
+        "view.toggleMapFilter" | "map.filterBar" => {
+            app.ui.map.show_filter_bar = !app.ui.map.show_filter_bar;
+            Ok(json!({"show": app.ui.map.show_filter_bar}))
+        }
+        // Lock Markers (map.toggleLock / map.lock: older names); {on?}, without it toggles
+        "map.lockMarkers"
+        | "map.toggleLock"
+        | "map.lock"
+        | "map.locationFilter"
+        | "map.showPins"
+        | "map.showLocations"
+        | "map.settings"
+        | "map.location.show"
+        | "map.location.select"
+        | "map.location.new"
+        | "map.loadTrackLog"
+        // the session's command, then the map's part (fit a new track, drop a load it replaced)
+        | "map.trackLog"
+        | "map.trackLog.autoTag"
+        | "map.trackLog.setOffset"
+        | "map.trackLog.fit"
+        | "map.fit"
+        | "map.setView"
+        | "map.zoomIn"
+        | "map.zoomOut" => crate::panels::map::command(app, id, p).unwrap_or_else(|| Err(format!("unknown map command {id}"))),
+        "map.navigator" => {
+            app.ui.map.navigator_open = !app.ui.map.navigator_open;
+            Ok(json!({"open": app.ui.map.navigator_open}))
+        }
+        "map.legend" => {
+            app.ui.map.legend_open = !app.ui.map.legend_open;
+            Ok(json!({"open": app.ui.map.legend_open}))
+        }
+        // the view, the pins drawn last frame (with how many of their photos are selected), a drop
+        "map.state" => Ok(crate::panels::map::state(app)),
+        "photo.showInMap" => {
+            let target_id = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(app.session.selection.active);
+            if let Some(id) = target_id {
+                let _ = app.run("library.select", json!({"ids": [id.0]}));
+                app.ui.view = ViewMode::Map;
+                if let Some(ph) = app.session.catalog.photo(id) {
+                    if let Some(pos) = lightcraft_engine::map::from_gps(ph.meta.gps) {
+                        app.ui.map.center_lat = pos.lat.clamp(-lightcraft_engine::map::MAX_LATITUDE, lightcraft_engine::map::MAX_LATITUDE);
+                        app.ui.map.center_lon = pos.lon;
+                        app.ui.map.zoom = 15.0;
+                        app.ui.map.active_pin_photo = Some(id);
+                        // the view is set: the first showing doesn't fit every photo over it
+                        app.ui.map.fitted = true;
+                    } else {
+                        // no pin to show: don't leave the previous photo's pin active
+                        app.ui.map.active_pin_photo = None;
+                        app.toast(ctx, crate::i18n::tr("Photo has no GPS coordinates"));
+                    }
+                }
+            } else {
+                app.ui.view = ViewMode::Map;
+            }
+            Ok(json!({"view": "map"}))
+        }
         "view.person" => {
             // {name}: one person's page in the People view: their faces, and the faces that look like them
             let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
@@ -732,7 +795,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 Some(other) => return Some(Err(format!("view.allPanels: `hide` must be true or false, not {other}"))),
             };
             let u = &app.ui;
-            let hide = forced.unwrap_or(!u.all_panels_hidden() && !(u.no_panel_shown() && u.hidden_panels.is_none()));
+            let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 if !app.ui.no_panel_shown() {
                     let u = &mut app.ui;
@@ -1337,8 +1400,15 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 .map(|d| d.replace('T', " "))
                 .unwrap_or_default();
             let mode = p.get("mode").and_then(Value::as_str).unwrap_or("set").to_string();
-            app.ui.dialog =
-                Some(Dialog::CaptureTime { mode, time: time.get(..19).unwrap_or(&time).to_string(), days: 0, hours: 0, minutes: 0, zone: 0.0 });
+            app.ui.dialog = Some(Dialog::CaptureTime {
+                mode,
+                time: time.get(..19).unwrap_or(&time).to_string(),
+                days: 0,
+                hours: 0,
+                minutes: 0,
+                zone: 0.0,
+                each: false,
+            });
             Ok(Value::Null)
         }
         "dialog.labelNames" => {
@@ -1439,7 +1509,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
             let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
             // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
-            let opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(&prev));
+            let mut opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(&prev));
+            // the dialog has no rights field: a rights override of the previous export (set through
+            // automation) would be hidden here and silently written into unrelated exports. A preset
+            // chosen in the dialog still brings its own, and Export with Previous repeats it.
+            opts.rights = None;
             // no previous export: 2048 px long edge; a previous full-size export: full size
             let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(&prev);
             let resize = opts.resize.unwrap_or_default();
@@ -1533,28 +1607,53 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 Ok(req) => req,
                 Err(e) => return Some(Err(e)),
             };
-            let path = match p.get("path").and_then(Value::as_str).map(str::to_string) {
-                Some(path) => Some(path),
-                None => {
-                    let req = PickRequest::file(
-                        crate::i18n::tr("Import Lightroom Catalog"),
+            // `paths` (or several chosen in the dialog): imported one after another into the library the first one
+            // goes into, so two catalogs merge into one library
+            // (the whole list is checked first: one bad entry refuses the command, it is not skipped)
+            let listed = match lightroom_catalog_paths(p) {
+                Ok(listed) => listed,
+                Err(e) => return Some(Err(e)),
+            };
+            let paths: Vec<String> = match (listed, p.get("path").and_then(Value::as_str)) {
+                (Some(list), _) => list,
+                (None, Some(path)) => vec![path.to_string()],
+                (None, None) => {
+                    let req = PickRequest::files(
+                        Some(crate::i18n::tr("Import Lightroom Catalog").into()),
                         crate::i18n::tr("Lightroom Classic Catalog"),
                         &["lrcat", "zip"],
                     );
-                    match crate::pick::ask(app, id, p, "path", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
-                        Picked::Now(v) => v.into_iter().next(),
-                        Picked::Later | Picked::Unavailable => None,
+                    // (the dialog's answer comes back under `paths`: a list)
+                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
+                        Picked::Now(v) => v,
+                        Picked::Later | Picked::Unavailable => Vec::new(),
                     }
                 }
             };
-            match path {
-                Some(path) => crate::lightroom_destination::import(app, &path, &req),
+            match paths.split_first() {
+                Some((first, rest)) => crate::lightroom_import::import_batch(app, first, rest, &req),
                 None => Ok(Value::Null),
             }
         }
         _ => return None,
     };
     Some(r)
+}
+
+/// The catalogs `file.importLightroom` names in `paths`: `None` when it is absent (or null), else every entry as
+/// text. A value that isn't a list, or a list with an entry that isn't text, is an error, so no catalog is dropped
+/// without the caller hearing of it.
+fn lightroom_catalog_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
+    match p.get("paths") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.as_str().map(str::to_string).ok_or_else(|| format!("file.importLightroom: `paths[{i}]` must be a string, not {v}")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(v) => Err(format!("file.importLightroom: `paths` must be a list of strings, not {v}")),
+    }
 }
 
 /// Part 11 of 12 of the UI commands; `None` means the id is not one of this part's.
@@ -1667,7 +1766,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
-        "app.export" => crate::control::export_active(app, p),
+        "app.export" => export_and_warn(app, ctx, p),
         "app.showInFinder" => show_in_finder(app),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
@@ -1676,12 +1775,24 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => crate::control::export_active(app, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
+            Some(prev) => export_and_warn(app, ctx, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
     };
     Some(r)
+}
+
+/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
+/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let r = crate::control::export_active(app, p)?;
+    if r.get("background").is_none()
+        && let Some(w) = r.get("warning").and_then(Value::as_str)
+    {
+        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    }
+    Ok(r)
 }
 
 /// The `view.back` command.
@@ -2124,13 +2235,18 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let profiles = v["imported"].as_array().map_or(0, Vec::len);
+            let all = v["imported"].as_array().map_or(0, Vec::len);
+            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
+            let profiles = all - already;
             if profiles > 0 {
                 news.parts.push(crate::i18n::tr_format!(
                     "Imported {profiles} profile{} (Profile browser → their groups)",
                     crate::i18n::plural_s(profiles),
                     profiles = profiles
                 ));
+            }
+            if already > 0 {
+                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
             }
             news.problems.extend(failed_files(&v));
             v

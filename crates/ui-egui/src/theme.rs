@@ -81,6 +81,33 @@ pub struct Tokens {
     /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
     pub caution: Color32,
     pub mask_overlay: Color32,
+    // The Map view's marks. They are drawn on map tiles, which are pictures no theme changes, so every
+    // theme starts from the same colours, picked to stand out on light streets, green parks and blue
+    // water; a theme that needs others sets them here.
+    /// A photo's pin, and the pins' legend dot.
+    pub map_pin: Color32,
+    /// A selected photo's pin, and a cluster badge with a selected photo in it.
+    pub map_pin_selected: Color32,
+    /// A cluster's badge.
+    pub map_badge: Color32,
+    /// The outline of a mark, and of a hovered one.
+    pub map_edge: Color32,
+    pub map_edge_hover: Color32,
+    /// Text and dots on a mark, and dark text on the light selected badge.
+    pub map_mark_text: Color32,
+    pub map_mark_text_on_light: Color32,
+    /// The selected-count bubble on a badge.
+    pub map_selected_bubble: Color32,
+    /// The tile credit: dark text on a light plate, as on the tiles it sits on.
+    pub map_credit_text: Color32,
+    pub map_credit_plate: Color32,
+    /// A saved location's circle, a private one's, and the name written over the map.
+    pub map_location: Color32,
+    pub map_location_private: Color32,
+    pub map_location_label: Color32,
+    /// A track log, and the casing that lifts it off the tiles.
+    pub map_track: Color32,
+    pub map_track_casing: Color32,
     // metrics (points)
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
@@ -164,6 +191,21 @@ impl Default for Tokens {
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
             mask_overlay: Color32::from_rgba_unmultiplied(0xe0, 0x20, 0x30, 110),
+            map_pin: Color32::from_rgb(255, 115, 0),
+            map_pin_selected: Color32::from_rgb(255, 204, 0),
+            map_badge: Color32::from_rgb(240, 100, 20),
+            map_edge: Color32::from_black_alpha(170),
+            map_edge_hover: Color32::WHITE,
+            map_mark_text: Color32::WHITE,
+            map_mark_text_on_light: Color32::BLACK,
+            map_selected_bubble: Color32::from_rgb(30, 110, 230),
+            map_credit_text: Color32::from_gray(38),
+            map_credit_plate: Color32::from_rgba_premultiplied(205, 205, 205, 205),
+            map_location: Color32::from_rgb(255, 204, 0),
+            map_location_private: Color32::from_rgb(230, 80, 80),
+            map_location_label: Color32::from_gray(20),
+            map_track: Color32::from_rgb(0xff, 0x3d, 0x8b),
+            map_track_casing: Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0),
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
@@ -286,14 +328,74 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_with_chinese(ctx, None);
 }
 
-/// Install the browser's separately downloaded Chinese face alongside the embedded faces.
+/// Install the browser's separately downloaded Chinese face alongside the embedded faces,
+/// without OS system font fallback (for headless views, scratch contexts, and tests).
 pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
-    ctx.set_fonts(font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese));
+    let definitions = font_definitions_with_chinese(lightcraft_engine::CRAFT_FONTS, chinese);
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
+    ctx.set_fonts(definitions);
+}
+
+/// Install the app's fonts together with on-demand OS system font fallback (non-WASM) so Indic
+/// and other scripts not covered by `CRAFT_FONTS` still render without boxes on desktop.
+///
+/// `candidates` names the files to try: `SystemCandidates` in the app, a fixed list in tests.
+///
+/// Note: on-demand faces register asynchronously over a couple of UI passes (and after Linux's
+/// fontconfig scan for CJK), because `craft::ui::fonts` does not expose a pending-face query.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_fonts_with_os_fallback(ctx: &egui::Context, chinese: Option<&Arc<FontData>>, candidates: Arc<dyn craft::ui::fonts::FontCandidates>) {
+    install_fonts_with_craft_and_os_fallback(ctx, chinese, lightcraft_engine::CRAFT_FONTS, candidates);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_fonts_with_craft_and_os_fallback(
+    ctx: &egui::Context,
+    chinese: Option<&Arc<FontData>>,
+    craft: &'static [lightcraft_engine::CraftFont],
+    candidates: Arc<dyn craft::ui::fonts::FontCandidates>,
+) {
+    use craft::ui::fonts::{OnDemandFonts, han_for_locale};
+    let definitions = font_definitions_with_chinese(craft, chinese);
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions.clone())));
+    ctx.set_fonts(definitions);
+    let os_locale = craft::i18n::Region::system();
+    let han = han_for_locale(crate::i18n::language().code(), Some(os_locale.time.as_str()));
+    OnDemandFonts::new(candidates, han).install(ctx);
+}
+
+fn installed_fonts_id() -> egui::Id {
+    egui::Id::unique("lightcraft-installed-fonts")
+}
+
+/// The framework lays its text out by what it knows of the fonts installed through it: whether a `semibold` family
+/// exists (strong text, titles and section headers draw in it, else in the regular face) and the leading face's
+/// line height (control and row heights). LightCraft installs its own definitions, which the framework never sees,
+/// so its headings drew regular and its rows short. Installing the framework's default stack first records those
+/// facts: its proportional face is the same Inter, and its `semibold` family has the same name as
+/// [`FONT_SEMIBOLD`]. LightCraft's definitions then replace the stack's faces. (A framework gap: an app with its own
+/// font definitions has no call that records them; see the port's framework-gaps.md.)
+///
+/// Once per context, before a pass (`LightcraftApp::try_install_framework`): inside a pass the framework's install asks
+/// for the pass to be run again. LightCraft's own definitions, when they are installed already, go back at once.
+pub fn tell_framework_fonts(ctx: &egui::Context) {
+    use craft::ui::fonts::{I18nScripts, UiFonts};
+    let told = egui::Id::unique("lightcraft-framework-fonts-told");
+    if ctx.data(|d| d.get_temp::<bool>(told)).is_some() {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(told, true));
+    let _ = UiFonts::new(&I18nScripts).install(ctx);
+    if let Some(definitions) = ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(installed_fonts_id())) {
+        ctx.set_fonts(FontDefinitions::clone(&definitions));
+    }
 }
 
 /// Inter remains the default UI face. Egui's default faces and craft-fonts cover other scripts;
 /// the browser's separate Chinese face precedes Japanese faces within the CJK fallback list.
-/// Without craft-fonts or that separate face, CJK text shows boxes.
+/// On desktop, [`install_fonts_with_os_fallback`] fills in installed system fonts on demand;
+/// without OS fallback (web builds, headless views, and tests), CJK text without craft-fonts or
+/// that separate face shows boxes.
 pub fn font_definitions(craft: &'static [lightcraft_engine::CraftFont]) -> FontDefinitions {
     font_definitions_with_chinese(craft, None)
 }
@@ -407,6 +509,59 @@ fn theme_id() -> egui::Id {
     egui::Id::unique("lightcraft-theme")
 }
 
+/// The framework theme for `kind`: the suite default with LightCraft's own colours pinned on the framework's
+/// surfaces, text, lines, hover and pressed fills and accent (selection, focus and text-selection looks stay the
+/// framework's: suite-wide look changes come as a group, UI522), so framework panels, docks, dialogs and controls sit in the same
+/// colours as LightCraft's own chrome (the suite default's lighter grey panels and dialogs looked like a different
+/// app). One definition per theme for the life of the process, so the framework's token cache keeps its identity.
+pub fn framework_theme(kind: ThemeKind) -> Option<Arc<craft::theme::ThemeDef>> {
+    static THEMES: std::sync::OnceLock<Vec<Option<Arc<craft::theme::ThemeDef>>>> = std::sync::OnceLock::new();
+    let all = THEMES.get_or_init(|| ThemeKind::ALL.iter().map(|&kind| build_framework_theme(kind).map(Arc::new)).collect());
+    ThemeKind::ALL.iter().position(|&k| k == kind).and_then(|at| all.get(at)).cloned().flatten()
+}
+
+/// The dim behind a modal dialog: the window's colours at about 45%, as LightCraft's dialogs always dimmed it.
+pub const SCRIM_ALPHA: u8 = 140;
+
+fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
+    use craft::theme::{ColorToken as C, ModeSeeds, Rgba, ThemeId, Variants};
+    let base = craft::theme::builtins().iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT)?;
+    let t = Tokens::for_kind(kind);
+    let mut theme = base.clone();
+    theme.id = ThemeId::parse(&format!("lightcraft.{}", kind.id())).ok()?;
+    theme.name = format!("LightCraft {}", kind.label());
+    theme.apps.clear();
+    theme.mode_seeds = ModeSeeds::default();
+    theme.seeds.neutral = Rgba::from(t.chrome);
+    theme.seeds.accent = Rgba::from(t.accent);
+    theme.variants = if kind.is_dark() { Variants::DarkOnly } else { Variants::LightOnly };
+    let pins = if kind.is_dark() { &mut theme.pins.dark } else { &mut theme.pins.light };
+    // (the suite default's own pins stay for every token not set here: its selection and focus looks among them)
+    for (token, color) in [
+        // the dock's tab strip: a shade darker than the panels, so the shown tab reads as part of its panel
+        (C::SurfaceBackground, t.inset),
+        (C::SurfaceChrome, t.chrome),
+        (C::SurfacePanel, t.chrome),
+        (C::SurfaceCanvas, t.canvas),
+        (C::SurfaceSunken, t.field),
+        (C::SurfaceControl, t.button),
+        (C::TextNormal, t.text),
+        (C::TextMuted, t.text_label),
+        (C::TextFaint, t.text_dim),
+        (C::TextDisabled, t.text_disabled),
+        (C::LineDivider, t.divider),
+        (C::LineBorder, t.field_border),
+        (C::LineControlEdge, t.button_border),
+        (C::StateHover, t.hover),
+        (C::StatePressed, t.pressed),
+        (C::AccentSolid, t.accent),
+    ] {
+        pins.colors.insert(token, Rgba::from(color));
+    }
+    pins.colors.insert(C::SurfaceScrim, Rgba::BLACK.with_alpha(SCRIM_ALPHA));
+    Some(theme)
+}
+
 /// The theme `ctx` is styled with (none before the first [`apply_kind`]).
 pub fn current(ctx: &egui::Context) -> Option<ThemeKind> {
     ctx.data(|d| d.get_temp::<ThemeKind>(theme_id()))
@@ -470,11 +625,19 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(popup) };
     v.window_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 30, spread: 0, color: Color32::from_black_alpha(window) };
     let w = &mut v.widgets;
-    craft_ui::theme::WidgetPalette { noninteractive: t.chrome, inactive: t.button, hovered: t.hover, active: t.pressed, open: t.hover }.apply_to(
-        w,
-        CornerRadius::same(4),
-        Stroke::new(1.0, t.text_label),
-    );
+    // Each widget state's fills, radius and foreground; the borders follow below.
+    for (widget, fill) in [
+        (&mut w.noninteractive, t.chrome),
+        (&mut w.inactive, t.button),
+        (&mut w.hovered, t.hover),
+        (&mut w.active, t.pressed),
+        (&mut w.open, t.hover),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.corner_radius = CornerRadius::same(4);
+        widget.fg_stroke = Stroke::new(1.0, t.text_label);
+    }
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
     w.inactive.bg_stroke = Stroke::new(1.0, t.button_border);
     ctx.set_visuals_of(egui::Theme::Dark, v.clone());
@@ -482,6 +645,10 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     let animation_time = crate::motion::animation_time(crate::motion::reduced(ctx));
     ctx.all_styles_mut(|s| {
+        // Plain labels sense nothing (as framework text doesn't): a selectable label is an egui widget with an id of
+        // its own, which the framework's measuring run lays out a second time in the same pass. Labels that should be
+        // copyable say so with `Label::selectable(true)`.
+        s.interaction.selectable_labels = false;
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
@@ -572,6 +739,23 @@ mod tests {
             light_theme_commands(&ctx, true, refresh)
         };
         assert_eq!(first_frame(true), first_frame(false) + 1);
+    }
+
+    /// The framework draws its panels, docks and dialogs in LightCraft's own colours in every theme (the suite
+    /// default's lighter grey looked like another app), and one definition per theme keeps the token cache's identity.
+    #[test]
+    fn the_framework_theme_carries_lightcraft_colours_in_every_theme() {
+        use craft::theme::{ColorToken, Rgba};
+        for kind in ThemeKind::ALL {
+            let theme = framework_theme(kind).expect("a framework theme");
+            let t = Tokens::for_kind(kind);
+            let pins = if kind.is_dark() { &theme.pins.dark } else { &theme.pins.light };
+            for (token, color) in [(ColorToken::SurfacePanel, t.chrome), (ColorToken::TextNormal, t.text), (ColorToken::AccentSolid, t.accent)] {
+                assert_eq!(pins.get(token), Some(Rgba::from(color)), "{kind:?}: {}", token.path());
+            }
+            assert_eq!(pins.get(ColorToken::SurfaceScrim).map(Rgba::a), Some(SCRIM_ALPHA), "{kind:?}: one dim behind every dialog");
+            assert!(Arc::ptr_eq(&theme, &framework_theme(kind).expect("a framework theme")), "{kind:?}");
+        }
     }
 
     /// Every theme scrolls 100 points a wheel notch, and a zoom notch stays egui's stock ~1.22x
@@ -878,5 +1062,87 @@ mod tests {
             assert_eq!(regular.get(1..), strong.get(1..));
             assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len());
         }
+    }
+
+    /// A fixed "system": one font file, offered for one script. The fallback then behaves the same
+    /// on every host, whatever fonts it has installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct OneFile {
+        script: &'static str,
+        file: std::path::PathBuf,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl craft::ui::fonts::FontCandidates for OneFile {
+        fn files(&self, script: &str, _han: Option<craft::i18n::Han>) -> Vec<std::path::PathBuf> {
+            if script == self.script { vec![self.file.clone()] } else { vec![] }
+        }
+        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+            craft::ui::fonts::SystemCandidates.covers(data, c)
+        }
+    }
+
+    /// With the OS fallback installed via [`install_fonts_with_craft_and_os_fallback`] and no
+    /// embedded `CRAFT_FONTS`, Hindi text starts uncovered and loads a Devanagari face from the
+    /// fallback's candidates on demand, so it renders without missing-glyph boxes in every UI font
+    /// family. The candidate is craft-fonts' Devanagari face written to a file, so the assertions
+    /// run on every host with craft-fonts, not only on hosts with a Devanagari system font.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hindi_renders_without_boxes_even_without_craft_fonts() {
+        use craft::ui::fonts::on_demand_registered;
+        let Some(face) = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers("Deva")) else {
+            lightcraft_testkit::skip!(Fonts, "no Devanagari face in craft-fonts to offer as a system font");
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("lightcraft-os-fallback-deva-{}.ttf", std::process::id()));
+        std::fs::write(&file, face.bytes).expect("write the Devanagari face");
+        let candidates = OneFile { script: "Deva", file: file.clone() };
+        set_language(Locale::En);
+        let ctx = egui::Context::default();
+        install_fonts_with_craft_and_os_fallback(&ctx, None, &[], Arc::new(candidates));
+        let text = "नमस्ते दुनिया";
+        let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
+        // Pass 1 initializes egui's fonts; OnDemandFonts skips this pass (`skip_pass`), so
+        // Devanagari has no glyphs yet and no on-demand face is registered.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        frame.textures_delta.clear();
+        assert!(on_demand_registered(&ctx).is_empty(), "no OS face registered before drawing Hindi");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(!fonts.has_glyph(&id, ch), "{id:?} unexpectedly covered {ch} (U+{:04X}) before OS fallback", ch as u32);
+                }
+            }
+        });
+        let all_covered = || {
+            ctx.fonts_mut(|fonts| {
+                families.iter().all(|family| {
+                    let id = FontId::new(13.0, family.clone());
+                    text.chars().filter(|ch| !ch.is_ascii()).all(|ch| fonts.has_glyph(&id, ch))
+                })
+            })
+        };
+        for _ in 0..10 {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+            });
+            frame.textures_delta.clear();
+            if all_covered() {
+                break;
+            }
+        }
+        let registered = on_demand_registered(&ctx);
+        let _ = std::fs::remove_file(&file);
+        assert!(registered.iter().any(|(_, path, _)| *path == file), "OS fallback registered the offered face: {registered:?}");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
+                }
+            }
+        });
     }
 }
