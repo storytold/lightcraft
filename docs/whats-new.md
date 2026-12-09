@@ -9,6 +9,16 @@
 
 ## Unreleased
 
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
+  the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
+  folder opens, as before; when the selected photos are in several folders, a message says how many of them that
+  folder doesn't show.
+- The window no longer freezes while the file manager starts or stays open: Show in File Manager, Help ▸ Open Log
+  Folder and **Show in File Manager** on a sidebar folder now run in the background. A sidebar folder now opens itself,
+  not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
+  after that is not reported (issue #4652, #4658).
+
 ### Setting for how face regions in files are drawn
 - Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
   the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box

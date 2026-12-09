@@ -482,12 +482,11 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     }
 }
 
-/// Show in Finder / Explorer, where the host can.
+/// Show in Finder / Explorer, where the host can. On Linux the reveal runs on a worker thread
+/// (`menus::reveal_path`), so a slow D-Bus call or opener never holds the window, and its error
+/// is toasted; elsewhere it runs in place and its error is dropped, as before.
 pub(super) fn reveal_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
-    if app.services.reveal.is_some()
-        && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).show(ui)
-        && let Some(f) = app.services.reveal.as_mut()
-    {
-        let _ = f(path);
+    if app.services.reveal.is_some() && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).widget("folder:showInFileManager").show(ui) {
+        let _ = crate::menus::reveal_path(app, path);
     }
 }
