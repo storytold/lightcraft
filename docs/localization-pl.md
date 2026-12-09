@@ -59,7 +59,7 @@ użytkownik języka polskiego (@lewandowskit). Profesjonalny tłumacz nie robił
   wydajności i pokazu slajdów, panel wydruku, mapa, twarze, usuwanie obwódek AI, agenci AI.
   Brakuje ich także w katalogach innych języków.
 - Tłumaczenie powstało z pomocą AI na podstawie znaczenia angielskich tekstów, bez zaglądania
-  do lokalizacji innych produktów. Rodzimy użytkownik języka polskiego jeszcze go nie przejrzał.
+  do lokalizacji innych produktów. Rodzimy użytkownik języka polskiego przejrzał je w działającej aplikacji.
 
 Katalog ma 3 274 zwykłe komunikaty i 376 szablonów formatów. Komunikaty, których nie ma w
 katalogu, oraz techniczne błędy niższych warstw wyświetlają się po angielsku.
