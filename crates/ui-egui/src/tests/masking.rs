@@ -3358,3 +3358,35 @@ fn another_new_mask_puts_down_a_picked_gradient() {
     pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
     assert_eq!(develop(&h).masks[0].components.len(), before, "the drag drew no gradient component");
 }
+
+/// Side by side, a drag on the Before pane draws no gradient: nothing on that pane is the mask's, as a press there
+/// grabs no handle either. The same drag on the After pane draws one.
+#[test]
+fn a_drag_on_the_before_pane_draws_no_gradient() {
+    let mut h = detail("panel.masking");
+    h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+    h.settle(SETTLE);
+    let (img, canvas) = (h.app.image_rect.expect("the After view"), h.app.canvas_rect.expect("the canvas"));
+    // the Before view mirrors the After one about the canvas centre at Fit
+    let shift = egui::vec2(img.left() + img.right() - 2.0 * canvas.center().x, 0.0);
+    assert!(shift.x > 100.0, "two panes, {shift:?} apart");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let drag = |h: &mut Headless, a: egui::Pos2, b: egui::Pos2| {
+        click(h, "maskNew:linear");
+        h.events.extend([egui::Event::PointerMoved(a), button(a, true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(a.lerp(b, 0.5)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(b));
+        h.step();
+        h.events.push(button(b, false));
+        h.step();
+        h.step();
+        develop(h).masks.len()
+    };
+    let at = |x: f32, y: f32| img.min + egui::vec2(x * img.width(), y * img.height());
+    let (a, b) = (at(0.3, 0.3), at(0.6, 0.6));
+    assert_eq!(drag(&mut h, a - shift, b - shift), 0, "the Before pane draws nothing");
+    exec(&mut h, "tool.none", json!({}));
+    assert_eq!(drag(&mut h, a, b), 1, "the After pane draws the gradient");
+}

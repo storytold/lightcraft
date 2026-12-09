@@ -449,7 +449,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
     object_marks(app, p, map, d, active);
     // …and a drag on the photo draws it
     if let Some((kind, op)) = armed {
-        draw_gradient(app, ui, resp, map, &kind, op.as_deref());
+        draw_gradient(app, ui, resp, map, clip, &kind, op.as_deref());
         return;
     }
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
@@ -1106,9 +1106,10 @@ fn photo_press(ui: &egui::Ui, resp: &egui::Response) -> Option<egui::Pos2> {
 /// is a crosshair, and a drag makes the gradient once the pointer has moved, as [`drawn_linear`] and
 /// [`drawn_radial`] place it, with ⇧ and ⌥ / Alt as in Lightroom Classic. The rest of the drag goes
 /// on drawing it, all one undo step, and the tool is put down. `op` makes it a component of the
-/// selected mask. For the keyboard, a stand-in at the photo's centre: Return places the gradient
-/// where `mask.add` puts one by default.
-fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, kind: &str, op: Option<&str>) {
+/// selected mask. A drag that begins outside `clip` (side by side, on the Before pane) draws nothing.
+/// For the keyboard, a stand-in at the photo's centre: Return places the gradient where `mask.add`
+/// puts one by default.
+fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, clip: Rect, kind: &str, op: Option<&str>) {
     let name = if kind == "linear" { "New linear gradient (Return adds it)" } else { "New radial gradient (Return adds it)" };
     let keys = crate::canvas_keys::handle(
         ui,
@@ -1167,7 +1168,7 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
             (a, b, false)
         }
     };
-    if a.distance(b) < 2.0 {
+    if a.distance(b) < 2.0 || !press_in_clip(clip, Some(a)) {
         return;
     }
     app.ui.tool.clear();
