@@ -304,7 +304,7 @@ fn publish(
                 ctx,
                 super::NativeSlider {
                     id: spec.id.to_owned(),
-                    label: name.clone(),
+                    label: name.to_owned(),
                     min: spec.min,
                     max: spec.max,
                     value: row.value,
