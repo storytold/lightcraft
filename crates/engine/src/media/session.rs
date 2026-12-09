@@ -592,10 +592,19 @@ impl crate::Session {
         }
     }
 
-    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise), and
-    /// nothing else: the catalog is left as it is, for a read-only query. What the decode learnt about the file, for
-    /// [`Self::accept`] to correct the catalog with.
-    pub fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+    /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
+    /// next ordinary render decodes the file again and its `accept` learns it.
+    pub fn cache_source_read_only(&mut self, r: &RenderResult) {
+        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        if !teaches {
+            self.cache_source(r);
+        }
+    }
+
+    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
+    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
+    fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
         if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
             return None;
@@ -616,17 +625,21 @@ impl crate::Session {
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(p) = self.catalog.photo(id) else { return };
-        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
-            return;
-        }
-        let read = (info.as_shot_temp, info.as_shot_tint);
-        if !(read.0.is_finite() && read.1.is_finite()) || p.as_shot_wb == Some(read) {
-            return;
-        }
+        let Some(read) = self.as_shot_wb_to_learn(id, info) else { return };
         if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read) }) {
             log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
         }
+    }
+
+    /// The as-shot white balance [`Self::learn_as_shot_wb`] would record from `info`; `None` when the catalog
+    /// already has it or it doesn't apply.
+    fn as_shot_wb_to_learn(&self, id: PhotoId, info: &SourceInfo) -> Option<(f64, f64)> {
+        let p = self.catalog.photo(id)?;
+        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
+            return None;
+        }
+        let read = (info.as_shot_temp, info.as_shot_tint);
+        (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
     }
 
     /// Synchronous render (CLI, MCP, tests).
