@@ -3,7 +3,6 @@ import UIKit
 @_silgen_name("photolight_slider_event")
 private func photolightSliderEvent(_ id: UnsafePointer<CChar>, _ value: Double, _ phase: UInt32)
 
-/// Retains the UIKit target while the native Exposure slider is mounted.
 private final class PhotoLightSliderTarget: NSObject {
     let controlID: String
 
@@ -11,31 +10,19 @@ private final class PhotoLightSliderTarget: NSObject {
         self.controlID = controlID
     }
 
-    @objc func began(_ sender: UISlider) {
-        send(sender, phase: 0)
-    }
-
-    @objc func changed(_ sender: UISlider) {
-        send(sender, phase: 1)
-    }
-
-    @objc func committed(_ sender: UISlider) {
-        send(sender, phase: 2)
-    }
-
-    @objc func cancelled(_ sender: UISlider) {
-        send(sender, phase: 3)
-    }
+    @objc func began(_ sender: UISlider) { send(sender, phase: 0) }
+    @objc func changed(_ sender: UISlider) { send(sender, phase: 1) }
+    @objc func committed(_ sender: UISlider) { send(sender, phase: 2) }
+    @objc func cancelled(_ sender: UISlider) { send(sender, phase: 3) }
 
     private func send(_ sender: UISlider, phase: UInt32) {
-        controlID.withCString {
-            photolightSliderEvent($0, Double(sender.value), phase)
-        }
+        controlID.withCString { photolightSliderEvent($0, Double(sender.value), phase) }
     }
 }
 
-private var photoLightExposureSlider: UISlider?
-private var photoLightExposureTarget: PhotoLightSliderTarget?
+private var photoLightSliders: [String: UISlider] = [:]
+private var photoLightSliderTargets: [String: PhotoLightSliderTarget] = [:]
+private var photoLightSeenSliders: Set<String> = []
 
 private func photoLightKeyWindow() -> UIWindow? {
     UIApplication.shared.connectedScenes
@@ -44,8 +31,27 @@ private func photoLightKeyWindow() -> UIWindow? {
         .first { $0.isKeyWindow }
 }
 
-/// Called by Rust after each egui frame. The track remains painted by egui; this transparent
-/// UISlider supplies UIKit's native touch tracking and a larger iPad-friendly hit target.
+private func photoLightThumbImage() -> UIImage {
+    let size = CGSize(width: 24, height: 24)
+    return UIGraphicsImageRenderer(size: size).image { context in
+        let rect = CGRect(x: 1, y: 1, width: 22, height: 22)
+        context.cgContext.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: UIColor.black.withAlphaComponent(0.65).cgColor)
+        UIColor.white.setFill()
+        context.cgContext.fillEllipse(in: rect)
+        context.cgContext.setShadow(offset: .zero, blur: 0)
+        UIColor(white: 0.22, alpha: 1).setStroke()
+        context.cgContext.setLineWidth(1.5)
+        context.cgContext.strokeEllipse(in: rect.insetBy(dx: 0.5, dy: 0.5))
+    }
+}
+
+/// Start a synchronization pass. Controls not seen by the end of the pass are hidden.
+@_cdecl("photolight_begin_native_slider_frame")
+public func photoLightBeginNativeSliderFrame() {
+    photoLightSeenSliders.removeAll(keepingCapacity: true)
+}
+
+/// UIKit owns touch tracking for each visible slider; egui still paints its track and value.
 @_cdecl("photolight_sync_native_slider")
 public func photoLightSyncNativeSlider(
     _ id: UnsafePointer<CChar>,
@@ -55,40 +61,37 @@ public func photoLightSyncNativeSlider(
     _ x: Float,
     _ y: Float,
     _ width: Float,
-    _ height: Float,
+    _ trackY: Float,
     _ enabled: Int32
 ) {
     guard minimum.isFinite, maximum.isFinite, value.isFinite,
-          width.isFinite, height.isFinite, width > 0, height > 0,
-          let window = photoLightKeyWindow() else {
-        return
-    }
+          x.isFinite, y.isFinite, width.isFinite, trackY.isFinite,
+          width > 0, maximum > minimum,
+          let window = photoLightKeyWindow() else { return }
 
     let controlID = String(cString: id)
-    guard controlID == "light.exposure" else {
-        return
-    }
+    photoLightSeenSliders.insert(controlID)
 
     let slider: UISlider
-    if let existing = photoLightExposureSlider {
+    if let existing = photoLightSliders[controlID] {
         slider = existing
     } else {
         slider = UISlider(frame: .zero)
         slider.minimumTrackTintColor = .clear
         slider.maximumTrackTintColor = .clear
-        slider.thumbTintColor = .white
         slider.backgroundColor = .clear
         slider.isOpaque = false
         slider.isContinuous = true
-        slider.accessibilityLabel = "Exposure"
+        slider.setThumbImage(photoLightThumbImage(), for: .normal)
+        slider.setThumbImage(photoLightThumbImage(), for: .highlighted)
 
         let target = PhotoLightSliderTarget(controlID: controlID)
         slider.addTarget(target, action: #selector(PhotoLightSliderTarget.began(_:)), for: .touchDown)
         slider.addTarget(target, action: #selector(PhotoLightSliderTarget.changed(_:)), for: .valueChanged)
         slider.addTarget(target, action: #selector(PhotoLightSliderTarget.committed(_:)), for: [.touchUpInside, .touchUpOutside])
         slider.addTarget(target, action: #selector(PhotoLightSliderTarget.cancelled(_:)), for: .touchCancel)
-        photoLightExposureTarget = target
-        photoLightExposureSlider = slider
+        photoLightSliderTargets[controlID] = target
+        photoLightSliders[controlID] = slider
     }
 
     if slider.superview !== window {
@@ -96,12 +99,12 @@ public func photoLightSyncNativeSlider(
         window.addSubview(slider)
     }
 
+    // Centre the UIKit control on the actual painted track, not the enclosing semantic widget.
+    // Extend its frame by half a thumb at each end so the travel matches egui's track endpoints.
     slider.frame = CGRect(
-        // UISlider keeps roughly half a thumb-width at each end of its frame.
-        // Compensate so its thumb travel lines up with egui's actual track endpoints.
-        x: CGFloat(x) - 14,
-        y: CGFloat(y) + CGFloat(height) / 2 - 22,
-        width: CGFloat(width) + 28,
+        x: CGFloat(x) - 12,
+        y: CGFloat(trackY) - 22,
+        width: CGFloat(width) + 24,
         height: 44
     )
     slider.minimumValue = Float(minimum)
@@ -114,13 +117,13 @@ public func photoLightSyncNativeSlider(
     slider.isHidden = enabled == 0
 }
 
-/// Remove the overlay when Exposure is no longer in the visible egui layout.
-@_cdecl("photolight_hide_native_slider")
-public func photoLightHideNativeSlider() {
-    if let slider = photoLightExposureSlider, slider.isTracking {
-        photoLightExposureTarget?.cancelled(slider)
+/// Hide sliders that are no longer part of the visible panel.
+@_cdecl("photolight_finish_native_slider_frame")
+public func photoLightFinishNativeSliderFrame() {
+    for (id, slider) in photoLightSliders where !photoLightSeenSliders.contains(id) {
+        if slider.isTracking {
+            photoLightSliderTargets[id]?.cancelled(slider)
+        }
+        slider.isHidden = true
     }
-    photoLightExposureSlider?.removeFromSuperview()
-    photoLightExposureSlider = nil
-    photoLightExposureTarget = nil
 }
