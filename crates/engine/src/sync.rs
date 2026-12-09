@@ -97,6 +97,9 @@ pub struct SyncInput {
     /// The library as it is now (the one the scan looks files up in): for those photos, their
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
+    /// Probe every file the library doesn't know (all of `new`, `duplicates`, `unreadable`, `moved`),
+    /// or only those that could be where a missing photo went.
+    look_for_new: bool,
 }
 
 /// What changed in a folder since it came into the library.
@@ -197,7 +200,17 @@ impl SyncInput {
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
         let labels = scan.library();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels })
+        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels, look_for_new: true })
+    }
+
+    /// For a scan that only has to say which photos are missing, and which of those moved: the
+    /// files the library doesn't know are probed only when one is the size of a missing photo's
+    /// file (all of them when a missing photo has a hash but no size on record), and a file that
+    /// is a present photo's own is not even asked about. `new`, `duplicates` and `unreadable` are
+    /// then incomplete.
+    pub fn for_missing(mut self) -> SyncInput {
+        self.look_for_new = false;
+        self
     }
 }
 
@@ -208,7 +221,7 @@ impl SyncInput {
 /// library's photos, which run on several threads too. Stops early when `progress.files.cancel`
 /// is set.
 pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, labels } = input;
+    let SyncInput { folder, scan, ids, naming, labels, look_for_new } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -248,18 +261,30 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         return FolderChanges { path: folder, seen, ..Default::default() };
     }
     let listing = &listing;
-    // (no threads on the web: one after the other there)
-    #[cfg(target_arch = "wasm32")]
-    let (out, checks) = (crate::import::scan_files(scan, files, &progress.files), check_photos(&photos, &labels, listing, progress));
-    #[cfg(not(target_arch = "wasm32"))]
-    let (out, checks) = std::thread::scope(|sc| {
-        let photos = &photos;
-        let labels = &labels;
-        let checks = sc.spawn(move || check_photos(photos, labels, listing, progress));
-        let out = crate::import::scan_files(scan, files, &progress.files);
-        // (a check that panicked counts as nothing found; the scan still reports the rest)
-        (out, checks.join().unwrap_or_default())
-    });
+    let (out, checks) = if look_for_new {
+        // (no threads on the web: one after the other there)
+        #[cfg(target_arch = "wasm32")]
+        let (out, checks) = (crate::import::scan_files(scan, files, &progress.files), check_photos(&photos, &labels, listing, progress));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (out, checks) = std::thread::scope(|sc| {
+            let photos = &photos;
+            let labels = &labels;
+            let checks = sc.spawn(move || check_photos(photos, labels, listing, progress));
+            let out = crate::import::scan_files(scan, files, &progress.files);
+            // (a check that panicked counts as nothing found; the scan still reports the rest)
+            (out, checks.join().unwrap_or_default())
+        });
+        (out, checks)
+    } else {
+        // (a moved file has its photo's size: only those files can be where a photo went)
+        #[cfg(target_arch = "wasm32")]
+        let checks = check_photos(&photos, &labels, listing, progress);
+        // (a check that panicked counts as nothing found here too, as in the full scan)
+        #[cfg(not(target_arch = "wasm32"))]
+        let checks = std::thread::scope(|sc| sc.spawn(|| check_photos(&photos, &labels, listing, progress)).join().unwrap_or_default());
+        let files = same_size_as_missing(files, &photos, &checks, &progress.files.cancel);
+        (crate::import::scan_files(scan, files, &progress.files), checks)
+    };
     log::debug!(
         "synchronize: {} folders listed; the disk was asked {} times about the library's photos",
         listing.folders.len(),
@@ -297,6 +322,35 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     }
     changes.probes = out.probes;
     changes
+}
+
+/// The `files` that are the size of the file of some missing photo. A photo with no size and no
+/// hash on record (taken over from a Lightroom catalog) can't be matched by size or hash, so it
+/// asks for no file; one with a hash and no size can be matched by hash only, so it asks for all.
+/// A file that is a present photo's own is left out first, without asking the disk about it. Once
+/// `cancel` is set no more files are asked about (a cancelled scan's result is not used).
+fn same_size_as_missing(
+    files: Vec<String>,
+    photos: &[(Arc<Photo>, SidecarLookup)],
+    checks: &[Check],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<String> {
+    let missing = || photos.iter().zip(checks).filter(|(_, c)| **c == Check::Missing).map(|((p, _), _)| p);
+    // (compared as paths, as `library_files` does, so `a//b.jpg` and `a/b.jpg` are the same file)
+    let known: std::collections::HashSet<&Path> =
+        photos.iter().zip(checks).filter(|(_, c)| **c != Check::Missing).filter_map(|((p, _), _)| p.library_file()).map(Path::new).collect();
+    let files = files.into_iter().filter(|f| !known.contains(Path::new(f)));
+    if missing().any(|p| p.file_size == 0 && p.content_hash.is_some()) {
+        return files.collect();
+    }
+    let sizes: std::collections::HashSet<u64> = missing().map(|p| p.file_size).filter(|n| *n > 0).collect();
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    files
+        .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
+        .filter(|f| std::fs::metadata(f).is_ok_and(|m| sizes.contains(&m.len())))
+        .collect()
 }
 
 /// Whether a photo is the same as far as synchronizing goes: its file, its place in the library
@@ -567,7 +621,15 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], labels: &Catalog, listin
 
 /// [`scan_with`] on the calling thread.
 pub fn scan(s: &mut Session, path: &str, disk: bool) -> Result<FolderChanges> {
-    let input = SyncInput::new(s, path, disk)?;
+    scan_input(SyncInput::new(s, path, disk)?)
+}
+
+/// [`scan`] for [`SyncInput::for_missing`].
+pub fn scan_for_missing(s: &mut Session, path: &str, disk: bool) -> Result<FolderChanges> {
+    scan_input(SyncInput::new(s, path, disk)?.for_missing())
+}
+
+fn scan_input(input: SyncInput) -> Result<FolderChanges> {
     let changes = scan_with(input, &SyncProgress::default());
     if changes.offline {
         return Err(not_there(&changes.path));

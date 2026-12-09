@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::sync::{SyncChoice, scan, synchronize};
+use crate::sync::{SyncChoice, scan, scan_for_missing, synchronize};
 use crate::{Result, Session};
 
 fn path(p: &Value, c: &str) -> Result<String> {
@@ -54,6 +54,8 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         Some(c) => c,
         // the person agreed to what a scan showed: never act on something else
         None if bool_or(p, "scanned", false) => return Err(bad(C, format!("{path} changed since it was scanned: scan again"))),
+        // (when nothing new is imported, only files that could be a missing photo's are read: all a relink needs)
+        None if !choice.import_new => scan_for_missing(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
         None => scan(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
     };
     let r = synchronize(s, changes, choice)?;
