@@ -53,18 +53,6 @@ pub fn parse_xmp_inventory(s: &str) -> Result<craft_metadata::XmpData, XmpError>
     parse_xmp_with(s, &[])
 }
 
-/// Whether the packet names LightCraft's own `lc:location` with text anywhere. The shared XMP
-/// crate's location check knows the standard place properties but not our namespace, and a place
-/// named only there still has to stop an Original copy with Remove Location. Our prefix is
-/// canonicalised wherever the packet binds it.
-pub fn inventory_names_lc_location(packet: &str) -> Result<bool, XmpError> {
-    let data = parse_xmp_with(packet, LC_NAMESPACES)?;
-    Ok(data
-        .properties
-        .iter()
-        .any(|(key, values)| key.split('/').any(|part| part == "lc:location") && values.iter().any(|value| !value.trim().is_empty())))
-}
-
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     let settings = lc_settings.map(|s| [("settings", s)]);
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))

@@ -453,10 +453,7 @@ impl PreparedExport {
                             if packet.extended_xmp_guid().is_some_and(|guid| embedded.xmp_extended_guid.as_deref() != Some(guid)) {
                                 return Err(unverifiable("the XMP announces Extended XMP that the file doesn't hold in full under the same GUID"));
                             }
-                            // Our own `lc:location` is a place the shared inventory does not know.
-                            let lc_location =
-                                lightcraft_meta::inventory_names_lc_location(xmp).map_err(|e| unverifiable(&format!("malformed {what}: {e}")))?;
-                            Ok(packet.has_location_metadata() || lc_location)
+                            Ok(packet.has_location_metadata())
                         };
                         let mut xmp_has_location = false;
                         if let Some(xmp) = embedded.xmp.as_deref() {
