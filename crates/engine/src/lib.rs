@@ -1227,7 +1227,8 @@ impl Session {
 
     /// With Auto Sync on, the ops that carry an edit of the active photo `id` (to `new`, as asked,
     /// before its crop is fitted) over to the other selected photos: only the settings that changed;
-    /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
+    /// never spot removal, red eye or Lens Blur's focus area and brushes (they belong to one photo's
+    /// pixels; its focus mask follows only where it names the same mask), nor the rendering process
     /// (Sync doesn't carry it either), nor history / snapshot restores. Constrain Crop then fits each
     /// photo's own crop: the active photo's fitted crop is never copied over another's.
     ///
@@ -1250,6 +1251,14 @@ impl Session {
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
+        // Lens Blur's focus area and brushes stay with their photo, and so does its focus mask, but where
+        // `synced_focus_mask` carries it. A shape picked with its area put back in the middle (the shape buttons)
+        // takes the area with it: a moved area would keep drawing the old shape on the other photos.
+        let new_shape_centred = delta.pointer("/lens_blur/shape").is_some() && delta.pointer("/lens_blur/area").is_some_and(Value::is_null);
+        lightcraft_develop::keep_lens_blur_per_photo(&mut delta);
+        if new_shape_centred && let Some(lens_blur) = delta.get_mut("lens_blur").and_then(Value::as_object_mut) {
+            lens_blur.insert("area".into(), Value::Null);
+        }
         if let Some(o) = delta.as_object_mut() {
             for k in ["spots", "red_eye", "version", "process"] {
                 o.remove(k);
@@ -1269,17 +1278,10 @@ impl Session {
                     o.remove("optics");
                 }
             }
-            // Lens Blur's focus area, brushes and focus mask are drawn on, or point into, the photo they were set on:
-            // they stay with it
-            if let Some(lens_blur) = o.get_mut("lens_blur").and_then(Value::as_object_mut) {
-                for k in ["area", "focus_strokes", "blur_strokes", "focus_mask"] {
-                    lens_blur.remove(k);
-                }
-                if lens_blur.is_empty() {
-                    o.remove("lens_blur");
-                }
+            if o.get("lens_blur").and_then(Value::as_object).is_some_and(serde_json::Map::is_empty) {
+                o.remove("lens_blur");
             }
-            if o.is_empty() {
+            if o.is_empty() && old.lens_blur.focus_mask == new.lens_blur.focus_mask {
                 return Vec::new();
             }
         }
@@ -1292,6 +1294,7 @@ impl Session {
             .filter_map(|x| self.develop_of(*x).map(|d| (*x, d)))
             .filter_map(|(x, d)| {
                 let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
+                synced_focus_mask(&old, new, &d, &mut synced);
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
@@ -1751,6 +1754,26 @@ impl Session {
 
 /// Automatic versions kept per photo.
 pub const AUTO_VERSIONS: usize = 20;
+
+/// Auto Sync of the Lens Blur focus mask from the active photo (`old` to `new`) onto another photo (`before`,
+/// `synced` with the rest of the edit). The focus mask is an id into each photo's own masks, so a change follows
+/// only where that id names the same mask as on the active photo; and a mask the sync deleted stops being the
+/// focus, as in `masks_edit`, so a new mask that gets its id does not turn into it.
+fn synced_focus_mask(old: &DevelopSettings, new: &DevelopSettings, before: &DevelopSettings, synced: &mut DevelopSettings) {
+    let mask = |d: &DevelopSettings, id: u32| d.masks.iter().find(|m| m.id == id).cloned();
+    let same = |id: u32| mask(new, id).is_some_and(|m| mask(synced, id) == Some(m));
+    let (from, to) = (old.lens_blur.focus_mask, new.lens_blur.focus_mask);
+    let follows = match to {
+        Some(id) => same(id),
+        None => from.is_some_and(|f| synced.lens_blur.focus_mask == Some(f) && same(f)),
+    };
+    if from != to && follows {
+        synced.lens_blur.focus_mask = to;
+    }
+    if synced.lens_blur.focus_mask.is_some_and(|f| mask(before, f).is_some() && mask(synced, f).is_none()) {
+        synced.lens_blur.focus_mask = None;
+    }
+}
 
 /// The parts of `new` that differ from `old` (objects recurse; anything else is taken whole).
 pub fn json_delta(old: &Value, new: &Value) -> Option<Value> {

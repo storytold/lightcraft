@@ -1207,8 +1207,9 @@ fn auto_sync_carries_remove_hot_pixels_off() {
 }
 
 /// Copying Lens Blur takes the source's Boost, brushes, shape and focus area even at their defaults (issue #5190),
-/// when Lens Blur is picked: a Sync with the default groups leaves it out. Auto Sync carries Boost, Transition and the shape back to their defaults too, and never touches the other photo's
-/// focus area, brushes or focus mask.
+/// when Lens Blur is picked: a Sync with the default groups leaves it out. Auto Sync carries Boost, Transition and
+/// the shape back to their defaults too, and leaves the other photo its own focus area and brushes, and its focus
+/// mask where the active photo's names no mask the two share.
 #[test]
 fn lens_blur_copy_takes_the_defaults_and_auto_sync_keeps_each_photos_area() {
     use lightcraft_catalog::PhotoId;
@@ -1259,6 +1260,59 @@ fn lens_blur_copy_takes_the_defaults_and_auto_sync_keeps_each_photos_area() {
     s.execute("library.select", &json!({"ids": [ids[1].0], "active": ids[1].0})).unwrap();
     s.execute("develop.paste", &json!({})).unwrap();
     assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, s.develop_of(ids[0]).unwrap().lens_blur);
+}
+
+/// With Auto Sync on, the Lens Blur focus follows its mask: a mask added on the active photo and made its focus is
+/// the other photo's focus too, and deleting it clears the focus there as well, so the next mask that gets its id
+/// does not turn into the other photo's focus. A different mask under the same id is never made the focus.
+#[test]
+fn auto_sync_lens_blur_focus_follows_its_mask() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let radial = json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2});
+    s.execute("mask.add", &radial).unwrap();
+    let mid = s.develop_of(ids[0]).unwrap().masks[0].id;
+    let focus = |s: &Session| s.develop_of(ids[1]).unwrap().lens_blur.focus_mask;
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"enabled": true, "amount": 50, "focus_mask": mid}}})).unwrap();
+    assert_eq!(focus(&s), Some(mid), "the focus follows its mask onto the other photo");
+    s.execute("mask.delete", &json!({"id": mid})).unwrap();
+    assert_eq!(focus(&s), None, "a deleted mask stops being the focus on the other photo too");
+    s.execute("mask.add", &radial).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().masks[0].id, mid);
+    assert_eq!(focus(&s), None, "the next mask under the freed id is not the other photo's focus");
+    // the other photo's own mask under that id is another mask: it does not become the focus
+    let mut other = (*s.develop_of(ids[1]).unwrap()).clone();
+    other.masks[0].name = "Sky".into();
+    s.set_develop(ids[1], other, "Rename").unwrap();
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"focus_mask": mid}}})).unwrap();
+    assert_eq!(focus(&s), None, "a different mask under the same id is not made the focus");
+}
+
+/// With Auto Sync on, picking a fixed Lens Blur shape gives the other photo that shape, centred, even where its area
+/// was moved: a moved area belongs to the shape it was moved for.
+#[test]
+fn auto_sync_carries_a_new_lens_blur_shape_over_a_moved_area() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::{FocusArea, FocusShape};
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for (i, id) in ids.iter().enumerate() {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.enabled = true;
+        d.lens_blur.amount = 50.0;
+        d.lens_blur.shape = FocusShape::Round;
+        d.lens_blur.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.2 + 0.4 * i as f64, 0.4), rx: 0.1, ry: 0.1 });
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"shape": "wide", "area": null}}, "label": "Lens Blur Shape"})).unwrap();
+    let middle = lightcraft_geom::Point::new(0.5, 0.5);
+    let area = |id: PhotoId| s.develop_of(id).unwrap().lens_blur.focus_area(middle);
+    assert_eq!(area(ids[1]), area(ids[0]), "the other photo's focus is the new shape, centred");
 }
 
 #[test]
