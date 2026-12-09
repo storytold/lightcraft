@@ -2907,6 +2907,35 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
     }
 }
 
+/// The existing painted HUD toast exposes its text without moving focus or changing the
+/// live node every animation frame, including the count used by Delete Permanently.
+#[test]
+fn toast_has_a_polite_live_region_without_taking_focus() {
+    use egui::accesskit::{Live, Role};
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
+    let message = "Deleted 2 photos permanently";
+    h.app.toast(&ctx, message);
+    let node = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let (id, n) = tree.nodes.iter().find(|(_, n)| n.value() == Some(message)).expect("toast node");
+        assert_eq!(n.role(), Role::Label);
+        assert_eq!(n.live(), Some(Live::Polite));
+        assert_eq!(tree.focus, focus, "the toast does not take keyboard focus");
+        *id
+    };
+    h.step();
+    let first = node(&h);
+    h.step();
+    assert_eq!(node(&h), first, "repainting a toast retains its accessible identity");
+    h.app.toast(&ctx, message);
+    h.step();
+    assert_ne!(node(&h), first, "a second identical message is a new live region");
+}
+
 /// The menus show Delete's key on Delete Permanently only where pressing it would do that: every
 /// selected photo is in Recently Deleted and no tool on screen takes the key (#4425).
 #[test]
