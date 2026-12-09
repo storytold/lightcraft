@@ -10,17 +10,12 @@
 ## Unreleased
 
 ### Gradients go where you drag
-- Picking Linear or Radial under Create New Mask with the pointer no longer drops a gradient at the top or the
-  centre of the photo (issue #2311). The pointer becomes a crosshair and you drag on the photo, as in Lightroom: a
-  linear gradient runs from where you press (full effect) to where you let go, which also sets its angle; a radial
-  one is centred where you press and reaches the pointer. Hold ⇧ to keep a linear gradient horizontal or vertical,
-  or to make a radial one a circle, and ⌥ (Alt) to draw a linear gradient out from where you press in both
-  directions, or a radial one from a corner. Linear and Radial Gradient in a mask's + and − menus work the same
-  way. Esc puts the tool down without making anything, and Edit ▸ Undo removes a drawn gradient in one step. While
-  the tool is picked, a click that doesn't drag only shows how to draw the gradient, and the handles of the masks
-  already on the photo wait until you have drawn it or pressed Esc. By keyboard, the Linear and Radial tiles still
-  place a gradient at once, and so do L and R; once a gradient is picked, a "New linear gradient" or "New radial
-  gradient" point on the photo places one with Return.
+- Picking Linear or Radial with the pointer, under Create New Mask or in a mask's Add, Subtract and Intersect menus,
+  no longer drops a gradient at a fixed spot (issue #2311). You drag on the photo, as in Lightroom: a linear gradient
+  runs from the press to the release, a radial one is centred on the press. ⇧ keeps a linear gradient horizontal or
+  vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
+  corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
+  is still placed at once.
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
