@@ -1,15 +1,19 @@
 use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
+use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
-use super::rows::{AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, host_menu, measuring, rule, side_list};
+use super::rows::{
+    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, host_menu, measuring, rule, side_list,
+    tree_label_lead,
+};
 use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json, pos2, register, vec2};
 
 /// Space above a section's header.
 pub(super) const SECTION_GAP: f32 = 10.0;
 
 /// Height of a section's header.
-const SECTION_HEADER: f32 = 34.0;
+pub(super) const SECTION_HEADER: f32 = 34.0;
 
 /// One sidebar section: the gap above it, its header, and (while it is open) the rows `body`
 /// draws. Every section goes through here, so they all fold, space and announce themselves alike.
@@ -99,7 +103,7 @@ fn empty_hint(ui: &mut egui::Ui, section: SidebarSection) {
     register(ui, format!("sidebarEmpty:{}", section.id()), r);
     let text = crate::i18n::tr(section.empty_hint());
     let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
-    ui.painter().galley(pos2(r.left() + 42.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+    ui.painter().galley(pos2(r.left() + tree_label_lead(ui.ctx()), r.center().y - galley.size().y / 2.0), galley, t.text_dim);
 }
 
 /// Where a section was laid out this frame (screen y): from its header's top to the end of its rows.
@@ -234,7 +238,8 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     // the list takes the header but for the room the button keeps at the visible edge
     let edge = r.right().min(visible_right(ui));
     let room = if button.is_some() { header_button_rect(ui, r).width() } else { 0.0 };
-    let list = Rect::from_min_max(r.min, pos2((edge - room).max(r.left() + 40.0), r.bottom()));
+    let start = r.min + vec2(heading_gutter(ui), 0.0);
+    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), r.bottom()));
     let open = !app.ui.sidebar.is_collapsed(section);
     // (an album being dragged puts "Top Level" in the Albums header)
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
@@ -242,6 +247,8 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let row = SideRow::new(format!("section:{id}"), "folder", title)
         .no_icon()
         .strong()
+        // Compact Title is the SDK’s closest semibold size to the old 13.5 pt section label.
+        .role(TypeRole::Title)
         .note(note)
         .group(open, format!("{widget}Chevron:{id}"))
         .unregistered();
@@ -424,7 +431,7 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut row = SideRow::new("sidebarTitle", "folder", crate::i18n::tr("My Photos"))
         .no_icon()
         .strong()
-        .role(craft::ui::style::TypeRole::Title)
+        .role(TypeRole::Title)
         .unregistered()
         .detail(library.clone());
     if library.is_some()
@@ -460,11 +467,12 @@ const TITLE_HEIGHT: f32 = 44.0;
 /// takes seconds, a headless run's fast simulated clock would start the next one before settling.
 /// A catalog change during a timed refresh is pending from the frame it is seen, although its
 /// recount starts only when the refresh ends.
-pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
+pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
     #[derive(Clone, Default)]
     struct Job {
         n: std::sync::Arc<AtomicUsize>,
+        kde_mount: std::sync::Arc<AtomicBool>,
         running: std::sync::Arc<AtomicBool>,
         at: f64,
         rev: u64,
@@ -502,12 +510,23 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         #[cfg(test)]
         let test_delay = app.missing_count_test_delay;
         let (n, running, ctx, done) = (job.n.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
+        let kde_mount = job.kde_mount.clone();
         let work = move || {
             #[cfg(test)]
             if let Some(d) = test_delay {
                 std::thread::sleep(d);
             }
-            let missing = if cfg!(target_arch = "wasm32") { 0 } else { paths.iter().filter(|p| !std::path::Path::new(p).exists()).count() };
+            let mut missing = 0;
+            let mut temporary_mount = false;
+            if !cfg!(target_arch = "wasm32") {
+                for path in &paths {
+                    if !std::path::Path::new(path).exists() {
+                        missing += 1;
+                        temporary_mount |= is_kde_session_mount(path);
+                    }
+                }
+            }
+            kde_mount.store(temporary_mount, Relaxed);
             n.store(missing, Relaxed);
             running.store(false, Relaxed);
             // after the count is stored: a frame that sees the pending count drop also sees the row
@@ -528,5 +547,22 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         work();
         ui.data_mut(|d| d.insert_temp(id, job.clone()));
     }
-    job.n.load(Relaxed)
+    (job.n.load(Relaxed), job.kde_mount.load(Relaxed))
+}
+
+fn is_kde_session_mount(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/run/user/") else { return false };
+    let mut parts = rest.split('/');
+    let uid = parts.next().unwrap_or_default();
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().and_then(|part| part.strip_prefix("kio-fuse-")).is_some_and(|suffix| !suffix.is_empty())
+}
+
+#[test]
+fn kde_session_mount_matches_only_the_runtime_mount_component() {
+    assert!(is_kde_session_mount("/run/user/1000/kio-fuse-ABC123/smb/nas/photo.jpg"));
+    for ordinary in ["/mnt/nas/kio-fuse-ABC123/photo.jpg", "/run/user/1000/gvfs/photo.jpg", "/run/user/test/kio-fuse-ABC123/photo.jpg"] {
+        assert!(!is_kde_session_mount(ordinary));
+    }
 }

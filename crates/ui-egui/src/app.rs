@@ -83,6 +83,8 @@ impl LightcraftApp {
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,
@@ -128,6 +130,10 @@ impl LightcraftApp {
             image_rect: None,
             grid_scroll: None,
             film_scroll: None,
+            map_drawn: Default::default(),
+            map_points: Default::default(),
+            mini_map: None,
+            map_tracks: Default::default(),
             widgets: vec![],
             widget_hits: vec![],
             next_widgets: vec![],
@@ -160,7 +166,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
-            lightroom_result: None,
+            lightroom_queue: None,
+            lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
@@ -204,6 +211,19 @@ impl LightcraftApp {
         self.control_rx = Some(rx);
         // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
         self.renderer.keep_pixels = true;
+        self
+    }
+
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
         self
     }
 
@@ -328,9 +348,15 @@ impl LightcraftApp {
             // menu), it must not keep a search that no longer applies (issue #1648)
             self.ui.search.clear();
         }
-        if r.is_ok() && id == "mask.addComponent" && params.get("kind").and_then(Value::as_str) != Some("colorRange") && self.ui.tool == "colorRange"
-        {
-            self.ui.tool.clear();
+        if r.is_ok() && id == "mask.addComponent" && matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") {
+            // The eyedropper, the brush and the object tool take every press on the photo, so the
+            // handles of a gradient (or any other shape) added meanwhile would be dead: disarm them.
+            // A component of the tool's own kind keeps it (Pick → another colour range, Brush →
+            // Brush, Object → another object). An omitted kind is a brush, as in the engine.
+            let kind = params.get("kind").and_then(Value::as_str).unwrap_or("brush");
+            if kind != self.ui.tool {
+                self.ui.tool.clear();
+            }
         }
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
@@ -513,6 +539,8 @@ impl LightcraftApp {
         }
         let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }

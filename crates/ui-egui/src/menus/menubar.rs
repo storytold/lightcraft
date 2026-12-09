@@ -274,7 +274,9 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "app.showInFinder",
             "app.showInFolders",
+            "photo.showInMap",
             "dialog.rename",
+            "photo.removeGps",
             "photo.reload",
             "tool.enablePainting",
             "---",
@@ -304,6 +306,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "@Edit Sections",
             "@Tools",
+            "@Map",
             "---",
             "view.leftPanel",
             "view.rightPanel",
@@ -415,6 +418,13 @@ const HIDDEN: &[&str] = &[
     // View ▸ Mask Overlay (each mode and colour, then the cycle item)
     "view.maskOverlayMode",
     "view.maskOverlayColor",
+    // Window ▸ Map: `map_menu` builds Lock Markers and the filter bar; `view.map` is Map View
+    // there (⌘⌥3), and `map.lock` is Lock Markers' older name (View has no room: 40 rows)
+    "map.lockMarkers",
+    "map.lock",
+    "map.filterBar",
+    "view.toggleMapFilter",
+    "view.map",
 ];
 
 /// The selection includes a photo in Recently Deleted.
@@ -429,6 +439,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed.
         "app.checkForUpdates" => !crate::channel::is_nightly(),
+        "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
+        "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
@@ -449,6 +461,56 @@ pub(crate) fn in_normal_album(app: &LightcraftApp) -> bool {
     }
 }
 
+/// The Map view's commands, under Window ▸ Map's panel toggles (Lightroom Classic has a Map module
+/// with its own menus; LightCraft has one menu bar for every view, so they gather there, greyed
+/// outside the Map view; View has no room left under the 40-row limit). Each item runs its
+/// command, as its key does (the keys shown are the Map view's: ⌘K, H, O, `\`, `=` / `-`).
+/// (After PR #921's map menu, Jason Baldwin.)
+fn map_menu(app: &LightcraftApp) -> Vec<MenuNode> {
+    use crate::panels::map::LocationFilterChoice;
+    let u = &app.ui;
+    let in_map = u.view == ViewMode::Map;
+    let entry = |id: &str, label: &str, key: Option<&str>, enabled: bool| {
+        let checked = checked(app, id);
+        item(id, Value::Null, label, key, enabled, checked)
+    };
+    let filter = LocationFilterChoice::ALL
+        .into_iter()
+        .map(|(mode, label)| item("map.locationFilter", json!({"mode": mode.id()}), label, None, in_map, Some(u.map.filter == mode)))
+        .collect();
+    let track = app.session.map.track.is_some();
+    vec![
+        entry("map.fit", "Fit to Photos", Some("Cmd+0"), in_map),
+        entry("map.zoomIn", "Zoom In on Map", Some("="), in_map),
+        entry("map.zoomOut", "Zoom Out on Map", Some("-"), in_map),
+        MenuNode::Separator,
+        entry("map.showPins", "Map Pins", Some("H"), in_map),
+        entry("map.lockMarkers", "Lock Markers", Some("Cmd+K"), in_map),
+        item("map.filterBar", Value::Null, "Location Filter Bar", Some("\\"), in_map, Some(u.map.show_filter_bar)),
+        MenuNode::Submenu { label: "Location Filter".into(), children: filter },
+        MenuNode::Separator,
+        MenuNode::Submenu {
+            label: "Saved Locations".into(),
+            children: vec![
+                entry("map.location.new", "New Location…", None, in_map),
+                entry("map.showLocations", "Saved Locations List", Some("O"), in_map),
+            ],
+        },
+        MenuNode::Submenu {
+            label: "Tracklog".into(),
+            children: vec![
+                entry("map.loadTrackLog", "Load Tracklog…", None, true),
+                entry("map.trackLog.autoTag", "Auto-Tag Photos from Map Tracklog", None, in_map && track),
+                entry("map.trackLog.setOffset", "Set Time Zone Offset…", None, track),
+                entry("map.trackLog.fit", "Fit Map to Tracklog", None, in_map && track),
+                item("map.trackLog", json!({"clear": true}), "Clear Tracklog", None, track, None),
+            ],
+        },
+        MenuNode::Separator,
+        entry("map.settings", "Map Tiles…", None, true),
+    ]
+}
+
 fn item(id: &str, params: Value, label: impl Into<String>, shortcut: Option<&str>, enabled: bool, checked: Option<bool>) -> MenuNode {
     MenuNode::Item { id: id.into(), params, label: label.into(), shortcut: shortcut.map(str::to_string), enabled, checked }
 }
@@ -467,6 +529,13 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.compare" => Some(u.view == ViewMode::Compare),
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
+        "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
+        "map.navigator" => Some(u.map.navigator_open),
+        "map.filterBar" | "view.toggleMapFilter" => Some(u.map.show_filter_bar),
+        "map.legend" => Some(u.map.legend_open),
+        "map.lock" | "map.toggleLock" | "map.lockMarkers" => Some(u.map.locked),
+        "map.showPins" => Some(u.map.show_pins),
+        "map.showLocations" => Some(u.map.navigator_open),
         "view.reference" => Some(u.view == ViewMode::Reference),
         "view.leftPanel" => Some(u.left_panel),
         "view.rightPanel" => Some(u.right != RightPanel::None),
@@ -627,9 +696,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                         Some(custom) => format!("{custom} ({})", crate::i18n::tr(&name)),
                         None => name.clone(),
                     };
+                    // (`toggle`: the menu's own, taken off in `run_item`)
                     item(
                         "photo.label",
-                        json!({"label": name.to_lowercase()}),
+                        json!({"label": name.to_lowercase(), "toggle": true}),
                         label,
                         sc,
                         has,
@@ -1023,6 +1093,10 @@ fn submenu_items(app: &LightcraftApp, entries: &[MenuEntry], used: &mut [bool], 
         children.push(MenuNode::Separator);
         children.extend(dialogs);
     }
+    if title == "Window" && name == "Map" {
+        children.push(MenuNode::Separator);
+        children.extend(map_menu(app));
+    }
     children
 }
 
@@ -1096,6 +1170,14 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
+    if id == "photo.label"
+        && let Some(o) = params.as_object_mut()
+        && o.remove("toggle").and_then(|t| t.as_bool()) == Some(true)
+        && let Some(l) = o.get("label").and_then(Value::as_str).map(str::to_owned)
+    {
+        o.insert("label".into(), Value::String(crate::shortcuts::toggled_label(app, &l)));
     }
     let was = app.session.active();
     let r = app.run(id, params);
