@@ -6,13 +6,14 @@ use super::*;
 #[test]
 fn languages_switch_persist_and_keep_user_values() {
     use crate::control::{ControlRequest, Outcome};
-    let languages: [(Locale, &str, &[&str], &str); 8] = [
+    let languages: [(Locale, &str, &[&str], &str); 9] = [
         (Locale::Cs, "czech", &["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"], "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“"),
         (Locale::Id, "indonesian", &["id", "id-ID", "id_ID.UTF-8", "id-Latn-ID"], ""),
         (Locale::Sv, "swedish", &["sv", "sv-SE", "sv_SE.UTF-8", "sv-FI"], "åäöÅÄÖé”’"),
         (Locale::Uk, "ukrainian", &["uk", "uk-UA", "uk_UA.UTF-8", "uk-Cyrl-UA"], ""),
         (Locale::Ka, "georgian", &["ka", "ka-GE", "ka_GE.UTF-8"], ""),
         (Locale::It, "italian", &["it", "it-IT", "it_IT.UTF-8", "it-Latn-IT", "it-CH"], ""),
+        (Locale::Lt, "lithuanian", &["lt", "lt-LT", "lt_LT.UTF-8"], "ąčęėįšųūžĄČĘĖĮŠŲŪŽ„“"),
         (Locale::Fi, "finnish", &["fi", "fi-FI", "fi_FI.UTF-8", "fi-Latn-FI"], ""),
         (Locale::Vi, "vietnamese", &["vi", "vi-VN", "vi_VN", "vi_VN.UTF-8"], ""),
     ];
@@ -259,6 +260,10 @@ fn assert_format_values_kept(language: &Locale) {
     for n in [0, 1, 2, 5, 22] {
         let imported = tr_format!("Imported {} photo{}", n, if n == 1 { "" } else { "s" });
         assert!(imported.contains(&n.to_string()), "{language:?}: {imported}");
+        // Lithuanian uses a count-neutral wording, not English-style singular/plural suffixes.
+        if *language == Locale::Lt {
+            assert_eq!(imported, format!("Importuota nuotraukų: {n}"), "{language:?}");
+        }
     }
     // The trailing argument is queue progress, not an English plural suffix.
     let queued = tr_format!(" · {queued} waiting", queued = 5);
@@ -686,6 +691,7 @@ fn language_commands_cover_every_language() {
         ("app.language.polish", Locale::Pl),
         ("app.language.czech", Locale::Cs),
         ("app.language.italian", Locale::It),
+        ("app.language.lithuanian", Locale::Lt),
         ("app.language.georgian", Locale::Ka),
         ("app.language.swedish", Locale::Sv),
         ("app.language.finnish", Locale::Fi),
@@ -1537,6 +1543,7 @@ fn a_dropped_photos_notice_names_every_outcome_of_the_import_and_is_silent_for_d
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn assert_polish_counts() {
     for n in [0, 1, 2, 3, 4, 5, 12, 21, 22, 25, 111] {
         let s = if n == 1 { "" } else { "s" };
