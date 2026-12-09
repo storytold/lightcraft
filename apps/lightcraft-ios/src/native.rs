@@ -82,7 +82,9 @@ pub fn take_dropped() -> Vec<PathBuf> {
 pub fn sync_sliders(sliders: &[lightcraft_ui_egui::widgets::NativeSlider]) {
     #[cfg(target_os = "ios")]
     {
-        if let Some(slider) = sliders.iter().find(|slider| slider.id == "light.exposure")
+        if let Some(slider) = sliders.iter().find(|slider| {
+            slider.id == "light.exposure" && slider.rect.width() > 0.0 && slider.rect.height() > 0.0
+        })
             && let Ok(id) = std::ffi::CString::new(slider.id.as_str())
         {
             // SAFETY: the string remains alive for the call; the Swift function copies it.
