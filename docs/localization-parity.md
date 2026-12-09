@@ -155,7 +155,7 @@ routing and native-speaker review are complete.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-06 | minor | Lithuanian (`lt`): catalog totals 5,293 plain + 391 format entries; all 413 distinct What's New lines translated; added missing Assisted Culling/Bursts messages, localized startup and manual update dialogs plus performance labels, polished terminology, fixed date fallback and four-digit years; JSON and placeholder checks pass, source-parity CI pending |
+| 2026-12-06 | minor | Lithuanian (`lt`): catalog totals 5,357 plain + 391 format entries; all 413 distinct What's New lines translated; added missing Assisted Culling/Bursts messages, localized startup and manual update dialogs plus performance labels, polished terminology, fixed date fallback and four-digit years; JSON and placeholder checks pass, source-parity CI pending |
 | 2026-12-04 | major | Lithuanian (`lt`): translated all 413 distinct What's New lines; no untranslated lines remain in `docs/whats-new.md`; structural and placeholder checks still pending |
 |---|---|---|
 | 2026-10-26 | minor | Vietnamese (`vi`): 421 missing plain interface messages translated (2,658 plain + 307 formats = 2,965 messages; 0 missing non-What's New plain or format messages in `translation_gaps_report`) |
