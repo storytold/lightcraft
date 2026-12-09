@@ -1536,7 +1536,7 @@ fn context_menu_file_actions(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let _ = app.run("dialog.rename", json!({}));
     }
     let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
-    if can_pick && Row::new(crate::i18n::tr("Move to Folder…")).show(ui) {
+    if can_pick && Row::new(crate::i18n::tr("Move to Folder…")).named("button:contextMoveToFolder").show(ui) {
         // the folder dialog goes through the shared picker (off the UI thread where the host has
         // one: then photo.moveToFolder runs when it closes)
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
