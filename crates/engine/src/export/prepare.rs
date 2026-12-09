@@ -205,7 +205,7 @@ fn prepare_guarded(
     // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo is, while
     // locations.json couldn't be read or lost entries (which locations are private isn't known)
     let private_opts;
-    let unknown = session.locations_writable().is_err() || session.locations_incomplete;
+    let unknown = session.locations_writable().is_err() || session.locations_incomplete || session.map.locations.is_incomplete();
     let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
         private_opts = ExportOptions { remove_location: true, ..o.clone() };
         &private_opts

@@ -161,6 +161,8 @@ pub struct SavedLocations {
     last_id: u64,
     /// The same for folders: a deleted folder's id is never reused.
     last_folder_id: u64,
+    /// Entries were left out of the saved file (see [`LocationsFile::incomplete`]); kept in it.
+    incomplete: bool,
 }
 
 /// The file's layout. Entries are read one by one ([`SavedLocations::load`]), so a bad one costs
@@ -177,6 +179,9 @@ pub(crate) struct LocationsFile {
     /// The highest folder id given out so far (0 in files of older builds).
     #[serde(rename = "lastFolderId")]
     pub last_folder_id: u64,
+    /// Set once entries were left out of this file: its locations may not be all of the library's,
+    /// so exports treat every location as unknown, also after reopening.
+    pub incomplete: bool,
 }
 
 impl SavedLocations {
@@ -206,6 +211,11 @@ impl SavedLocations {
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.membership = self.revision;
+    }
+
+    /// Whether the saved file lost entries: its locations may not be all of the library's.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     pub fn get(&self, id: u64) -> Option<&SavedLocation> {
@@ -451,6 +461,7 @@ impl SavedLocations {
             last_id: 0,
             // (add_folder also looks past the folders' own ids)
             last_folder_id: file.last_folder_id,
+            incomplete: file.incomplete,
         };
         for i in 0..s.folders.len() {
             let Some(f) = s.folders.get(i) else { break };
@@ -482,6 +493,7 @@ impl SavedLocations {
             }
         }
         s.last_id = s.list.iter().map(|l| l.id).max().unwrap_or(0).max(last_id);
+        s.incomplete |= dropped > 0;
         (s, dropped)
     }
 
@@ -496,8 +508,16 @@ impl SavedLocations {
             folders: &'a [LocationFolder],
             #[serde(rename = "lastFolderId")]
             last_folder_id: u64,
+            incomplete: bool,
         }
-        let out = Out { version: VERSION, locations: &self.list, last_id: self.last_id, folders: &self.folders, last_folder_id: self.last_folder_id };
+        let out = Out {
+            version: VERSION,
+            locations: &self.list,
+            last_id: self.last_id,
+            folders: &self.folders,
+            last_folder_id: self.last_folder_id,
+            incomplete: self.incomplete,
+        };
         serde_json::to_vec_pretty(&out).unwrap_or_default()
     }
 
