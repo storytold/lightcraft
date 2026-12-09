@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
+
 ### Show in File Manager selects the photos on Linux
 - On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
   the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
