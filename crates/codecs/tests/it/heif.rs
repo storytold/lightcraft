@@ -80,6 +80,21 @@ fn nclx_colour_and_ten_bit() {
     assert!(row.windows(2).all(|w| w[1] > w[0]), "{row:?}");
 }
 
+/// A 10-bit HLG HEIF (a camera's "HDR HEIF") opens as linear Rec. 2020 light: BT.2408's 75 %
+/// reference white is 1.0 and the signal above it stays above 1.0, not untagged sRGB.
+#[test]
+fn hlg_heif_decodes_to_linear_rec2020() {
+    // BT.2020 primaries, HLG transfer, BT.2020 matrix, full range; a neutral ramp
+    let bytes = build(&Spec { bit_depth: 10, props: vec![Prop::Nclx(9, 18, 9, true)], ..Spec::new(64, 8, &|x, _| [(x * 16) as u16, 512, 512]) });
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    let row = d.image.row(0);
+    // 768 / 1023 is HLG's reference white
+    assert!((row[48][1] - 1.0).abs() < 0.05, "{:?}", row[48]);
+    assert!(row[63][1] > 1.5, "highlights are kept: {:?}", row[63]);
+}
+
 #[test]
 fn hostile_heic_is_an_error_never_a_panic() {
     let bytes = iphone_like();
