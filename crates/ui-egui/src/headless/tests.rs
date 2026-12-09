@@ -3521,6 +3521,7 @@ fn add_folder_opens_the_import_review() {
         match shape {
             egui::epaint::Shape::Text(shape) => out.push(shape.galley.job.text.clone()),
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| texts(&clipped.shape, out)),
             _ => {}
         }
     }

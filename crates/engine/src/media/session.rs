@@ -352,14 +352,23 @@ impl crate::Session {
     /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
     /// not shown as the denoised one.
     pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
-        let salt = self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11);
+        self.view_key_with(p, apply_crop, p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+    }
+
+    /// [`Self::view_key`] with the hash of `p`'s settings (`hash64() ^ hot_pixel_key`) already
+    /// worked out: for the keys of many photos, most of which share their settings.
+    pub(crate) fn view_key_with(&self, p: &Photo, apply_crop: bool, settings_hash: u64) -> Hash128 {
+        self.view_key_defringed(p, apply_crop, settings_hash, self.aidefringe_salt(p))
+    }
+
+    /// [`Self::view_key_with`] with what AI Defringe adds given: the renderer's key takes
+    /// [`Self::aidefringe_salt`] (the correction in memory now); what is kept across sessions takes
+    /// [`Self::aidefringe_identity`] (the correction, wherever it is).
+    pub(crate) fn view_key_defringed(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
+        let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
         let mut k = Hasher128::new();
-        k.str(&content_key(p))
-            .str("view")
-            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION);
+        k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
         if salt != 0 {
             k.u64(salt);

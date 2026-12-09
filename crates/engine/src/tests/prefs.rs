@@ -142,6 +142,57 @@ fn preferences_persist_with_the_library() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The face region frame is a library preference: it survives closing and reopening, an older `prefs.json` without it
+/// reads as the default, and a value the command doesn't know is refused.
+#[test]
+fn the_face_region_frame_persists_with_the_library() {
+    use lightcraft_meta::RegionFrame;
+    let lib = temp_dir("region-frame");
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
+        let r = s.execute("library.xmpPreferences", &json!({"regionFrame": "stored"})).unwrap();
+        assert_eq!(r["regionFrame"], "stored");
+        assert!(s.execute("library.xmpPreferences", &json!({"regionFrame": "sideways"})).is_err());
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored, "a refused value changes nothing");
+        // every preference is checked before any is set: one unknown value or wrong type refuses the whole call
+        let before = s.xmp;
+        for refused in [
+            json!({"autoWrite": true, "naming": "full", "regionFrame": "sideways"}),
+            json!({"autoWrite": true, "naming": "full", "regionFrame": 1}),
+            json!({"naming": "full", "regionFrame": "detect", "autoWrite": "yes"}),
+            json!({"autoWrite": true, "regionFrame": "detect", "naming": ["full"]}),
+        ] {
+            assert!(s.execute("library.xmpPreferences", &refused).is_err(), "{refused}");
+            assert_eq!(s.xmp, before, "nothing of {refused} is applied");
+        }
+        s.close_library().unwrap();
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Stored);
+        s.close_library().unwrap();
+    }
+    std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true}}"#).unwrap();
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.xmp.region_frame, RegionFrame::Detect);
+        s.close_library().unwrap();
+    }
+    // a frame this build doesn't know reads as detect, and the rest of prefs.json still loads
+    std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true, "naming": "full", "regionFrame": "sideways"}, "cacheMb": 321}"#).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.xmp, crate::sidecar::XmpPrefs { auto_write: true, naming: crate::sidecar::SidecarNaming::Full, region_frame: RegionFrame::Detect });
+    assert_eq!(s.cache_mb, 321);
+    let warnings = s.take_library_warnings();
+    assert!(!warnings.iter().any(|w| w.contains("prefs.json")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 #[test]
 fn last_merge_settings_persist_with_the_library() {
     let lib = temp_dir("merge");
