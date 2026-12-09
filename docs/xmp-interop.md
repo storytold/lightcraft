@@ -231,9 +231,10 @@ either order. Of the look's embedded `Parameters` only `ProfileGainTableMap` is 
 "Apple Embedded Color Profile" and the "Apple ProRaw" look, whose parameters keep the strength (0–100) of the raw's own
 local tone mapping (DNG `ProfileGainTableMap`). Imported from XMP, a preset or a Lightroom Classic catalog (the look's
 `Parameters` table), any strength turns on `profile.camera_local_tone` (Profile ▸ Camera local tone mapping) and 0 turns
-it off; ours is on or off, so a strength below 100 is rendered at 100 and reported. Without it these photos came over
-far darker than in Lightroom: on three iPhone 15 Pro ProRAWs and their Lightroom exports the mean luma went from
-87 / 52 / 86 to 137 / 139 / 109 (Lightroom: 133 / 139 / 124, 0–255).
+it off, on top of the import default (on for Apple ProRAW that carries a map); ours is on or off, so a strength below
+100 is rendered at 100 and reported. Before either, these photos came over far darker than in Lightroom: on three
+iPhone 15 Pro ProRAWs and their Lightroom exports the mean luma went from 87 / 52 / 86 to 137 / 139 / 109 (Lightroom:
+133 / 139 / 124, 0–255).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, and AI features. Local adjustments and spot removal are read as described below.
