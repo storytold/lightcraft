@@ -54,10 +54,14 @@ użytkownik języka polskiego (@lewandowskit). Profesjonalny tłumacz nie robił
   Zapisana lokalizacja, Titles = Plansze tytułowe, Identity plate = Tabliczka identyfikacyjna,
   Pin = Pinezka, Tile = Kafelek, Background preparation = Przygotowanie w tle, Defringe =
   usuwanie obwódek. Ścieżki menu z `▸` mają w tłumaczeniu `→`.
+- Dodano też 199 tekstów, których raport braków nie wykrywa, bo trafiają do tłumaczenia
+  pośrednio (`check(...)`, `choices(...)`, `hint(...)`, tablice etykiet): ustawienia
+  wydajności i pokazu slajdów, panel wydruku, mapa, twarze, usuwanie obwódek AI, agenci AI.
+  Brakuje ich także w katalogach innych języków.
 - Tłumaczenie powstało z pomocą AI na podstawie znaczenia angielskich tekstów, bez zaglądania
   do lokalizacji innych produktów. Rodzimy użytkownik języka polskiego jeszcze go nie przejrzał.
 
-Katalog ma 3 073 zwykłe komunikaty i 376 szablonów formatów. Komunikaty, których nie ma w
+Katalog ma 3 272 zwykłe komunikaty i 376 szablonów formatów. Komunikaty, których nie ma w
 katalogu, oraz techniczne błędy niższych warstw wyświetlają się po angielsku.
 
 ## Weryfikacja
