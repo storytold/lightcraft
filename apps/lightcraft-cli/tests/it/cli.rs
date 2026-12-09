@@ -440,11 +440,14 @@ fn render_export_options() {
     assert_eq!(d.space.named, Some(lightcraft_codecs::NamedSpace::DisplayP3));
     // original + sidecar named after the output
     let out = tmp("o-copy.png");
-    let st = Command::new(binary())
+    let result = Command::new(binary())
         .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["path"], json!(out));
+    assert_eq!(report["sidecars"], json!([out.with_extension("xmp")]));
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
