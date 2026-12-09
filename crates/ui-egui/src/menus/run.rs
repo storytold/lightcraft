@@ -1375,6 +1375,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 }
 
 /// Part 11 of 12 of the UI commands; `None` means the id is not one of this part's.
+#[allow(clippy::cognitive_complexity)]
 fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "app.quit" => {
