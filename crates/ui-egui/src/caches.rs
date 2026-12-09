@@ -95,6 +95,37 @@ impl Caches {
         self.keyword_tree = Some((cat.revision, t.clone()));
         t
     }
+    /// The Keyword List's keywords in the tree's order, laid out once per keyword tree.
+    pub(crate) fn keyword_flat(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<panels::keyword_list::Flat> {
+        let tree = self.keyword_tree(cat);
+        match &self.keyword_flat {
+            Some((t, f)) if std::sync::Arc::ptr_eq(t, &tree) => f.clone(),
+            _ => {
+                let f = std::sync::Arc::new(panels::keyword_list::Flat::of(&tree));
+                self.keyword_flat = Some((tree, f.clone()));
+                f
+            }
+        }
+    }
+    /// The Keyword List's rows for a `filter` and the `open` levels, worked out again only when
+    /// one of them or the keywords change (not every frame: a vocabulary can run to 200 000).
+    pub(crate) fn keyword_rows(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        filter: &str,
+        open: &[String],
+    ) -> (std::sync::Arc<panels::keyword_list::Flat>, std::sync::Arc<Vec<panels::keyword_list::Shown>>) {
+        let flat = self.keyword_flat(cat);
+        let key = key_of((filter.trim().to_lowercase(), open));
+        match &self.keyword_rows {
+            Some((f, k, rows)) if std::sync::Arc::ptr_eq(f, &flat) && *k == key => (flat, rows.clone()),
+            _ => {
+                let rows = std::sync::Arc::new(flat.rows(filter, open));
+                self.keyword_rows = Some((flat.clone(), key, rows.clone()));
+                (flat, rows)
+            }
+        }
+    }
     /// The Keywording box's read-only names for the selection: what exported files carry
     /// (`export`), or the keywords with those containing them.
     pub(crate) fn keyword_names(

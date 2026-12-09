@@ -758,6 +758,18 @@ fn value_dropdown<T: Copy + PartialEq>(
     if ui.is_enabled() { chosen } else { None }
 }
 
+/// The rows `first..end` of a block of `n` rows `row_h` high starting at `top` that meet
+/// `visible`.
+pub(crate) fn rows_in_view(top: f32, row_h: f32, n: usize, visible: egui::Rect) -> (usize, usize) {
+    if row_h <= 0.0 || !top.is_finite() {
+        return (0, n);
+    }
+    // `as usize` saturates (negative and NaN give 0)
+    let first = (((visible.top() - top) / row_h).floor() as usize).min(n);
+    let end = (((visible.bottom() - top) / row_h).ceil() as usize).clamp(first, n);
+    (first, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

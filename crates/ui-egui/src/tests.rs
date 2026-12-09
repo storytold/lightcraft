@@ -73,7 +73,7 @@ mod import_thumbnails;
 mod info_dialogs;
 mod keymap;
 mod keyword_files;
-mod keyword_list;
+pub(crate) mod keyword_list;
 mod keyword_set;
 mod keyword_sidebar;
 mod keywording;

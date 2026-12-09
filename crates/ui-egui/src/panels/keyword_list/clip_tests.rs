@@ -35,19 +35,8 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
     let first: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
     h.app.run("library.select", json!({"ids": first})).expect("select a photo");
     ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "keywords"}));
-    // rows far out of sight are not built (issue #4353): scroll down until Seam clip 25 is, then
-    // bring it to y = 300
-    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
-    let mut target = None;
-    for _ in 0..50 {
-        target = h.app.widgets.iter().find(|(name, _)| name == "keywordRow:Seam clip 25").map(|(_, r)| *r);
-        if target.is_some() {
-            break;
-        }
-        ask(&mut h, "ui.scroll", json!({"dx": 0.0, "dy": -200.0}));
-    }
-    let target = target.expect("Seam clip 25 is built once scrolled to");
-    ask(&mut h, "ui.scroll", json!({"dx": 0.0, "dy": -(target.top() - 300.0)}));
+    // rows far out of sight are not built (issue #4353): scroll until Seam clip 25 is, at y = 300
+    crate::tests::keyword_list::scroll_row_to(&mut h, "keywordRow:Seam clip 25", 300.0);
     // read_response can expose the previous pass while the automation registry already
     // contains the current pass. Let scroll easing actually stop before comparing them.
     let mut previous = rect(&h, "keywordRow:Seam clip 25");

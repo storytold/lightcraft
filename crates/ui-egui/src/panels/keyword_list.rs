@@ -6,6 +6,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::access::SetPosition;
 use craft::ui::text::TextField;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::keywords::{KeywordInfo, KeywordNode, same};
@@ -69,7 +70,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if header_action(ui, "keywordList:create", "+", "Create Keyword Tag", true) {
             app.ui.dialog = Some(create_dialog(app));
         }
-        let picked = app.ui.keyword_list_selected.clone().filter(|k| in_tree(&app.caches.keyword_tree(&app.session.catalog), k));
+        let picked = app.ui.keyword_list_selected.clone().filter(|k| app.caches.keyword_flat(&app.session.catalog).has(k));
         if header_action(ui, "keywordList:delete", "−", "Delete Keyword", picked.is_some())
             && let Some(k) = picked
         {
@@ -78,9 +79,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
     ui.add_space(6.0);
-    let tree = app.caches.keyword_tree(&app.session.catalog);
-    let open = app.ui.keyword_list_open.clone();
-    let rows = rows(&tree, &filter, &|p| open.iter().any(|o| same(o, p)));
+    let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
     if rows.is_empty() {
         let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
         ui.horizontal(|ui| {
@@ -94,17 +93,79 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // their room, so the panel scrolls as far as before. A library's vocabulary can run to
     // 200 000 keywords, and building every row each frame took seconds (issue #4353).
     let pitch = ROW_H + ui.spacing().item_spacing.y;
-    let (first, end) = super::presets::rows_in_view(ui.cursor().top(), pitch, rows.len(), ui.clip_rect().expand2(vec2(0.0, pitch)));
-    if first > 0 {
-        ui.add_space(first as f32 * pitch);
+    let (first, end) = crate::widgets::rows_in_view(ui.cursor().top(), pitch, rows.len(), ui.clip_rect().expand2(vec2(0.0, pitch)));
+    // A row out of view is built still while it has keyboard focus (with the rows either side, where
+    // Tab and Shift+Tab go next) or its menu open: a control that isn't built loses its focus, and
+    // its menu closes.
+    let held = Held::get(ui.ctx());
+    // (rows are in the keywords' order: a binary search finds a keyword's row)
+    let at = |path: &str| flat.place(path).and_then(|p| rows.binary_search_by_key(&p, |s| s.at as usize).ok());
+    let mut built: Vec<usize> = (first..end).collect();
+    if let Some(i) = held.focus.as_ref().and_then(|(_, path)| at(path)) {
+        built.extend([i.saturating_sub(1), i, i + 1].into_iter().filter(|&i| i < rows.len()));
     }
-    for r in rows.get(first..end).unwrap_or_default() {
-        row(app, ui, r, &selection, &ticks, filter.trim().is_empty());
+    built.extend(held.menu.as_deref().and_then(at));
+    built.sort_unstable();
+    built.dedup();
+    let mut next = Held { focus: None, menu: None, focused: craft::ui::runtime::focus::focused_rec(ui.ctx()).map(|rec| rec.stop.id) };
+    let mut after = 0;
+    for i in built {
+        let Some(r) = rows.get(i).and_then(|&s| flat.row(s)) else { continue };
+        if i > after {
+            ui.add_space((i - after) as f32 * pitch);
+        }
+        let place = craft::ui::runtime::access::SetPosition::new(i).of(rows.len());
+        let list = List { selection: &selection, ticks: &ticks, can_fold: filter.trim().is_empty(), last: &held };
+        row(app, ui, &r, place, &list, &mut next);
+        after = i + 1;
     }
-    if end < rows.len() {
-        ui.add_space((rows.len() - end) as f32 * pitch);
+    if after < rows.len() {
+        ui.add_space((rows.len() - after) as f32 * pitch);
+    }
+    if !measuring(ui) {
+        next.put(ui.ctx());
     }
     ui.add_space(12.0);
+}
+
+/// What keeps a Keyword List row built while it is out of view, from one pass to the next: the
+/// keyword whose control has keyboard focus (with that control's id), and the keyword whose menu is
+/// open.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    focus: Option<(egui::Id, String)>,
+    menu: Option<String>,
+    /// The focus stop when the pass began: a row's control that has it newly is scrolled into view.
+    focused: Option<egui::Id>,
+}
+
+/// What every row of the list shares in a pass.
+#[derive(Clone, Copy)]
+struct List<'a> {
+    selection: &'a [PhotoId],
+    ticks: &'a Ticks,
+    /// The triangle opens and closes the level (not while a filter opens it).
+    can_fold: bool,
+    /// What kept rows built last pass.
+    last: &'a Held,
+}
+
+impl Held {
+    fn key() -> egui::Id {
+        egui::Id::unique("keyword-list-held")
+    }
+
+    /// What the last pass kept, while it still holds: the focus where it was.
+    fn get(ctx: &egui::Context) -> Held {
+        let mut held: Held = ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default();
+        let focused = craft::ui::runtime::focus::focused_rec(ctx).map(|rec| rec.stop.id);
+        held.focus = held.focus.filter(|(id, _)| Some(*id) == focused);
+        held
+    }
+
+    fn put(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::key(), self));
+    }
 }
 
 /// Only caller visibility lifetime is remembered here. The SDK owns editing, selection,
@@ -298,15 +359,29 @@ pub(crate) fn put_inside_label(parent: &str) -> String {
 
 /// One keyword's row: the triangle, the tick box, the name, the count, and on hover the arrow.
 /// `can_fold`: the triangle opens and closes the level (not while a filter opens it).
-fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId], ticks: &Ticks, can_fold: bool) {
+/// `place`: its place in the list, which screen readers say. `next`: what keeps rows built next pass.
+fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, list: &List, next: &mut Held) {
+    let List { selection, ticks, can_fold, last } = *list;
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, r.path));
     let visible_path = spoken_path(r.path);
-    let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked }, visible_path.clone(), true);
+    let place = place.level(r.depth + 1);
+    let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked, place }, visible_path.clone(), true);
     if measuring(ui) {
         return;
     }
+    // a control of the row with keyboard focus keeps the row built; newly focused, it is scrolled
+    // into view, so Tab builds the row after it
+    let mut note = |response: &egui::Response| {
+        if next.focused == Some(response.id) {
+            next.focus = Some((response.id, r.path.to_string()));
+            if last.focused != Some(response.id) {
+                response.scroll_to_me(None);
+            }
+        }
+    };
+    note(&resp);
     if resp.drag_started() {
         app.ui.dragging_keyword = Some(r.path.to_string());
     }
@@ -331,6 +406,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
             super::left::disclosure_name(r.open, r.name),
             true,
         );
+        note(&tr);
         if tr.clicked() && can_fold {
             let key = r.path.to_lowercase();
             if r.open {
@@ -355,6 +431,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
         format!("{} {}", crate::i18n::tr("Keyword"), visible_path),
         on,
     );
+    note(&tb);
     if state == Tick::No && !inside.is_empty() {
         let dot = Rect::from_center_size(boxr.center(), vec2(5.0, 5.0));
         crate::widgets::register_geometry(ui.ctx(), format!("keywordInside:{}", r.path), dot);
@@ -393,6 +470,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
         crate::i18n::tr("Show photos").to_owned(),
         true,
     );
+    note(&ar);
     if ar.on_hover_text(crate::i18n::tr("Show Photos with Keyword")).clicked() {
         super::left::browse_all_photos(app, true);
         let _ = app.run("library.filter", json!({"keyword": r.path}));
@@ -438,7 +516,11 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId
         app.ui.dialog = Some(edit_dialog(app, r.path));
     }
     if !crate::widgets::carrying(ui.ctx()) {
-        Menu::context(r.path.to_string(), &resp.response).id_salt(("keyword-context", r.path)).show(ui, |ui, _| menu(app, ui, r.path, selection));
+        Menu::context(r.path.to_string(), &resp.response).id_salt(("keyword-context", r.path)).show(ui, |ui, _| {
+            // (its menu open, the row is built next pass too, out of view or not)
+            next.menu = Some(r.path.to_string());
+            menu(app, ui, r.path, selection);
+        });
     }
 }
 
@@ -630,8 +712,7 @@ pub(crate) fn delete_dialog(app: &LightcraftApp, path: &str) -> Dialog {
     Dialog::DeleteKeyword { keyword, count }
 }
 
-/// One row of the Keyword List as drawn, borrowing its names from the keyword tree (the list is
-/// worked out each frame, and a vocabulary can run to 200 000 keywords).
+/// One row of the Keyword List as drawn, borrowing its names from [`Flat`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row<'a> {
     pub path: &'a str,
@@ -644,33 +725,115 @@ pub(crate) struct Row<'a> {
     pub open: bool,
 }
 
-/// The rows to draw: the tree with its levels open as `open` says (by path, any case). With a
-/// `filter`, the keywords whose name contains it (any case) and the keywords containing them,
-/// opened so that they show.
-pub(crate) fn rows<'a>(tree: &'a [KeywordNode], filter: &str, open: &dyn Fn(&str) -> bool) -> Vec<Row<'a>> {
-    let filter = filter.trim().to_lowercase();
-    let mut out = Vec::new();
-    add_rows(tree, 0, &filter, open, &mut out);
-    out
+/// A row of the list: its keyword's place in [`Flat`], and whether its children are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    at: u32,
+    open: bool,
 }
 
-/// A node holds a match: its name, or a name below it.
-fn holds(n: &KeywordNode, filter: &str) -> bool {
-    n.name.to_lowercase().contains(filter) || n.children.iter().any(|c| holds(c, filter))
+/// One keyword of [`Flat`].
+#[derive(Debug)]
+struct Node {
+    path: String,
+    name: String,
+    /// Its name in lower case, which the filter looks in.
+    lower: String,
+    depth: usize,
+    count: usize,
+    /// The place after it and every keyword inside it.
+    end: usize,
 }
 
-fn add_rows<'a>(nodes: &'a [KeywordNode], depth: usize, filter: &str, open: &dyn Fn(&str) -> bool, out: &mut Vec<Row<'a>>) {
-    for n in nodes {
-        // filtering: a match, or a keyword containing one, opened down to it
-        let below = n.children.iter().any(|c| holds(c, filter));
-        if !filter.is_empty() && !below && !n.name.to_lowercase().contains(filter) {
-            continue;
+/// The keyword tree laid out in the order the list shows it, every level, worked out once per tree
+/// (`Caches::keyword_flat`). A vocabulary can run to 200 000 keywords: with it, the rows for a
+/// filter and the open levels take one pass with no lower-casing, and each frame takes no pass at all
+/// (issue #4353).
+#[derive(Debug, Default)]
+pub(crate) struct Flat {
+    nodes: Vec<Node>,
+    /// The place of each keyword, by its path in lower case.
+    at: std::collections::HashMap<String, usize>,
+}
+
+impl Flat {
+    pub(crate) fn of(tree: &[KeywordNode]) -> Flat {
+        fn add(nodes: &[KeywordNode], depth: usize, flat: &mut Flat) {
+            for n in nodes {
+                let at = flat.nodes.len();
+                flat.at.insert(n.path.to_lowercase(), at);
+                flat.nodes.push(Node {
+                    path: n.path.clone(),
+                    name: n.name.clone(),
+                    lower: n.name.to_lowercase(),
+                    depth,
+                    count: n.count,
+                    end: at + 1,
+                });
+                add(&n.children, depth + 1, flat);
+                let end = flat.nodes.len();
+                if let Some(node) = flat.nodes.get_mut(at) {
+                    node.end = end;
+                }
+            }
         }
-        let is_open = if filter.is_empty() { open(&n.path) } else { below };
-        out.push(Row { path: &n.path, name: &n.name, depth, count: n.count, has_children: !n.children.is_empty(), open: is_open });
-        if is_open {
-            add_rows(&n.children, depth + 1, filter, open, out);
+        let mut flat = Flat::default();
+        add(tree, 0, &mut flat);
+        flat
+    }
+
+    /// The place of the keyword `path` (any case), when the library has it.
+    fn place(&self, path: &str) -> Option<usize> {
+        self.at.get(&path.to_lowercase()).copied()
+    }
+
+    /// The library has the keyword `path` (any case).
+    fn has(&self, path: &str) -> bool {
+        self.place(path).is_some()
+    }
+
+    /// The rows to draw: the tree with its levels open as `open` says (by path, any case). With a
+    /// `filter`, the keywords whose name contains it (any case) and the keywords containing them,
+    /// opened so that they show.
+    pub(crate) fn rows(&self, filter: &str, open: &[String]) -> Vec<Shown> {
+        let filter = filter.trim().to_lowercase();
+        let open: std::collections::HashSet<usize> = open.iter().filter_map(|o| self.place(o)).collect();
+        // with a filter: how many keywords before each place match, so a keyword holds a match below
+        // it when the count goes up between its first child and its end
+        let mut matched = Vec::new();
+        if !filter.is_empty() {
+            matched.reserve(self.nodes.len() + 1);
+            matched.push(0usize);
+            for n in &self.nodes {
+                matched.push(matched.last().copied().unwrap_or(0) + usize::from(n.lower.contains(&filter)));
+            }
         }
+        let below = |at: usize, end: usize| matched.get(end).zip(matched.get(at + 1)).is_some_and(|(e, s)| e > s);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(n) = self.nodes.get(at) {
+            let is_open = if filter.is_empty() {
+                open.contains(&at)
+            } else {
+                let below = below(at, n.end);
+                // filtering: a match, or a keyword containing one, opened down to it
+                if !below && !n.lower.contains(&filter) {
+                    at = n.end;
+                    continue;
+                }
+                below
+            };
+            out.push(Shown { at: at as u32, open: is_open });
+            at = if is_open { at + 1 } else { n.end };
+        }
+        out
+    }
+
+    /// The row `s` as drawn.
+    pub(crate) fn row(&self, s: Shown) -> Option<Row<'_>> {
+        let at = s.at as usize;
+        let n = self.nodes.get(at)?;
+        Some(Row { path: &n.path, name: &n.name, depth: n.depth, count: n.count, has_children: n.end > at + 1, open: s.open })
     }
 }
 
@@ -751,11 +914,6 @@ impl Ticks {
     }
 }
 
-/// The keyword is in the tree (any case).
-fn in_tree(tree: &[KeywordNode], path: &str) -> bool {
-    tree.iter().any(|n| same(&n.path, path) || (lightcraft_catalog::keywords::is_under(path, &n.path) && in_tree(&n.children, path)))
-}
-
 /// The labels the Keyword List and its dialogs pass to `tr` through variables, out of reach of a
 /// literal search: the translation gaps report (`i18n`) checks them.
 #[cfg(test)]
@@ -834,6 +992,12 @@ mod tests {
         (c, ids)
     }
 
+    /// The rows of `flat` for `filter` and the `open` levels, as drawn.
+    fn rows<'a>(flat: &'a Flat, filter: &str, open: &[&str]) -> Vec<Row<'a>> {
+        let open: Vec<String> = open.iter().map(|o| o.to_string()).collect();
+        flat.rows(filter, &open).into_iter().filter_map(|s| flat.row(s)).collect()
+    }
+
     fn shown(rows: &[Row]) -> Vec<(String, usize, usize)> {
         rows.iter().map(|r| (r.path.to_string(), r.depth, r.count)).collect()
     }
@@ -842,11 +1006,11 @@ mod tests {
     #[test]
     fn the_list_shows_the_levels_that_are_open() {
         let (c, _) = library(&[&["travel|Italy|Rome", "beach"], &["travel|Spain"]]);
-        let tree = c.keyword_tree();
-        let closed = rows(&tree, "", &|_| false);
+        let tree = Flat::of(&c.keyword_tree());
+        let closed = rows(&tree, "", &[]);
         assert_eq!(shown(&closed), [("beach".to_string(), 0, 1), ("travel".to_string(), 0, 2)]);
         assert!(closed[1].has_children && !closed[1].open && !closed[0].has_children);
-        let open = rows(&tree, "", &|p| p.eq_ignore_ascii_case("TRAVEL"));
+        let open = rows(&tree, "", &["TRAVEL"]);
         assert_eq!(
             shown(&open),
             [("beach".to_string(), 0, 1), ("travel".to_string(), 0, 2), ("travel|Italy".to_string(), 1, 1), ("travel|Spain".to_string(), 1, 1)]
@@ -858,15 +1022,15 @@ mod tests {
     #[test]
     fn filtering_shows_the_matches_with_their_parents() {
         let (c, _) = library(&[&["travel|Italy|Rome", "travel|Spain|Ronda", "beach"]]);
-        let tree = c.keyword_tree();
-        let found = rows(&tree, "RO", &|_| false);
+        let tree = Flat::of(&c.keyword_tree());
+        let found = rows(&tree, "RO", &[]);
         assert_eq!(
             found.iter().map(|r| r.path).collect::<Vec<_>>(),
             ["travel", "travel|Italy", "travel|Italy|Rome", "travel|Spain", "travel|Spain|Ronda"]
         );
         assert!(found.iter().filter(|r| r.has_children).all(|r| r.open));
-        assert_eq!(rows(&tree, "italy", &|_| false).iter().map(|r| r.path).collect::<Vec<_>>(), ["travel", "travel|Italy"]);
-        assert!(rows(&tree, "lisbon", &|_| false).is_empty());
+        assert_eq!(rows(&tree, "italy", &[]).iter().map(|r| r.path).collect::<Vec<_>>(), ["travel", "travel|Italy"]);
+        assert!(rows(&tree, "lisbon", &[]).is_empty());
     }
 
     /// The tick box: ticked when every selected photo has the keyword itself, a dash when some do,
