@@ -98,7 +98,9 @@ impl RawImage {
                     (None, data) => {
                         let base = (a.y + y) * self.width + a.x + c.x;
                         for (x, o) in dst.iter_mut().enumerate() {
-                            *o = (data.get(base + x) - self.black.at(c.x + x, y, 0, 1)) * scale;
+                            // a NaN or infinite sample (a float DNG's) reads as black, as in `normalized`
+                            let n = (data.get(base + x) - self.black.at(c.x + x, y, 0, 1)) * scale;
+                            *o = if n.is_finite() { n } else { 0.0 };
                         }
                     }
                 }
