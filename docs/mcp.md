@@ -14,7 +14,7 @@ It runs in one of these modes:
 | **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
 | **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
 
-The open-window and connect modes add the UI tools (screenshot, clicks, keys, pointer gestures).
+The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -135,6 +135,10 @@ default to the library's `Originals/` folder; add-mode imports keep the original
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
+
+Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
+folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
+beside the catalog remain browsable. Import still attempts explicitly selected files.
 
 `codex mcp list` confirms registration, not a successful tool call. After adding the server,
 restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the

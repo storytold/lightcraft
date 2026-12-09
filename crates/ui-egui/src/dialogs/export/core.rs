@@ -495,6 +495,16 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
 /// Export dialog: compression and the file name.
 fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     use lightcraft_engine::export::ExportFormat as F;
+    if opts.format == F::Png {
+        use lightcraft_engine::export::PngCompression as Z;
+        choices(
+            ui,
+            "Compression",
+            "exportPngCompression",
+            &[(Z::None, "None"), (Z::Fast, "Fast"), (Z::Default, "Normal"), (Z::Best, "Smallest")],
+            &mut opts.png_compression,
+        );
+    }
     if opts.format == F::Tiff {
         use lightcraft_engine::export::TiffCompression as Z;
         choices(ui, "Compression", "exportTiffCompression", &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP")], &mut opts.tiff_compression);

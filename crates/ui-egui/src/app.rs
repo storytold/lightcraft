@@ -348,9 +348,15 @@ impl LightcraftApp {
             // menu), it must not keep a search that no longer applies (issue #1648)
             self.ui.search.clear();
         }
-        if r.is_ok() && id == "mask.addComponent" && params.get("kind").and_then(Value::as_str) != Some("colorRange") && self.ui.tool == "colorRange"
-        {
-            self.ui.tool.clear();
+        if r.is_ok() && id == "mask.addComponent" && matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") {
+            // The eyedropper, the brush and the object tool take every press on the photo, so the
+            // handles of a gradient (or any other shape) added meanwhile would be dead: disarm them.
+            // A component of the tool's own kind keeps it (Pick → another colour range, Brush →
+            // Brush, Object → another object). An omitted kind is a brush, as in the engine.
+            let kind = params.get("kind").and_then(Value::as_str).unwrap_or("brush");
+            if kind != self.ui.tool {
+                self.ui.tool.clear();
+            }
         }
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
@@ -533,6 +539,8 @@ impl LightcraftApp {
         }
         let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
