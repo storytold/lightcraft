@@ -109,6 +109,8 @@ pub struct SavedLocations {
     /// The highest id ever given out (saved): a deleted location's id is never reused, so a caller
     /// holding it gets "no such location", not another one.
     last_id: u64,
+    /// Entries were left out of the saved file (see [`LocationsFile::incomplete`]); kept in it.
+    incomplete: bool,
 }
 
 /// The file's layout. Entries are read one by one ([`SavedLocations::load`]), so a bad one costs
@@ -121,6 +123,9 @@ pub(crate) struct LocationsFile {
     /// The highest id given out so far (0 in files of older builds).
     #[serde(rename = "lastId")]
     pub last_id: u64,
+    /// Set once entries were left out of this file: its locations may not be all of the library's,
+    /// so exports treat every location as unknown, also after reopening.
+    pub incomplete: bool,
 }
 
 impl SavedLocations {
@@ -203,6 +208,7 @@ impl SavedLocations {
     /// location, a duplicate id, past [`MAX_LOCATIONS`]).
     pub(crate) fn load(file: LocationsFile, revision: u64) -> (SavedLocations, usize) {
         let last_id = file.last_id;
+        let incomplete = file.incomplete;
         let mut list: Vec<SavedLocation> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut dropped = 0usize;
@@ -218,7 +224,7 @@ impl SavedLocations {
             }
         }
         let last_id = list.iter().map(|l| l.id).max().unwrap_or(0).max(last_id);
-        (SavedLocations { list, revision: revision.wrapping_add(1), last_id }, dropped)
+        (SavedLocations { list, revision: revision.wrapping_add(1), last_id, incomplete: incomplete || dropped > 0 }, dropped)
     }
 
     /// The file's bytes for these locations.
@@ -229,14 +235,21 @@ impl SavedLocations {
             locations: &'a [SavedLocation],
             #[serde(rename = "lastId")]
             last_id: u64,
+            incomplete: bool,
         }
-        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list, last_id: self.last_id }).unwrap_or_default()
+        serde_json::to_vec_pretty(&Out { version: VERSION, locations: &self.list, last_id: self.last_id, incomplete: self.incomplete })
+            .unwrap_or_default()
+    }
+
+    /// Whether the saved file lost entries: its locations may not be all of the library's.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     /// Replace them all (a library opened, or one with none).
     pub(crate) fn replace(&mut self, other: SavedLocations) {
         let revision = self.revision.max(other.revision).wrapping_add(1);
-        *self = SavedLocations { list: other.list, revision, last_id: other.last_id };
+        *self = SavedLocations { list: other.list, revision, last_id: other.last_id, incomplete: other.incomplete };
     }
 }
 
@@ -359,7 +372,7 @@ mod tests {
         let locations: Vec<Value> = (1..=MAX_LOCATIONS as u64 + 5)
             .map(|i| json!({"id": i, "name": format!("L{i}"), "lat": (i % 170) as f64 - 85.0, "lon": (i % 360) as f64 - 180.0, "radius": 1000.0}))
             .collect();
-        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations, last_id: 0 }, 0);
+        let (mut s, dropped) = SavedLocations::load(LocationsFile { version: 1, locations, ..LocationsFile::default() }, 0);
         assert_eq!((s.len(), dropped), (MAX_LOCATIONS, 5));
         assert!(s.add("One more", 0.0, 0.0, 10.0, false).is_err());
     }
