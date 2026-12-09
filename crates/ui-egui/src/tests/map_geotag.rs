@@ -273,14 +273,26 @@ fn the_maps_menu_adds_copies_and_pastes_coordinates_and_makes_an_album() {
     let unplaced = ids_all(&mut h).into_iter().find(|id| gps(&h, *id).is_none());
     assert!(h.app.run("map.copyCoordinates", json!({"id": unplaced})).is_err(), "a photo without GPS");
     assert!(h.app.run("map.copyCoordinates", json!({"id": "1"})).is_err(), "an id that isn't one, though the active photo has GPS");
-    // Create Collection…: the pin's photos selected, Create Album open with them
+    // Create Collection…: Create Album opens with the pin's photos, and the selection stays as it was
     let eiffel = xy(&pin_of(&state(&mut h), ids[0]));
     let pin_ids = ids_of(&pin_of(&state(&mut h), ids[0]));
+    let before: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     menu_pick(&mut h, eiffel, "createCollection");
     let mut sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     sel.sort_unstable();
-    assert_eq!(sel, pin_ids);
-    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::NewAlbum { folder: false, include_selected: true, .. })));
+    let mut before_sorted = before.clone();
+    before_sorted.sort_unstable();
+    assert_eq!(sel, before_sorted, "cancelling must not lose the selection");
+    let Some(crate::state::Dialog::NewAlbum { folder: false, ids: album_ids, .. }) = &h.app.ui.dialog else { panic!("Create Album open") };
+    let mut album_ids = album_ids.clone();
+    album_ids.sort_unstable();
+    assert_eq!(album_ids, pin_ids);
+    // cancelling: the selection is what it was
+    h.app.ui.dialog = None;
+    frames(&mut h, 2);
+    let mut after: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
+    after.sort_unstable();
+    assert_eq!(after, before_sorted);
 }
 
 /// Clusters are world-anchored: panning moves them without regrouping; zooming in splits them.
@@ -691,4 +703,24 @@ fn hiding_pins_while_a_pin_is_moved_drops_the_move() {
     frames(&mut h, 2);
     assert_eq!(gps(&h, ids[0]), Some(PLACES[0]), "the hidden pin's photo kept its position");
     assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+
+/// Lock Markers: Add GPS Coordinates to Selected Photos places only the selected photos that have
+/// no position yet; a photo already on the map keeps its place, and the menu says how many it left.
+#[test]
+fn lock_markers_leaves_placed_photos_alone_when_adding_gps() {
+    let (mut h, _) = demo();
+    view(&mut h, 48.8584, 2.2945, 16.0);
+    let all = ids_all(&mut h);
+    let placed = *all.iter().find(|id| gps(&h, **id).is_some()).expect("a placed photo");
+    let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    let before = gps(&h, placed);
+    h.app.run("library.select", json!({"ids": [placed, untagged]})).unwrap();
+    h.app.ui.map.locked = true;
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    let at = canvas(&s).center() + egui::vec2(120.0, 80.0);
+    let want = place_at(&s, at);
+    menu_pick(&mut h, at, "addGps");
+    assert_eq!(gps(&h, placed), before, "the placed photo keeps its position");
+    assert!(gps(&h, untagged).is_some_and(|g| close(g, want)), "the untagged photo is placed");
 }

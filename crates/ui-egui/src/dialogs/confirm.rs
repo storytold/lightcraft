@@ -53,8 +53,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
-        Dialog::NewAlbum { name, folder, parent, include_selected } => {
-            created_in(app, "album.create", json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent}))
+        Dialog::NewAlbum { name, folder, parent, include_selected, ids } => {
+            // (the photos a map pin's Create Collection… gave, else the selection when included)
+            let mut params = json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent});
+            if !folder && !ids.is_empty() {
+                params["ids"] = json!(ids);
+            }
+            created_in(app, "album.create", params)
         }
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
