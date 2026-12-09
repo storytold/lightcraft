@@ -64,6 +64,8 @@ pub fn native_menu_delivers(sc: &str) -> bool {
 
 /// Native label and accelerator for a menu row. A grid row may borrow the cycle key as a
 /// hint, but must not consume a modified key and turn cycling into direct grid selection.
+/// Delete Permanently borrows Delete's key the same way: as an accelerator it would bypass
+/// what egui checks before the key deletes anything.
 /// AppKit has no separate shortcut-hint column: borrowed native-owned keys are appended to
 /// the translated label instead, leaving their dispatch with egui. Ordinary G stays in the
 /// native key-equivalent column because AppKit never hands it to the menu.
@@ -75,7 +77,8 @@ pub fn native_item_presentation<'a>(
     shortcut: Option<&'a str>,
 ) -> (String, Option<&'a str>) {
     let label = display_item_label(id, params, label);
-    let borrowed = matches!(id, "view.photoGrid" | "view.squareGrid") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    let borrowed =
+        matches!(id, "view.photoGrid" | "view.squareGrid" | "photo.deletePermanently") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -1020,11 +1023,13 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
 fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
     // Shift+P picks and advances in Library; don't advertise it on Presets in those views.
     let shortcut = if e.id == "panel.presets" && crate::shortcuts::library_grid(app) { None } else { e.shortcut.as_deref() };
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805), and in Recently Deleted it deletes
+    // permanently (issue #4425): the menus say so
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
         "album.removePhotos" => delete_key,
+        "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
         // a key the Map view uses for its own command (Cmd+1: a map style) isn't this item's there
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,

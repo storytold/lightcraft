@@ -94,6 +94,8 @@ pub struct SyncInput {
     /// How the library names sidecars; how each photo's is named is worked out by the scan (a
     /// pass over the library, which the session's thread does not wait for).
     naming: SidecarNaming,
+    /// How the library reads face regions that don't say how the photo was turned.
+    region_frame: lightcraft_meta::RegionFrame,
     /// The library as it is now (the one the scan looks files up in): for those photos, their
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
@@ -197,7 +199,7 @@ impl SyncInput {
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
         let labels = scan.library();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, labels })
+        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels })
     }
 }
 
@@ -208,7 +210,7 @@ impl SyncInput {
 /// library's photos, which run on several threads too. Stops early when `progress.files.cancel`
 /// is set.
 pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, labels } = input;
+    let SyncInput { folder, scan, ids, naming, region_frame, labels } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -216,7 +218,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
-    let namings = crate::sidecar::lookups_in(&labels, naming, &ids);
+    let namings = crate::sidecar::lookups_in(&labels, naming, region_frame, &ids);
     let photos: Vec<(Arc<Photo>, SidecarLookup)> =
         ids.iter().zip(namings).filter_map(|(id, naming)| labels.photo(*id).map(|p| (Arc::clone(p), naming))).collect();
     // The folder is walked once, and its listing answers for the library's photos in it: on a
@@ -621,7 +623,7 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarLookup, listing:
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
+    let Ok(sc) = crate::sidecar::parse_sidecar_with(&text, crate::crs::Target::for_photo(p), naming.region_frame) else { return false };
     let sc = sc.with_file_orientation(path).resolve_label(labels);
     let mut q = p.clone();
     crate::sidecar::merge_into(&mut q, &sc, "");
@@ -805,7 +807,9 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar(&text, target).map(|sc| sc.with_file_orientation(path)).map_err(|e| format!("{}: {e}", file.display()))
+    crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
+        .map(|sc| sc.with_file_orientation(path))
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 impl SyncCommit {
