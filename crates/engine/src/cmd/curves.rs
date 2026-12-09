@@ -341,12 +341,13 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
                     if is_builtin_name(&preset.name) {
                         preset.name = format!("{} (imported)", preset.name);
                     }
+                    let full = s.curve_presets.len() >= MAX_CURVE_PRESETS;
                     match by_name.get(&preset.name.to_ascii_lowercase()).and_then(|&i| s.curve_presets.get_mut(i)) {
                         Some(x) => {
                             imported.push(preset.name.clone());
                             *x = preset;
                         }
-                        None if s.curve_presets.len() >= MAX_CURVE_PRESETS => refused += 1,
+                        None if full => refused += 1,
                         None => {
                             imported.push(preset.name.clone());
                             by_name.insert(preset.name.to_ascii_lowercase(), s.curve_presets.len());
