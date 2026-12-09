@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the

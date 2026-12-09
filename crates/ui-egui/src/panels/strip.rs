@@ -75,55 +75,91 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Panel::right("tool_strip").exact_size(t.strip_w).resizable(false).frame(panel_frame(&t)).show(ui, |ui| {
         crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Tool strip"));
         let has_photo = app.session.active().is_some();
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = GAP;
-            let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo, "Presets (Shift+P)").clicked() {
-                let _ = app.run("panel.presets", json!({}));
+        // Keywords and Info sit at the bottom, ending at the bottom margin as Presets starts at the top one.
+        // When the strip is too short for both groups (a short window, a large interface zoom: issue #4711),
+        // they follow More instead, and the strip scrolls, so no button covers another or is out of reach.
+        // The top group's height is the one it had last frame (it changes only with the theme and zoom).
+        let top_id = ui.scope_id().with("top-group-height");
+        let top_h = ui.data(|d| d.get_temp::<f32>(top_id)).unwrap_or(0.0);
+        let height = ui.available_height();
+        let top = if top_h + GAP + BOTTOM_H <= height {
+            let top = top_group(app, ui, &t, has_photo);
+            let bottom = ui.max_rect().bottom();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), bottom - BOTTOM_H), ui.max_rect().right_bottom())),
+            );
+            bottom_group(app, &mut child, &t, has_photo);
+            top
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("tool-strip")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    let top = top_group(app, ui, &t, has_photo);
+                    bottom_group(app, ui, &t, has_photo);
+                    top
+                })
+                .inner
+        };
+        ui.data_mut(|d| d.insert_temp(top_id, top));
+    });
+}
+
+/// Height of the bottom group (Keywords and Info): two buttons and one gap.
+const BOTTOM_H: f32 = 2.0 * BUTTON_H + GAP;
+
+/// Presets to More, from the top; returns the group's height.
+fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: bool) -> f32 {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let sz = vec2(t.strip_w, BUTTON_H);
+        if icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo, "Presets (Shift+P)").clicked() {
+            let _ = app.run("panel.presets", json!({}));
+        }
+        for (id, icon, panel, tip) in [
+            ("edit", Icon::Sliders, RightPanel::Edit, "Edit (E)"),
+            ("crop", Icon::Crop, RightPanel::Crop, "Crop & Rotate (C)"),
+            ("remove", Icon::Eraser, RightPanel::Remove, "Remove (H)"),
+            ("masking", Icon::Mask, RightPanel::Masking, "Masking (M)"),
+            ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
+        ] {
+            let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
+            if icon_button(ui, id, icon, sz, on, has_photo, tip).clicked() {
+                let _ = app.run(&format!("panel.{id}"), json!({}));
             }
-            for (id, icon, panel, tip) in [
-                ("edit", Icon::Sliders, RightPanel::Edit, "Edit (E)"),
-                ("crop", Icon::Crop, RightPanel::Crop, "Crop & Rotate (C)"),
-                ("remove", Icon::Eraser, RightPanel::Remove, "Remove (H)"),
-                ("masking", Icon::Mask, RightPanel::Masking, "Masking (M)"),
-                ("redeye", Icon::Eye, RightPanel::RedEye, "Red Eye"),
-            ] {
-                let on = app.ui.right == panel || (panel == RightPanel::Edit && app.ui.right == RightPanel::Profiles);
-                if icon_button(ui, id, icon, sz, on, has_photo, tip).clicked() {
-                    let _ = app.run(&format!("panel.{id}"), json!({}));
-                }
-                if id == "edit" {
-                    separator(ui, &t);
-                }
+            if id == "edit" {
+                separator(ui, t);
             }
-            separator(ui, &t);
-            if icon_button(ui, "versions", Icon::Versions, sz, app.ui.right == RightPanel::Versions, has_photo, "Versions (Shift+V)").clicked() {
-                let _ = app.run("panel.versions", json!({}));
-            }
-            if icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)").clicked() {
-                let _ = app.run("panel.activity", json!({}));
-            }
-            if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
-                app.ui.dialog = Some(crate::state::Dialog::About);
-            }
-        });
-        // bottom icons: two buttons and one gap tall, so Info ends at the bottom margin as
-        // Presets starts at the top one
-        let bottom = ui.max_rect().bottom();
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), bottom - (2.0 * BUTTON_H + GAP)), ui.max_rect().right_bottom())),
-        );
-        child.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = GAP;
-            let sz = vec2(t.strip_w, BUTTON_H);
-            if icon_button(ui, "keywords", Icon::Tag, sz, app.ui.right == RightPanel::Keywords, has_photo, "Keywords (K)").clicked() {
-                let _ = app.run("panel.keywords", json!({}));
-            }
-            if icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo, "Info (I)").clicked() {
-                let _ = app.run("panel.info", json!({}));
-            }
-        });
+        }
+        separator(ui, t);
+        if icon_button(ui, "versions", Icon::Versions, sz, app.ui.right == RightPanel::Versions, has_photo, "Versions (Shift+V)").clicked() {
+            let _ = app.run("panel.versions", json!({}));
+        }
+        if icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)").clicked() {
+            let _ = app.run("panel.activity", json!({}));
+        }
+        if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
+            app.ui.dialog = Some(crate::state::Dialog::About);
+        }
+    })
+    .response
+    .rect
+    .height()
+}
+
+/// Keywords and Info.
+fn bottom_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: bool) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let sz = vec2(t.strip_w, BUTTON_H);
+        if icon_button(ui, "keywords", Icon::Tag, sz, app.ui.right == RightPanel::Keywords, has_photo, "Keywords (K)").clicked() {
+            let _ = app.run("panel.keywords", json!({}));
+        }
+        if icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo, "Info (I)").clicked() {
+            let _ = app.run("panel.info", json!({}));
+        }
     });
 }
 
@@ -153,6 +189,80 @@ mod tests {
         let (top, bottom) = (presets.top(), 700.0 - info.bottom());
         assert!((top - bottom).abs() < 0.5, "Presets starts {top} below the top, Info ends {bottom} above the bottom");
         assert_eq!(info.top() - keywords.bottom(), GAP, "the bottom buttons are spaced like the top ones");
+    }
+
+    const BUTTONS: [&str; 11] = [
+        "icon:presets",
+        "icon:edit",
+        "icon:crop",
+        "icon:remove",
+        "icon:masking",
+        "icon:redeye",
+        "icon:versions",
+        "icon:activity",
+        "icon:more",
+        "icon:keywords",
+        "icon:info",
+    ];
+
+    /// Each strip button's rect and whether all of it shows (and takes clicks) in the window.
+    fn buttons(h: &crate::headless::Headless) -> Vec<(&'static str, egui::Rect, bool)> {
+        BUTTONS
+            .iter()
+            .map(|id| {
+                let rect = crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("{id} not registered"));
+                let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("{id} has no widget"));
+                let shown = hit.interact_rect.intersect(h.view.ctx.content_rect());
+                (*id, rect, shown.is_positive() && shown.height() >= rect.height() - 0.5)
+            })
+            .collect()
+    }
+
+    /// Issue #4711: in a window too short for both groups (the app's minimum size, or a large interface
+    /// zoom), the buttons overlapped and More was drawn under Keywords. Now no button covers another, and
+    /// each one shows, at the top or once the strip is scrolled down.
+    #[test]
+    fn in_a_short_strip_no_button_covers_another_and_each_can_be_reached() {
+        for (size, zoom) in [([900.0, 560.0], 1.0), ([1280.0, 800.0], 1.5), ([1600.0, 1000.0], 2.0), ([1600.0, 1000.0], 1.0)] {
+            let case = format!("{}x{} at zoom {zoom}", size[0], size[1]);
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+            app.ui.settings.gpu = false;
+            let mut h = crate::headless::Headless::new(app, size, 1.0);
+            h.view.ctx.set_zoom_factor(zoom);
+            for _ in 0..4 {
+                h.step();
+            }
+            let before = buttons(&h);
+            for pair in before.windows(2) {
+                let ((a, ra, _), (b, rb, _)) = (pair[0], pair[1]);
+                assert!(rb.top() >= ra.bottom(), "{case}: {b} {rb:?} overlaps {a} {ra:?}");
+            }
+            assert!(before[0].2, "{case}: Presets shows");
+            // scroll the strip all the way down
+            let over = before[0].1.center();
+            h.app.synthetic.push(egui::Event::PointerMoved(over));
+            h.app.synthetic.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            });
+            for _ in 0..60 {
+                h.step();
+            }
+            let after = buttons(&h);
+            for ((id, _, shown_before), (_, _, shown_after)) in before.iter().zip(&after) {
+                assert!(*shown_before || *shown_after, "{case}: {id} never shows");
+            }
+            if size == [1600.0, 1000.0] && zoom == 1.0 {
+                // with room for both groups the layout is as before: nothing scrolls, Info ends at the bottom
+                assert!(before.iter().all(|b| b.2), "{case}: every button shows");
+                assert_eq!(before.iter().map(|b| b.1).collect::<Vec<_>>(), after.iter().map(|b| b.1).collect::<Vec<_>>(), "{case}: nothing scrolls");
+                let gap = before[9].1.top() - before[8].1.bottom();
+                assert!(gap > 100.0, "{case}: Keywords stays at the bottom, {gap} below More");
+            }
+        }
     }
 }
 
