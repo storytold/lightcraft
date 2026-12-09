@@ -9,6 +9,16 @@
 
 ## Unreleased
 
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
+  the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
+  folder opens, as before; when the selected photos are in several folders, a message says how many of them that
+  folder doesn't show.
+- The window no longer freezes while the file manager starts or stays open: Show in File Manager, Help ▸ Open Log
+  Folder and **Show in File Manager** on a sidebar folder now run in the background. A sidebar folder now opens itself,
+  not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
+  after that is not reported (issue #4652, #4658).
+
 ### Setting for how face regions in files are drawn
 - Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
   the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
@@ -74,6 +84,19 @@
   other photos whose camera JPEG can't be followed do: a partial look when it fits, else the camera's measured colour,
   or a neutral starting colour for a camera without one. The ILCE-7M3 frames that showed it now render smooth, though
   darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
+
+### Lens profiles are no longer looked up again at every start
+- Opening a library ran "Looking up lens profiles" over the same raws every time, reading every file again (minutes
+  on a large library on a network share), for photos it had already looked up (issue #3767). The quick check that
+  picks the photos only asks whether the lens database knows the lens by name, while the lookup itself is stricter:
+  a Nikon DSLR raw names only its lens's range ("50.0 mm f/1.8"), which matches some maker's profile by name, but its
+  file gets only a profile named exactly by that range. Such a photo found nothing and was picked again at the next
+  start. A lookup that found nothing is now remembered with the database it used, so the photo is read again only
+  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
+  for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
+  Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+- Lens lookup stamps were introduced in catalog format 16 (`Photo.lens_checked`, `Op::SetLensChecked`).
+  Builds that predate a catalog's format refuse to open it.
 
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
@@ -391,7 +414,7 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 16, retaining per-photo denoiser settings and manually arranged culling bursts;
+  Existing libraries upgrade to catalog format 17, retaining lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
   older builds cannot open an upgraded library.
 
 ## 2026-11-02

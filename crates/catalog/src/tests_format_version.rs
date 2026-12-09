@@ -633,9 +633,9 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn v15_upgrade_preserves_denoiser_choices_and_prior_ignored_faces() {
-    // Include an intentionally unpinned denoise edit: v15 already migrated the old global model,
-    // so opening v15 must not ask for it or pin the edit to it.
+fn v15_and_v16_upgrades_preserve_denoiser_choices_and_prior_ignored_faces() {
+    // Include an intentionally unpinned denoise edit: v15 and v16 already migrated the old global
+    // model, so opening either must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
         "1":{"id":1,"source":{"type":"demo","scene":1},"file_name":"pinned.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01",
              "develop":{"enhance":{"denoise":25,"denoise_model":{"id":"custom","version":"2"}}},
@@ -643,25 +643,37 @@ fn v15_upgrade_preserves_denoiser_choices_and_prior_ignored_faces() {
         "2":{"id":2,"source":{"type":"demo","scene":2},"file_name":"default.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01",
              "develop":{"enhance":{"denoise":40}}}
     },"albums":{},"next_photo":3,"next_album":1}"#;
-    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":0,\"catalog\":{body}}}").into_bytes();
-    let store = MemStore::new();
-    store.set(SNAPSHOT, snapshot.clone());
-    let (mut journal, catalog, report) = Journal::open(Box::new(store.clone())).unwrap();
-    assert_eq!(report.upgraded_from, Some(15));
-    assert_eq!(snapshot_version(&store), u64::from(VERSION));
-    assert_eq!(store.get(&report.kept[0]), Some(snapshot));
-    let pinned = catalog.photo(PhotoId(1)).unwrap();
-    let pin = pinned.develop.enhance.denoise_model.as_ref().unwrap();
-    assert_eq!((pin.id.as_str(), pin.version.as_str()), ("custom", "2"));
-    assert_eq!(pinned.meta.regions[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
-    assert_eq!(pinned.meta.regions[0].name.as_deref(), Some("Retained"));
-    let default = catalog.photo(PhotoId(2)).unwrap();
-    assert_eq!(default.develop.enhance.denoise, 40.0);
-    assert!(default.develop.enhance.denoise_model.is_none());
-    journal.snapshot(&catalog).unwrap();
-    drop(journal);
-    let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
-    assert_eq!(reopened.to_snapshot(), catalog.to_snapshot());
+    // The v16 log exercises the upstream lens lookup stamp alongside the prior feature's ignored region.
+    let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
+    for version in [15, 16] {
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
+        let store = MemStore::new();
+        store.set(SNAPSHOT, snapshot.clone());
+        if version == 16 {
+            let crc = crc32fast::hash(lens_record.as_bytes());
+            store.set(LOG, format!("{{\"seq\":1,\"crc\":{crc},\"op\":{lens_record}}}\n").into_bytes());
+        }
+        let (mut journal, catalog, report) = Journal::open(Box::new(store.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(version));
+        assert_eq!(snapshot_version(&store), u64::from(VERSION));
+        assert_eq!(store.get(&report.kept[0]), Some(snapshot));
+        let pinned = catalog.photo(PhotoId(1)).unwrap();
+        let pin = pinned.develop.enhance.denoise_model.as_ref().unwrap();
+        assert_eq!((pin.id.as_str(), pin.version.as_str()), ("custom", "2"));
+        assert_eq!(pinned.meta.regions[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
+        assert_eq!(pinned.meta.regions[0].name.as_deref(), Some("Retained"));
+        let default = catalog.photo(PhotoId(2)).unwrap();
+        assert_eq!(default.develop.enhance.denoise, 40.0);
+        assert!(default.develop.enhance.denoise_model.is_none());
+        if version == 16 {
+            assert_eq!(report.replayed, 1);
+            assert_eq!(default.lens_checked, "1:00000000000000ff");
+        }
+        journal.snapshot(&catalog).unwrap();
+        drop(journal);
+        let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(reopened.to_snapshot(), catalog.to_snapshot());
+    }
 }
 
 #[test]
@@ -831,13 +843,15 @@ fn op_variants_are_versioned() {
             Op::SetFolderRecord { .. } => 6,
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
+            Op::SetLensChecked { .. } => 16,
         }
     }
-    /// v16: `RegionKind::IgnoredFace` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
-    /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 16;
-    let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
+    /// v17: `RegionKind::IgnoredFace` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`;
+    /// v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
+    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and
+    /// `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 17;
+    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
