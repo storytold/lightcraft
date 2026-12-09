@@ -639,8 +639,12 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
 }
 
 /// Export dialog: `{album}` outside an album view expands to nothing, so say so rather than write there silently.
-/// The row is always as tall as the longest warning, so the rows below don't move while the subfolder is typed.
+/// While a subfolder is entered the row is held, as tall as the longest warning, so completing `{album}` or changing
+/// Export to doesn't move the rows below. With no subfolder there is no row.
 fn export_subfolder_warning_row(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &ExportOptions) {
+    if opts.subfolder.trim().is_empty() {
+        return;
+    }
     let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, opts, None, 0);
     let warning = warning.as_deref().map(crate::i18n::tr).unwrap_or_default();
     let width = ui.available_width();
