@@ -1,6 +1,6 @@
 # Lightroom Classic keymap profile
 
-> **Last reviewed:** 2026-10-16 · **Last updated:** 2026-10-16 · **Change:** minor (created: the Classic keymap profile) · **Target:** Adobe Lightroom Classic 15.5
+> **Last reviewed:** 2026-10-16 · **Target:** Adobe Lightroom Classic 15.5 · **Changes:** [revision history](#revision-history)
 
 LightCraft ships one keymap with two **profiles**: `Lightroom` (the default, unchanged — the
 Lightroom-desktop keys with the Classic additions listed in [ui-parity](ui-parity.md#shortcuts))
@@ -152,3 +152,9 @@ request would carry:
 
 Check the repo's contribution rules (`AGENTS.md`: `cargo xtask ci` green, one task per commit,
 parity checklist and gaps updated in the same commit) before opening it.
+
+## Revision history
+
+| Date | Change | Summary |
+|---|---|---|
+| 2026-10-16 | new | The Lightroom Classic keymap profile |
