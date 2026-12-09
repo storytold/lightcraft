@@ -10,9 +10,9 @@
 ## Unreleased
 
 ### Captions from a Lightroom catalog
-- A Lightroom catalog import brings across every photo's caption. It read captions only from the XMP Lightroom
-  caches inside the catalog, which often doesn't have them, so most photos arrived without the caption Lightroom
-  showed. It now reads Lightroom's own IPTC table too (issue #4043).
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows keeps it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
