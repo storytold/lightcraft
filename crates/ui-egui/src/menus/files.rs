@@ -105,14 +105,23 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, id: Option<lightcraft_cat
     Ok(json!({"path": path}))
 }
 
+/// PhotoCraft as Settings ▸ External Editing names it: where the user put it, or found
+/// automatically when that is empty.
+fn photocraft(settings: &crate::state::AppSettings) -> String {
+    let path = settings.photocraft_path.trim();
+    if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() }
+}
+
 /// The editor an Edit In command starts: the one set in Settings ▸ External Editing
-/// (`configured`). `p`'s `app` may name it again, or PhotoCraft, never another program: a control
-/// or MCP client must not choose what runs (#2551).
-fn requested_editor(p: &Value, configured: String) -> Result<String, String> {
+/// (`configured`). `p`'s `app` may name it again, or PhotoCraft (by name or where Settings has it),
+/// which then is the PhotoCraft Settings names; never another program: a control or MCP client
+/// must not choose what runs (#2551).
+fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppSettings) -> Result<String, String> {
+    let photocraft = photocraft(settings);
     match p.get("app") {
         None | Some(Value::Null) => Ok(configured),
         Some(Value::String(a)) if a.trim() == configured.trim() => Ok(configured),
-        Some(Value::String(a)) if a.trim().eq_ignore_ascii_case(crate::state::PHOTOCRAFT) => Ok(crate::state::PHOTOCRAFT.to_string()),
+        Some(Value::String(a)) if a.trim().eq_ignore_ascii_case(crate::state::PHOTOCRAFT) || a.trim() == photocraft => Ok(photocraft),
         Some(_) => Err("Edit In opens only the editor set in Settings ▸ External Editing, or PhotoCraft: choose another one there".into()),
     }
 }
@@ -130,13 +139,9 @@ pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, p
 
 fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     let settings = &app.ui.settings;
-    let (file, configured) = if photocraft {
-        let path = settings.photocraft_path.trim();
-        (settings.photocraft_file, if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() })
-    } else {
-        (settings.external_file, settings.external_editor.clone())
-    };
-    let editor = requested_editor(p, configured)?;
+    let (file, configured) =
+        if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
+    let editor = requested_editor(p, configured, settings)?;
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }
@@ -245,7 +250,7 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             format!("nothing to open: none of these photos has its original file ({why})")
         });
     }
-    let editor = requested_editor(p, app.ui.settings.external_editor.clone())?;
+    let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }

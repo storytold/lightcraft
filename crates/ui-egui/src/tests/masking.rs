@@ -1846,6 +1846,14 @@ fn edit_in_starts_only_the_editor_set_in_settings() {
     }
     exec(&mut h, "photo.editInExternal", json!({"dir": dir.to_string_lossy(), "app": "DxO PhotoLab"}));
     assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("DxO PhotoLab"));
+    // PhotoCraft named by a client is the one Settings has, wherever the user put it
+    h.app.ui.settings.photocraft_path = "/Volumes/Tools/PhotoCraft.app".into();
+    exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": "PhotoCraft"}));
+    assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"));
+    exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    exec(&mut h, "photo.editInPhotoCraft", json!({"dir": dir.to_string_lossy(), "app": "PhotoCraft"}));
+    assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"));
+    h.app.ui.settings.photocraft_path.clear();
 
     // nor can the settings be changed behind the user's back
     for key in ["externalEditor", "photocraftPath"] {
