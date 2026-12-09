@@ -64,6 +64,8 @@ pub fn start(
 ) -> Result<Value, String> {
     if exports_waiting_or_running(app) {
         app.services.write_shared.as_ref().ok_or("no background writer")?;
+        // ✕ pressed on waiting exports since the last frame: they no longer count
+        app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
         let label = crate::i18n::tr_format!("Waiting to export {total} photo{}", if total == 1 { "" } else { "s" }, total = total);
@@ -79,7 +81,12 @@ pub fn start(
 /// A new background export then queues behind them, in the order asked for (issue #2965), and leaves its Apple
 /// Photos reservation until it starts.
 pub(crate) fn exports_waiting_or_running(app: &LightcraftApp) -> bool {
-    app.export.is_some() || app.export_queue.iter().any(|q| !q.cancel.load(Ordering::Relaxed))
+    app.export.is_some() || waiting(app) > 0
+}
+
+/// The exports waiting their turn, not counting those whose ✕ was pressed (`ui.inspect` → `export.queued`).
+pub fn waiting(app: &LightcraftApp) -> usize {
+    app.export_queue.iter().filter(|q| !q.cancel.load(Ordering::Relaxed)).count()
 }
 
 /// Another Apple Photos import holds Photos (the web build has none).

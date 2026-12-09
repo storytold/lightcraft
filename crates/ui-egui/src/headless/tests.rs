@@ -2304,6 +2304,28 @@ fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
     assert!(w.iter().any(|p| p.starts_with("/lc-refuse-a/")) && !w.iter().any(|p| p.starts_with("/lc-refuse-b/")), "{w:?}");
 }
 
+/// Issue #2965: `queued` counts the exports still waiting. One whose ✕ was pressed no longer counts, even before
+/// a frame has gone by to take it out of the queue.
+#[test]
+fn a_dropped_waiting_export_is_not_counted_as_queued() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-count-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-count-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-count-b").unwrap()["queued"], 1);
+    let rows = h.app.session.activity.list();
+    let waiting = rows.iter().find(|r| r.label.starts_with("Waiting to export")).expect("a waiting row");
+    h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
+    assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
+    assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
+        h.step();
+    }
+}
+
 /// Issue #2965: a waiting export that adds to Apple Photos waits while another import holds Photos (its row
 /// says so) instead of being dropped, and starts when Photos is free.
 #[test]
