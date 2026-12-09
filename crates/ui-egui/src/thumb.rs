@@ -625,7 +625,8 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
 /// The virtual-copy tag at the photo's top right, so that a copy and its master tell apart.
 /// Returns where it is, when it is drawn.
 fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Option<f32>) -> Option<Rect> {
-    let m = th.metrics();
+    // a corner badge, as the stack badge: the surface's own size, however big the marks row is drawn
+    let m = th.surface.metrics();
     let p = clipped(ui, th);
     let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), Color32::WHITE);
     let mode = copy_tag_layout(th.rect.width(), stack_w, g.size().x, &m);
