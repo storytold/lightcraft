@@ -670,3 +670,23 @@ fn a_focused_group_steps_its_card_by_keyboard() {
     step(&mut h, "ArrowRight");
     assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
 }
+
+/// Given a single photo's pin being moved, When Hide Pins takes effect before it is let go, Then the
+/// move is dropped: the photo keeps its position and no undo step is added.
+#[test]
+fn hiding_pins_while_a_pin_is_moved_drops_the_move() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let from = xy(&pin_of(&state(&mut h), ids[0]));
+    let to = from + egui::vec2(90.0, 50.0);
+    let steps = h.app.session.undo.len();
+    press(&mut h, from, true);
+    glide(&mut h, from, to);
+    assert_eq!(state(&mut h)["movingPin"]["id"], ids[0], "the pin is being moved");
+    h.app.run("map.showPins", json!({"on": false})).unwrap();
+    frames(&mut h, 1);
+    press(&mut h, to, false);
+    frames(&mut h, 2);
+    assert_eq!(gps(&h, ids[0]), Some(PLACES[0]), "the hidden pin's photo kept its position");
+    assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+}

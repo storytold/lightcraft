@@ -844,6 +844,10 @@ fn navigate(
     // pin moves it (unless markers are locked); any other drag (the empty map, a cluster) pans
     let busy = drag_location(app, ui, canvas_response, &vp, (canvas_rect, zone), map_ui);
     let pins = shown_points(&app.map_points.points, map_ui);
+    // a pin no longer drawn (Hide Pins, the Untagged filter) isn't moved: its drag is dropped and pans
+    if map_ui.pin_drag.is_some_and(|d| !pins.iter().any(|p| p.id == d.id)) {
+        map_ui.pin_drag = None;
+    }
     let before = lightcraft_engine::map::cluster::cluster(pins, &vp, CLUSTER_CELL);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
