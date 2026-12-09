@@ -282,7 +282,7 @@ impl SavedLocations {
     }
 
     /// How deep folder `id` is (1 at the top level); `None` for no such folder or a loop.
-    fn depth(&self, id: u64) -> Option<usize> {
+    pub(crate) fn depth(&self, id: u64) -> Option<usize> {
         let mut at = Some(id);
         for depth in 1..=self.folders.len() {
             let f = self.folder(at?)?;

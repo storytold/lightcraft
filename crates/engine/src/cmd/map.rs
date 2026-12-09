@@ -3,6 +3,8 @@
 //! pin and Photo ▸ Remove GPS Coordinates run). The tile-source commands are ported from PR #797,
 //! the geotag commands from PR #810 (Jason Baldwin).
 
+use std::collections::{HashMap, HashSet};
+
 use lightcraft_catalog::Op;
 use lightcraft_catalog::rules::{GpsArea, GpsCircle};
 use lightcraft_geom::LatLon;
@@ -316,11 +318,46 @@ fn folder_with_counts(s: &Session, f: &LocationFolder, library: &PositionIndex, 
     v
 }
 
+/// Every folder's photos in all its locations at any depth, each photo counted once. Each circle is
+/// tested once: a folder's photos are its own locations' plus its subfolders', merged deepest first.
+fn folder_counts(s: &Session, idx: &PositionIndex) -> HashMap<u64, usize> {
+    let saved = &s.map.locations;
+    let mut sets: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for l in saved.list() {
+        if let Some(f) = l.folder {
+            sets.entry(f).or_default().extend(idx.inside(&l.circle()));
+        }
+    }
+    let mut order: Vec<&LocationFolder> = saved.folders().iter().collect();
+    order.sort_by_key(|f| std::cmp::Reverse(saved.depth(f.id).unwrap_or(0)));
+    let mut counts = HashMap::new();
+    for f in order {
+        let set = sets.remove(&f.id).unwrap_or_default();
+        counts.insert(f.id, set.len());
+        if let Some(p) = f.parent {
+            sets.entry(p).or_default().extend(set);
+        }
+    }
+    counts
+}
+
 fn locations(s: &mut Session, _: &Value) -> Result<Value> {
     let t0 = web_time::Instant::now();
     let (library, view) = (library_index(s), view_index(s));
     let list: Vec<Value> = s.map.locations.list().iter().map(|l| with_counts(l, &library, &view)).collect();
-    let folders: Vec<Value> = s.map.locations.folders().iter().map(|f| folder_with_counts(s, f, &library, &view)).collect();
+    let (photos, in_view) = (folder_counts(s, &library), folder_counts(s, &view));
+    let folders: Vec<Value> = s
+        .map
+        .locations
+        .folders()
+        .iter()
+        .map(|f| {
+            let mut v = f.to_json();
+            v["photos"] = json!(photos.get(&f.id).copied().unwrap_or(0));
+            v["inView"] = json!(in_view.get(&f.id).copied().unwrap_or(0));
+            v
+        })
+        .collect();
     Ok(json!({"locations": list, "count": list.len(), "folders": folders, "countMs": t0.elapsed().as_secs_f64() * 1000.0}))
 }
 
