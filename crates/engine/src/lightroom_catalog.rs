@@ -206,6 +206,11 @@ pub struct CatalogPhoto {
     pub path: String,
     pub image: Row,
     pub settings: String,
+    /// Lightroom marks the settings as the photo's untouched defaults
+    /// (`Adobe_imageDevelopSettings.hasDevelopAdjustmentsEx` = -1): it imports with the settings
+    /// a file import gives it, and `settings` is only archived.
+    #[serde(default)]
+    pub untouched: bool,
     pub xmp: String,
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
@@ -564,7 +569,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
-        .map(|r| (number(&r, "image"), text(&r, "text").to_string()))
+        .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
     let (metadata_rows, metadata_warnings) = match reader.xmp_table() {
@@ -688,7 +693,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).cloned().unwrap_or_default(),
+            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
+            untouched: develops.get(&id).is_some_and(|d| d.1),
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
@@ -814,6 +820,24 @@ fn mapped_settings(
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
     Ok((partial, unknown))
+}
+
+/// The look a file import gives `p`: its import look when a default preset gave it one, else its built-in
+/// defaults, in the photo's own process. What an untouched catalog photo gets instead of settings it already
+/// has (its master's edits, or those of an earlier import that `updateExisting` replaces).
+fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    Arc::new(p.import_defaults())
+}
+
+/// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
+/// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
+fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
+    let Some(crop) = partial.get("crop") else { return };
+    let cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    if cropped.crop != p.develop.crop {
+        p.develop = Arc::new(cropped);
+        p.edited = Some(now.to_string());
+    }
 }
 
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
@@ -1314,6 +1338,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            if src.untouched {
+                // an untouched copy has its master's import look, not the edits the master was given
+                p.develop = file_import_look(&p);
+                p.edited = None;
+            }
             p
         } else if let Some((duplicate, file)) =
             duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
@@ -1392,11 +1421,20 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             preserved += 1;
         }
+        if existing_id.is_some() && update_existing && src.untouched {
+            // the catalog's settings replace the photo's, and an untouched photo's are a file import's
+            p.develop = file_import_look(&p);
+            p.edited = None;
+        }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
             match crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(&p)) {
                 Ok(mut sc) => {
+                    // an untouched photo's packet states Lightroom's defaults: its metadata still applies
+                    if src.untouched {
+                        sc.develop = None;
+                    }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
                         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, &p);
@@ -1431,6 +1469,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
+                Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok((partial, unknown)) => {
                     p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
                     p.edited = Some(now.clone());

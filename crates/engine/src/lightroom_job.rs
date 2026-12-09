@@ -480,6 +480,7 @@ mod tests {
                     path: path.into(),
                     image,
                     settings: String::new(),
+                    untouched: false,
                     xmp: String::new(),
                     keywords: Vec::new(),
                     history: Vec::new(),
@@ -626,6 +627,7 @@ mod tests {
                         path: format!("/missing/scale-{source_id}.jpg"),
                         image,
                         settings: if in_history { String::new() } else { bulk.clone() },
+                        untouched: false,
                         xmp: String::new(),
                         keywords: Vec::new(),
                         history: vec![std::collections::BTreeMap::from([(
