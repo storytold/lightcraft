@@ -1176,6 +1176,14 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
     Viewport::new(center, zoom, vp.width, vp.height)
 }
 
+/// With Lock Markers on, the selected photos that have no position yet (the GPS entries of the empty
+/// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
+fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
+    locked.then(|| {
+        app.session.selection.ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.meta.gps.is_none())).map(|id| id.0).collect()
+    })
+}
+
 /// The map's right-click menu. On a pin: Copy Coordinates (a single photo's), Create Collection… (an
 /// album of the pin's photos, from the Create Album dialog) and Remove GPS Coordinates. On the empty
 /// map: Add GPS Coordinates to Selected Photos and Paste Coordinates to Selected Photos, at the point
@@ -1217,21 +1225,36 @@ fn pin_menu(
             entry(ui, "removeGps", label, true);
         }
     });
+    // Lock Markers: only the selected photos without a position are placed
+    let targets = gps_targets(app, map_ui.locked);
+    let left_alone = targets.as_ref().map_or(0, |t| app.session.selection.ids.len() - t.len());
     let r = match chosen {
-        Some("addGps") => app.run("photo.setGps", json!({"lat": lat, "lon": lon})),
-        Some("pasteCoordinates") => app.run("map.pasteCoordinates", json!({})),
+        Some("addGps") => match &targets {
+            None => app.run("photo.setGps", json!({"lat": lat, "lon": lon})),
+            Some(placeable) if placeable.is_empty() => {
+                Err(crate::i18n::tr("Every selected photo already has a position, and Lock Markers leaves those alone").to_string())
+            }
+            Some(placeable) => app.run("photo.setGps", json!({"ids": placeable, "lat": lat, "lon": lon})),
+        },
+        Some("pasteCoordinates") => match &targets {
+            None => app.run("map.pasteCoordinates", json!({})),
+            Some(placeable) if placeable.is_empty() => {
+                Err(crate::i18n::tr("Every selected photo already has a position, and Lock Markers leaves those alone").to_string())
+            }
+            Some(placeable) => app.run("map.pasteCoordinates", json!({"ids": placeable})),
+        },
         Some("copyCoordinates") => app.run("map.copyCoordinates", json!({"id": ids.first()})).inspect(|v| {
             // (the frame writes `map_ui` back over `app.ui.map`: keep it there too)
             map_ui.copied_gps = v["lat"].as_f64().zip(v["lon"].as_f64());
         }),
-        Some("createCollection") => {
-            app.run("library.select", json!({"ids": ids})).and_then(|_| app.run("dialog.newAlbum", json!({"includeSelected": true})))
-        }
+        Some("createCollection") => app.run("dialog.newAlbum", json!({"includeSelected": true, "ids": ids})),
         Some("removeGps") => app.run("photo.removeGps", json!({"ids": ids})),
         _ => Ok(Value::Null),
     };
     if let Err(e) = r {
         app.toast(&resp.ctx, e);
+    } else if left_alone > 0 && matches!(chosen, Some("addGps" | "pasteCoordinates")) {
+        app.toast(&resp.ctx, crate::i18n::tr_format!("{n} selected photos already have a position and were left alone", n = left_alone));
     }
     if chosen.is_some() || open.is_none() {
         map_ui.menu_for.clear();

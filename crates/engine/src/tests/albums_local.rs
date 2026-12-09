@@ -97,3 +97,14 @@ fn a_mixed_selection_skips_the_local_photos_and_says_how_many() {
     assert_eq!(r["added"], false, "{r}");
     assert!(s.catalog.album(quick).unwrap().photos.is_empty());
 }
+
+#[test]
+fn album_create_takes_the_given_ids_and_leaves_the_selection() {
+    let mut s = Session::with_demo();
+    let all = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [all[0].0]})).unwrap();
+    let album = s.execute("album.create", &json!({"name": "Pin", "addSelected": false, "ids": [all[1].0]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.selected(), vec![all[0]], "the selection is untouched");
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    assert_eq!(s.visible_cloned(), vec![all[1]], "the album holds the given photos");
+}
