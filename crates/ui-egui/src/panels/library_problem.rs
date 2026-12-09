@@ -40,11 +40,19 @@ const NEWER_LIBRARY_ERROR_SUFFIX: &str =
     "); update LightCraft to open it. The library was left unchanged.";
 
 fn localized_library_error(error: &str) -> String {
-    if let Some(version) = error.strip_prefix(NEWER_LIBRARY_ERROR_PREFIX).and_then(|tail| tail.strip_suffix(NEWER_LIBRARY_ERROR_SUFFIX)) {
-        return crate::i18n::tr(
+    // Switching libraries prefixes the engine error with the library path. Match the known
+    // version error after that prefix too, while preserving the path in the displayed message.
+    let (path, message) = error
+        .rsplit_once(": ")
+        .filter(|(_, message)| message.starts_with(NEWER_LIBRARY_ERROR_PREFIX))
+        .map_or((None, error), |(path, message)| (Some(path), message));
+
+    if let Some(version) = message.strip_prefix(NEWER_LIBRARY_ERROR_PREFIX).and_then(|tail| tail.strip_suffix(NEWER_LIBRARY_ERROR_SUFFIX)) {
+        let translated = crate::i18n::tr(
             "this library was written by a newer version of LightCraft ({version}); update LightCraft to open it. The library was left unchanged.",
         )
         .replace("{version}", version);
+        return path.map_or(translated.clone(), |path| format!("{path}: {translated}"));
     }
     crate::i18n::tr(error).to_owned()
 }
