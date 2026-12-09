@@ -202,8 +202,12 @@ fn a_hand_edited_list_keeps_only_valid_ratios() {
 #[test]
 fn rounded_ratios_and_hidden_flags_are_checked() {
     let mut s = Session::with_demo();
-    assert!(s.execute("crop.aspect", &json!({"aspect": [1, 0.044]})).is_err(), "22.7:1 once rounded");
-    assert!(s.execute("crop.customAspect.save", &json!({"name": "Thin", "aspect": [1, 0.044]})).is_err());
+    // 0.0149 : 0.297 is 1 : 19.9, inside the limit, but it is stored as (1, 30): 1 : 30
+    let rounds_too_thin = [0.0149, 0.297];
+    assert!(rounds_too_thin[1] / rounds_too_thin[0] < lightcraft_geom::MAX_RATIO, "within the limit as given");
+    assert!(s.execute("crop.aspect", &json!({"aspect": rounds_too_thin})).is_err(), "1:30 once rounded");
+    assert!(s.execute("crop.customAspect.save", &json!({"name": "Thin", "aspect": rounds_too_thin})).is_err());
+    assert!(!crate::cmd::crop_aspects::valid_ratio(rounds_too_thin[0], rounds_too_thin[1]));
     s.execute("crop.aspect", &json!({"aspect": [1, 0.05]})).unwrap();
     for bad in [json!("yes"), json!(1), json!([true])] {
         let e = s.execute("crop.builtinAspect.hide", &json!({"aspect": "4x5", "hidden": bad})).unwrap_err().to_string();
