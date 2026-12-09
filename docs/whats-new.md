@@ -19,6 +19,13 @@
   not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
   after that is not reported (issue #4652, #4658).
 
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the

@@ -266,6 +266,8 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                 key = Some(
                     Key::from_name(k)
                         .or(match k {
+                            "Page Up" => Some(Key::PageUp),
+                            "Page Down" => Some(Key::PageDown),
                             "Right" => Some(Key::ArrowRight),
                             "Left" => Some(Key::ArrowLeft),
                             "Up" => Some(Key::ArrowUp),
@@ -731,10 +733,20 @@ fn fixed_photo_keys(i: &egui::InputState, native: &dyn Fn(&str) -> bool, taken: 
     if !grid_navigation {
         return;
     }
-    // Home / End: the first / last photo of the view
     for (key, id) in [(Key::Home, "grid:first"), (Key::End, "grid:last")] {
         if matches(i, Modifiers::NONE, key) && !taken.contains(&(Modifiers::NONE, key)) {
             fire.push(id.to_string());
+        }
+    }
+    for event in &i.events {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
+        if *modifiers != Modifiers::NONE || taken.contains(&(*modifiers, *key)) {
+            continue;
+        }
+        match key {
+            Key::PageUp => fire.push("grid:pageUp".into()),
+            Key::PageDown => fire.push("grid:pageDown".into()),
+            _ => {}
         }
     }
     // Shift+← / Shift+→: the previous / next photo of the view joins the selection
@@ -890,6 +902,9 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
         let _ = app.run("stack.toggle", json!({}));
+    } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
+        let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
         let vis = app.session.visible_cloned();
