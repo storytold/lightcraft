@@ -1349,6 +1349,12 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     // photo draws a new mask (or, with `op`, a component of the selected one), as in Lightroom
                     // (#2311)
                     let op = draw_op;
+                    // a handle drag still held (automation: the pointer is busy) ends where it is, its own undo
+                    // step: the gradient tool takes the photo's drags from now on and never sees its release
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })) {
+                        app.gesture = None;
+                        let _ = app.run("develop.endInteraction", json!({}));
+                    }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));

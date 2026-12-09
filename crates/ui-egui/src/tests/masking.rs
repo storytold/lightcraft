@@ -3420,6 +3420,40 @@ fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
     h.settle(SETTLE);
 }
 
+/// A gradient picked for drawing while a mask's handle is being dragged (by automation: the pointer is busy) ends
+/// that drag where it is, as one undo step of its own, before the next drag draws the gradient as another.
+#[test]
+fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.step();
+    let shape = |h: &Headless| develop(h).masks[0].components[0].shape.clone();
+    let before = shape(&h);
+    // (anywhere on the photo drags the selected linear gradient)
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "drag", "x": 0.4, "y": 0.5}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })), "a handle drag is held");
+    let moved = shape(&h);
+    assert_ne!(moved, before, "the drag moved it");
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    h.step();
+    pointer(&mut h, json!([{"kind": "up", "x": 0.4, "y": 0.5}]));
+    // (its release is the gradient tool's now: a handle drag left held would move the mask again on a later drag)
+    assert!(h.app.gesture.is_none(), "the handle drag ended: {:?}", h.app.gesture.is_some());
+    assert_eq!(shape(&h), moved, "where it was");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.4, "y": 0.4}, {"kind": "up", "x": 0.4, "y": 0.4}]),
+    );
+    assert_eq!(develop(&h).masks.len(), 2, "the next drag draws the gradient");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn gradient");
+    assert_eq!(shape(&h), moved, "and keeps the handle drag");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), before, "the next undoes the handle drag");
+    h.settle(SETTLE);
+}
+
 /// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
 /// goes on.
 #[test]
