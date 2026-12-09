@@ -1446,7 +1446,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 };
-                lightcraft_develop::keep_lens_blur_per_photo(&mut pr.settings);
                 ok()
             }
         ),

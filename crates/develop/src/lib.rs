@@ -12,7 +12,7 @@ pub mod segmask;
 pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
-pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, keep_lens_blur_per_photo};
+pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups};
 pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
 
