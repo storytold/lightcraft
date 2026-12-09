@@ -130,6 +130,57 @@ fn oklab_round_trips() {
     }
 }
 
+/// The square filters before they ran rows in parallel: the largest value, one pixel at a time.
+fn max_filter_per_pixel(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut rows = vec![0f32; w * h];
+    for y in 0..h {
+        let line = &v[y * w..(y + 1) * w];
+        for x in 0..w {
+            rows[y * w + x] = line[x.saturating_sub(r)..(x + r + 1).min(w)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = (y.saturating_sub(r)..(y + r + 1).min(h)).map(|yy| rows[yy * w + x]).fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    out
+}
+
+#[test]
+fn square_filters_match_the_per_pixel_filter() {
+    let mut seed = 0x2545_f491u32;
+    for (w, h) in [(1, 1), (3, 5), (6, 2), (37, 29), (300, 41)] {
+        let v: Vec<f32> = (0..w * h)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // a few exact repeats and both zeros, so ties are covered
+                match seed % 7 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => 0.5,
+                    _ => seed as f32 / u32::MAX as f32 * 2.0 - 1.0,
+                }
+            })
+            .collect();
+        for r in [2, 3] {
+            let max = max_filter_per_pixel(&v, w, h, r);
+            assert_eq!(
+                max_filter(&v, w, h, r).iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                max.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "max {w}×{h} r {r}"
+            );
+            // the old lightness minimum: the largest of the negated plane, negated back (zeros compare equal)
+            let negated: Vec<f32> = v.iter().map(|x| -x).collect();
+            let min: Vec<f32> = max_filter_per_pixel(&negated, w, h, r).iter().map(|x| -x).collect();
+            assert_eq!(min_filter(&v, w, h, r), min, "min {w}×{h} r {r}");
+        }
+    }
+}
+
 #[test]
 fn the_wrong_shape_of_network_is_refused() {
     let denoiser = crate::onnx::read_bytes(&crate::synthetic::smoothing_onnx()).unwrap();

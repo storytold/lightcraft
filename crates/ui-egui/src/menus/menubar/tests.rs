@@ -198,6 +198,22 @@ fn file_menu_starts_with_the_import_entry_points() {
     assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "no add-folder wording left in the menus");
 }
 
+#[test]
+fn library_picker_items_follow_the_host() {
+    let mut app = app();
+    let items = |app: &LightcraftApp| -> Vec<MenuNode> { menu_bar(app).into_iter().flat_map(|(_, nodes)| nodes).collect() };
+    let menu = items(&app);
+    for id in ["app.newLibrary", "app.openLibrary", "file.importLightroom"] {
+        assert!(find(&menu, id).is_none(), "{id}");
+    }
+    app.services.pick_folder = Some(Box::new(|| None));
+    let menu = items(&app);
+    assert!(find(&menu, "app.newLibrary").is_some() && find(&menu, "app.openLibrary").is_some());
+    assert!(find(&menu, "file.importLightroom").is_none());
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert!(find(&items(&app), "file.importLightroom").is_some());
+}
+
 /// Back Up / Restore Library are the browser build's (its library lives in browser storage):
 /// absent from the desktop's menus, present and wired to the host where it provides them.
 #[test]
