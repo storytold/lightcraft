@@ -3270,5 +3270,7 @@
   "AI apps work with the desktop app; the web version has no connection for them.": "Aplikacje AI współpracują z aplikacją na komputer; wersja przeglądarkowa nie ma dla nich połączenia.",
   "Remove Hot Pixels": "Usuń gorące piksele",
   "Legal": "Legal",
-  "Tabloid": "Tabloid"
+  "Tabloid": "Tabloid",
+  "Removes colour fringes (purple, blue and green edges from the lens) with a trained model: the AI Defringe switch is in the Optics panel, under Defringe. Your files are never changed: each photo's correction is cached data that is made again when needed.": "Usuwa barwne obwódki (fioletowe, niebieskie i zielone krawędzie powodowane przez obiektyw) za pomocą wytrenowanego modelu: przełącznik usuwania obwódek AI znajduje się w panelu Optyka, w sekcji Usuń obwódki barwne. Pliki nigdy nie są zmieniane: korekcja każdego zdjęcia to dane w pamięci podręcznej, odtwarzane w razie potrzeby.",
+  "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.": "Usuwa szum ze zdjęć RAW, zanim powstanie obraz: suwak Ilość odszumiania AI w panelu Szczegóły ustala, ile z tego widać. Pliki nigdy nie są zmieniane i w bibliotece nie powstają dodatkowe pliki: odszumiony obraz to dane w pamięci podręcznej, odtwarzane w razie potrzeby."
 }
