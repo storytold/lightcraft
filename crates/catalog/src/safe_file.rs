@@ -326,7 +326,9 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
 /// folder may come from a share, a sync or an archive, and a link planted there would have a write
 /// land in, or a read take, a file elsewhere (issue #2552). A link, a FIFO (whose open would block),
 /// a device or a folder at the name is refused with a message saying what to do; nothing there is
-/// `None`. `opts` must not create or truncate: [`open_or_create_regular`] makes a missing file.
+/// `None`. `opts` must not create or truncate: [`open_or_create_regular`] makes a missing file. "Link" means
+/// a symbolic link (on Windows, any reparse point the open stops at): a hard link is a regular file and is
+/// opened like one.
 ///
 /// On Unix the opened file is checked to be the one looked at (same device and inode) before
 /// anything is read or written through it, so a link swapped in meanwhile is refused too.
