@@ -818,7 +818,9 @@ pub fn sidecar_packet_with(
         artist: nz(&p.meta.creator),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(p.rating.min(5) as i8),
+        // a reject with no stars is `xmp:Rating="-1"`, the XMP convention other apps read (and the
+        // one a reject was read from); a rated reject keeps its stars, the reject in `lc:flag`
+        rating: Some(if p.flag == Flag::Reject && p.rating == 0 { -1 } else { p.rating.min(5) as i8 }),
         label: p.label.map(|l| cat.label_name(l)),
         capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
