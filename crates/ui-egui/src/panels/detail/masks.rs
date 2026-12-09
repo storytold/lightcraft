@@ -441,11 +441,10 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
     {
         app.ui.mask_hover = app.session.active().map(|photo| (photo, *mid));
     }
-    // Linear / Radial Gradient picked: the arrows don't move another mask's handle meanwhile
+    // Linear / Radial Gradient picked: the arrows don't move another mask's handle meanwhile (a focused one keeps
+    // the focus, and with it the arrows, which would otherwise go on to the app)
     let armed = gradient_tool(&app.ui.tool).map(|(kind, op)| (kind.to_string(), op.map(str::to_string)));
-    if armed.is_none() {
-        mask_keys(app, ui, map, d, &handles, clip);
-    }
+    mask_keys(app, ui, map, d, &handles, clip, armed.is_some());
     object_marks(app, p, map, d, active);
     // …and a drag on the photo draws it
     if let Some((kind, op)) = armed {
@@ -1269,7 +1268,10 @@ fn mask_handle_name(mask: &str, shape: &MaskShape, handle: u8) -> String {
 /// A handle off the pane (`clip`) has a stand-in only while it holds the focus, as when the arrows
 /// moved it off: it stays the same control, focused, kept at the pane's edge, so the arrows can
 /// bring it back. Tab doesn't reach it otherwise, and the stand-in never takes the pointer.
-fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSettings, handles: &[MaskHandle], clip: Rect) {
+///
+/// While a gradient is `armed` for drawing, the stand-ins stay (a focused one keeps the focus and the keys it takes)
+/// but move and select nothing.
+fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSettings, handles: &[MaskHandle], clip: Rect, armed: bool) {
     for &MaskHandle { mask: mid, comp: ci, handle, at, on_pane } in handles {
         let Some(m) = d.masks.iter().find(|m| m.id == mid) else { continue };
         let Some(shape) = m.components.get(ci).map(|c| &c.shape) else { continue };
@@ -1283,6 +1285,9 @@ fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
         let mask_name = if m.name.trim().is_empty() { format!("{} {mid}", crate::i18n::tr("Mask")) } else { m.name.clone() };
         let name = mask_handle_name(&mask_name, shape, handle);
         let keys = crate::canvas_keys::handle(ui, &key, &name, crate::canvas_keys::position_text(at.x, at.y), q);
+        if armed {
+            continue;
+        }
         if keys.activated && app.session.active_mask != Some(mid) {
             let _ = app.run("mask.select", json!({"id": mid}));
         }
