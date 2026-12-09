@@ -298,4 +298,36 @@ fn a_photo_named_twice_in_one_batch_gets_one_import_step() {
     assert_eq!(imports(&s), [0], "redo brings back one Import step");
     s.execute("history.restore", &json!({"index": 0})).unwrap();
     assert_eq!(s.develop_of(id).unwrap(), start, "it is the photo before the batch");
+    // an edit that changes nothing still gets one Import step: the second one holds the same settings as the photo
+    let other = s.catalog.photos().map(|p| p.id).find(|&p| p != id).unwrap();
+    assert!(s.catalog.photo(other).unwrap().history.is_empty());
+    let value = s.develop_of(other).unwrap().light.exposure;
+    s.execute("develop.set", &json!({"ids": [other.0, other.0], "control": "light.exposure", "value": value})).unwrap();
+    let history = &s.catalog.photo(other).unwrap().history;
+    let labels: Vec<_> = history.iter().filter(|h| h.label == lightcraft_catalog::IMPORT_STEP).collect();
+    assert_eq!(labels.len(), 1, "one Import step for a no-op edit too");
+    assert_eq!(history[0].label, lightcraft_catalog::IMPORT_STEP);
+}
+
+/// Review of #4216: a slider drag is the usual first edit. Its Import step holds the photo from before the drag, not a
+/// value the drag passed through, and going back to it restores that.
+#[test]
+fn a_first_drag_lists_the_photo_before_it_as_the_import_step() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "a demo photo starts with no History");
+    s.begin_interaction("Exposure").unwrap();
+    for v in [0.5, 1.0, 1.5] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.light.exposure = v;
+        s.set_develop(id, d, "Exposure").unwrap();
+    }
+    s.end_interaction().unwrap();
+    let history = &s.catalog.photo(id).unwrap().history;
+    assert_eq!(history.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), [lightcraft_catalog::IMPORT_STEP, "Exposure"]);
+    assert_eq!(*history[0].settings, *start, "the Import step is the photo before the drag");
+    assert_eq!(history[1].settings.light.exposure, 1.5, "the drag's step is where it ended");
+    s.execute("history.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start, "going back to it restores the photo before the drag");
 }
