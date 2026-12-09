@@ -24,7 +24,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{export_parallelism, run_batch};
+pub use batch::{export_parallelism, run_batch, run_batch_with_copy, run_batch_with_copy_and_check};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
@@ -39,9 +39,12 @@ pub use params::{
 };
 #[cfg(test)]
 use place::Placer;
-pub use place::{clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
+pub use place::{
+    OriginalCheck, OriginalCopier, SharedOriginalCopier, clean_album_name, clean_subfolder, copy_original, expand_subfolder, write_file,
+    write_file_durable, write_file_new,
+};
 pub use prepare::{
-    AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+    AfterExport, Destination, DngCompression, Exported, PreparedExport, Ran, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
     SUBFOLDER_NO_ALBUM_TO_ORIGINALS, export_batch, export_photo, output_size, prepare_batch, prepare_export, subfolder_album_warning,
 };

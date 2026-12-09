@@ -75,6 +75,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             return;
         };
+        // A clip has no frame to develop: show the reason instead of live controls whose changes
+        // the engine would refuse (playback and frame edits come in a later update).
+        let develop_panel = matches!(
+            app.ui.right,
+            RightPanel::Edit | RightPanel::Profiles | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye
+        );
+        if develop_panel && app.session.catalog.photo(id).is_some_and(|p| p.is_video()) {
+            let r = ui.max_rect();
+            super::empty_message(ui, r, "A video has no frame to develop", "Playback and frame edits come in a later update");
+            return;
+        }
         // the Edit panel's histogram stays above its sliders as they scroll (#2679)
         if app.ui.right == RightPanel::Edit && app.ui.histogram {
             ui.spacing_mut().item_spacing.y = 0.0;

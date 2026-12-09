@@ -15,9 +15,26 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+/// Refuse a develop edit on a clip: it has no frame to develop, so recording the edit would
+/// present unsupported behaviour as success (playback and frame edits come in a later update).
+fn developable(s: &Session, id: PhotoId, c: &str) -> Result<()> {
+    if s.catalog.photo(id).is_some_and(|p| p.is_video()) {
+        return Err(bad(c, "a video has no frame to develop: playback, trim and frame edits come in a later update"));
+    }
+    Ok(())
+}
+
+fn developable_all(s: &Session, ids: &[PhotoId], c: &str) -> Result<()> {
+    for id in ids {
+        developable(s, *id, c)?;
+    }
+    Ok(())
+}
+
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     let id = active(s, c)?;
+    developable(s, id, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
     s.set_develop(id, d, label)?;
@@ -286,6 +303,7 @@ fn user_preset<'a>(s: &'a mut Session, p: &Value, c: &str) -> Result<&'a mut Pre
 /// Change version `p.index` of the active photo (`f` gets it and the current settings).
 fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce(&mut Version, std::sync::Arc<DevelopSettings>)) -> Result<Value> {
     let id = active(s, c)?;
+    developable(s, id, c)?;
     let i = index_req(p, "index", c)?;
     let ph = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let mut versions = ph.versions.clone();
@@ -398,6 +416,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
             let ids = s.targets(p)?;
+            developable_all(s, &ids, "develop.reset")?;
             let ops = ids
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
@@ -1184,6 +1203,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
+                developable_all(s, &ids, c)?;
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
@@ -1211,6 +1231,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
+                developable_all(s, &ids, c)?;
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
@@ -1231,6 +1252,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "develop.sync";
                 let id = active(s, c)?;
+                developable_all(s, &s.selection.ids, c)?;
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
@@ -1257,6 +1279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |s, p| {
                 let c = "develop.quickAdjust";
+                developable_all(s, &s.targets(p)?, c)?;
                 let ctl = str_param(p, "control").ok_or_else(|| bad(c, "missing control"))?.to_string();
                 let spec = controls::find(&ctl).ok_or_else(|| bad(c, format!("unknown control `{ctl}`")))?;
                 let delta = f64_req(p, "delta", c)?;
@@ -1303,6 +1326,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "develop.matchExposure";
                 let reference = active(s, c)?;
+                developable_all(s, &s.targets(p)?, c)?;
                 // log2 of the light the photo gathered (shutter s × ISO / f-number²)
                 let gathered = |s: &Session, id: PhotoId| -> Option<f64> {
                     let m = &s.catalog.photo(id)?.meta;
@@ -1349,6 +1373,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+            developable_all(s, &ids, "preset.apply")?;
             let ops = ids
                 .iter()
                 .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))

@@ -1389,6 +1389,11 @@ impl Session {
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str) -> Result<()> {
+        // A clip has no frame to develop: playback and frame edits come in a later update, so an
+        // edit here must fail instead of being recorded as if it had been applied.
+        if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
+            return Err(EngineError::Other("a video has no frame to develop: playback, trim and frame edits come in a later update".into()));
+        }
         self.pin_denoiser(id, &mut settings);
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
