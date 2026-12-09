@@ -82,7 +82,8 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let probed = [1, 2].map(|id| {
-        let m = crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3") };
+        let m =
+            crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), checked: String::new(), lookup: String::new() };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
     });
     let mut found = crate::cmd::lens_refresh::apply(&mut s, probed.into()).unwrap();
@@ -146,14 +147,487 @@ fn photos_get_their_profile_when_the_database_arrives() {
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
-    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into() };
+    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into(), checked: "stale".into(), lookup: String::new() };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
     assert!(crate::cmd::lens_refresh::apply(&mut s, vec![(stale, Ok(ok))]).unwrap().is_empty());
     assert!(s.catalog.photo(PhotoId(3)).unwrap().embedded_lens.is_none(), "a stale probe changes nothing");
     assert!(s.catalog.photo(PhotoId(5)).unwrap().embedded_lens.is_none(), "nor the copies");
+    assert!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked.is_empty(), "nor is it remembered as looked up");
     // without file access the command says so instead of clearing anything
     assert!(s.execute("library.refreshLensProfiles", &json!({})).is_err());
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
+}
+
+/// Issue #3767: a Nikon DSLR raw names no lens, only its specification, which the catalog keeps as "50.0 mm f/1.8".
+/// The database knows that by name (any maker's 50 mm f/1.8 scores), so the library-wide lookup lists the photo; but
+/// the file's own lookup takes only a profile named exactly by the specification and finds none. That outcome is
+/// remembered: the next start (same database) doesn't read the file again, while a changed database, Enable Lens
+/// Corrections (the photo asked for by id) and an agent's `all` still do.
+#[test]
+fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
+    use lightcraft_geom::Orientation;
+    let spec = [50.0, 50.0, 1.8, 1.8];
+    let name = lightcraft_meta::lens_spec_name(spec).unwrap();
+    let mut s = Session::new();
+    let mut copy = raw(2, &name, false);
+    copy.copy_of = Some(PhotoId(1));
+    for p in [raw(1, &name, false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    // the two sides disagree about this photo
+    assert!(crate::lens_profiles::profile_name(&db, "Testcam TC-1", &name).is_some(), "known by name: listed");
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("TC-1".into()),
+        lens_spec: Some(spec),
+        focal_length: Some(50.0),
+        f_number: Some(1.8),
+        ..Default::default()
+    };
+    let found = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, Orientation::Normal);
+    assert!(found.is_none(), "the file's lookup finds no profile named \"50mm f/1.8\"");
+    let ids = |v: &[crate::cmd::lens_refresh::Missing]| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let missing = |s: &Session, db: &lightcraft_lensdb::LensDb, only: Option<&[PhotoId]>, again: bool| {
+        crate::cmd::lens_refresh::missing(&s.catalog, db, only, again)
+    };
+    // the first lookup reads it, and finds nothing
+    let listed = missing(&s, &db, None, false);
+    assert_eq!(ids(&listed), [1]);
+    let results = listed.into_iter().map(|m| (m, Ok(crate::media::ProbeInfo { embedded_lens: found, ..Default::default() }))).collect();
+    assert!(crate::cmd::lens_refresh::apply(&mut s, results).unwrap().is_empty());
+    assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
+    // the next start, same database (read again from the same files): not read again
+    let same = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    assert!(missing(&s, &same, None, false).is_empty(), "a completed lookup is not repeated");
+    // asked for by id (Enable Lens Corrections ticked, on it or its virtual copy), or every photo (`all`): read again
+    assert_eq!(ids(&missing(&s, &same, Some(&[PhotoId(1)]), false)), [1]);
+    assert_eq!(ids(&missing(&s, &same, Some(&[PhotoId(2)]), false)), [1]);
+    assert_eq!(ids(&missing(&s, &same, None, true)), [1]);
+    // a replaced database (a recalibrated profile, or the alias that names the specification): listed once more
+    let aliased = DB.replace("<model>Testcam 50mm f/1.8</model>", "<model>Testcam 50mm f/1.8</model><model>50mm f/1.8</model>");
+    let replaced = lightcraft_lensdb::LensDb::parse(&aliased).unwrap();
+    let listed = missing(&s, &replaced, None, false);
+    assert_eq!(ids(&listed), [1], "the new database may give a profile");
+    let found = crate::lens_profiles::lookup(&replaced, &file, 600.0, 400.0, Orientation::Normal);
+    assert!(found.is_some(), "the alias names the specification");
+    let results = listed.into_iter().map(|m| (m, Ok(crate::media::ProbeInfo { embedded_lens: found, ..Default::default() }))).collect();
+    assert_eq!(crate::cmd::lens_refresh::apply(&mut s, results).unwrap(), [PhotoId(1), PhotoId(2)]);
+    assert!(s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "found: nothing to remember");
+    // a file that couldn't be read is tried again next time
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(3, &name, false)) }).unwrap();
+    let listed = missing(&s, &db, None, false);
+    assert_eq!(ids(&listed), [3]);
+    let failed = listed.into_iter().map(|m| (m, Err("the share went away".to_string()))).collect();
+    assert!(crate::cmd::lens_refresh::apply(&mut s, failed).unwrap().is_empty());
+    assert_eq!(ids(&missing(&s, &db, None, false)), [3], "an unread file is not remembered as looked up");
+}
+
+/// A probe that fell back to the embedded preview ran no lookup, so it sets no stamp and drops an existing one.
+#[test]
+fn a_preview_only_result_is_not_remembered_as_a_lookup() {
+    let mut s = Session::new();
+    for p in [raw(1, "50mm F1.8", false), raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.catalog.apply(Op::SetLensChecked { id: PhotoId(2), checked: "1:old".into() }).unwrap();
+    let miss = |id: u64| crate::cmd::lens_refresh::Missing {
+        id: PhotoId(id),
+        path: format!("/photos/{id}.cr3"),
+        checked: "1:new".into(),
+        lookup: String::new(),
+    };
+    let preview = crate::media::ProbeInfo { preview_only: Some("a raw variant we can't decode yet".into()), ..Default::default() };
+    crate::cmd::lens_refresh::apply(&mut s, vec![(miss(1), Ok(preview.clone())), (miss(2), Ok(preview))]).unwrap();
+    assert!(s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "preview-only: not stamped");
+    assert!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked.is_empty(), "preview-only: an old stamp is dropped");
+    // control: a whole-file read that found nothing stamps as before
+    crate::cmd::lens_refresh::apply(&mut s, vec![(miss(3), Ok(crate::media::ProbeInfo::default()))]).unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked, "1:new", "a real lookup that found nothing is remembered");
+}
+
+/// Reload from Disk (and the preview-only recheck) clears the stamp only when what a lookup reads of the file changed.
+#[test]
+fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
+    let mut s = Session::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    copy.source = raw(1, "", false).source;
+    for p in [raw(1, "50mm F1.8", false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
+    let same = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &same, &mut ops, &mut changed);
+    assert!(ops.is_empty() && changed.is_empty(), "unchanged: nothing to bring up to date");
+    let different = crate::media::ProbeInfo { content_hash: Some("the editor saved it again".into()), ..same };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &different, &mut ops, &mut changed);
+    assert_eq!(changed, [PhotoId(1), PhotoId(2)], "the photo and its virtual copies");
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the stamp read the old file", id.0);
+    }
+}
+
+/// A reload clears the stamp when it fills in camera/lens fields a lookup keys on, even with the file's content unchanged.
+#[test]
+fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_content_change() {
+    let mut s = Session::new();
+    let mut ph0 = raw(1, "", false);
+    ph0.meta.camera = String::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(ph0) }).unwrap();
+    s.catalog.apply(Op::SetLensChecked { id: PhotoId(1), checked: "1:old".into() }).unwrap();
+    let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        ..Default::default()
+    };
+    info.meta.camera = "Testcam TC-1".into();
+    info.meta.lens = "50mm F1.8".into();
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    assert_eq!(changed, [PhotoId(1)]);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    let after = s.catalog.photo(PhotoId(1)).unwrap();
+    assert_eq!(after.meta.lens, "50mm F1.8", "the metadata fill landed");
+    assert!(after.lens_checked.is_empty(), "the stamp read the photo without its lens metadata");
+}
+
+/// A reload of the original that brings the file's lens data clears its virtual copy's stamp too.
+#[test]
+fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
+    let mut s = Session::new();
+    let mut master = raw(1, "50mm F1.8", false);
+    master.embedded_lens = Some(Box::new(lens(-0.01)));
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    copy.source = master.source.clone();
+    for p in [master, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
+    let info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        embedded_lens: Some(lens(-0.01)),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    assert!(s.catalog.photo(PhotoId(2)).unwrap().embedded_lens.is_some(), "the copy received the file's lens data");
+    // (the original already had the lens data: losing its stamp alone doesn't make it reloaded)
+    assert_eq!(changed, [PhotoId(2)], "only the copy, which got the lens data, is reloaded");
+    for id in [PhotoId(1), PhotoId(2)] {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the stamp read the file without its lens data", id.0);
+    }
+}
+
+/// A reload of one virtual copy that changes the lookup inputs clears the stamp of every photo that
+/// shares the file, a second copy included, not only the copy read and the original.
+#[test]
+fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
+    let mut s = Session::new();
+    let master = raw(1, "50mm F1.8", false);
+    let (mut first, mut second) = (raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false));
+    first.copy_of = Some(PhotoId(1));
+    second.copy_of = Some(PhotoId(1));
+    (first.source, second.source) = (master.source.clone(), master.source.clone());
+    for p in [master, first, second] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [1, 2, 3].map(PhotoId) {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(2)).unwrap().clone();
+    let info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        embedded_lens: Some(lens(-0.01)),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    for id in [1, 2, 3].map(PhotoId) {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: it shares the file the copy's read changed", id.0);
+    }
+}
+
+/// Relinking to a different file clears the stamp of the photo's virtual copies too.
+#[test]
+fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
+    let dir = temp_dir("relink-copies");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 1);
+    write_png(&b, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let mut copy = (**s.catalog.photo(id).unwrap()).clone();
+    copy.id = s.catalog.alloc_photo_id();
+    copy.copy_of = Some(id);
+    let copy_id = copy.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    for id in [id, copy_id] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { content_hash: Some("another-file".into()), ..Default::default() })));
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    for id in [id, copy_id] {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the old file's miss stamp is invalidated", id.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sweep stamps only the photos whose own file it read: a copy relinked to another file keeps its stamp as it was.
+#[test]
+fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
+    let mut s = Session::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    copy.source = Source::File { path: "/photos/elsewhere.cr3".into() };
+    for p in [raw(1, "50mm F1.8", false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    let results = listed.into_iter().map(|m| (m, Ok(crate::media::ProbeInfo::default()))).collect();
+    crate::cmd::lens_refresh::apply(&mut s, results).unwrap();
+    assert!(!s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "the file read is remembered");
+    assert!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked.is_empty(), "the copy's own file wasn't read");
+}
+
+/// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
+#[test]
+fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
+    let mut s = Session::new();
+    let mut master = raw(1, "", false);
+    master.meta.camera = String::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    copy.source = master.source.clone();
+    for p in [master, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        ..Default::default()
+    };
+    info.meta.camera = "Testcam TC-1".into();
+    info.meta.lens = "50mm F1.8".into();
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    assert_eq!(changed, [PhotoId(1)], "the copy only lost its stamp: it is not reloaded");
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.lens, "50mm F1.8", "the metadata fill landed");
+    for id in [PhotoId(1), PhotoId(2)] {
+        assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the stamp read the file without its lens metadata", id.0);
+    }
+}
+
+/// The recheck an update runs on ORFs refreshes only their app-version stamp when it reads the same file: the
+/// remembered lens miss of the photo and of its virtual copy stays, so the next start doesn't read them again.
+#[test]
+fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
+    let mut s = Session::new();
+    let orf = |id: u64| {
+        let mut p = raw(id, "50mm F1.8", false);
+        p.format = "ORF".into();
+        p.source = Source::File { path: "/photos/1.orf".into() };
+        p.content_hash = Some("the same bytes".into());
+        p.preview_checked = "0.0.1".into();
+        p
+    };
+    let mut copy = orf(2);
+    copy.copy_of = Some(PhotoId(1));
+    for p in [orf(1), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
+    let listed = crate::cmd::recheck::stale(&s.catalog, false);
+    assert_eq!(listed.len(), 1, "another version checked the ORF: it is read again");
+    let same = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: ph.content_hash.clone(),
+        ..Default::default()
+    };
+    let results = listed.into_iter().map(|m| (m, Ok(same.clone()))).collect();
+    let out = crate::cmd::recheck::apply(&mut s, results).unwrap();
+    assert!(out.updated.contains(&PhotoId(1)), "the version stamp was brought up to date");
+    for id in [PhotoId(1), PhotoId(2)] {
+        let p = s.catalog.photo(id).unwrap();
+        assert_ne!(p.preview_checked, "0.0.1", "photo {}: rechecked by this version", id.0);
+        assert_eq!(p.lens_checked, "1:old", "photo {}: the same file, still remembered as looked up", id.0);
+    }
+}
+
+/// A virtual copy relinked to a file of its own is another file: relinking or reloading it leaves the stamps of
+/// the original and of a copy that still shares the original's file, and relinking the original leaves its stamp.
+#[test]
+fn a_copy_with_its_own_file_keeps_its_stamp_apart_from_the_originals() {
+    let dir = temp_dir("own-file");
+    let target = dir.join("replacement.cr3");
+    std::fs::write(&target, b"another file").unwrap();
+    let mut s = Session::new();
+    let (mut own, mut shared) = (raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false));
+    own.copy_of = Some(PhotoId(1));
+    own.source = Source::File { path: "/photos/elsewhere.cr3".into() };
+    shared.copy_of = Some(PhotoId(1));
+    shared.source = Source::File { path: "/photos/1.cr3".into() };
+    for p in [raw(1, "50mm F1.8", false), own, shared] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let stamp_all = |s: &mut Session| {
+        for id in [1, 2, 3].map(PhotoId) {
+            s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+        }
+    };
+    let stamped = |s: &Session| [1, 2, 3].map(|id| !s.catalog.photo(PhotoId(id)).unwrap().lens_checked.is_empty());
+    stamp_all(&mut s);
+    // a reload of the copy's own file that finds it changed
+    let ph = s.catalog.photo(PhotoId(2)).unwrap().clone();
+    let changed_file = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: Some("the editor saved it again".into()),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &changed_file, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    assert_eq!(stamped(&s), [true, false, true], "only the copy's own file changed");
+    // relinking the copy to a file not shown to be the same
+    stamp_all(&mut s);
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { content_hash: Some("another-file".into()), ..Default::default() })));
+    s.execute("photo.relink", &json!({"id": 2, "path": target.to_string_lossy()})).unwrap();
+    assert_eq!(stamped(&s), [true, false, true], "the copy's relink replaced only its own file");
+    // relinking the original: the copy that shares its file follows, the one with its own file doesn't
+    stamp_all(&mut s);
+    std::fs::write(dir.join("other.cr3"), b"yet another file").unwrap();
+    s.execute("photo.relink", &json!({"id": 1, "path": dir.join("other.cr3").to_string_lossy()})).unwrap();
+    assert_eq!(stamped(&s), [false, true, false], "the original's file was replaced, not the copy's own");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Find Missing Photos keeps the remembered lens miss of a photo whose file it found by its content hash, and drops
+/// it for a photo found by name and size alone (not known to be the same file).
+#[test]
+fn find_missing_drops_the_stamp_of_a_file_it_could_not_confirm() {
+    let dir = temp_dir("find-missing");
+    std::fs::create_dir_all(dir.join("found")).unwrap();
+    let (a, b) = (b"the confirmed photo".as_slice(), b"a look-alike by name".as_slice());
+    std::fs::write(dir.join("found").join("a.cr3"), a).unwrap();
+    std::fs::write(dir.join("found").join("b.cr3"), b).unwrap();
+    let mut s = Session::new();
+    let gone = |id: u64, name: &str, bytes: &[u8], hash: bool| {
+        let mut p = raw(id, "50mm F1.8", false);
+        p.source = Source::File { path: dir.join("gone").join(name).to_string_lossy().into_owned() };
+        p.file_size = bytes.len() as u64;
+        p.content_hash = hash.then(|| lightcraft_preview::hash_bytes(bytes).to_string());
+        p
+    };
+    for p in [gone(1, "a.cr3", a, true), gone(2, "b.cr3", b, false)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    for id in [PhotoId(1), PhotoId(2)] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    }
+    let r = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()})).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().lens_checked, "1:old", "found by its content: the same file");
+    assert!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked.is_empty(), "found by name and size only: looked up again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-lens-refresh-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A small procedural PNG (distinct per seed), as the import tests write.
+fn write_png(path: &std::path::Path, seed: u8) {
+    let (w, h) = (48usize, 32usize);
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Relinking to a file with the same content keeps the stamp (and the skip it buys).
+#[test]
+fn relinking_to_the_same_content_keeps_the_miss_stamp() {
+    let dir = temp_dir("relink-same");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 1);
+    write_png(&b, 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
+    let ph = s.catalog.photo(id).unwrap().clone();
+    s.media.file_probe = Some(Arc::new(move |_| {
+        Ok(crate::media::ProbeInfo {
+            width: ph.width,
+            height: ph.height,
+            file_size: ph.file_size,
+            content_hash: ph.content_hash.clone(),
+            embedded_lens: ph.embedded_lens.as_deref().cloned(),
+            ..Default::default()
+        })
+    }));
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().lens_checked, "1:old", "same content: still remembered as looked up");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One sweep searches the database once per (camera, lens) pair, whether the database knows the lens or not: a
@@ -176,7 +650,7 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     }
     let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
     let mut searches: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
-    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, |camera, lens| {
+    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, &crate::lens_profiles::stamp(&db), |camera, lens| {
         *searches.entry((camera.to_string(), lens.to_string())).or_default() += 1;
         crate::lens_profiles::profile_name(&db, camera, lens).is_some()
     });
@@ -190,7 +664,7 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     assert_eq!(listed, crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false), "missing lists the same photos");
     // the next sweep (a database loaded or replaced meanwhile) searches again
     let mut again = 0;
-    crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, |_, _| {
+    crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, "stamp", |_, _| {
         again += 1;
         false
     });
@@ -209,7 +683,7 @@ fn virtual_copies_share_their_originals_search() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let mut searched = Vec::new();
-    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, |camera, lens| {
+    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, "stamp", |camera, lens| {
         searched.push((camera.to_string(), lens.to_string()));
         true
     });
@@ -349,4 +823,42 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
     }
     lens_profiles::use_dir(before);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A sweep result read before a reload changed the lookup inputs (here through a virtual copy) stamps nothing; one read after stamps as usual.
+#[test]
+fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing() {
+    let mut s = Session::new();
+    let mut copy = raw(2, "50mm F1.8", false);
+    copy.copy_of = Some(PhotoId(1));
+    for p in [raw(1, "50mm F1.8", false), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    // the sweep is reading; meanwhile a reload of the copy finds the shared file changed
+    let ph = s.catalog.photo(PhotoId(2)).unwrap().clone();
+    let info = crate::media::ProbeInfo {
+        width: ph.width,
+        height: ph.height,
+        file_size: ph.file_size,
+        content_hash: Some("the editor saved it again".into()),
+        ..Default::default()
+    };
+    let (mut ops, mut changed) = (Vec::new(), Vec::new());
+    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    for op in ops {
+        s.catalog.apply(op).unwrap();
+    }
+    let nothing = |m: crate::cmd::lens_refresh::Missing| vec![(m, Ok(crate::media::ProbeInfo::default()))];
+    crate::cmd::lens_refresh::apply(&mut s, nothing(listed[0].clone())).unwrap();
+    for id in [1, 2] {
+        assert!(s.catalog.photo(PhotoId(id)).unwrap().lens_checked.is_empty(), "photo {id}: the result read the old file");
+    }
+    assert_eq!(crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false).len(), 1, "so the next sweep reads it again");
+    // control: a read listed after the change is remembered
+    let fresh = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    crate::cmd::lens_refresh::apply(&mut s, nothing(fresh[0].clone())).unwrap();
+    assert!(!s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "a read of the current file is remembered");
 }

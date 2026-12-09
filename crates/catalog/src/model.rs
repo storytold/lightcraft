@@ -390,6 +390,12 @@ pub struct Photo {
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
+    /// The lens database (its content hash, the engine's `lens_profiles::stamp`) a lens-profile lookup (the library-wide
+    /// one, or one asked for by photo) last read this raw's file against and found no profile in; empty when it never
+    /// did. The lookup that runs when a library opens skips the photo while the database is the same (issue #3767: a lens the database knows by
+    /// name may still give no profile for this file, which was read again at every start).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
     /// photos start with "Camera local tone mapping" on ([`Photo::camera_defaults`]). Omitted when
     /// false, so photos imported before it existed keep their defaults.
@@ -536,6 +542,7 @@ impl Photo {
             as_shot_wb: None,
             content_hash: None,
             embedded_lens: None,
+            lens_checked: String::new(),
             proraw_local_tone: false,
             copy_of: None,
             copy_name: None,
