@@ -114,6 +114,7 @@ impl LightcraftApp {
         panels::detail::settle_wheel_edit(self, ctx);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
+        self.prep_index_wake(ctx, now);
         panels::aidefringe::pump_background(self, ctx, now);
         panels::faces::pump_background(self, ctx, now);
         focus_scan::pump(self, ctx, now);

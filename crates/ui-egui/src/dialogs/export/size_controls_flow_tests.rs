@@ -328,3 +328,19 @@ fn export_size_cancel_and_actual_no_writer_confirmation_preserve_the_size_draft_
         r.safety();
     }
 }
+
+/// The `{album}` warning's room is held while a subfolder is entered: completing `{album}` doesn't move the rows below.
+#[test]
+fn export_album_warning_does_not_move_the_rows_below() {
+    let mut r = Review::new();
+    let mut top_with = |subfolder: &str| {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        opts.subfolder = subfolder.into();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.rect("button:exportConflict-0").top()
+    };
+    // not yet `{album}`, so no warning
+    let before = top_with("{albu");
+    assert_eq!(top_with("{album}"), before);
+}
