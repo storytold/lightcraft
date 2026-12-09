@@ -3468,6 +3468,21 @@ fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
     h.settle(SETTLE);
 }
 
+/// A gradient picked to draw a component (`op`) with no mask selected is refused at once, as `mask.addComponent`
+/// is, not after a whole drag on the photo.
+#[test]
+fn a_component_gradient_needs_a_selected_mask() {
+    let mut h = detail("panel.masking");
+    assert!(h.app.session.active_mask.is_none());
+    for kind in ["linear", "radial"] {
+        let r = h.request("engine.execute", json!({"command": format!("tool.{kind}"), "params": {"draw": true, "op": "add"}}), T);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(h.app.ui.tool.is_empty(), "nothing picked: {}", h.app.ui.tool);
+    }
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    assert!(develop(&h).masks.is_empty());
+}
+
 /// A gradient picked for drawing while a mask's handle is being dragged (by automation: the pointer is busy) ends
 /// that drag where it is, as one undo step of its own, before the next drag draws the gradient as another.
 #[test]

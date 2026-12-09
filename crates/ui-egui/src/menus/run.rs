@@ -1288,6 +1288,10 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Some(op.as_str()),
                 Some(other) => return Some(Err(format!("{s}: unknown op {other} (add|subtract|intersect)"))),
             };
+            // (and a component with no mask to go into, as `mask.addComponent` refuses it)
+            if draw_op.is_some() && app.session.active_mask.is_none() {
+                return Some(Err(format!("{s}: no mask selected")));
+            }
             // a Brush stroke ends before another tool takes over (its release would go unseen: the next
             // stroke would carry on from it), and before a Brush request that makes a new mask or component
             // (what was painted stays on the mask it was painted on); a live one closes its undo step, so a
