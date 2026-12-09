@@ -726,7 +726,7 @@ mod visual_regressions {
             for _ in 0..12 {
                 harness.key_press(egui::Key::Tab);
                 harness.run_steps(3);
-                focused = harness.get_by_label("View").is_focused();
+                focused = harness.get_by_role_and_label(egui::accesskit::Role::Button, "View").is_focused();
                 if focused {
                     break;
                 }
@@ -800,6 +800,8 @@ mod tests {
                 if !ready {
                     crate::theme::install_fonts(ui.ctx());
                     crate::theme::apply(ui.ctx());
+                    // SDK buttons need the same input runtime that the desktop host installs.
+                    app.install_framework(ui.ctx());
                     ui.ctx().set_embed_viewports(false);
                     ready = true;
                     return;
