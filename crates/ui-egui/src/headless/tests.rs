@@ -2264,6 +2264,46 @@ fn a_second_export_waits_for_the_first() {
     assert_eq!(h.request("ui.inspect", json!({}), t)["result"]["activity"], json!([]), "no rows left");
 }
 
+/// The first export of a queue test held at a gate: its files wait until the test opens it, so it is surely still
+/// running while the others are asked for. Returns the paths written and the gate.
+fn gated_writer(h: &mut Headless, held: &'static str) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+    let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (w, g) = (written.clone(), gate.clone());
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, _: &[u8]| {
+        let t0 = Instant::now();
+        while p.starts_with(held) && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    (written, gate)
+}
+
+/// Issue #2965: an export that would wait its turn but could never add to Apple Photos (no Photos in this session)
+/// is refused when it is asked for, as it is when nothing runs, instead of being queued and failing later in a
+/// toast.
+#[test]
+fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-refuse-a/");
+    h.app.session.apple_photos = None;
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-refuse-a", "background": true, "longEdge": 64})).unwrap();
+    assert!(h.app.export.is_some(), "the first runs in the background");
+    let refused = h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-refuse-b", "background": true, "longEdge": 64, "addToPhotos": true}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(h.app.export_queue.is_empty(), "nothing waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while (h.app.export.is_some() || !h.app.export_queue.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
+        h.step();
+    }
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-refuse-a/")) && !w.iter().any(|p| p.starts_with("/lc-refuse-b/")), "{w:?}");
+}
+
 /// Issue #2965: a waiting export that adds to Apple Photos waits while another import holds Photos (its row
 /// says so) instead of being dropped, and starts when Photos is free.
 #[test]

@@ -638,8 +638,14 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let to = Destination { dir: dir.clone(), exact };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
-    // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965).
-    let after = if background && crate::export_task::exports_waiting_or_running(app) { None } else { Some(app.session.after_export(&opts)?) };
+    // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
+    // is refused now only for what it could never do.
+    let after = if background && crate::export_task::exports_waiting_or_running(app) {
+        app.session.check_after_export(&opts)?;
+        None
+    } else {
+        Some(app.session.after_export(&opts)?)
+    };
     let out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after)?

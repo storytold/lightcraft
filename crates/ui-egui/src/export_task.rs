@@ -45,9 +45,6 @@ pub struct Queued {
     items: Vec<PreparedExport>,
     opts: ExportOptions,
     to: Destination,
-    /// What to do with the files; `None`: decided when it starts ([`start_now`]), so a running export
-    /// that holds the Apple Photos import doesn't stop this one from waiting for it.
-    after: Option<AfterExport>,
     cancel: Arc<AtomicBool>,
     /// The waiting row; dropped (gone from the stack) when the export starts or is dropped.
     row: TaskGuard,
@@ -56,7 +53,8 @@ pub struct Queued {
 /// Start exporting `items` in the background, then do `after` with the files written (Add to Apple
 /// Photos; `None`: work it out from `opts` when the export starts). Errors per photo are collected, not
 /// fatal. While another export runs, it is queued behind it ([`Queued`]) and `{queued: n}` says how many
-/// are waiting with it.
+/// are waiting with it; a waiting export works out `after` from `opts` when it starts, so it reserves Apple
+/// Photos only then (the export in front of it may hold it).
 pub fn start(
     app: &mut LightcraftApp,
     items: Vec<PreparedExport>,
@@ -71,7 +69,7 @@ pub fn start(
         let label = crate::i18n::tr_format!("Waiting to export {total} photo{}", if total == 1 { "" } else { "s" }, total = total);
         let guard = app.session.activity.start("export", &label, Cancel::Flag(cancel.clone()));
         guard.progress(0, total as u64);
-        app.export_queue.push_back(Queued { items, opts, to, after, cancel, row: guard });
+        app.export_queue.push_back(Queued { items, opts, to, cancel, row: guard });
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
     }
     start_now(app, items, opts, to, after)
@@ -108,9 +106,9 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
-        let Some(Queued { mut items, opts, to, after, .. }) = app.export_queue.pop_front() else { return };
+        let Some(Queued { mut items, opts, to, .. }) = app.export_queue.pop_front() else { return };
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
-        match start_now(app, items, opts, to, after) {
+        match start_now(app, items, opts, to, None) {
             Ok(_) => return,
             Err(e) => app.toast_for(ctx, crate::i18n::tr_format!("A waiting export could not start: {e}", e = e), 15.0),
         }
