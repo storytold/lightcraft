@@ -3320,6 +3320,54 @@ fn a_drawn_gradient_ends_at_the_release_when_the_last_frame_moves() {
     }
 }
 
+/// Review of #3988: the frame of a release moves an existing mask's handle too. A linear gradient's end and a
+/// radial one's pin, dragged over several frames whose last moves the pointer on and lets go there, end at the
+/// release, not where the previous frame left them.
+#[test]
+fn a_dragged_mask_handle_ends_at_the_release_when_the_last_frame_moves() {
+    let mut h = detail("panel.masking");
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let norm = |p: egui::Pos2| (f64::from((p.x - img.left()) / img.width()), f64::from((p.y - img.top()) / img.height()));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.6]}));
+    h.step();
+    let lin = h.app.session.active_mask.expect("the linear mask");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.7], "rx": 0.1, "ry": 0.08}));
+    h.step();
+    let rad = h.app.session.active_mask.expect("the radial mask");
+    let reach = |h: &Headless, mid: u32| match develop(h).masks.iter().find(|m| m.id == mid).map(|m| m.components[0].shape.clone()) {
+        Some(MaskShape::Linear { end, .. }) => (end.x, end.y),
+        Some(MaskShape::Radial { center, .. }) => (center.x, center.y),
+        other => panic!("{other:?}"),
+    };
+    for (mid, grip, rel, prev) in
+        [(lin, format!("maskHandle:{lin}:0:1"), (0.8, 0.75), (0.6, 0.65)), (rad, format!("maskPin:{rad}:0"), (0.7, 0.3), (0.45, 0.5))]
+    {
+        // (a click selects the mask whose grip it is first, so the grip is the one on top)
+        exec(&mut h, "mask.select", json!({"id": mid}));
+        h.step();
+        let from = h.app.widgets.iter().find(|(w, _)| w == &grip).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("{grip} is on the pane"));
+        let start = reach(&h, mid);
+        h.events.extend([egui::Event::PointerMoved(from), button(from, true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(from + egui::vec2(8.0, 8.0)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(prev.0, prev.1)));
+        h.step();
+        // the last frame moves on and lets go
+        h.events.extend([egui::Event::PointerMoved(at(rel.0, rel.1)), button(at(rel.0, rel.1), false)]);
+        h.step();
+        h.step();
+        let got = reach(&h, mid);
+        // the handle moved by the pointer's whole path, press to release
+        let (p0, p1) = (norm(from), (f64::from(rel.0), f64::from(rel.1)));
+        let want = (start.0 + p1.0 - p0.0, start.1 + p1.1 - p0.1);
+        assert!((got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01, "{grip} ends at the release: {got:?}, want {want:?}");
+        assert!(h.app.gesture.is_none(), "the drag ended");
+    }
+}
+
 /// Review of #3988: with a gradient picked, a press the photo did not take (here on the panel beside it) that is
 /// dragged onto the photo and let go there draws nothing.
 #[test]
