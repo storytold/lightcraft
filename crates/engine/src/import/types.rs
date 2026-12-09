@@ -199,6 +199,8 @@ pub struct FileFacts {
     pub stated_orientation: Option<lightcraft_geom::Orientation>,
     /// Its XMP sidecar (or a raw's embedded XMP), which a file import merges into the record.
     pub sidecar: Option<crate::sidecar::SidecarData>,
+    /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
+    pub proraw_local_tone: bool,
 }
 
 /// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).

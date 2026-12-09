@@ -164,6 +164,7 @@ impl Prepared {
                         orientation: info.orientation,
                         stated_orientation: info.stated_orientation,
                         sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
                     })),
                 });
             } else {
@@ -570,6 +571,7 @@ impl ImportJob {
                         orientation: info.orientation,
                         stated_orientation: info.stated_orientation,
                         sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
                     })),
                 }));
                 continue;
@@ -696,6 +698,7 @@ impl Session {
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
+            p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
         }
         p.develop = std::sync::Arc::new(p.import_defaults());

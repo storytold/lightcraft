@@ -2581,18 +2581,19 @@ fn lossy_dng_export_scales_and_shrinks() {
     let id = s.catalog.photos().next().unwrap().id;
     let mut export = |p: serde_json::Value| {
         let o = crate::export::ExportOptions::from_json(&p);
-        let mut out = Vec::new();
-        let mut write = |_: &str, b: &[u8]| {
-            out = b.to_vec();
-            Ok(())
-        };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
-        out
+        let result = crate::export::export_photo(&mut s, id, &o, 1).unwrap();
+        let written = lightcraft_raw::decode(&result.bytes).unwrap();
+        assert_eq!((result.width, result.height), (written.width, written.height));
+        result.bytes
     };
     let lossless = export(json!({"format": "dng"}));
-    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": 32}));
+    let original = lightcraft_raw::decode(&lossless).unwrap();
+    let long_edge = original.width.max(original.height) / 2;
+    let lossy = export(json!({"format": "dng", "dngCompression": "lossy", "quality": 80, "longEdge": long_edge}));
     let raw = lightcraft_raw::decode(&lossy).unwrap();
-    assert_eq!((raw.cpp, raw.cfa.is_none(), raw.width.max(raw.height)), (3, true, 32));
+    assert_eq!((raw.cpp, raw.cfa.is_none()), (3, true));
+    assert_eq!(raw.width.max(raw.height), long_edge);
+    assert_eq!(raw.width * original.height, raw.height * original.width);
     assert_eq!(raw.color.as_shot_neutral, Some([0.5, 1.0, 0.7]));
     assert!(lossy.len() < lossless.len(), "{} vs {}", lossy.len(), lossless.len());
     let _ = std::fs::remove_dir_all(&src);

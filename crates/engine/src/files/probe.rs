@@ -121,6 +121,18 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
 }
 
+/// Apple ProRAW carrying its local tone map: a DNG whose EXIF `Make` is Apple, with a
+/// `ProfileToneCurve` (made to follow the map) and a `ProfileGainTableMap`. Import turns Camera
+/// local tone mapping on for it; other DNGs with a map keep it off, since rendering the map runs
+/// the scene-linear stage on the CPU and only ProRAW was measured to need it.
+fn proraw_local_tone(raw: &lightcraft_raw::RawInfo) -> bool {
+    let p = &raw.color.profile;
+    raw.format == lightcraft_raw::RawFormat::Dng
+        && p.gain_table_map.is_some()
+        && p.tone_curve.is_some()
+        && raw.metadata.make.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("apple"))
+}
+
 fn xmp_has_rating(x: &str) -> bool {
     lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
 }
@@ -193,6 +205,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
             embedded_lens,
+            proraw_local_tone: proraw_local_tone(&raw),
             width: w,
             height: h,
             format: ext_upper(name),
@@ -256,6 +269,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         as_shot_wb: None,
         content_hash,
         embedded_lens: None,
+        proraw_local_tone: false,
         xmp,
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
