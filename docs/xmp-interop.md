@@ -11,7 +11,7 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
 | Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
-| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full}`, stored in the library's `prefs.json`. |
+| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 What we write (standard namespaces, so other tools can read the metadata):
 
@@ -151,8 +151,20 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   one). The exception is a raw with a sidecar that has no `mwg-rs:Regions`: its boxes come from the file and the size
   its Exif states decides, and with no such size they are taken as written. A square photo or size looks the same both
   ways and is taken as written. Boxes follow LightCraft's own Rotate Left/Right and flips.
+  The `regionFrame` setting (Settings ▸ Import ▸ Face regions in files are drawn on; `library.xmpPreferences`) decides
+  this for boxes without a `mwg-rs:Rotation`. **Detect** (the default) is the shape-based rule above. **Stored** reads
+  such boxes as drawn on the photo as stored, so they are turned by the orientation the photo is shown by for every
+  orientation but the normal one (including a half turn, a mirror, a square photo, and a sidecar without
+  `mwg-rs:AppliedToDimensions`), except that a quarter-turn photo whose `mwg-rs:AppliedToDimensions` has the upright
+  shape is still read as upright. That orientation is the file's own Exif orientation tag (a raw's decoder), never one
+  that only an XMP packet states (the sidecar's, the file's, or the one in the Exif's tag 700); on a Lightroom catalog
+  import it is the catalog's orientation, not the packet's `tiff:Orientation`. When any box in a packet has a
+  `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
+  when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
+  (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
+  orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields
