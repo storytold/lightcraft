@@ -267,7 +267,9 @@ fn publish(
                     .hits
                     .iter()
                     .find(|hit| hit.owner == element.id && hit.part.is_some_and(|part| part.key == craft::ui::value_drag::Slider::THUMB));
+                let mut track_y = target.center().y;
                 if let Some(thumb) = thumb {
+                    track_y = thumb.bounds.center().y;
                     // The thumb stays wholly inside the track: its values run between the centres of the two end
                     // thumbs. Naming that span keeps a fraction along `slider:` the same fraction of the scale.
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
@@ -309,7 +311,7 @@ fn publish(
                     max: spec.max,
                     value: row.value,
                     rect: target.intersect(ui.clip_rect()),
-                    track_y: thumb.map_or(target.center().y, |hit| hit.bounds.center().y),
+                    track_y,
                     enabled: row.enabled && ui.is_enabled(),
                 },
             );
