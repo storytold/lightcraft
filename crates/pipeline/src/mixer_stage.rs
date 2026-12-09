@@ -15,7 +15,7 @@
 //! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`].
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_develop::{DevelopSettings, Process, Treatment};
 
 use crate::mixer_stage_model as m;
 
@@ -129,9 +129,12 @@ fn level(keys: &[f32; 3], x: f32) -> (usize, usize, f32) {
 }
 
 impl MixerStage {
-    /// The stage for `s`: `None` before V18, or when the mixer is neutral.
+    /// The stage for `s`: `None` before V18, in black and white, or when the mixer is neutral. A B&W photo (B&W
+    /// treatment or a monochrome profile, as `craft_develop::colorops::is_bw`) converts through its B&W mix in the
+    /// colour stage; its colour mixer sliders are not shown and must not change the render.
     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
-        if s.process.process() < Process::V18 {
+        let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
+        if s.process.process() < Process::V18 || bw {
             return None;
         }
         let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
@@ -257,6 +260,19 @@ mod tests {
         assert!(MixerStage::new(&s).is_some());
         s.process = Process::V7.version();
         assert!(MixerStage::new(&s).is_none());
+    }
+
+    /// A B&W photo converts through its B&W mix: the colour mixer's sliders, kept from colour mode, leave it alone.
+    #[test]
+    fn a_bw_photo_gets_no_stage() {
+        let mut s = v18();
+        s.mixer.orange.sat = 30.0;
+        assert!(MixerStage::new(&s).is_some());
+        s.treatment = Treatment::Bw;
+        assert!(MixerStage::new(&s).is_none(), "B&W treatment");
+        s.treatment = Treatment::Color;
+        s.profile.id = "lc.mono".into();
+        assert!(MixerStage::new(&s).is_none(), "monochrome profile");
     }
 
     #[test]
