@@ -281,6 +281,147 @@ fn a_subfolder_never_leaves_the_destination_folder() {
 }
 
 #[test]
+fn clean_album_name_sanitizes_reserved_names_and_illegal_chars() {
+    use crate::export::clean_album_name;
+
+    assert_eq!(clean_album_name("Summer 2026"), "Summer 2026");
+    assert_eq!(clean_album_name("Trip: Tokyo / Kyoto * 2026?"), "Trip_ Tokyo _ Kyoto _ 2026_");
+    assert_eq!(clean_album_name("..hidden.."), "hidden");
+    assert_eq!(clean_album_name("..."), "");
+    assert_eq!(clean_album_name("   "), "");
+    // Windows reserved device names (bare and with extension, ASCII and superscript)
+    assert_eq!(clean_album_name("CON"), "CON_");
+    assert_eq!(clean_album_name("con"), "con_");
+    assert_eq!(clean_album_name("con.txt"), "con_.txt");
+    assert_eq!(clean_album_name("PRN"), "PRN_");
+    assert_eq!(clean_album_name("AUX"), "AUX_");
+    assert_eq!(clean_album_name("NUL"), "NUL_");
+    assert_eq!(clean_album_name("COM1"), "COM1_");
+    assert_eq!(clean_album_name("com9"), "com9_");
+    assert_eq!(clean_album_name("LPT1"), "LPT1_");
+    assert_eq!(clean_album_name("lpt9"), "lpt9_");
+    assert_eq!(clean_album_name("NUL.tar.gz"), "NUL_.tar.gz");
+    assert_eq!(clean_album_name("COM¹"), "COM¹_");
+    assert_eq!(clean_album_name("com²"), "com²_");
+    assert_eq!(clean_album_name("lpt³"), "lpt³_");
+    assert_eq!(clean_album_name("com¹.backup"), "com¹_.backup");
+}
+
+/// `{date}` and `{hour}` are the person's local date and time (the host's zone), not UTC's: an evening export west
+/// of UTC, or a morning one east of it, goes to that day's folder.
+#[test]
+fn subfolder_date_and_hour_are_local_time() {
+    use crate::export::expand_subfolder;
+    let secs = i64::try_from(web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs()).unwrap();
+    let local = crate::import::local_civil(secs);
+    let expected = format!("{}/{}", local.get(..10).unwrap().replace('-', ""), local.get(11..16).unwrap().replace(':', ""));
+    let got = expand_subfolder("{date}/{hour}", None, None);
+    // (a minute may turn between the two readings)
+    let next = crate::import::local_civil(secs + 60);
+    let later = format!("{}/{}", next.get(..10).unwrap().replace('-', ""), next.get(11..16).unwrap().replace(':', ""));
+    assert!(got == expected || got == later, "{got} is not the local {expected}");
+}
+
+#[test]
+fn expand_subfolder_variables_and_ordering() {
+    use crate::export::expand_subfolder;
+
+    let fixed_time = chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap().and_hms_opt(14, 30, 0);
+    assert_eq!(expand_subfolder("{album}", Some("Vacation"), fixed_time), "Vacation");
+    assert_eq!(expand_subfolder("{album}", None, fixed_time), "");
+    assert_eq!(expand_subfolder("{date}", None, fixed_time), "20261105");
+    assert_eq!(expand_subfolder("{hour}", None, fixed_time), "1430");
+    assert_eq!(expand_subfolder("{album}/{date}_{hour}", Some("Portraits / 2026"), fixed_time), "Portraits _ 2026/20261105_1430");
+    assert_eq!(expand_subfolder("Exports/{album}/{date}", None, fixed_time), "Exports/20261105");
+
+    // Token replacement order: album named literally {date} or {hour} is not double-expanded
+    assert_eq!(expand_subfolder("{album}", Some("{date}"), fixed_time), "{date}");
+    assert_eq!(expand_subfolder("{album}/{date}", Some("{date}"), fixed_time), "{date}/20261105");
+    assert_eq!(expand_subfolder("{album}/{hour}", Some("{hour}"), fixed_time), "{hour}/1430");
+}
+
+#[test]
+fn export_presets_persist_subfolder_variables() {
+    let mut s = Session::with_demo();
+    s.execute(
+        "export.savePreset",
+        &json!({
+            "name": "Date & Album",
+            "params": {
+                "format": "jpeg",
+                "subfolder": "{album}/{date}_{hour}"
+            }
+        }),
+    )
+    .unwrap();
+    let loaded = s.export_params(&json!({"preset": "Date & Album"})).unwrap();
+    assert_eq!(loaded["subfolder"], "{album}/{date}_{hour}");
+    let opts = ExportOptions::from_json(&loaded);
+    assert_eq!(opts.subfolder, "{album}/{date}_{hour}");
+}
+
+#[test]
+fn export_batch_subfolder_expansion_in_and_outside_album_view() {
+    use crate::export::{Destination, export_batch};
+
+    let mut s = Session::with_demo();
+    let opts = ExportOptions::from_json(&json!({
+        "format": "jpeg",
+        "subfolder": "{album}/{date}_{hour}"
+    }));
+
+    // Export batch with active album view
+    let id = s.active().unwrap();
+    let album_id = s.execute("album.create", &json!({"name": "Holiday: Spain", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    s.source = crate::LibrarySource::Album(lightcraft_catalog::AlbumId(album_id));
+
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut written = Vec::new();
+    let mut write = |p: &str, _: &[u8]| {
+        written.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id], &opts, &to, &mut write, &|_| false).unwrap();
+    assert_eq!(written.len(), 1);
+    assert!(written[0].starts_with("out/Holiday_ Spain/"), "actual: {}", written[0]);
+    assert!(!written[0].contains("{date}"), "date not expanded: {}", written[0]);
+    assert!(!written[0].contains("{hour}"), "hour not expanded: {}", written[0]);
+
+    // Multi-photo batch: verify both photos resolve date and hour, use the exact same batch timestamp
+    // and do not cross minute boundaries
+    let mut written_multi = Vec::new();
+    let mut write_multi = |p: &str, _: &[u8]| {
+        written_multi.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, &|_| false).unwrap();
+    assert_eq!(written_multi.len(), 2);
+    // Both items must have identical subfolder paths
+    let sub0 = written_multi[0].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
+    let sub1 = written_multi[1].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
+    let dir0 = sub0.split('/').next().unwrap_or("");
+    let dir1 = sub1.split('/').next().unwrap_or("");
+    assert_eq!(dir0, dir1, "batch items must share the exact same timestamp subfolder");
+    let (d, h) = dir0.split_once('_').unwrap_or(("", ""));
+    assert_eq!(d.len(), 8, "date segment must be YYYYMMDD (8 digits): {d}");
+    assert_eq!(h.len(), 4, "hour segment must be HHMM (4 digits): {h}");
+    assert!(d.chars().all(|c| c.is_ascii_digit()), "date must be digits: {d}");
+    assert!(h.chars().all(|c| c.is_ascii_digit()), "hour must be digits: {h}");
+
+    // Outside album view: {album} expands to empty string, not an arbitrary first album
+    s.source = crate::LibrarySource::All;
+    let mut written_outside = Vec::new();
+    let mut write_outside = |p: &str, _: &[u8]| {
+        written_outside.push(p.to_string());
+        Ok(())
+    };
+    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, &|_| false).unwrap();
+    assert_eq!(written_outside.len(), 1);
+    assert!(!written_outside[0].contains("Holiday"), "outside album view should not use album name: {}", written_outside[0]);
+    assert!(!written_outside[0].contains("//"), "clean_subfolder prevents double slashes: {}", written_outside[0]);
+}
+
+#[test]
 fn prepared_exports_run_on_another_thread() {
     fn send<T: Send>(_: &T) {}
     let mut s = Session::with_demo();
@@ -1002,6 +1143,55 @@ fn export_writes_camera_make_and_lens_make_to_exif() {
     assert_eq!(back.make.as_deref(), Some("Canon"), "EXIF Make is missing: {back:?}");
     assert_eq!(back.model.as_deref(), Some("EOS R5"), "EXIF Model holds the model alone: {back:?}");
     assert_eq!(back.lens_make.as_deref(), Some("Sigma"), "EXIF LensMake is missing: {back:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #5085: Metadata None governs what a rendered file embeds, not the XMP of an Original
+/// or DNG export. With `metadata: none`, `rights` still reaches an Original's sidecar (the copied file
+/// unchanged) and a DNG's own XMP, while a rendered export is refused as one where `rights` does
+/// nothing, and a rendered file holding both (a preset read without checks) embeds neither.
+#[test]
+fn rights_with_metadata_none_reach_original_and_dng_but_no_rendered_file() {
+    let dir = temp_dir("export-rights-none");
+    let src = dir.join("Shot.dng");
+    let own = lightcraft_meta::Metadata { artist: Some("Catalogue Person".into()), copyright: Some("(c) Catalogue".into()), ..Default::default() };
+    let source = synthetic_dng_with(None, own);
+    std::fs::write(&src, &source).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let rights = json!({"creator": "Studio X", "copyright": ""});
+    let rights_of = |xmp: &str| {
+        let m = lightcraft_meta::parse_xmp(xmp).unwrap().metadata;
+        (m.artist, m.copyright)
+    };
+    let sidecar = |e: &crate::export::Exported| rights_of(std::str::from_utf8(&e.sidecars[0].1).unwrap());
+    let plain = sidecar(&export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "original"})), 1).unwrap());
+    assert_eq!(plain.0.as_deref(), Some("Catalogue Person"), "the fixture's creator is the catalogue's: {plain:?}");
+
+    let o = ExportOptions::from_params(&json!({"format": "original", "metadata": "none", "rights": rights}))
+        .expect("an Original export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    assert_eq!(e.bytes, source, "the original is copied as it is");
+    let over = sidecar(&e);
+    assert_eq!(over, (Some("Studio X".into()), None), "the override is in the sidecar");
+    assert_ne!(over, plain);
+
+    let o = ExportOptions::from_params(&json!({"format": "dng", "metadata": "none", "rights": rights}))
+        .expect("a DNG export takes `rights` under metadata none");
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let xmp = lightcraft_meta::embedded(&e.bytes).xmp.expect("the DNG embeds its XMP");
+    assert_eq!(rights_of(&xmp), (Some("Studio X".into()), None), "the override is in the DNG");
+
+    for format in ["jpeg", "tiff", "rendereddng"] {
+        let err = ExportOptions::from_params(&json!({"format": format, "metadata": "none", "rights": rights})).unwrap_err().to_string();
+        assert!(err.contains("no effect"), "{format}: {err}");
+    }
+    let unchecked = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 64, "metadata": "none", "rights": rights}));
+    assert!(unchecked.rights.is_some());
+    let back = lightcraft_meta::extract(&export_photo(&mut s, id, &unchecked, 1).unwrap().bytes);
+    assert!(back.artist.is_none() && back.copyright.is_none() && back.model.is_none(), "metadata none embeds nothing: {back:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().meta.creator, "Catalogue Person", "the catalogue is not changed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

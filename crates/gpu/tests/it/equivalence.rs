@@ -86,7 +86,7 @@ fn warm_green_wb_zero_crossing_gpu_matches_cpu_on_v10() {
     let req = RenderRequest::fit(160, 120);
     // Test normal WB, positive s[2] > 0, and negative s[2] <= 0 across the zero crossing on Process::V10.
     for (temp, tint) in [(5500.0, 10.0), (2000.0, 0.0), (2000.0, 30.0), (3000.0, 100.0)] {
-        let mut s = DevelopSettings::default();
+        let mut s = DevelopSettings { process: Process::V10.version(), ..Default::default() };
         assert_eq!(s.process.process(), Process::V10);
         (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, temp, tint);
         let cpu = render(&src, &info, &s, &req).image;
@@ -147,11 +147,36 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
+    // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
+    let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
+    assert!(lightcraft_pipeline::proraw::active(&lr, &proraw).is_some());
+    check("ProRAW edited", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    let neutral = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    check("ProRAW neutral", &src, &proraw, &neutral, &RenderRequest::fit(320, 240));
+    (lr.light.highlights, lr.light.shadows, lr.light.whites, lr.light.blacks) = (-36.0, 39.0, -28.0, 22.0);
+    check("ProRAW tone sliders", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    (lr.light.contrast, lr.light.whites, lr.light.blacks) = (0.0, 0.0, 0.0);
+    check("ProRAW highlights / shadows", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
+    (lr.light.contrast, lr.light.whites) = (40.0, 30.0);
+    check("ProRAW highlights / shadows with contrast", &src, &proraw, &lr, &RenderRequest::fit(320, 240));
     // a camera chroma curve: richer shadows, highlights bleached toward white
     let curve = curve.with_chroma([1.4, 1.3, 1.1, 1.0, 0.7, 0.4, 0.25, 0.2]).unwrap();
     let info = SourceInfo { camera_tone: Some(curve), ..info };
     check("camera chroma curve", &src, &info, &DevelopSettings::default(), &RenderRequest::fit(320, 240));
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
+}
+
+/// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
+fn proraw_tone() -> Arc<lightcraft_pipeline::proraw::ProRawTone> {
+    let n = lightcraft_pipeline::proraw::PRORAW_TONE_KNOTS;
+    let knots = (0..n)
+        .map(|i| {
+            let x = 2f32.powf(-12.0 + 12.0 * i as f32 / (n - 1) as f32);
+            [x, (x.powf(0.6) * 0.98).min(0.9995)]
+        })
+        .collect();
+    Arc::new(lightcraft_pipeline::proraw::ProRawTone::new(knots, -0.3, Some(-4.0)).unwrap())
 }
 
 fn scene(i: usize, w: usize, h: usize) -> Arc<Rgb32f> {
@@ -197,6 +222,37 @@ fn check_warned(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSet
 }
 
 type Edit = fn(&mut DevelopSettings);
+
+#[test]
+fn curve_input_matches_the_gpu_prefix_and_keeps_later_operations_out() {
+    use lightcraft_pipeline::curve_input::{self, CurveInput};
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(128, 64, |x, y| {
+        let v = 0.01 + x as f32 / 500.0;
+        [v, v * (0.25 + y as f32 / 100.0), v * 0.4]
+    }));
+    let mut s = DevelopSettings::default();
+    s.light.exposure = 0.5;
+    s.curve.shadows = 45.0;
+    s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.25, 0.65), Point::new(1.0, 0.95)];
+    s.curve.red = s.curve.master.clone();
+    s.curve.refine_saturation = 25.0;
+    s.grain.amount = 60.0;
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(128, 64);
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red, CurveInput::Green, CurveInput::Blue] {
+        let input = curve_input::render(&src, &info, &s, &req, None, ch).unwrap();
+        let mut previous = s.clone();
+        previous.curve = ch.predecessors(&s.curve);
+        previous.grain = Default::default();
+        let reference = lightcraft_gpu::render(&src, &info, &previous, &req, None).expect("GPU prefix");
+        let (mean, max, _) = diff(&input.image, &reference.image);
+        eprintln!("curve input {ch:?}: mean {mean:.4}, max {max} LSB");
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{ch:?}: mean {mean}, max {max}");
+    }
+}
 
 fn typical(s: &mut DevelopSettings) {
     s.light.exposure = 0.3;
@@ -479,6 +535,86 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     ..Default::default()
                 },
             ];
+        }),
+        ("masks (brush, process V15: flow per radius travelled)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.04,
+                flow: 25.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V16: a soft stroke feathered as one dab)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
+            let stroke = |flow: f64, erase: bool, y: f64| BrushStroke {
+                points: vec![Point::new(0.1, y), Point::new(0.5, y + 0.1), Point::new(0.8, y + 0.05)],
+                size: 0.06,
+                feather: 100.0,
+                flow,
+                erase,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke(100.0, false, 0.3), stroke(50.0, false, 0.55), stroke(100.0, true, 0.45)] },
+                }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V16: an Auto Mask stroke keeps V15 accumulation)", |s| {
+            s.process = lightcraft_develop::Process::V16.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.45), Point::new(0.85, 0.4)],
+                size: 0.06,
+                feather: 100.0,
+                flow: 40.0,
+                auto_mask: true,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V15: a soft stroke's dabs accumulated)", |s| {
+            s.process = lightcraft_develop::Process::V15.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.06,
+                feather: 100.0,
+                flow: 100.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
+        ("masks (brush, process V14: flow per dab)", |s| {
+            s.process = lightcraft_develop::Process::V14.version();
+            let stroke = BrushStroke {
+                points: vec![Point::new(0.1, 0.3), Point::new(0.5, 0.4), Point::new(0.8, 0.35)],
+                size: 0.04,
+                flow: 25.0,
+                ..Default::default()
+            };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
+                ..Default::default()
+            }];
         }),
         ("masks (brush + ranges)", |s| {
             let stroke = BrushStroke {
@@ -1149,6 +1285,12 @@ fn windows_match() {
     s.vignette.midpoint = 10.0;
     let corner = RenderRequest { window: Some(PixelWindow { x: 2360, y: 1520, w: 640, h: 480 }), ..RenderRequest::fit(3000, 2000) };
     check("window: vignette corner", &src, &info, &s, &corner);
+    // Apple ProRAW: Lightroom's Highlights / Shadows read the whole frame's neighbourhood
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), ..info };
+    let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+    assert!(lightcraft_pipeline::proraw::active(&s, &proraw).is_some());
+    (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -60.0, 60.0, -20.0);
+    check("window: ProRAW highlights / shadows", &src, &proraw, &s, &req);
 }
 
 /// Issue #323: a window of a big photo is cut from the whole source on the device (288 MB for 24 MP).
@@ -1214,6 +1356,34 @@ fn windows_of_a_big_photo_share_one_uploaded_source() {
     assert_eq!(lightcraft_gpu::shared_source_bytes(), 0, "an idle app gives it back");
     lightcraft_gpu::render(&src, &info, &s, &at(1000), Some(&after)).expect("gpu render");
     assert_eq!(lightcraft_gpu::source_uploads() - start, 2);
+}
+
+/// Raw decoding keeps negative channels (near-black sensor noise through a saturating camera matrix, a NIKON D780
+/// profile's): pushed and edited, the GPU renders them as the CPU does.
+#[test]
+fn negative_channels_match_cpu() {
+    if !gpu() {
+        return;
+    }
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    let src = Arc::new(Rgb32f::from_fn(320, 240, |x, y| {
+        let g = 0.0005 * 1.02f32.powi(x as i32);
+        let cam: [f32; 3] = std::array::from_fn(|c| g + noise(x, y, c));
+        std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+    }));
+    assert!(src.data.iter().flatten().any(|v| *v < 0.0));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(320, 240);
+    for (name, edit) in cases() {
+        let mut s = DevelopSettings::default();
+        edit(&mut s);
+        s.light.exposure += 4.0;
+        check(&format!("negatives +4 EV, {name}"), &src, &info, &s, &req);
+    }
 }
 
 /// A non-trivial 3D LUT (cross-process look: lifted blacks, warm highlights, swapped-ish blues).
@@ -1339,6 +1509,13 @@ fn hdr_float_render_matches() {
         edit(&mut s);
         check_hdr(name, &src, &raw, &s, &req, true);
     }
+    // Apple ProRAW: Lightroom's chain with the highlights lifted past white
+    let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };
+    let mut s = hdr(Process::V17);
+    assert!(lightcraft_pipeline::proraw::active(&s, &proraw).is_some());
+    check_hdr("ProRAW HDR", &src, &proraw, &s, &req, true);
+    (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -40.0, 30.0, 20.0);
+    check_hdr("ProRAW HDR edited", &src, &proraw, &s, &req, true);
     let s = hdr(Process::LATEST);
     for space in lightcraft_pipeline::OutputSpace::ALL {
         check_hdr(&format!("HDR in {space:?}"), &src, &raw, &s, &RenderRequest { space, ..req }, true);
@@ -1468,13 +1645,14 @@ fn soft_proofs_match() {
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
 /// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
-/// spots cut by the image edge.
+/// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
+/// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]
 fn spots_match() {
     if !gpu() {
         return;
     }
-    use lightcraft_develop::SpotMode;
+    use lightcraft_develop::{Process, SpotMode};
     let src = scene(3, 900, 600);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let spot = |mode, pts: &[(f64, f64)], size, feather, off: Option<(f64, f64)>| Spot {
@@ -1492,6 +1670,7 @@ fn spots_match() {
         ("remove near the edge (auto)", vec![spot(SpotMode::Remove, &[(0.04, 0.5)], 0.03, 50.0, None)]),
         ("brushed heal stroke", vec![spot(SpotMode::Heal, &[(0.2, 0.7), (0.3, 0.72), (0.4, 0.69)], 0.02, 30.0, Some((0.0, -0.15)))]),
         ("feather 0, half opacity", vec![Spot { opacity: 50.0, ..spot(SpotMode::Clone, &[(0.7, 0.3)], 0.04, 0.0, Some((-0.2, 0.0))) }]),
+        ("source past the edge", vec![spot(SpotMode::Heal, &[(0.1, 0.5)], 0.04, 50.0, Some((-0.2, 0.0)))]),
         ("cut by the edge", vec![spot(SpotMode::Heal, &[(0.99, 0.02)], 0.05, 50.0, Some((-0.2, 0.2)))]),
         (
             "overlapping, auto after manual",
@@ -1502,11 +1681,11 @@ fn spots_match() {
             ],
         ),
     ];
-    for (name, spots) in sets {
-        let mut s = DevelopSettings::default();
+    for ((name, spots), process) in sets.into_iter().flat_map(|set| [Process::V13, Process::V14].map(|p| (set.clone(), p))) {
+        let mut s = DevelopSettings { process: process.version(), ..Default::default() };
         typical(&mut s);
         s.spots = spots;
-        check(&format!("spots: {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
     }
 }
 

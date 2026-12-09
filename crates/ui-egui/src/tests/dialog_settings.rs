@@ -125,19 +125,19 @@ fn every_tab_keeps_its_controls_inside_the_window() {
 
 #[test]
 fn a_row_of_many_choices_wraps_under_itself() {
-    // Given an app window too narrow for the languages in one line
-    let mut h = demo([900.0, 560.0]);
-    show(&mut h, "general");
-    let languages: Vec<egui::Rect> = (0..crate::i18n::Locale::ALL.len()).map(|i| rect(&h, &format!("button:settingsLanguage-{i}"))).collect();
+    // Given an app window too narrow for the cache sizes in one line
+    let mut h = demo([420.0, 560.0]);
+    show(&mut h, "performance");
+    let limits: Vec<egui::Rect> = (0..5).map(|i| rect(&h, &format!("button:settingsMemory-{i}"))).collect();
     // Then they take more than one line
-    let first = languages[0];
-    assert!(languages.iter().any(|r| r.top() > first.bottom()), "the languages wrap: {languages:?}");
+    let first = limits[0];
+    assert!(limits.iter().any(|r| r.top() > first.bottom()), "the cache sizes wrap: {limits:?}");
     // And each further line starts under the first choice, not under the row's label
-    for r in languages.iter().filter(|r| r.top() > first.bottom()) {
-        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first language {first:?}");
+    for r in limits.iter().filter(|r| r.top() > first.bottom()) {
+        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first size {first:?}");
     }
     assert!(
-        languages.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
+        limits.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
         "a wrapped line starts at the first choice"
     );
 }
@@ -294,12 +294,16 @@ fn other_than(image: &egui::ColorImage, rect: egui::Rect, colour: egui::Color32)
 #[test]
 fn a_page_that_goes_on_below_shows_a_scroll_handle_without_the_pointer_on_it() {
     let mut h = demo([900.0, 560.0]);
-    let chrome = crate::theme::Tokens::get(&h.view.ctx).chrome;
     // (the pointer is nowhere near the window)
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
+    // The strip at the page's right edge against the dialog's own surface, read at the strip's foot: a handle starts
+    // at the top of an unscrolled page and is shorter than it. (The framework dialog's surface is its own colour, not
+    // the app's chrome token.)
     let handle = |h: &Headless| {
         let room = rect(h, "settings:pageRoom");
-        other_than(&h.paint(), egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), chrome)
+        let image = h.paint();
+        let surface = image.pixels[(room.bottom() - 2.0).round() as usize * image.size[0] + (room.right() - 3.0).round() as usize];
+        other_than(&image, egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), surface)
     };
     // Given Import, which is taller than the room a 560 pt tall app window has for it
     show(&mut h, "import");
@@ -392,17 +396,20 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
 }
 
 /// Settings ▸ General ▸ Language is where the interface language is chosen (Edit has no Language
-/// menu): each choice switches the app at once.
+/// menu): a dropdown, each choice of which switches the app at once.
 #[test]
 fn each_language_choice_in_general_switches_the_interface() {
     let mut h = demo([1600.0, 1000.0]);
     show(&mut h, "general");
     let picker = crate::i18n::Locale::for_picker();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("button:settingsLanguage-")), "no row of language buttons");
     for (i, language) in picker.iter().enumerate() {
-        let r = h.request("ui.clickWidget", json!({"id": format!("button:settingsLanguage-{i}")}), T);
-        assert_eq!(r["ok"], true, "{language:?}: {r}");
-        h.step();
-        h.step();
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{}", language.code())] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{language:?} {id}: {r}");
+            h.step();
+            h.step();
+        }
         assert_eq!(h.app.ui.language, *language, "choice {i}");
         assert_eq!(crate::i18n::language(), *language, "choice {i} is applied at once");
     }
