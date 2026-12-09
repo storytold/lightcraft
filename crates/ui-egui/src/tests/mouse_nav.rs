@@ -207,9 +207,12 @@ fn the_buttons_wait_for_a_slider_drag_to_end() {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let ids = h.app.session.visible_cloned();
     let (first, second) = (ids[2], ids[3]);
-    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    h.request("ui.set", json!({"view": "detail"}), T);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first));
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
     let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     // the drag: pressed on the slider and moving
@@ -254,9 +257,12 @@ fn press_in_the_frame_the_drag_ends(leave: bool) {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let ids = h.app.session.visible_cloned();
     let (first, second) = (ids[2], ids[3]);
-    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
-    h.request("ui.set", json!({"view": "detail"}), T);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first));
     let at = h.app.widgets.iter().find(|(id, _)| id == "slider:light.exposure").map(|(_, r)| r.center()).expect("the Exposure slider");
     let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, at, true)]);
