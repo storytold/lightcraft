@@ -61,8 +61,8 @@ pub(crate) fn ops_for(
     };
     let lens = crate::lens_profiles::chosen(db, name, &shot)?;
     let mut ops = Vec::new();
-    // the photo and its virtual copies share the file and the lens
-    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id)).map(|c| &**c)) {
+    // the photo and its virtual copies share the file and the lens (a copy relinked to a file of its own doesn't)
+    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source).map(|c| &**c)) {
         ops.push(Op::SetEmbeddedLens { id: f.id, lens: Some(Box::new(lens)) });
         if f.meta.lens != name {
             let mut meta = f.meta.clone();
@@ -107,12 +107,31 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no such photo {}", gone.0)));
     }
     let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings ▸ Lens Corrections)"))?;
+    choose_from(s, &db, name, &targets)
+}
+
+/// [`choose`] with the lens database `db`: gives each of `targets` (photos the library has) the profile `name`.
+pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name: &str, targets: &[PhotoId]) -> Result<Value> {
+    const C: &str = "photo.chooseLensProfile";
     let probe = s.media.file_probe.clone().ok_or_else(|| bad(C, "this session can't read files"))?;
     s.end_interaction()?;
+    // a virtual copy is chosen for through its original, which shares its file: the original and all its copies get
+    // the profile, each once (a copy relinked to a file of its own stands alone)
+    let mut originals: Vec<PhotoId> = Vec::new();
+    for &id in targets {
+        let Some(ph) = s.catalog.photo(id) else { continue };
+        let original = match ph.copy_of.and_then(|o| s.catalog.photo(o)) {
+            Some(o) if o.source == ph.source => o.id,
+            _ => id,
+        };
+        if !originals.contains(&original) {
+            originals.push(original);
+        }
+    }
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
     let mut skipped = Vec::new();
-    for id in targets {
+    for id in originals {
         let path = match s.catalog.photo(id).map(|p| p.library_file()) {
             Some(Some(path)) => path.to_string(),
             Some(None) => {
@@ -122,7 +141,7 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
             None => continue,
         };
         let got = match crate::import::probe_with(&probe, std::slice::from_ref(&path)).pop() {
-            Some(Ok(info)) => ops_for(s, id, &db, name, &info, focal_35mm(s, &path)),
+            Some(Ok(info)) => ops_for(s, id, db, name, &info, focal_35mm(s, &path)),
             Some(Err(e)) => Err(e),
             None => continue,
         };

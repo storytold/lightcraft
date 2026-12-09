@@ -42,6 +42,11 @@ fn raw(id: u64, lens: &str) -> Photo {
     p
 }
 
+/// Photo `id`, a virtual copy of `original`: it shares its file.
+fn copy_of(id: u64, original: &Photo) -> Photo {
+    Photo { id: PhotoId(id), copy_of: Some(original.id), ..original.clone() }
+}
+
 /// What the photo's file says when it is read: no lens correction of its own, its size and focal length.
 fn file(focal: Option<f32>) -> crate::media::ProbeInfo {
     let mut meta = lightcraft_catalog::Meta { focal_mm: focal, ..Default::default() };
@@ -113,8 +118,7 @@ fn the_choice_includes_the_lenses_of_mounts_that_fit() {
 #[test]
 fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     let mut s = Session::new();
-    let mut copy = raw(2, "");
-    copy.copy_of = Some(PhotoId(1));
+    let copy = copy_of(2, &raw(1, ""));
     for p in [raw(1, ""), copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
@@ -241,4 +245,67 @@ fn a_named_photo_needs_no_selection() {
         }
     }
     assert!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens.is_none(), "a refused call changes nothing");
+}
+
+/// A session whose files read as [`file`] says (`focal` mm, no 35 mm equivalent), holding photos 1 and 2 (raws at
+/// /photos/1.cr3 and /photos/2.cr3) and photo 3, a virtual copy of photo 1, all selected.
+fn session_with_files(focal: Option<f32>) -> Session {
+    let mut s = Session::new();
+    let copy = copy_of(3, &raw(1, ""));
+    for p in [raw(1, ""), raw(2, ""), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.media.file_probe = Some(Arc::new(move |_: &str| Ok(file(focal))));
+    s.media.file_bytes = Some(Arc::new(|_: &str| Err("not read in tests".to_string())));
+    s.execute("library.select", &serde_json::json!({"ids": [1, 2, 3]})).unwrap();
+    s
+}
+
+fn is_chosen(s: &Session, id: u64) -> bool {
+    s.catalog.photo(PhotoId(id)).unwrap().embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Chosen)
+}
+
+/// The command reads each target's file, gives the photo and its copies the profile in one undo step and changes
+/// nothing else, whatever else is selected; a photo the profile can't be read for is reported, not changed.
+#[test]
+fn choosing_reads_the_file_and_changes_only_the_photos_named() {
+    let db = db();
+    let mut s = session_with_files(Some(18.0));
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([1, 3]), "{r}");
+    assert!(is_chosen(&s, 1) && is_chosen(&s, 3) && !is_chosen(&s, 2), "photo 2 is selected but not named");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(!is_chosen(&s, 1) && !is_chosen(&s, 3), "one undo step");
+    // a zoom needs the focal length neither the file nor the library records
+    let mut s = session_with_files(None);
+    let mut meta = s.catalog.photo(PhotoId(2)).unwrap().meta.clone();
+    meta.focal_mm = None;
+    s.catalog.apply(Op::SetMeta { id: PhotoId(2), meta: Box::new(meta) }).unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(2)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([]), "{r}");
+    assert!(r["skipped"][0]["why"].as_str().unwrap().contains("no focal length"), "{r}");
+    assert!(!is_chosen(&s, 2));
+}
+
+/// A virtual copy shares its original's file and lens: choosing on the copy (the Optics panel showing it) gives the
+/// original and every copy the profile, and a call naming both does so once each.
+#[test]
+fn choosing_on_a_virtual_copy_gives_its_original_and_copies_the_profile() {
+    let db = db();
+    for ids in [vec![PhotoId(3)], vec![PhotoId(1), PhotoId(3)]] {
+        let mut s = session_with_files(Some(18.0));
+        let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &ids).unwrap();
+        assert_eq!(r["chosen"], serde_json::json!([1, 3]), "{ids:?}: {r}");
+        assert!(is_chosen(&s, 1) && is_chosen(&s, 3) && !is_chosen(&s, 2), "{ids:?}");
+    }
+    // a copy relinked to a file of its own stands alone
+    let mut s = session_with_files(Some(18.0));
+    s.catalog
+        .apply(Op::Relink { id: PhotoId(3), file_name: "3.cr3".into(), source: Source::File { path: "/photos/3.cr3".into() }, format: None })
+        .unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([1]), "{r}");
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 50mm f/1.8", &[PhotoId(3)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([3]), "{r}");
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.lens, "Testcam 18-55mm f/3.5-5.6", "the original keeps its own");
 }
