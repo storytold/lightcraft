@@ -2377,6 +2377,50 @@ fn a_waiting_export_waits_for_apple_photos() {
     assert!(at("/lc-photos-b/") < at("/lc-photos-c/") && at("/lc-photos-c/") < at("/lc-photos-d/"), "in the order asked for: {w:?}");
 }
 
+/// The first export of a queue test ends while Apple Photos is held by another import, so the export queued behind
+/// it, which adds to Photos, is left waiting with nothing running. Returns the reservation that holds Photos and the
+/// paths written; the waiting export writes to `/lc-<name>-b/`.
+fn an_export_left_waiting_for_apple_photos(
+    h: &mut Headless,
+    name: &str,
+) -> (lightcraft_engine::apple_photos::Reservation, Arc<std::sync::Mutex<Vec<String>>>, Vec<u64>) {
+    let (written, gate) = gated_writer(h, &format!("/lc-{name}-a/"));
+    let runner: lightcraft_engine::apple_photos::Runner =
+        Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
+    h.app.session.apple_photos = Some(runner.clone());
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": format!("/lc-{name}-a"), "background": true, "longEdge": 64})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [ids[1]], "dir": format!("/lc-{name}-b"), "background": true, "longEdge": 64, "addToPhotos": true}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    let held = h.app.session.apple_photos_imports.reserve(runner, "").unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()), "the first export ended");
+    assert_eq!(h.app.export_queue.len(), 1, "the Photos export waits");
+    (held, written, ids)
+}
+
+/// Issue #2965: an export waiting for Apple Photos with nothing running is still work in progress. `settle` (what
+/// snapshot scripts wait on) doesn't call the run idle, which would end it and drop an export it already answered
+/// `queued` for.
+#[test]
+fn settle_waits_for_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, written, _) = an_export_left_waiting_for_apple_photos(&mut h, "settle");
+    assert!(h.busy() && h.exporting(), "an export still waits");
+    assert!(!h.settle(Duration::from_millis(300)), "not settled while the export waits");
+    drop(held);
+    assert!(h.settle(Duration::from_secs(60)), "settles once the waiting export has run");
+    assert!(!h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-settle-b/")), "the waiting export wrote its file: {w:?}");
+}
+
 /// Issue #2965: another library opened while an export waits doesn't take away the protection of
 /// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
 /// Overwrite, is refused when it starts in the other library, as it would have been in its own.

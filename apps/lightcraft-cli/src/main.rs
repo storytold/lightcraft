@@ -1053,11 +1053,12 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli snapshot: wrote {path} ({}×{})", r["result"]["width"], r["result"]["height"]);
     }
-    // a background export started by the script finishes before we exit (its files would be cut off)
-    if h.app.export.is_some() {
+    // a background export started by the script finishes before we exit (its files would be cut off), and so do
+    // the ones waiting their turn behind it
+    if h.exporting() {
         eprintln!("lightcraft-cli snapshot: waiting for the background export");
         let te = std::time::Instant::now();
-        while h.app.export.is_some() && te.elapsed() < std::time::Duration::from_secs(3600) {
+        while h.exporting() && te.elapsed() < std::time::Duration::from_secs(3600) {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
