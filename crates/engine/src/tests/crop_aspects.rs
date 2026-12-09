@@ -1,5 +1,5 @@
 //! The crop tool's own aspect ratios (issue #1854): saved under a name, in any number, reordered,
-//! deleted, built-in ones hidden, all kept with the library preferences.
+//! deleted, built-in ones hidden, all app-wide (the app keeps them in its ui.json, not a library's prefs.json).
 
 use std::path::PathBuf;
 
