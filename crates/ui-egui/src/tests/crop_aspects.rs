@@ -253,3 +253,22 @@ fn the_aspect_list_is_kept_with_the_app_settings() {
     h2.step();
     assert_eq!(h2.app.session.crop_aspects, kept, "the session starts with the app's list");
 }
+
+/// A saved ratio picked from the menu stays the button's name only until another `crop.aspect` runs: Original chosen
+/// from the keyboard or by an agent shows Original again, though it is the same shape as the saved ratio.
+#[test]
+fn a_ratio_applied_outside_the_menu_drops_the_picked_name() {
+    let mut h = crop_panel();
+    let id = h.app.session.active().expect("a photo");
+    let (w, hh) = h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [w, hh]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-0");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client A"), "the picked ratio is on the button");
+    exec(&mut h, "crop.aspect", json!({"aspect": "original"}));
+    h.settle(SETTLE);
+    assert!(shows(&h, crate::i18n::tr("Original")), "the ratio chosen last is on the button");
+    assert!(!shows(&h, "Client A"));
+}

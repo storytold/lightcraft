@@ -329,6 +329,10 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        if r.is_ok() && id == "crop.aspect" && !matches!(params.get("aspect").and_then(Value::as_str), Some("toggle" | "current")) {
+            // a ratio chosen anywhere is no longer the saved one picked by name; the menu names it again after this
+            self.ui.crop_aspect_picked = None;
+        }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
