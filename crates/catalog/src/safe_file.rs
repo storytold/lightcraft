@@ -355,7 +355,7 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
         Ok(f) => f,
         // removed since it was looked at
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if is_link_refused(&e) => return Err(not_regular()),
+        Err(e) if refused_by_the_open(&e) => return Err(not_regular()),
         Err(e) => return Err(e),
     };
     // what was opened, by its handle: a regular file, nothing else, before anything is read or written through it
@@ -373,16 +373,17 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
     Ok(Some(f))
 }
 
-/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`), and on
-/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` (the link itself is opened, not what it points to; its handle is no regular
-/// file). `opts` itself is left as it is.
+/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`), with
+/// `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a regular file ignores it; a FIFO
+/// opened to write with no reader fails with `ENXIO`), and on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (the link
+/// itself is opened, not what it points to; its handle is no regular file). `opts` itself is left as it is.
 fn no_follow(opts: &OpenOptions) -> OpenOptions {
     let o = opts.clone();
     #[cfg(unix)]
     let o = {
         use std::os::unix::fs::OpenOptionsExt;
         let mut o = o;
-        o.custom_flags(libc::O_NOFOLLOW);
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         o
     };
     #[cfg(windows)]
@@ -397,10 +398,11 @@ fn no_follow(opts: &OpenOptions) -> OpenOptions {
     o
 }
 
-/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix).
-fn is_link_refused(e: &io::Error) -> bool {
+/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix) or a FIFO no one reads
+/// (`O_NONBLOCK`'s `ENXIO`).
+fn refused_by_the_open(e: &io::Error) -> bool {
     #[cfg(unix)]
-    return e.raw_os_error() == Some(libc::ELOOP);
+    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO));
     #[cfg(not(unix))]
     {
         let _ = e;
@@ -583,7 +585,7 @@ mod tests {
         #[cfg(unix)]
         {
             let e = opened.unwrap_err();
-            assert!(super::is_link_refused(&e), "{e}");
+            assert!(super::refused_by_the_open(&e), "{e}");
         }
         #[cfg(windows)]
         {
@@ -591,6 +593,33 @@ mod tests {
             assert!(!f.metadata().unwrap().file_type().is_file(), "the open went through the link to its target");
         }
         assert!(super::no_follow(fs::OpenOptions::new().read(true)).open(&target).is_ok(), "a regular file opens");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Review of #2637: a FIFO put at the name after the look never makes the open wait for a writer or a reader. The
+    /// open to read returns a handle that isn't a regular file, which `open_regular` then refuses, and the open to write
+    /// fails as refused. Without `O_NONBLOCK` both opens would wait for the other end forever.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_never_waits_on_a_fifo() {
+        let d = temp("no-wait");
+        let fifo = d.join("fifo.log");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let read = super::no_follow(fs::OpenOptions::new().read(true)).open(&path).map(|f| f.metadata().unwrap().file_type().is_file());
+            let append = super::no_follow(fs::OpenOptions::new().append(true)).open(&path).map(drop);
+            let _ = tx.send((read, append));
+        });
+        let Ok((read, append)) = rx.recv_timeout(std::time::Duration::from_secs(10)) else {
+            // both ends opened here, so that the waiting open returns and the thread ends
+            let _ends = fs::OpenOptions::new().read(true).write(true).open(&fifo);
+            panic!("the open waited on a FIFO");
+        };
+        assert!(!read.unwrap(), "a FIFO opened to read is no regular file");
+        let e = append.unwrap_err();
+        assert!(super::refused_by_the_open(&e), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
 
