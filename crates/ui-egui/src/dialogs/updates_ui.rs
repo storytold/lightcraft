@@ -41,12 +41,17 @@ pub(crate) struct Runtime {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn translate_update_text(text: &str, args: &[(&str, &str)]) -> String {
+    translate_update_text_in(crate::i18n::language(), text, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn translate_update_text_in(locale: crate::i18n::Locale, text: &str, args: &[(&str, &str)]) -> String {
     // The updater uses "Update" as a noun, while the rest of the UI uses it as a verb.
-    // Resolve the context-specific noun from the Lithuanian catalog rather than hardcoding it.
-    let translated = if text == "Update" && crate::i18n::language() == crate::i18n::Locale::Lt {
-        crate::i18n::tr("Update (noun)").to_owned()
+    // Resolve the context-specific noun from the selected locale's catalog.
+    let translated = if text == "Update" && locale == crate::i18n::Locale::Lt {
+        locale.tr("Update (noun)").to_owned()
     } else {
-        crate::i18n::tr(text).to_owned()
+        locale.tr(text).to_owned()
     };
     let mut out = String::with_capacity(translated.len());
     let mut rest = translated.as_str();
@@ -412,22 +417,14 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn startup_updater_uses_the_lithuanian_catalog() {
-        let previous = crate::i18n::language();
-        struct RestoreLanguage(crate::i18n::Locale);
-        impl Drop for RestoreLanguage {
-            fn drop(&mut self) {
-                crate::i18n::set_language(self.0);
-            }
-        }
-        let _restore = RestoreLanguage(previous);
-        crate::i18n::set_language(crate::i18n::Locale::Lt);
-        assert_eq!(translate_update_text("Update", &[]), "Naujinimas");
+        let locale = crate::i18n::Locale::Lt;
+        assert_eq!(translate_update_text_in(locale, "Update", &[]), "Naujinimas");
         assert_eq!(
-            translate_update_text("v{from} to {to}", &[("from", "1.2.0"), ("to", "1.3.0")]),
+            translate_update_text_in(locale, "v{from} to {to}", &[("from", "1.2.0"), ("to", "1.3.0")]),
             "v1.2.0 → v1.3.0"
         );
         assert_eq!(
-            translate_update_text("{app} updated to {version}.", &[("app", "LightCraft"), ("version", "1.3.0")]),
+            translate_update_text_in(locale, "{app} updated to {version}.", &[("app", "LightCraft"), ("version", "1.3.0")]),
             "„LightCraft“ atnaujinta iki versijos 1.3.0."
         );
     }
