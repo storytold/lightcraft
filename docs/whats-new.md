@@ -19,8 +19,8 @@
   way. Esc puts the tool down without making anything, and Edit ▸ Undo removes a drawn gradient in one step. While
   the tool is picked, a click that doesn't drag only shows how to draw the gradient, and the handles of the masks
   already on the photo wait until you have drawn it or pressed Esc. By keyboard, the Linear and Radial tiles still
-  place a gradient at once, and so do L and R; once a gradient is picked, a "New gradient" point on the photo places
-  one with Return.
+  place a gradient at once, and so do L and R; once a gradient is picked, a "New linear gradient" or "New radial
+  gradient" point on the photo places one with Return.
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage

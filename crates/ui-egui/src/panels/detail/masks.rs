@@ -269,8 +269,8 @@ fn seg_center(seg: &lightcraft_develop::SegMask) -> Option<Point> {
 }
 
 /// The gradient a drag on the photo draws while the Linear or Radial Gradient tool is picked: its
-/// kind, and the operation when it is a component of the selected mask (`tool` = `linear`,
-/// `radial`, `linear:subtract`, …).
+/// kind, and the operation when it is a component of the selected mask (`tool` = `draw:linear`,
+/// `draw:radial`, `draw:linear:subtract`, …).
 pub(crate) fn gradient_tool(tool: &str) -> Option<(&str, Option<&str>)> {
     let tool = tool.strip_prefix("draw:")?;
     let (kind, op) = match tool.split_once(':') {
