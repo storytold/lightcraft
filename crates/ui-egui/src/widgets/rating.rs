@@ -105,7 +105,7 @@ impl Rating {
         let mut stars = Stars::new(Bind::given(self.rating), STARS)
             .id_salt(("lc-rating", self.id.as_str()))
             .label(crate::i18n::tr("Rating").to_owned())
-            .size(craft::theme::ControlSize::Sm);
+            .size(craft::theme::ControlSize::Md);
         // The row takes the room it measures and is shown there. Shown in the flow instead, a framework body that
         // measures the app's window first (the shell's) finds this row missing from what it kept, and asks for
         // another pass every frame.
