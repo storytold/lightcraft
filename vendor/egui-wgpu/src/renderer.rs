@@ -1193,13 +1193,17 @@ enum Sampling {
 
 fn native_sampling(texture: &wgpu::TextureView, sampler: &wgpu::SamplerDescriptor<'_>) -> Sampling {
     // The sampler clamps the mip level to the range of the bound view.
+    let mixed = sampler.min_filter != sampler.mag_filter;
+    // A clamped LOD can select a different filter from the footprint alone, even at one mip.
+    let clamped_filter = mixed && (sampler.lod_min_clamp > 0.0 || sampler.lod_max_clamp == 0.0);
     if texture.texture().mip_level_count() > 1
+        || clamped_filter
         || [sampler.address_mode_u, sampler.address_mode_v]
             .contains(&wgpu::AddressMode::ClampToBorder)
         || sampler.anisotropy_clamp > 1
     {
         Sampling::Hardware
-    } else if sampler.min_filter != sampler.mag_filter {
+    } else if mixed {
         Sampling::Mixed
     } else {
         Sampling::Uniform

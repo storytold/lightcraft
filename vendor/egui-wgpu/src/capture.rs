@@ -627,7 +627,7 @@ mod tests {
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        check_ui_readback(
+        let gamma_clamped = check_ui_readback(
             &device,
             &queue,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -639,7 +639,11 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
             let linear = epaint::textures::TextureOptions::LINEAR;
-            check_ui_readback(&device, &queue, format, false, linear);
+            let clamped = check_ui_readback(&device, &queue, format, false, linear);
+            assert!(
+                clamped.abs_diff(gamma_clamped) <= 1,
+                "LOD-clamped sample on {format:?}: {clamped} vs {gamma_clamped}"
+            );
             check_ui_readback(&device, &queue, format, true, linear);
             let mixed = epaint::textures::TextureOptions {
                 minification: epaint::textures::TextureFilter::Nearest,
@@ -656,9 +660,9 @@ mod tests {
         format: wgpu::TextureFormat,
         transparent: bool,
         filtering: epaint::textures::TextureOptions,
-    ) {
+    ) -> u8 {
         let size = wgpu::Extent3d {
-            width: 7,
+            width: 8,
             height: 1,
             depth_or_array_layers: 1,
         };
@@ -759,7 +763,28 @@ mod tests {
                 epaint::Color32::WHITE,
             );
         }
+        let clamped_id = renderer.register_native_texture_with_sampler_options(
+            device,
+            &texture.create_view(&Default::default()),
+            wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Nearest,
+                lod_min_clamp: 1.0,
+                ..Default::default()
+            },
+        );
+        let mut clamped = epaint::Mesh::with_texture(clamped_id);
+        let uv = egui::pos2(0.5, 0.25);
+        clamped.add_rect_with_uv(
+            rect(7.0),
+            egui::Rect::from_min_max(uv, uv),
+            epaint::Color32::WHITE,
+        );
         let jobs = [
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(clamped),
+            },
             epaint::ClippedPrimitive {
                 clip_rect: egui::Rect::EVERYTHING,
                 primitive: epaint::Primitive::Mesh(edge),
@@ -786,7 +811,7 @@ mod tests {
             },
         ];
         let screen = crate::ScreenDescriptor {
-            size_in_pixels: [7, 1],
+            size_in_pixels: [8, 1],
             pixels_per_point: 1.0,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -825,7 +850,8 @@ mod tests {
         );
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let image = rx.recv().unwrap();
-        assert_eq!(image.size, [7, 1]);
+        assert_eq!(image.size, [8, 1]);
+        let clamped = image.pixels[7].r();
         let gamma_target = format == wgpu::TextureFormat::Rgba8Unorm;
         let midpoint = if gamma_target { 128 } else { 188 };
         for (pixel, expected) in image.pixels[4..].iter().zip([midpoint, 0, 255]) {
@@ -835,7 +861,7 @@ mod tests {
             );
         }
         if gamma_target {
-            return;
+            return clamped;
         }
         let tolerance = u8::from(format.is_srgb());
         if transparent {
@@ -850,7 +876,7 @@ mod tests {
             for (actual, expected) in midpoint.into_iter().zip([88, 255, 88, 128]) {
                 assert!(actual.abs_diff(expected) <= 1, "{format:?}: {midpoint:?}");
             }
-            return;
+            return clamped;
         }
         for (i, (pixel, expected)) in image.pixels.iter().zip([188, 128, 128, 0]).enumerate() {
             let [red, green, blue, alpha] = pixel.to_array();
@@ -862,6 +888,7 @@ mod tests {
                 "{format:?}: {pixel:?} vs {expected}"
             );
         }
+        clamped
     }
 
     #[test]
