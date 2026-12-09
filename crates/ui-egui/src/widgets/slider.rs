@@ -297,9 +297,9 @@ fn publish(
                 hint(ui, element.id, rect, row.enabled.then_some(reset_hint.as_str()));
             }
         }
-        // The iOS host overlays a transparent UIKit slider on Exposure's native track.
+        // The iOS host overlays a transparent UIKit slider on each visible native track.
         // The egui control remains responsible for layout and the visible track; Swift owns touch tracking.
-        if prefix == "slider" && spec.id == "light.exposure" {
+        if prefix == "slider" {
             super::register_native_slider(
                 ctx,
                 super::NativeSlider {
