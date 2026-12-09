@@ -810,10 +810,10 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-09 | patch | LR-PRE-CREATE, LR-PRE-AMOUNT, LRC-DEV-AUTOSYNC: Lens Blur is off by default in Copy, Sync, Paste from Previous and Create Preset, and copies in full when ticked (#5190); a preset's Lens Blur leaves each photo its focus area, brushes and focus mask, and its shape no longer fades Amount; Auto Sync keeps the Lens Blur focus area and brushes per photo and carries the focus mask only onto the same mask; status unchanged |
 | 2026-12-03 | patch | LR-FILT-TYPE: an Originals / Virtual copies choice in the filter bar (`library.filter` `virtualCopy`, #5029); status unchanged |
 | 2026-12-03 | patch | LR-FILT-LABEL: a No label choice in the filter bar shows the photos without a colour label (`library.filter` `unlabeled`, #5028); status unchanged |
 | 2026-12-01 | patch | MENU-VIEW-MAP ✅ → 🟡: the Map view's commands moved from View ▸ Map to Window ▸ Map, beside the Map panel toggles, because View is at the 40-row menu limit; Map View (⌘⌥3) is there too |
+| 2026-12-09 | patch | LR-PRE-CREATE, LR-PRE-AMOUNT, LRC-DEV-AUTOSYNC: Lens Blur is off by default in Copy, Sync, Paste from Previous and Create Preset, and copies in full when ticked (#5190); a preset's Lens Blur leaves each photo its focus area, brushes and focus mask, and its shape no longer fades Amount; Auto Sync keeps the Lens Blur focus area and brushes per photo and carries the focus mask only onto the same mask; status unchanged |
 | 2026-11-27 | minor | LR-IMP-ADD-DIALOG / LR-IMP-MOVE: an optional backup folder (Backup to, `library.import` `backup`) gets a verified copy of each copied or moved file under the same folders and names as the destination; a move keeps the original of a photo whose backup failed; counts unchanged |
 | 2026-12-02 | minor | LR-MASK-BRUSH: a stroke's edge is feathered as one dab's is (process V16); status unchanged |
 | 2026-11-24 | minor | LR-MASK-BRUSH: process V15 makes Flow coverage per brush radius travelled, as Lightroom Classic's strokes measure on a grey card, live and committed, CPU and GPU (`masks::travel_flow`; `flow_is_coverage_per_radius_travelled_as_in_lightroom`); a stroke no longer builds up more when painted slowly; status unchanged (🟡: no A/B brushes) |
