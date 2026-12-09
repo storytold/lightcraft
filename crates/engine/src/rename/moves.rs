@@ -515,23 +515,13 @@ pub(crate) fn move_all_guarded(
         if e.moved {
             stuck.push(m.clone());
         }
-        let mut stuck_packets = Vec::new();
         for (d, sidecars) in done.into_iter().rev() {
             if let Err(e) = move_one(fs, Path::new(&d.1), Path::new(&d.0)) {
                 message.push_str(&format!("; {} could not be moved back to {}: {e}", d.1, d.0));
+                // This move completed before rollback. Its packets stay with the photo at its destination.
                 stuck.push(d.clone());
-                stuck_packets.extend(sidecars.packets);
             } else {
                 pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
-            }
-        }
-        // A failed return leaves that photo and its completed packets at their new
-        // paths. Keep the observations with any unfinished repair from this batch.
-        for repair in &mut pending_sidecars {
-            for packet in &stuck_packets {
-                if !repair.companions.contains(packet) {
-                    repair.companions.push(packet.clone());
-                }
             }
         }
         return Err(BatchMoveError { message, stuck, pending_sidecars });

@@ -1690,17 +1690,26 @@ fn redo_checks_for_a_new_packet_at_a_shared_destination() {
 }
 
 #[test]
-fn a_stuck_batch_keeps_its_delivered_packet_with_pending_repairs() {
-    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B edits")]);
+fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck() {
+    let fs =
+        FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B stem"), ("/p/b.jpg.xmp", "B edits")]);
     let moves = [("/p/a.jpg".into(), "/p/x.jpg".into()), ("/p/b.jpg".into(), "/p/y.jpg".into())];
-    fs.fail.borrow_mut().extend(["/p/b.xmp".into(), "/p/y.jpg".into(), "/p/x.jpg".into()]);
+    // Both photos stay at the new paths. Only B's full-name sidecar still needs to move.
+    fs.fail.borrow_mut().extend(["/p/b.jpg.xmp".into(), "/p/y.jpg".into(), "/p/x.jpg".into()]);
     let mut error = move_all(&fs, &moves).unwrap_err();
-    let repair = &error.pending_sidecars[0];
-    assert!(repair.companions.iter().any(|p| p.path == Path::new("/p/x.xmp") && p.version == Some(PacketVersion::of(b"A edits"))));
+    assert!(moves.iter().all(|m| error.stuck.contains(m)));
     fs.fail.borrow_mut().clear();
-    let idx = fs.idx(Path::new("/p/x.xmp")).unwrap();
-    fs.files.borrow_mut()[idx].1 = b"changed".to_vec();
+    let a = fs.idx(Path::new("/p/x.xmp")).unwrap();
+    let b = fs.idx(Path::new("/p/y.xmp")).unwrap();
+    fs.files.borrow_mut()[a].1 = b"A edited later".to_vec();
+    fs.files.borrow_mut()[b].1 = b"B edited later".to_vec();
+    let before = fs.listing();
     assert!(retry_sidecars(&fs, &mut error.pending_sidecars).is_err());
-    fs.files.borrow_mut()[idx].1 = b"A edits".to_vec();
+    assert_eq!(fs.listing(), before);
+    fs.files.borrow_mut()[b].1 = b"B stem".to_vec();
     retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    assert!(error.pending_sidecars.is_empty());
+    assert!(!fs.exists(Path::new("/p/b.jpg.xmp")));
+    assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
+    assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
 }
