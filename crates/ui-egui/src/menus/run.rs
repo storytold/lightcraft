@@ -1280,6 +1280,14 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }),
         s if s.starts_with("tool.") => {
             let tool = &s["tool.".len()..];
+            // a gradient picked for drawing: a bad `op` is refused before anything changes (a held stroke included)
+            let draw = matches!(tool, "linear" | "radial") && p.get("draw").and_then(Value::as_bool) == Some(true);
+            let draw_op = match p.get("op") {
+                _ if !draw => None,
+                None | Some(Value::Null) => None,
+                Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Some(op.as_str()),
+                Some(other) => return Some(Err(format!("{s}: unknown op {other} (add|subtract|intersect)"))),
+            };
             // a Brush stroke ends before another tool takes over (its release would go unseen: the next
             // stroke would carry on from it), and before a Brush request that makes a new mask or component
             // (what was painted stays on the mask it was painted on); a live one closes its undo step, so a
@@ -1330,7 +1338,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.tool = "brush".into();
                 }
                 // a gradient placed at once, as ever: the result is `mask.add`'s (`activeMask`)
-                "linear" | "radial" if p.get("draw").and_then(Value::as_bool) != Some(true) => {
+                "linear" | "radial" if !draw => {
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = tool.into();
@@ -1339,12 +1347,8 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 "linear" | "radial" => {
                     // {draw: true, op?: add | subtract | intersect}: nothing is made yet; the next drag on the
                     // photo draws a new mask (or, with `op`, a component of the selected one), as in Lightroom
-                    // (#2311). A bad `op` is refused before anything changes.
-                    let op = match p.get("op") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Some(op.as_str()),
-                        Some(other) => return Some(Err(format!("{s}: unknown op {other} (add|subtract|intersect)"))),
-                    };
+                    // (#2311)
+                    let op = draw_op;
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));

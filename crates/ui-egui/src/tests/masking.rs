@@ -3419,3 +3419,21 @@ fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
     assert_eq!(develop(&h).masks.len(), masks + 1, "the next drag draws it");
     h.settle(SETTLE);
 }
+
+/// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
+/// goes on.
+#[test]
+fn a_refused_gradient_leaves_a_held_brush_stroke_alone() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "a stroke is held");
+    let r = h.request("engine.execute", json!({"command": "tool.radial", "params": {"draw": true, "op": "xor"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "the stroke goes on");
+    assert_eq!(h.app.ui.tool, "brush");
+    pointer(&mut h, json!([{"kind": "up", "x": 0.25, "y": 0.7}]));
+    h.settle(SETTLE);
+}
