@@ -141,8 +141,8 @@ fn spoken_height(h: &Headless) -> Option<f64> {
 }
 
 /// The top edge works from the keyboard too (review of #4188): with the focus on it, Up and Down make the strip
-/// taller and shorter, End the tallest, Home the usual height, and the arrows never move to another photo. A screen
-/// reader reads its height, and Tab goes on past it.
+/// taller and shorter, End the tallest, Home the usual height, and the arrows never move to another photo. Tab reaches
+/// it, a screen reader reads its height and can step it, and Tab goes on past it.
 #[test]
 fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     let mut h = loupe();
@@ -150,8 +150,11 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     h.settle(SETTLE);
     let photo = h.app.session.active();
     let grip = egui::Id::unique("filmstripResize");
-    h.view.ctx.memory_mut(|m| m.request_focus(grip));
+    // the edge is a Tab stop: Shift+Tab from the first thumbnail reaches it
+    let first = h.app.session.visible_cloned()[0];
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", first.0))));
     h.settle(SETTLE);
+    key(&mut h, "Tab", true);
     assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the top edge takes the focus");
     let strip0 = widget(&h, "filmstrip").height();
     key(&mut h, "up", false);
@@ -177,6 +180,19 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     assert_eq!(h.app.ui.film_height, FILM_HEIGHT_MIN);
     assert!((widget(&h, "filmstrip").height() - strip0).abs() < 0.5);
     assert_eq!(h.app.session.active(), photo);
+    // a screen reader's increment and decrement actions step it too
+    for (action, taller) in [(egui::accesskit::Action::Increment, true), (egui::accesskit::Action::Decrement, false)] {
+        let was = h.app.ui.film_height;
+        h.view.owed.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: grip.accesskit_id(),
+            data: None,
+        }));
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.film_height > was, taller, "{action:?}: {was} → {}", h.app.ui.film_height);
+        assert_ne!(h.app.ui.film_height, was, "{action:?} changed the height");
+    }
     // no trap: Tab moves on
     key(&mut h, "Tab", false);
     assert_ne!(h.view.ctx.memory(|m| m.focused()), Some(grip), "Tab leaves the edge");
