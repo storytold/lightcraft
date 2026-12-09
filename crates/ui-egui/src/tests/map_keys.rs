@@ -228,7 +228,8 @@ fn cmd_digits_pick_map_styles_and_cmd_shift_k_the_legend() {
     let (mut h, _) = demo();
     let source = |h: &mut Headless| state(h)["source"].as_str().unwrap_or("").to_string();
     key(&mut h, "2", true);
-    assert_eq!(source(&mut h), "opentopomap", "the list's second style");
+    let second = h.app.session.map.offered()[1].id().to_string();
+    assert_eq!(source(&mut h), second, "the list's second style");
     key(&mut h, "1", true);
     assert_eq!(source(&mut h), "osm");
     key(&mut h, "7", true);

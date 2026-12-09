@@ -102,8 +102,8 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // not remembered: a browser file doesn't survive a reload, so Recent Tracklogs couldn't reopen it
         let t = lightcraft_engine::tracklog::prepare_file(&path, &AtomicBool::new(false))?;
-        remember(app, path);
         let r = lightcraft_engine::tracklog::install(&mut app.session, t);
         fit(app);
         Ok(r)

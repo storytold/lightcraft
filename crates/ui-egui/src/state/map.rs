@@ -51,6 +51,9 @@ pub struct MapUi {
     /// Where an Alt-drag zoom box started (screen point), while it is drawn. Not saved.
     #[serde(skip)]
     pub zoom_box: Option<egui::Pos2>,
+    /// The zoom box's rectangle this frame, drawn by `show` over the tiles and pins. Not saved.
+    #[serde(skip)]
+    pub zoom_rect: Option<egui::Rect>,
     /// The position Copy Coordinates took (lat, lon), for Paste Coordinates. Not saved.
     #[serde(skip)]
     pub copied_gps: Option<(f64, f64)>,
@@ -163,6 +166,7 @@ impl Default for MapUi {
             menu_for: Vec::new(),
             menu_at: None,
             zoom_box: None,
+            zoom_rect: None,
             copied_gps: None,
             search: String::new(),
             search_hits: Vec::new(),
