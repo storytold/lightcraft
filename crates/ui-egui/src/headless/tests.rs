@@ -2308,6 +2308,8 @@ fn a_dropped_waiting_export_is_not_counted_as_queued() {
     assert_eq!(export(&mut h, "/lc-count-b").unwrap()["queued"], 1);
     let rows = h.app.session.activity.list();
     let waiting = rows.iter().find(|r| r.label.starts_with("Waiting to export")).expect("a waiting row");
+    // a fixed English label, as activity.list promises and the panel translates; the count is its progress
+    assert_eq!((waiting.label.as_str(), waiting.done, waiting.total), ("Waiting to export", 0, 1), "{waiting:?}");
     h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
     assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
     assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");

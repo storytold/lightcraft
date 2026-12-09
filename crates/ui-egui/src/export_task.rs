@@ -68,8 +68,8 @@ pub fn start(
         app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
-        let label = crate::i18n::tr_format!("Waiting to export {total} photo{}", if total == 1 { "" } else { "s" }, total = total);
-        let guard = app.session.activity.start("export", &label, Cancel::Flag(cancel.clone()));
+        // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
+        let guard = app.session.activity.start("export", "Waiting to export", Cancel::Flag(cancel.clone()));
         guard.progress(0, total as u64);
         app.export_queue.push_back(Queued { items, opts, to, cancel, row: guard });
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
