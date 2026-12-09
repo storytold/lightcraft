@@ -17,6 +17,8 @@ pub struct NativeSlider {
     pub max: f64,
     pub value: f64,
     pub rect: Rect,
+    /// Vertical centre of the painted track in egui points.
+    pub track_y: f32,
     pub enabled: bool,
 }
 
