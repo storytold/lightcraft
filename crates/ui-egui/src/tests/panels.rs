@@ -2899,10 +2899,40 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 2 }), "the move asks ({kind})");
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
         h.request("ui.dialog.cancel", json!({}), T);
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
         assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
+    }
+}
+
+/// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to
+/// ask "Move 2 photos to Recently Deleted?" for a selection of only deleted photos, and OK then did
+/// nothing (with the confirmation off it silently did nothing). The Photo menu hides Delete Photo for
+/// them; the key now says where to restore or delete them instead.
+#[test]
+fn the_delete_key_leaves_already_deleted_photos_alone_outside_recently_deleted() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    h.settle(SETTLE);
+
+    for confirm in [true, false] {
+        h.app.ui.settings.confirm_delete = confirm;
+        h.app.ui.toast = None;
+        exec(&mut h, "library.select", json!({"ids": ids}));
+        assert_eq!(h.app.session.selected(), photos, "the deleted photos are selected (confirm {confirm})");
+        h.request("ui.key", json!({"key": "delete"}), T);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.dialog, None, "no move is offered (confirm {confirm})");
+        assert!(h.app.ui.toast.is_some(), "a toast says what to do instead (confirm {confirm})");
+        assert!(
+            photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)),
+            "the photos are still in Recently Deleted (confirm {confirm})"
+        );
     }
 }
 

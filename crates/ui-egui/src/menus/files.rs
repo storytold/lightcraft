@@ -27,12 +27,13 @@ pub fn delete_in_album(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 }
 
 /// With Settings → General → "Confirm before deleting" on, open the confirmation dialog instead
-/// of deleting; true when it did (the dialog's OK runs `photo.delete`).
+/// of deleting; true when it did (the dialog's OK runs `photo.delete`). The dialog counts the
+/// selected photos that are not in Recently Deleted already, the ones that move.
 pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let count = app.session.selected().len();
+    let count = app.session.selected().iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).count();
     if count == 0 {
         return false;
     }

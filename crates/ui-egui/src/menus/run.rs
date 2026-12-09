@@ -1777,7 +1777,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
-        "app.export" => crate::control::export_active(app, p),
+        "app.export" => export_and_warn(app, ctx, p),
         "app.showInFinder" => show_in_finder(app),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
@@ -1786,12 +1786,24 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => crate::control::export_active(app, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
+            Some(prev) => export_and_warn(app, ctx, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
     };
     Some(r)
+}
+
+/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
+/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let r = crate::control::export_active(app, p)?;
+    if r.get("background").is_none()
+        && let Some(w) = r.get("warning").and_then(Value::as_str)
+    {
+        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    }
+    Ok(r)
 }
 
 /// The `view.back` command.
@@ -2236,13 +2248,18 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let profiles = v["imported"].as_array().map_or(0, Vec::len);
+            let all = v["imported"].as_array().map_or(0, Vec::len);
+            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
+            let profiles = all - already;
             if profiles > 0 {
                 news.parts.push(crate::i18n::tr_format!(
                     "Imported {profiles} profile{} (Profile browser → their groups)",
                     crate::i18n::plural_s(profiles),
                     profiles = profiles
                 ));
+            }
+            if already > 0 {
+                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
             }
             news.problems.extend(failed_files(&v));
             v

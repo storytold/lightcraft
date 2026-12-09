@@ -439,6 +439,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed.
         "app.checkForUpdates" => !crate::channel::is_nightly(),
+        "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
+        "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
