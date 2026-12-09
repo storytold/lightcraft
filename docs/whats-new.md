@@ -16,6 +16,13 @@
   to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
   imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
 
+### Export warns when {album} has no album
+- A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
+  nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
+  Same folder as original photo, into each original's folder); with other parts (`deliveries/{album}`) the rest of the
+  subfolder still applies. The Export dialog now says so under the field, Export with Previous and Export with Preset
+  say so when the export ends, and `app.export` returns a `warning` (issue #5182).
+
 ### Apple ProRAW no longer opens far too dark
 - Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
   iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
