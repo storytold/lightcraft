@@ -269,9 +269,9 @@ fn a_cut_to_the_synced_length_removes_bytes_a_failed_sync_left() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review of #2637: the log thread reads the journal as the synchronous store does. A link put at `catalog.log` while the
-/// thread holds it is refused, the file it points to is not read, and the records handed over are still held for the
-/// next write (none is lost); with the real file back they are all there.
+/// Review of #2637: the log thread reads and writes the journal as the synchronous store does. A link put at
+/// `catalog.log` while the thread holds it is refused: the file it points to is neither read nor appended to, and a
+/// record handed over meanwhile is held for the next write (none is lost); with the real file back it is all there.
 #[cfg(any(unix, windows))]
 #[test]
 fn the_log_thread_never_reads_through_a_link_at_the_journal() {
@@ -280,7 +280,8 @@ fn the_log_thread_never_reads_through_a_link_at_the_journal() {
     store.append(LOG, b"0\n").unwrap();
     store.flush().unwrap();
     let victim = dir.join("victim.txt");
-    std::fs::write(&victim, b"private\n").unwrap();
+    // as long as the journal, so the length check alone would not keep the thread from appending to it
+    std::fs::write(&victim, b"p\n").unwrap();
     let real = dir.join("real.log");
     std::fs::rename(dir.join(LOG), &real).unwrap();
     if let Err(e) = crate::safe_file::plant_link(&victim, &dir.join(LOG)) {
@@ -289,12 +290,16 @@ fn the_log_thread_never_reads_through_a_link_at_the_journal() {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
+    // handed over while the link is there: the thread can't write it, so it is held
+    store.append(LOG, b"1\n").unwrap();
     let e = store.read(LOG).unwrap_err();
     assert!(e.to_string().contains("not a regular file"), "{e}");
     std::fs::remove_file(dir.join(LOG)).unwrap();
     std::fs::rename(&real, dir.join(LOG)).unwrap();
-    assert_eq!(store.read(LOG).unwrap().unwrap(), b"0\n", "the real journal, read again");
-    assert_eq!(std::fs::read(&victim).unwrap(), b"private\n", "nothing written to the link's target");
+    assert_eq!(store.read(LOG).unwrap().unwrap(), b"0\n1\n", "the real journal and the held record, read again");
+    store.flush().unwrap();
+    assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"0\n1\n", "the held record, written to the real journal");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"p\n", "nothing written to the link's target");
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
