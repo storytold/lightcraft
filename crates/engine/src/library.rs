@@ -586,7 +586,7 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, last_id: 0, folders: Vec::new() }, revision);
+        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, ..LocationsFile::default() }, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
