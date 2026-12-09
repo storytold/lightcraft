@@ -709,7 +709,8 @@ fn pressed_commands(
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
-        // the mouse's Back / Forward buttons: the previous / next photo, as ← / → (issue #3303)
+        // the mouse's Back / Forward buttons: Previous / Next Photo, ← / →'s default commands, whatever keys
+        // those have now (issue #3303)
         // (`raw_input_hook` keeps their presses out of egui, so no widget under the pointer sees them);
         // one step per press, in the order pressed, however many arrived in one frame; none for a press
         // made while another button was held, nor while one is (a slider, handle or pan drag would go
