@@ -50,7 +50,7 @@ craft-gainmap = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1
 craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 # File-name templates (rename, import and export naming), moved out of crates/engine (photocraft#21758).
-craft-naming = { git = "https://github.com/storytold/craft-libs", rev = "d0a85f18e82881551d5f8ea5c0a422178291e545" }
+craft-naming = { git = "https://github.com/storytold/craft-libs", rev = "ec9abd77c7dfe48b6509bc1e9514976f30d2b9ad" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # internal
