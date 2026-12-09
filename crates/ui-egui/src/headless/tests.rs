@@ -2446,6 +2446,44 @@ fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
     assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
 }
 
+/// Issue #2965: a file catalogued while an export waits is protected when it starts. A waiting export aimed, with
+/// Overwrite, at a file that became an original meanwhile writes nothing over it and says why.
+#[test]
+fn a_waiting_export_does_not_overwrite_a_file_catalogued_while_it_waited() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-grow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    let (first, later) = (dir.join("trip/a.jpg"), dir.join("trip/b.jpg"));
+    std::fs::write(&first, &bytes).unwrap();
+    // other pixels: an import skips a duplicate of a photo already in the library
+    let other = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(y * 11) as u8, 40, (x * 7) as u8, 255]);
+    let theirs = lightcraft_engine::export::encode_image(&other, &Default::default()).unwrap();
+    std::fs::write(&later, &theirs).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [first.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let (written, gate) = gated_writer(&mut h, "/lc-grow-a/");
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-grow-a", "background": true, "longEdge": 16})).unwrap();
+    let target = later.to_string_lossy().to_string();
+    let queued = h.app.run("app.export", json!({"ids": [id], "path": target, "conflict": "overwrite", "background": true, "longEdge": 16})).unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    // b.jpg becomes an original while the export waits
+    h.app.session.execute("library.import", &json!({"paths": [target]})).unwrap();
+    assert_eq!(h.app.session.catalog.photos().count(), 2);
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "both ended");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-grow-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the new original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&later).unwrap(), theirs, "the new original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #2965: another library opened while an export waits doesn't take away the protection of
 /// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
 /// Overwrite, is refused when it starts in the other library, as it would have been in its own.
