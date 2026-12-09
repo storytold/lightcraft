@@ -27,6 +27,7 @@ struct Review {
     app: LightcraftApp,
     ctx: egui::Context,
     tick: u32,
+    size: egui::Vec2,
     pass_index: usize,
     ids: [PhotoId; 2],
     rects: Vec<(String, Rect)>,
@@ -57,6 +58,7 @@ impl Review {
             app,
             ctx,
             tick: 0,
+            size: egui::vec2(1600.0, 1200.0),
             pass_index: 0,
             ids,
             rects: vec![],
@@ -102,7 +104,8 @@ impl Review {
                 }
             }
             egui::epaint::Shape::Text(text) if clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2())) => {
-                out.push(text.galley.job.text.clone());
+                // The backing job can contain text that did not survive elision. Read painted rows.
+                out.push(text.galley.rows.iter().map(|row| row.text()).collect());
             }
             _ => {}
         }
@@ -111,7 +114,7 @@ impl Review {
         self.safety();
         crate::widgets::take_registries(&self.ctx);
         self.tick += 1;
-        let raw = HeadlessView::raw_input(egui::vec2(1600.0, 1200.0), 1.0, f64::from(self.tick) / 60.0, events);
+        let raw = HeadlessView::raw_input(self.size, 1.0, f64::from(self.tick) / 60.0, events);
         let app = &mut self.app;
         let ctx = self.ctx.clone();
         let mut last = None;
@@ -172,6 +175,9 @@ impl Review {
         }
     }
     fn settle_target(&mut self, id: &str) {
+        self.settle_target_when(id, |review| review.painted_preview() != "pending");
+    }
+    fn settle_target_when(&mut self, id: &str, ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut previous = None;
         let mut stable = 0;
@@ -180,7 +186,7 @@ impl Review {
             let rect = self.visible(id);
             let hit = self.hits.iter().find(|(name, _)| name == id).unwrap().1.interact_rect;
             let geometry = (rect, hit);
-            if self.painted_preview() == "pending" {
+            if !ready(self) {
                 previous = None;
                 stable = 0;
             } else {
@@ -284,6 +290,9 @@ impl Review {
             .collect()
     }
     fn preview(&mut self, expected: &[RenamePlan], stage: &str) -> (u64, Rows) {
+        self.preview_when(expected, stage, |painted| expected.iter().all(|row| painted.contains(&row.from) && painted.contains(&row.to)))
+    }
+    fn preview_when(&mut self, expected: &[RenamePlan], stage: &str, visible: impl Fn(&[String]) -> bool) -> (u64, Rows) {
         let deadline = Instant::now() + Duration::from_secs(3);
         for frame in 0..120 {
             self.frame(vec![]);
@@ -292,11 +301,8 @@ impl Review {
             if let Some(rows) = rows {
                 assert_eq!(rows, expected, "the real async planner returned exact full preview rows");
                 assert!(rows.iter().all(|row| row.from_path.is_none() && row.to_path.is_none()));
-                if rows.iter().all(|row| self.painted.contains(&row.from) && self.painted.contains(&row.to)) {
-                    println!(
-                        "RENAME_PREVIEW_READY {}",
-                        json!({"stage":stage,"frames":frame,"key":key,"rows":rows,"paintedTargets":rows.iter().map(|row|&row.to).collect::<Vec<_>>() })
-                    );
+                if visible(&self.painted) {
+                    println!("RENAME_PREVIEW_READY {}", json!({"stage":stage,"frames":frame,"key":key,"rows":rows }));
                     return (key, shared);
                 }
             }
@@ -365,5 +371,100 @@ fn rename_actual_native_selection_tag_warning_preview_and_cancel_never_apply_a_r
     let named = r.preview(&r.expected(None), "real-tag-selection-replacement");
     assert!(!r.painted.iter().any(|text| text == warning), "replacing the unknown template removes its real warning");
     r.quiet_reuses(&named);
+    r.cancel();
+}
+
+#[test]
+fn rename_preview_arriving_during_a_template_click_keeps_the_target_under_the_pointer() {
+    let mut r = Review::new();
+    let expected = r.expected(None);
+    let (key, ready) = r.preview(&expected, "fixture-ready");
+    // Use the real planner's rows but hold their visibility until after the press. The old
+    // worker has already finished, so only this test can publish to the replacement cache slot.
+    let rows = ready.lock().unwrap().clone().unwrap();
+    r.click("field:renameStart");
+    assert!(!crate::text_field::has_focus_id(&r.ctx, egui::Id::unique("rename-template")));
+    let held: Rows = Arc::default();
+    r.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rename-preview-rows"), (key, held.clone())));
+    // The test itself will publish after the press; wait for stable pending geometry, not rows.
+    r.settle_target_when(TEMPLATE, |review| review.painted_preview() == "pending");
+    assert!(r.painted.iter().any(|text| text == "Checking names…"));
+    let at = r.visible(TEMPLATE).center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    r.frame(vec![Event::PointerMoved(at)]);
+    let pending = r.visible(TEMPLATE);
+    let pending_window = r.rect("dialog:window");
+    r.frame(vec![button(true)]);
+    assert!(r.ctx.input(|i| i.pointer.primary_down()));
+    assert!(r.painted.iter().any(|text| text == "Checking names…"));
+    assert!(held.lock().unwrap().is_none());
+
+    *held.lock().unwrap() = Some(rows);
+    r.settle_target(TEMPLATE);
+    assert!(expected.iter().all(|row| r.painted.contains(&row.from) && r.painted.contains(&row.to)));
+    let visible = r.visible(TEMPLATE);
+    let ready_window = r.rect("dialog:window");
+    let hit = r.hits.iter().find(|(name, _)| name == TEMPLATE).unwrap().1.interact_rect;
+    r.frame(vec![button(false)]);
+    assert!(
+        pending == visible && pending_window == ready_window && hit.contains(at),
+        "Rename preview moved the click target: fixed={at:?}, template {pending:?} -> {visible:?}, window {pending_window:?} -> {ready_window:?}"
+    );
+    assert!(crate::text_field::has_focus_id(&r.ctx, egui::Id::unique("rename-template")));
+    r.select_all();
+    r.frame(vec![Event::Text("Trip-{seq:3}".into())]);
+    r.draft("Trip-{seq:3}", 5);
+    r.preview(&r.expected(Some(["Trip-005", "Trip-006"])), "typed-after-held-preview");
+    r.cancel();
+}
+
+#[test]
+fn rename_preview_with_long_names_is_reachable_in_a_short_dialog() {
+    let mut r = Review::new();
+    let prefix = "LongFilename".repeat(16);
+    r.replace(TEMPLATE, &format!("{prefix}-{{seq:3}}"));
+    let expected = r.expected(Some([&format!("{prefix}-005"), &format!("{prefix}-006")]));
+    let suffixes: Vec<_> = expected.iter().map(|row| &row.to[prefix.len()..]).collect();
+    let visible =
+        |painted: &[String], suffix: &str| painted.iter().any(|name| name.starts_with("LongFile") && name.contains('…') && name.ends_with(suffix));
+    r.preview_when(&expected, "visible long-name suffixes", |painted| suffixes.iter().all(|suffix| visible(painted, suffix)));
+    r.size = egui::vec2(570.0, 240.0);
+    r.idle();
+    let window = r.rect("dialog:window");
+    assert!(r.ctx.content_rect().contains_rect(window), "the short dialog fits: {window:?}");
+    assert!(suffixes.iter().any(|suffix| !visible(&r.painted, suffix)), "at least one preview row starts below the scroll clip");
+    let at = r.visible(TEMPLATE).center();
+    r.frame(vec![Event::PointerMoved(at)]);
+    r.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -500.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..24 {
+        if suffixes.iter().all(|suffix| visible(&r.painted, suffix)) {
+            break;
+        }
+        r.frame(vec![]);
+    }
+    assert!(suffixes.iter().all(|suffix| visible(&r.painted, suffix)), "scroll to both preview rows with distinct painted endings");
+    assert!(expected.iter().all(|row| !r.painted.contains(&row.to)), "full destination names do not already paint in the short window");
+    assert!(r.ctx.content_rect().contains_rect(r.rect("dialog:window")));
+
+    // No hover or requested focus: reach each elided destination by a real Tab and read its tooltip.
+    r.frame(vec![Event::PointerGone]);
+    let mut read = [false; 2];
+    for _ in 0..24 {
+        r.key(Key::Tab, Modifiers::NONE);
+        r.frame(vec![]);
+        for (i, row) in expected.iter().enumerate() {
+            read[i] |= r.painted.contains(&row.to);
+        }
+        if read.iter().all(|&full_name| full_name) {
+            break;
+        }
+    }
+    assert_eq!(read, [true; 2], "Tab reveals both entire destination names without a pointer");
     r.cancel();
 }

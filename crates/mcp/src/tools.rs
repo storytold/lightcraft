@@ -88,6 +88,18 @@ fn ids_schema(what: &str) -> Value {
 /// The hand-written helper tools. UI tools are included only when a desktop app is attached.
 pub fn helper_tools(has_ui: bool) -> Vec<Value> {
     let photo_id = json!({"type": "integer", "description": "Photo id (default: the active photo). Makes that photo active first."});
+    // in the export schema's second object: one `json!` with every key passes the macro recursion limit
+    let rights_schema = json!({
+        "type": "object",
+        "description": "Rights metadata written into the exported files instead of the photos' own values; the library is not changed. A field left out keeps the photo's value, an empty text leaves it out of the file.",
+        "properties": {
+            "creator": {"type": "string"},
+            "copyright": {"type": "string"},
+            "copyrightStatus": {"type": "string", "enum": ["unknown", "copyrighted", "publicDomain"]},
+            "usageTerms": {"type": "string"},
+            "copyrightUrl": {"type": "string"}
+        }
+    });
     let mut v = vec![
         tool(
             "command_list",
@@ -272,6 +284,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip"], "description": "zip (default); lzw is usually larger and slower than zip, and at 16 bit often larger than none: use it only when other software needs LZW"},
                     "pngCompression": {"type": "string", "enum": ["none", "fast", "default", "best"], "description": "fast (default); best makes smaller files with identical pixels and takes longer; none writes uncompressed"},
                     "dngCompression": {"type": "string", "enum": ["lossless", "deflate", "uncompressed", "lossy"]},
+                    "rights": rights_schema,
                 }),
             ),
             &[],
@@ -1006,6 +1019,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "rights",
                         "watermark",
                         "colorSpace",
                         "bitDepth",
