@@ -279,3 +279,41 @@ fn press_in_the_frame_the_drag_ends(leave: bool) {
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "a later Forward steps again (leave: {leave})");
 }
+
+/// The guard is for any drag, not only the primary button's: with the middle button held (it pans
+/// the zoomed photo), Forward keeps the photo, also when the middle release comes after it in the
+/// same host frame. Once the middle button is up, Forward steps again (review of #3324).
+#[test]
+fn the_buttons_wait_for_a_middle_button_drag_to_end() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let (first, second) = (ids[2], ids[3]);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first));
+    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)]);
+    h.settle(SETTLE);
+    assert!(h.view.ctx.input(|i| i.pointer.middle_down()), "the middle button is held");
+    // Forward in a frame of its own, the middle button still down
+    h.events.extend([button(egui::PointerButton::Extra2, at, true), button(egui::PointerButton::Extra2, at, false)]);
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first), "Forward while the middle button is held keeps the photo");
+    // Forward, then the middle release, in one host frame
+    h.events.extend([
+        button(egui::PointerButton::Extra2, at, true),
+        button(egui::PointerButton::Extra2, at, false),
+        button(egui::PointerButton::Middle, at, false),
+    ]);
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first), "Forward before the middle release keeps the photo");
+    press(&mut h, egui::PointerButton::Extra2);
+    assert_eq!(h.app.session.active(), Some(second), "after the release Forward steps again");
+}
