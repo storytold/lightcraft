@@ -45,7 +45,8 @@ pub struct TrackState {
     /// Each track's lines on screen (canvas coordinates), and what for (generation, zoom, view).
     lines: Vec<Vec<Vec<Point>>>,
     lines_for: Option<(u64, u8, [u64; 5])>,
-    /// Fit the track on the next frame (it was loaded before the map had a size).
+    /// Fit the track again once the Map view has stored this frame's view: a track picked or fitted
+    /// from the Tracklog menu moved the view that the frame's copy then replaces.
     pub fit_pending: bool,
     /// The selected photos' positions on the track, and what for (generation, catalog revision,
     /// selection).
@@ -305,10 +306,14 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(300.0);
     let run = |app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, p: Value| {
-        if let Err(e) = app.run(id, p) {
-            app.toast(ui.ctx(), e);
-        }
         ui.close();
+        match app.run(id, p) {
+            Ok(_) => true,
+            Err(e) => {
+                app.toast(ui.ctx(), e);
+                false
+            }
+        }
     };
     let can_load = app.services.pick_tracklog.is_some() || app.services.picker.is_some();
     if r["loaded"] != true {
@@ -326,8 +331,8 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     if tracks.len() > 1 {
         let all = ui.add(egui::Button::selectable(active.is_none(), crate::i18n::tr_format!("All Tracks ({n})", n = tracks.len())));
         register(ui, "map:tracklog:track:all", all.rect);
-        if all.clicked() && active.is_some() {
-            run(app, ui, "map.trackLog", json!({"active": "all"}));
+        if all.clicked() && active.is_some() && run(app, ui, "map.trackLog", json!({"active": "all"})) {
+            app.map_tracks.fit_pending = true;
         }
     }
     let off = r["offset"].as_str().map(str::to_string);
@@ -339,8 +344,8 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
         let on = active == Some(i) || (tracks.len() == 1 && active.is_none());
         let b = ui.add(egui::Button::selectable(on, text));
         register(ui, format!("map:tracklog:track:{i}"), b.rect);
-        if b.clicked() && active != Some(i) {
-            run(app, ui, "map.trackLog", json!({"active": i}));
+        if b.clicked() && active != Some(i) && run(app, ui, "map.trackLog", json!({"active": i})) {
+            app.map_tracks.fit_pending = true;
         }
     }
     if tracks.len() > MAX_LISTED {
@@ -383,8 +388,8 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     if b.clicked() {
         run(app, ui, "map.trackLog.autoTag", json!({}));
     }
-    if item(ui, "fit", true, crate::i18n::tr("Fit Map to Tracklog")).clicked() {
-        run(app, ui, "map.trackLog.fit", json!({}));
+    if item(ui, "fit", true, crate::i18n::tr("Fit Map to Tracklog")).clicked() && run(app, ui, "map.trackLog.fit", json!({})) {
+        app.map_tracks.fit_pending = true;
     }
     ui.separator();
     if item(ui, "load", can_load, crate::i18n::tr("Load Another Tracklog…")).clicked() {
