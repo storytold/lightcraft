@@ -297,6 +297,28 @@ fn the_buttons_do_nothing_during_a_middle_button_drag() {
     assert_eq!(h.app.session.active(), Some(second), "after the release Forward steps again");
 }
 
+/// The held state follows each button through the host frame's events: with the middle button held,
+/// a frame that lets it go and then presses Forward steps, since the drag ended before the press
+/// (review of #3324).
+#[test]
+fn a_press_after_the_middle_release_in_the_same_frame_steps() {
+    let (mut h, ids) = detail_on_third([1200.0, 800.0], json!({}));
+    let second = ids[3];
+    let at = photo_center(&h);
+    let button = |button, pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    h.app.synthetic.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)]);
+    h.settle(SETTLE);
+    assert!(h.view.ctx.input(|i| i.pointer.middle_down()), "the middle button is held");
+    h.events.extend([
+        button(egui::PointerButton::Middle, at, false),
+        button(egui::PointerButton::Extra2, at, true),
+        button(egui::PointerButton::Extra2, at, false),
+    ]);
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(second), "Forward after the middle release steps");
+}
+
 /// A context menu is open: an egui popup, or a framework layer that takes keys.
 fn menu_open(h: &Headless) -> bool {
     egui::Popup::is_any_open(&h.view.ctx) || craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
