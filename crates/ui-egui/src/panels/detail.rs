@@ -301,8 +301,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // each view stays in its pane: zoomed in, a photo reaches past it (and would cover the
         // other view's margins with its whole-frame render, magnified and blurred)
         let br = before_img;
-        // an edited photo has no stand-in for Before (#2248): its pane says why it is empty (its own
-        // render's failure, or that it is rendering), as the After pane does
+        // an edited photo has no stand-in for Before (#2248): an empty Before pane says why (its own
+        // render's failure, or that it is rendering), as the loupe does without Before
         let before_shown = draw(Slot::Before, br, areas[0]);
         none_message(app, &p, &t, areas[0], id, (Slot::Before, before_shown));
         shown = draw(Slot::Main, img_rect, main_area);
@@ -1031,7 +1031,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, slot
 /// render of the photo's current settings ([`crate::render::Renderer::thumb_of_current`]), and only while those are its
 /// before settings. The loupe preview and quick or embedded stand-ins can't be traced to the settings they show, and an
 /// edited photo would flash its edits before the Before render replaces them (#2248), so the view stays empty instead.
-pub(crate) fn before_stand_in(app: &LightcraftApp, id: PhotoId) -> Option<&crate::render::Tex> {
+fn before_stand_in(app: &LightcraftApp, id: PhotoId) -> Option<&crate::render::Tex> {
     let ph = app.session.catalog.photo(id)?;
     // (the settings comparison clones a custom Before state: only once a candidate exists)
     app.renderer.thumb_of_current(ph).filter(|_| *ph.develop == app.session.before_settings(ph))
