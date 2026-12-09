@@ -262,6 +262,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Stack",
             "@Photo Merge",
             "photo.convertToDng",
+            "photo.renderDng",
             "---",
             "develop.auto",
             "develop.treatment",
