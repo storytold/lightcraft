@@ -22,6 +22,8 @@ Extract the whole archive, then start the launcher below. It opens the numbered 
 | Windows x64 | Open `Run HDR Test.cmd`. |
 | Linux x86-64 | Run `./Run-HDR-Test.sh` from the extracted directory. |
 
+The Linux launcher sets `LIGHTCRAFT_HDR_DISPLAY=1` on every launch. In Develop, enable HDR for the photo each time the temporary library opens.
+
 ## Display Output
 
 LightCraft renders the photo and controls in linear sRGB in a floating-point texture.
