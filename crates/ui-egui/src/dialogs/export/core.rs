@@ -632,13 +632,32 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
             );
         });
     });
-    // `{album}` outside an album view expands to nothing: say so rather than write there silently
-    if let Some(warning) = lightcraft_engine::export::subfolder_album_warning(&app.session, opts, None, 0) {
-        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(&warning)).color(t.caution)).wrap());
-    }
+    export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
     export_apple_photos_rows(ui, t, opts);
+}
+
+/// Export dialog: `{album}` outside an album view expands to nothing, so say so rather than write there silently.
+/// The row is always as tall as the longest warning, so the rows below don't move while the subfolder is typed.
+fn export_subfolder_warning_row(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &ExportOptions) {
+    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, opts, None, 0);
+    let warning = warning.as_deref().map(crate::i18n::tr).unwrap_or_default();
+    let width = ui.available_width();
+    let font = egui::FontSelection::Default.resolve(ui.style());
+    let tallest = lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS
+        .iter()
+        .map(|w| ui.painter().layout(crate::i18n::tr(w).to_string(), font.clone(), t.caution, width).size().y)
+        .fold(0.0, f32::max);
+    ui.allocate_ui(egui::vec2(width, tallest), |ui| {
+        ui.set_min_height(tallest);
+        // an empty label takes no clicks: it would be an unnamed control to a screen reader
+        let label = egui::Label::new(egui::RichText::new(warning).color(t.caution)).wrap().selectable(!warning.is_empty());
+        let shown = ui.add(label);
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::announce_live(&shown);
+        }
+    });
 }
 
 /// Export dialog, after export: Apple Photos imports the files written (macOS only).

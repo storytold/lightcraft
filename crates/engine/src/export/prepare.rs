@@ -92,21 +92,34 @@ fn export_album_name(session: &crate::Session) -> Option<String> {
     }
 }
 
-/// The library isn't showing an album, and `{album}` is the whole subfolder, exported to a chosen folder.
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}` (`{album}`,
+/// `../{album}`, `{album}/{album}`), exported to a chosen folder.
 /// Each of these warnings is also the UI's translation key.
 pub const SUBFOLDER_NO_ALBUM_TO_FOLDER: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
-/// The library isn't showing an album, and `{album}` is the whole subfolder, exported next to each original.
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}`, exported next to each
+/// original.
 pub const SUBFOLDER_NO_ALBUM_TO_ORIGINALS: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Open the album, then export.";
-/// The library isn't showing an album, and the subfolder has other parts (`deliveries/{album}`).
+/// The library isn't showing an album, and other parts of the subfolder remain without `{album}`
+/// (`deliveries/{album}`).
 pub const SUBFOLDER_NO_ALBUM_PART: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
-/// The shown album's name has nothing usable in a folder name, and `{album}` is the whole subfolder, exported to a
-/// chosen folder.
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported to a chosen folder.
 pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the files go straight into the export folder. Rename the album, then export.";
-/// The shown album's name has nothing usable in a folder name, and `{album}` is the whole subfolder, exported next
-/// to each original.
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported next to each original.
 pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Rename the album, then export.";
-/// The shown album's name has nothing usable in a folder name, and the subfolder has other parts.
+/// The shown album's name has nothing usable in a folder name, and other parts of the subfolder remain.
 pub const SUBFOLDER_ALBUM_NAME_EMPTY_PART: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Rename the album, then export.";
+/// Every warning [`subfolder_album_warning`] can give: the UI's translation keys, and what the Export dialog sizes
+/// the warning's row for.
+pub const SUBFOLDER_ALBUM_WARNINGS: &[&str] = &[
+    SUBFOLDER_NO_ALBUM_TO_FOLDER,
+    SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+    SUBFOLDER_NO_ALBUM_PART,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+    SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+];
 
 /// Why `{album}` in `o.subfolder` expands to nothing, and where the files go then; `None` when the template has no
 /// `{album}` or it expands to a name.

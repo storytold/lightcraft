@@ -489,6 +489,42 @@ mod tests {
         assert!(toast.contains(&warning), "{toast}");
     }
 
+    /// Without a background writer (the web) Export with Preset runs here, and what it says afterwards keeps the
+    /// `{album}` warning. Nothing is written: the writer only records the paths.
+    #[test]
+    fn a_foreground_preset_export_still_says_the_album_subfolder_is_empty() {
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths = written.clone();
+        let services = crate::Services {
+            write: Some(Box::new(move |path: &str, _: &[u8]| {
+                paths.lock().unwrap().push(path.to_string());
+                Ok(())
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let demo = lightcraft_engine::Session::with_demo();
+        let id = demo.active().unwrap();
+        let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (96, 64);
+        let mut session = lightcraft_engine::Session::new();
+        session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        let mut app = LightcraftApp::new(session, services);
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("lc-album-warning-here-{}", std::process::id()));
+        let preset = json!({"subfolder": "{album}", "longEdge": 32, "format": "png"});
+        app.session.execute("export.savePreset", &json!({"name": "Album folders", "params": preset})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Album folders", "dir": dir.to_string_lossy(), "background": true})).unwrap();
+        assert!(r.get("background").is_none(), "ran here: {r}");
+        let warning = r["warning"].as_str().expect("the export says it").to_string();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r));
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
+        assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's
     /// warning, an error with what to do, a cancelled export.
     #[test]
