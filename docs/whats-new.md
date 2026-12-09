@@ -9,6 +9,12 @@
 
 ## Unreleased
 
+### Alt-drag on a Color Mixer slider shows which colours it affects
+- Hold **Alt** (Option on a Mac) while dragging a Color Mixer **Hue**, **Saturation** or **Luminance** slider, and the
+  photo shows the colours that band covers, with everything else in grey, as in Lightroom. The colours are
+  those in the photo before the band's own edit, so the range stays put while you drag, and it follows how the mixer
+  weights each colour. Release Alt for the edited photo again. The B&W mix sliders have no such preview (issue #3397).
+
 ### Synchronize Folder after resizing or removing a face box
 - Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
   older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
