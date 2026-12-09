@@ -310,10 +310,14 @@ impl Tree<'_> {
         }
     }
 
-    /// The checkbox selecting `inside` (ticked when all of it is selected): `Some(ticked)` when clicked.
-    fn checkbox(&self, ui: &mut egui::Ui, widget: String, inside: &[u64]) -> Option<bool> {
+    /// The checkbox selecting `inside` (ticked when all of it is selected), named after the row's
+    /// `name` for screen readers: `Some(ticked)` when clicked.
+    fn checkbox(&self, ui: &mut egui::Ui, widget: String, name: &str, inside: &[u64]) -> Option<bool> {
         let mut all = !inside.is_empty() && inside.iter().all(|id| self.selected.contains(id));
         let cb = ui.add_enabled(!inside.is_empty(), egui::Checkbox::without_text(&mut all));
+        cb.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, cb.enabled(), all, crate::i18n::tr_format!("Select the photos in “{name}”", name = name))
+        });
         crate::widgets::register(ui, widget, cb.rect);
         cb.changed().then_some(all)
     }
@@ -341,7 +345,7 @@ impl Tree<'_> {
             if toggle.clicked() {
                 *ask = Some(Ask::Folder(f.id, "open", json!(!f.open)));
             }
-            if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), inside) {
+            if let Some(all) = self.checkbox(ui, format!("map:folder:check:{}", f.id), &f.name, inside) {
                 *ask = Some(Ask::Folder(f.id, if all { "select" } else { "deselect" }, Value::Null));
             }
             let (icon, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
@@ -406,7 +410,7 @@ impl Tree<'_> {
         ui.horizontal(|ui| {
             // (past a folder's disclosure button, so the checkboxes of a level line up)
             ui.add_space(6.0 + INDENT * depth as f32 + 16.0 + ui.spacing().item_spacing.x);
-            if let Some(all) = self.checkbox(ui, format!("map:location:check:{}", l.id), inside) {
+            if let Some(all) = self.checkbox(ui, format!("map:location:check:{}", l.id), &l.name, inside) {
                 *ask = Some(Ask::Location(l.id, if all { "select" } else { "deselect" }, Value::Null));
             }
             if let Some((id, text)) = m.renaming.as_mut()
@@ -918,4 +922,45 @@ pub fn state(app: &LightcraftApp) -> Value {
             .map(|l| json!({"id": l.id, "x": l.at.x, "y": l.at.y, "radiusPx": l.radius_px, "active": l.active}))
             .collect::<Vec<_>>()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A screen reader tells the rows' checkboxes apart by the folder or location they select.
+    #[test]
+    fn row_checkboxes_are_named_after_their_row() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let folders = [LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true }];
+        let locations = [SavedLocation { id: 2, name: "Home".into(), lat: 1.0, lon: 1.0, radius: 100.0, private: false, folder: Some(1) }];
+        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, vec![7])]));
+        let selected = HashSet::new();
+        let t = Tokens::get(&ctx);
+        let tree = Tree {
+            locations: &locations,
+            folders: &folders,
+            held: &held,
+            held_folders: &held_folders,
+            selected: &selected,
+            t: &t,
+            carrying: false,
+            nav: RefCell::new(Vec::new()),
+            key: Cell::new(None),
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tree.level(ui, &mut MapUi::default(), None, 0, &mut None));
+        out.textures_delta.clear();
+        let names: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| &u.nodes)
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox)
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect();
+        for row in ["Trips", "Home"] {
+            assert!(names.iter().any(|n| n.contains(row)), "{row} in {names:?}");
+        }
+    }
 }

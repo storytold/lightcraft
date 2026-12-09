@@ -261,6 +261,9 @@ fn a_locations_file_that_cant_be_read_is_never_overwritten() {
     let e = s.execute("map.location.add", &json!({"name": "Home", "lat": 1.0, "lon": 1.0})).unwrap_err();
     assert!(e.to_string().contains("reopen the library"), "{e}");
     assert!(listed(&mut s).is_empty(), "nothing lives only in memory");
+    let e = s.execute("map.folder.add", &json!({"name": "Trips"})).unwrap_err();
+    assert!(e.to_string().contains("reopen the library"), "{e}");
+    assert!(folders(&mut s).is_empty(), "no folder lives only in memory");
     assert!(dir.join("locations.json").is_dir(), "never overwritten");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);

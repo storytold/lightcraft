@@ -498,6 +498,7 @@ fn folder_saved(s: &mut Session, f: &LocationFolder) -> Value {
 
 fn folder_add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.folder.add";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "`name` is the folder's name (text)"))?;
     let parent = opt_folder(C, p, "parent")?.flatten();
     let f = s.map.locations.add_folder(name, parent).map_err(|e| bad(C, e))?;
@@ -506,6 +507,7 @@ fn folder_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn folder_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.folder.update";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let id = folder_id(C, s, p)?;
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
@@ -519,6 +521,7 @@ fn folder_update(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn folder_remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "map.folder.remove";
+    s.locations_writable().map_err(|e| bad(C, e.to_string()))?;
     let id = folder_id(C, s, p)?;
     let gone = s.map.locations.remove_folder(id).ok_or_else(|| bad(C, format!("no location folder {id}")))?;
     let mut v = json!({"removed": gone.id, "name": gone.name, "movedTo": gone.parent});
