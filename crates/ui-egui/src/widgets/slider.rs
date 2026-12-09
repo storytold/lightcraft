@@ -309,6 +309,7 @@ fn publish(
                     max: spec.max,
                     value: row.value,
                     rect: target.intersect(ui.clip_rect()),
+                    track_y: thumb.map_or(target.center().y, |hit| hit.bounds.center().y),
                     enabled: row.enabled && ui.is_enabled(),
                 },
             );
