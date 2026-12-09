@@ -1249,7 +1249,7 @@ impl Session {
         // Compare actual HDR leaves even when persisted defaults omit the whole HDR object.
         old_json["hdr"] = serde_json::json!(old.hdr);
         new_json["hdr"] = serde_json::json!(new.hdr);
-        // Lens Blur is compared as stored, its defaults left out, as before copying stated them (issue #5190)
+        // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };

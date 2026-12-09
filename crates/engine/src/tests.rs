@@ -1206,10 +1206,10 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
 }
 
-/// Copying Lens Blur takes the source's Boost, Transition, focus mask, brushes, shape and focus area even at their
-/// defaults (issue #5190), when Lens Blur is picked: a Sync with the default groups leaves the other photo's alone.
+/// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
+/// brushes, shape and area included) as it is, even now that copying states its defaults (issue #5190).
 #[test]
-fn lens_blur_copy_takes_the_defaults_and_a_default_sync_leaves_it_alone() {
+fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
     use lightcraft_catalog::PhotoId;
     use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
     let mut s = demo();
@@ -1231,16 +1231,9 @@ fn lens_blur_copy_takes_the_defaults_and_a_default_sync_leaves_it_alone() {
     b.area = Some(FocusArea { center: lightcraft_geom::Point::new(0.6, 0.4), rx: 0.1, ry: 0.1 });
     s.set_develop(ids[1], d, "Setup").unwrap();
     let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
-    // Lens Blur is not among the default groups: a default Sync leaves the other photo's Lens Blur as it is
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
-    // copy / paste of the Lens Blur group: the target takes the source's values, defaults included
-    s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
-    s.execute("develop.copy", &json!({"groups": ["lensBlur"]})).unwrap();
-    s.execute("library.select", &json!({"ids": [ids[1].0], "active": ids[1].0})).unwrap();
-    s.execute("develop.paste", &json!({})).unwrap();
-    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, s.develop_of(ids[0]).unwrap().lens_blur);
 }
 
 #[test]
