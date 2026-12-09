@@ -110,8 +110,8 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
 }
 
 /// A read-only render (`photo.vectorscope`) of a raw whose as-shot white the catalog has wrong changes nothing and
-/// keeps no source, so the next ordinary render decodes the file again and learns it; once the catalog is right, a
-/// read keeps the source it decoded.
+/// keeps no source, so the next ordinary render chooses to decode the file again and learns it; once the catalog is
+/// right, a read keeps the source it decoded and the next render reuses it.
 #[test]
 fn a_read_leaves_the_as_shot_white_to_the_next_render() {
     let mut s = crate::Session::new();
@@ -123,34 +123,29 @@ fn a_read_leaves_the_as_shot_white_to_the_next_render() {
     p.develop = Arc::new(lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     let decoded = SourceInfo { raw: true, as_shot_temp: 4986.0, as_shot_tint: -2.0, ..Default::default() };
+    // each render picks its own source; a file it chose to decode is read through a stand-in decoder
     let render = |s: &mut crate::Session| {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         let info = decoded.clone();
-        job.source = SourceRef::File {
-            path: "/photos/DSC00002.ARW".into(),
-            max_edge: 64,
-            loader: Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), info.clone())))),
-            fallback: None,
-            denoise: None,
-            camera_profile: None,
-            outliers: false,
-            reduced: None,
+        let SourceRef::File { loader, .. } = &mut job.source else {
+            return (false, job.run());
         };
-        job.run()
+        *loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), info.clone()))));
+        (true, job.run())
     };
-    let kept = |s: &crate::Session, r: &crate::media::RenderResult| s.media.has_source(id, r.level);
-    let read = render(&mut s);
+    let (decoded_first, read) = render(&mut s);
+    assert!(decoded_first, "the read decodes the file");
     s.cache_source_read_only(&read);
     assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)), "a read writes nothing");
-    assert!(!kept(&s, &read), "and keeps no source the catalog could still learn from");
-    let shown = render(&mut s);
-    assert!(shown.loaded.is_some(), "the next render decodes the file");
+    let (decoded_again, shown) = render(&mut s);
+    assert!(decoded_again, "the next render finds no kept source and decodes the file");
     s.accept(&shown);
     assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((4986.0, -2.0)), "and learns the as-shot white");
     s.media.clear_sources();
-    let again = render(&mut s);
+    let (_, again) = render(&mut s);
     s.cache_source_read_only(&again);
-    assert!(kept(&s, &again), "with nothing left to learn, a read keeps its source");
+    let (decoded_again, _) = render(&mut s);
+    assert!(!decoded_again, "with nothing left to learn, a read keeps its source and the next render reuses it");
 }
 
 /// Issue #730: an ILCE-7M3 ARW from an older catalog (white balance relative to the as-shot look, 6500 / 0 as
