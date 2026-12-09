@@ -154,6 +154,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         let params = with_answer(&p.params, p.key, p.kind, &paths);
         match app.run(&p.command, params) {
             Ok(r) => {
+                if p.command == "photo.moveToFolder" {
+                    // as when the dialog answers at once: the photos that left the view leave the selection
+                    crate::panels::left::keep_selection_visible(app);
+                }
                 if let Some(text) = answered_message(&p.command, &r) {
                     app.toast(ctx, text);
                 }
@@ -168,8 +172,16 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
         "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "photo.moveToFolder" => {
+            Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
+        }
         _ => None,
     }
+}
+
+/// The last part of the folder path `path`, as a toast names it.
+pub fn folder_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().to_string())
 }
 
 #[cfg(test)]
