@@ -143,7 +143,8 @@ fn filter_hides(app: &mut LightcraftApp, ctx: &egui::Context) -> String {
     } else {
         crate::i18n::tr("This photo isn't shown in its folder.")
     };
-    app.toast(ctx, said);
+    // a reason and what to do about it: kept up long enough to read
+    app.toast_error(ctx, said);
     if filtered { "the filter hides this photo in its folder" } else { "this photo isn't shown in its folder" }.into()
 }
 
