@@ -57,3 +57,16 @@ fn the_grid_is_opt_in_and_bad_parameters_are_refused() {
         assert!(s.execute("photo.vectorscope", &bad).is_err(), "{bad}");
     }
 }
+
+/// A read keeps the file it decoded for the next render, as a render for the screen does.
+#[test]
+fn the_decoded_photo_is_kept_for_the_next_render() {
+    use crate::media::SourceLevel;
+    let mut s = demo();
+    let id = s.active().expect("a photo");
+    s.media.clear_sources();
+    let kept = |s: &crate::Session| [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full].into_iter().any(|l| s.media.has_source(id, l));
+    assert!(!kept(&s));
+    s.execute("photo.vectorscope", &json!({"size": 128})).unwrap();
+    assert!(kept(&s), "the decoded source is cached");
+}

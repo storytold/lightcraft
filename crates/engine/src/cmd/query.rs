@@ -105,10 +105,12 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`cells` must be true or false"))?,
     };
-    // (run here, not through `render_now`, which also records what the decode learned in the
-    // catalog: a read changes nothing)
+    // (not through `render_now`, which also records what the decode learned in the catalog: a
+    // read keeps the decoded file for the next render and changes nothing)
     let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(CMD, "no such photo"))?;
-    let rendered = job.run().rendered.map_err(|e| bad(CMD, e))?;
+    let result = job.run();
+    s.cache_source(&result);
+    let rendered = result.rendered.map_err(|e| bad(CMD, e))?;
     let scope = Vectorscope::of_srgb8(&rendered.image);
     let mut out = json!({
         "total": scope.total,

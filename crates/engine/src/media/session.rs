@@ -587,20 +587,27 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        if let Some(src) = &r.loaded
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key))
-        {
-            if let Some(twin) = &src.denoised {
-                self.denoise_note_product(&twin.product_key);
-            }
-            if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-                return;
-            }
-            if let Some(info) = &src.info {
-                self.learn_as_shot_wb(r.photo, info);
-            }
-            self.media.insert_source(r.photo, r.level, src.clone());
+        if let Some(info) = self.cache_source(r) {
+            self.learn_as_shot_wb(r.photo, info);
         }
+    }
+
+    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise), and
+    /// nothing else: the catalog is left as it is, for a read-only query. What the decode learnt about the file, for
+    /// [`Self::accept`] to correct the catalog with.
+    pub fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+        let src = r.loaded.as_ref()?;
+        if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
+            return None;
+        }
+        if let Some(twin) = &src.denoised {
+            self.denoise_note_product(&twin.product_key);
+        }
+        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
+            return None;
+        }
+        self.media.insert_source(r.photo, r.level, src.clone());
+        src.info.as_ref()
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
