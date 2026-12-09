@@ -2074,6 +2074,21 @@ mod tests {
         assert_eq!(p.meta.title, "Dune & sky", "fields the sidecar doesn't state are kept");
     }
 
+    /// A reject read from another app's `xmp:Rating="-1"` is written back as -1, so the photo is
+    /// still rejected in that app after LightCraft saves the sidecar; a rated reject keeps its stars.
+    #[test]
+    fn a_reject_is_written_as_rating_minus_one() {
+        let mut p = photo();
+        (p.rating, p.flag) = (0, Flag::Reject);
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(-1), "{x}");
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)));
+        p.rating = 3;
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(lightcraft_meta::parse_xmp(&x).unwrap().metadata.rating, Some(3), "{x}");
+    }
+
     #[test]
     fn op_photo_collection() {
         let mut v = Vec::new();
