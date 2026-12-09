@@ -297,6 +297,22 @@ fn publish(
                 hint(ui, element.id, rect, row.enabled.then_some(reset_hint.as_str()));
             }
         }
+        // The iOS host overlays a transparent UIKit slider on Exposure's native track.
+        // The egui control remains responsible for layout and the visible track; Swift owns touch tracking.
+        if prefix == "slider" && spec.id == "light.exposure" {
+            super::register_native_slider(
+                ctx,
+                super::NativeSlider {
+                    id: spec.id.to_owned(),
+                    label: name.clone(),
+                    min: spec.min,
+                    max: spec.max,
+                    value: row.value,
+                    rect: target.intersect(ui.clip_rect()),
+                    enabled: row.enabled && ui.is_enabled(),
+                },
+            );
+        }
         super::register_response(format!("{prefix}:{}", spec.id), target, &response);
         // `sliderField:` is the editor: it is there while a value is being typed, as the old field was
         if prefix == "sliderValue" && focus.is_some_and(|focus| focus.stop.text) && !giving_back {
