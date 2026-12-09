@@ -394,14 +394,18 @@ fn show_original_does_not_light_the_before_after_button() {
 /// before settings stand in for it. A thumbnail rendered from the photo as it is stands in while its settings are its
 /// before settings. An edited photo gets no stand-in, so switching photos with Before on no longer flashes the edits
 /// first, and neither does a thumbnail kept from an older state of the photo once its settings match the before
-/// settings again (Before set to the edited state, or the edit taken back). The After view keeps its stand-ins.
+/// settings again (Before set to the edited state, or the edit taken back). The After view keeps its stand-ins. Each
+/// case runs twice: edited in the grid, which asks for the new thumbnail at once, and in the loupe with the filmstrip
+/// hidden, where nothing asks for it again and only the photo the thumbnail was rendered from tells its pixels are older.
 #[test]
 fn the_before_view_stands_in_only_pixels_of_its_settings() {
     let set = |h: &mut Headless, command: &str, params: serde_json::Value| {
         assert_eq!(h.request("engine.execute", json!({"command": command, "params": params}), T)["ok"], true, "{command}");
     };
     let exposure = json!({"control": "light.exposure", "value": 1.5});
-    for case in ["unedited", "edited", "Before set to the edited state", "edit taken back"] {
+    let cases = ["unedited", "edited", "Before set to the edited state", "edit taken back"];
+    for (case, in_loupe) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let at = if in_loupe { format!("{case}, in the loupe") } else { case.to_string() };
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
         let id = h.app.session.visible_cloned()[2];
@@ -414,10 +418,16 @@ fn the_before_view_stands_in_only_pixels_of_its_settings() {
         h.app.ui.view = ViewMode::PhotoGrid;
         assert!(
             h.step_until(SETTLE, |h| h.app.session.catalog.photo(id).is_some_and(|p| h.app.renderer.thumb_of_current(p).is_some())),
-            "{case}: the thumbnail of the photo as it is"
+            "{at}: the thumbnail of the photo as it is"
         );
         // every render is held back from here on: the thumbnail stays as it was
         h.app.renderer.set_offload(Box::new(RenderGate::new(std::rc::Rc::new(std::cell::Cell::new(false)))));
+        if in_loupe {
+            // nothing on screen asks for the thumbnail again: its remembered job stays the one of its pixels
+            h.app.ui.filmstrip = false;
+            h.app.ui.view = ViewMode::Detail;
+            h.step();
+        }
         match case {
             "edited" => set(&mut h, "develop.set", exposure.clone()),
             "Before set to the edited state" => {
@@ -429,23 +439,23 @@ fn the_before_view_stands_in_only_pixels_of_its_settings() {
         }
         let ph = h.app.session.catalog.photo(id).unwrap().clone();
         let matches_before = *ph.develop == h.app.session.before_settings(&ph);
-        assert_eq!(matches_before, case != "edited", "{case}: the photo's settings against its before settings");
-        assert!(h.app.renderer.thumb(id).is_some(), "{case}: a thumbnail is there that could stand in");
+        assert_eq!(matches_before, case != "edited", "{at}: the photo's settings against its before settings");
+        assert!(h.app.renderer.thumb(id).is_some(), "{at}: a thumbnail is there that could stand in");
         h.app.ui.view = ViewMode::Detail;
         h.app.ui.before_after = BeforeAfter::Original;
         for _ in 0..5 {
             h.step();
         }
-        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{case}: no Before render of the photo yet");
+        assert!(h.app.renderer.textures.get(&Slot::Before).is_none_or(|t| t.photo != id), "{at}: no Before render of the photo yet");
         let shown = h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1);
         if case == "unedited" {
-            assert!(shown.is_some_and(|s| s != "none"), "{case}: a stand-in shows for Before, got {shown:?}");
+            assert!(shown.is_some_and(|s| s != "none"), "{at}: a stand-in shows for Before, got {shown:?}");
         } else {
-            assert_eq!(shown, Some("none"), "{case}: no stand-in for Before");
+            assert_eq!(shown, Some("none"), "{at}: no stand-in for Before");
         }
         h.app.ui.before_after = BeforeAfter::Off;
         h.step();
-        assert_ne!(h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1), Some("none"), "{case}: the After view keeps a stand-in");
+        assert_ne!(h.app.loupe_shown.filter(|s| s.0 == id).map(|s| s.1), Some("none"), "{at}: the After view keeps a stand-in");
     }
 }
 
