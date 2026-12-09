@@ -179,7 +179,7 @@ pub(super) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, settings: &Dev
         });
     }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        for event in &shown.out.events {
+        for event in &shown.events {
             // Disabling a running control cancels its SDK gesture; that cancellation must
             // still close the existing engine transaction, while disabled edits never run.
             if enabled && ui.is_enabled() || matches!(event, EditEvent::Cancel { .. }) {

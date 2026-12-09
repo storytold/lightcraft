@@ -9,6 +9,37 @@
 
 ## Unreleased
 
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
+  the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
+  folder opens, as before; when the selected photos are in several folders, a message says how many of them that
+  folder doesn't show.
+- The window no longer freezes while the file manager starts or stays open: Show in File Manager, Help ▸ Open Log
+  Folder and **Show in File Manager** on a sidebar folder now run in the background. A sidebar folder now opens itself,
+  not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
+  after that is not reported (issue #4652, #4658).
+
+### Setting for how face regions in files are drawn
+- Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
+  the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
+  size, so the faces landed beside the people on rotated photos. Choose "The photo as stored, before it is turned"
+  to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
+  imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
+
+### Export warns when {album} has no album
+- A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
+  nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
+  Same folder as original photo, into each original's folder); with other parts (`deliveries/{album}`) the rest of the
+  subfolder still applies. The Export dialog now says so under the field, Export with Previous and Export with Preset
+  say so when the export ends, and `app.export` returns a `warning` (issue #5182).
+
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
@@ -53,6 +84,19 @@
   other photos whose camera JPEG can't be followed do: a partial look when it fits, else the camera's measured colour,
   or a neutral starting colour for a camera without one. The ILCE-7M3 frames that showed it now render smooth, though
   darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
+
+### Lens profiles are no longer looked up again at every start
+- Opening a library ran "Looking up lens profiles" over the same raws every time, reading every file again (minutes
+  on a large library on a network share), for photos it had already looked up (issue #3767). The quick check that
+  picks the photos only asks whether the lens database knows the lens by name, while the lookup itself is stricter:
+  a Nikon DSLR raw names only its lens's range ("50.0 mm f/1.8"), which matches some maker's profile by name, but its
+  file gets only a profile named exactly by that range. Such a photo found nothing and was picked again at the next
+  start. A lookup that found nothing is now remembered with the database it used, so the photo is read again only
+  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
+  for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
+  Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
+  library, older versions refuse it, as with every format change.
 
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and

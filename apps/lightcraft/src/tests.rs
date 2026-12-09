@@ -707,6 +707,104 @@ fn windows_links_open_in_the_browser() {
     assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
 }
 
+/// A scratch directory this test owns: created exclusively under a name no other test or earlier run has used,
+/// and removed when dropped, so a failed assertion leaves no handshake files behind.
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                // only a name collision is retried; an unwritable or full temp directory fails the test at once
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create the scratch directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The desktop `open_url` handler starts the link opener and leaves it to run: it returns while the opener still
+/// waits (an `xdg-open` that stays attached to the browser froze the window; review of #3694), hands the opener the
+/// link, and refuses a link that is not `https://` without starting anything. An opener that can't start is an error.
+#[test]
+#[cfg(unix)]
+fn a_link_opener_is_not_waited_for() {
+    use crate::platform::{launch, open_url_with};
+    let dir = Scratch::new();
+    let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
+    let url = "https://github.com/storytold/lightcraft";
+    // a fake opener that records the link it was given, then waits at a gate this test opens only after the
+    // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
+    // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
+    let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
+    let fake = move |link: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf %s "$3" > "$2"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; : > "$4""#)
+            .arg("opener")
+            .arg(&g)
+            .arg(&se)
+            .arg(link)
+            .arg(&pa);
+        c
+    };
+    // a refused link starts no opener
+    let built = std::cell::Cell::new(false);
+    for refused in ["http://example.com", "file:///etc/passwd"] {
+        let r = open_url_with(refused, |_| {
+            built.set(true);
+            std::process::Command::new("true")
+        });
+        assert!(r.is_err(), "{refused} is refused");
+    }
+    assert!(!built.get(), "an opener was built for a refused link");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_url_with(url, fake));
+    });
+    // (a watchdog, not a timing check: an opener that was waited for never returns at all)
+    let returned = rx.recv_timeout(std::time::Duration::from_secs(120));
+    let still_gated = !passed.exists();
+    std::fs::write(&gate, b"").unwrap();
+    assert_eq!(returned, Ok(Ok(())), "the handler returned while its opener still waited at the gate");
+    assert!(still_gated, "the opener had not got past its gate when the handler returned");
+    // and the opener was left running: it gets through the gate afterwards
+    for _ in 0..2400 {
+        if passed.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(passed.exists(), "the opener kept running after the handler returned");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), url, "the opener was given the link");
+    let missing = launch(std::process::Command::new("lc-no-such-opener"));
+    assert!(missing.as_ref().is_err_and(|e| e.starts_with("lc-no-such-opener: ")), "{missing:?}");
+}
+
+/// The desktop `open_url` service is the system's browser command started by `launch`: an `https://` link only,
+/// handed to the browser command as its last argument.
+#[test]
+fn open_url_hands_https_links_to_the_browser_command() {
+    assert!(crate::platform::open_url("http://example.com").is_err(), "only https links");
+    assert!(crate::platform::open_url("file:///etc/passwd").is_err());
+    let url = "https://github.com/storytold/lightcraft";
+    let c = crate::platform::open_url_command(url);
+    assert_eq!(c.get_args().last().map(|a| a.to_string_lossy().to_string()), Some(url.to_string()));
+}
+
 /// Issue #272: Explorer gets the file to select quoted after `/select,`, with backslashes and
 /// without the verbatim prefix, even when the path has spaces (else it opens Documents).
 #[test]
@@ -722,6 +820,254 @@ fn explorer_select_quotes_the_path() {
     assert_eq!(c.get_program(), "explorer");
     let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
     assert_eq!(args, [r#"/select,"C:\My Photos\a.jpg""#]);
+}
+
+/// A native absolute path under the temp dir that nothing creates: `/photos/...` is rooted but
+/// not absolute on Windows, where the helpers would prepend the current drive. The temp dir is
+/// taken as UTF-8 (lossy) because the tests pass these paths on as `String`s; the native-byte
+/// case is covered by `file_uri_keeps_non_utf8_bytes_of_the_base_directory`.
+fn reveal_fixture(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::temp_dir().to_string_lossy().into_owned()).join(name)
+}
+
+/// Issue #4652: reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file manager
+/// selects the file instead of opening its folder. The exact spelling is POSIX.
+#[cfg(unix)]
+#[test]
+fn file_uris_encode_for_show_items() {
+    assert_eq!(file_uri("/photos/IMG_0001.CR3"), "file:///photos/IMG_0001.CR3");
+    assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
+    assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
+    assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+}
+
+/// Platform-neutral part of the URI contract: a native absolute path stays a `file://` URI whose
+/// reserved bytes are percent-encoded, so no space, `#` or non-ASCII byte reaches D-Bus raw.
+#[test]
+fn file_uris_escape_reserved_bytes_for_native_paths() {
+    let path = reveal_fixture("lc-uri-fixture").join("My Photos").join("a#b café.jpg");
+    let uri = file_uri(&path);
+    assert!(uri.starts_with("file://"), "got {uri}");
+    assert!(uri.ends_with("a%23b%20caf%C3%A9.jpg"), "got {uri}");
+    assert!(uri.contains("My%20Photos"), "got {uri}");
+    assert!(uri.is_ascii() && !uri.contains(' ') && !uri.contains('#'), "got {uri}");
+}
+
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). A missing file still resolves (no
+/// `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(!uri.starts_with("file://settings"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.len() > "file://settings/logs/lightcraft.log".len(), "the working directory must be prepended, got {uri}");
+    assert!(uri.ends_with("lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(!missing.starts_with("file://nowhere"), "missing file must still resolve, got {missing}");
+    assert!(missing.contains("nowhere-lightcraft-relative"), "got {missing}");
+    assert!(missing.ends_with("a%20b.jpg"), "got {missing}");
+    #[cfg(unix)]
+    {
+        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/lightcraft.log"), "got {uri}");
+        assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+    }
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    let resolved = |dir: &std::path::Path| dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative");
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+}
+
+/// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
+/// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
+/// would otherwise cost two reply timeouts on one UI command).
+#[test]
+fn batch_reveal_falls_back_without_a_second_show_items() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::{Cell, RefCell};
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let folder = reveal_fixture("nowhere-lightcraft-batch");
+    let paths = [folder.join("a.jpg"), folder.join("b.jpg")].map(|p| p.to_string_lossy().to_string());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All), "the one folder holds every file");
+    assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
+    assert_eq!(opened.borrow().as_slice(), [folder]);
+}
+
+/// Issue #4652: several files are selected with one `ShowItems` call carrying every file's URI,
+/// and no folder opens.
+#[test]
+fn batch_reveal_selects_every_file_in_one_show_items_call() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let paths = [reveal_fixture("nowhere-lightcraft-many-a").join("a.jpg"), reveal_fixture("nowhere-lightcraft-many-b").join("b.jpg")]
+        .map(|p| p.to_string_lossy().to_string());
+    let calls = RefCell::new(Vec::new());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |uris: &[String]| {
+            calls.borrow_mut().push(uris.to_vec());
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+    assert_eq!(calls.borrow().as_slice(), [paths.iter().map(platform::file_uri).collect::<Vec<_>>()]);
+    assert!(opened.borrow().is_empty());
+}
+
+/// Review on #5137: when `ShowItems` fails for files in two folders, only the first file's folder
+/// opens and the result says one file is not shown, instead of plain success.
+#[test]
+fn batch_fallback_reports_the_files_in_other_folders() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let first = reveal_fixture("nowhere-lightcraft-split-a");
+    let other = reveal_fixture("nowhere-lightcraft-split-b");
+    let paths = [first.join("a.jpg"), other.join("b.jpg"), first.join("c.jpg")].map(|p| p.to_string_lossy().to_string());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("no service".to_string()),
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&first), "one window, on the first file's folder");
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::OneFolder { folder: first.to_string_lossy().into_owned(), missed: 1 }));
+    // an opener that fails is the error, not a partial success
+    let failed = reveal_files_with(&paths, |_: &[String]| Err("no service".to_string()), |_: &std::path::Path| Err("no opener".to_string()));
+    assert_eq!(failed, Err("no opener".to_string()));
+}
+
+/// A single file through the multi-file entry point: one `ShowItems` call with its URI, and when
+/// that fails its folder opens, which shows everything that was asked for.
+#[test]
+fn batch_reveal_of_one_file_selects_or_opens_its_folder() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::RefCell;
+    let file = reveal_fixture("nowhere-lightcraft-one").join("a b.jpg").to_string_lossy().to_string();
+    for selects in [true, false] {
+        let calls = RefCell::new(Vec::new());
+        let opened = RefCell::new(Vec::new());
+        let result = reveal_files_with(
+            std::slice::from_ref(&file),
+            |uris: &[String]| {
+                calls.borrow_mut().push(uris.to_vec());
+                if selects { Ok(()) } else { Err("no service".to_string()) }
+            },
+            |dir: &std::path::Path| {
+                opened.borrow_mut().push(dir.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+        assert_eq!(calls.borrow().as_slice(), [vec![platform::file_uri(&file)]]);
+        let expected: Vec<std::path::PathBuf> = if selects { Vec::new() } else { vec![parent_dir_for(&file)] };
+        assert_eq!(opened.borrow().as_slice(), expected.as_slice());
+    }
+}
+
+/// A non-UTF-8 base directory keeps its raw bytes in the URI (`%FF`), not U+FFFD.
+#[cfg(unix)]
+#[test]
+fn file_uri_keeps_non_utf8_bytes_of_the_base_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/lc-\xFF"));
+    let uri = platform::file_uri_in(std::path::Path::new("a b.jpg"), base);
+    assert_eq!(uri, "file:///tmp/lc-%FF/a%20b.jpg");
+}
+
+/// A bare file name's fallback folder is the current directory, not the empty string.
+#[test]
+fn parent_dir_for_a_bare_name_is_the_current_directory() {
+    assert_eq!(platform::parent_dir_for("a.jpg"), std::path::Path::new("."));
+}
+
+/// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+#[test]
+fn single_reveal_selects_or_falls_back_to_its_parent() {
+    use platform::{parent_dir_for, reveal_one_with};
+    use std::cell::{Cell, RefCell};
+    let file = reveal_fixture("nowhere-lightcraft-single").join("a.jpg").to_string_lossy().to_string();
+    // success: selected, no folder opened
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert!(opened.borrow().is_empty());
+    // failure: one attempt, then the parent opens
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&file)]);
 }
 
 #[test]
