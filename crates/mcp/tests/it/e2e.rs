@@ -146,6 +146,48 @@ fn import_render_export_real_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A render too large for one reply (a 4096 px PNG made an 18 MiB line, and the client stopped the
+/// server) comes back smaller, with a warning, and the file saved to `path` keeps the full size.
+#[test]
+fn a_render_too_large_for_one_reply_comes_back_smaller() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-mcp-e2e-large-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // noise does not compress, so its PNG render is larger than one reply carries
+    let img = lightcraft_raster::Rgba8::from_fn(2400, 1800, |x, y| {
+        let v = (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B);
+        let b = (v ^ (v >> 15)).wrapping_mul(0xC2B2_AE35).to_le_bytes();
+        [b[1], b[2], b[3], 255]
+    });
+    lightcraft_mcp::write_image(&dir.join("noise.png"), &img, 90).unwrap();
+    let out = dir.join("full.png");
+    let mut server = Server::new(Box::new(Headless::default()));
+    let replies = session(
+        &mut server,
+        &[
+            call(1, "import", json!({"paths": [dir.join("noise.png").to_string_lossy()]})),
+            call(2, "render_photo", json!({"size": 2400, "path": out.to_string_lossy()})),
+        ],
+    );
+    let r = &replies[1]["result"];
+    assert_eq!(r["isError"], false, "{}", replies[1].to_string().chars().take(400).collect::<String>());
+    let sc = &r["structuredContent"];
+    let file = std::fs::read(&out).unwrap();
+    let full = lightcraft_codecs::decode(&file, Default::default()).unwrap();
+    assert_eq!(
+        (sc["renderedWidth"].as_u64(), sc["renderedHeight"].as_u64()),
+        (Some(full.width as u64), Some(full.height as u64)),
+        "the file keeps the full render: {sc}"
+    );
+    assert!(sc["warning"].is_string(), "{sc}");
+    let data = r["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap()["data"].as_str().unwrap();
+    let inline = base64_decode(data).unwrap();
+    assert!(inline.len() < file.len(), "the image in the reply ({} bytes) is smaller than the file ({} bytes)", inline.len(), file.len());
+    let small = lightcraft_codecs::decode(&inline, Default::default()).unwrap();
+    assert_eq!((sc["width"].as_u64(), sc["height"].as_u64()), (Some(small.width as u64), Some(small.height as u64)), "{sc}");
+    assert!(small.width < full.width && small.height < full.height, "{sc}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A stand-in for the desktop app's control server: JSON lines over TCP, answered by a headless
 /// backend (the real app answers the same methods from its UI thread).
 fn fake_app() -> String {
