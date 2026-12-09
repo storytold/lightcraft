@@ -50,16 +50,10 @@ pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "
 /// Help ▸ What's New (docs/whats-new.md).
 pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
 
-/// A line of What's New as the dialog shows it, in the UI language. The notes are written like the
+/// A translated line of What's New with the symbols the dialog shows. The notes are written like the
 /// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
 /// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
 /// faces have, as +.
-pub(crate) fn whats_new_line(source: &str) -> String {
-    whats_new_glyphs(&crate::i18n::tr(source).replace('`', ""))
-}
-
-/// The symbol substitutions of [`whats_new_line`] alone, for text whose code ticks are read later
-/// (by [`plain_markdown`]) rather than stripped.
 pub(crate) fn whats_new_glyphs(text: &str) -> String {
     text.replace('▸', "→").replace('✕', "×").replace('＋', "+")
 }
