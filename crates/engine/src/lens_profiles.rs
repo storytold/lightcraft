@@ -301,14 +301,26 @@ fn camera_of<'a>(db: &'a LensDb, make: &str, camera: &str) -> Option<&'a lightcr
     db.find_camera(make, camera).or_else(|| camera.split_once(' ').and_then(|(mk, model)| db.find_camera(mk, model)))
 }
 
+/// The mounts whose lenses fit the camera `make` / `camera`, its own first ([`LensDb::mounts_fitting`]); `None` when
+/// the database doesn't know the camera or its mount.
+fn mounts_of<'a>(db: &'a LensDb, make: &str, camera: &str) -> Option<Vec<&'a str>> {
+    camera_of(db, make, camera).map(|c| c.mount.as_str()).filter(|m| !m.is_empty()).map(|m| db.mounts_fitting(m))
+}
+
+/// Whether the profile `l` is made for `mount`.
+fn made_for(l: &lightcraft_lensdb::Profile, mount: &str) -> bool {
+    l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(mount))
+}
+
 /// The profiles a photo taken with the camera `make` / `camera` can be given by hand (issue #1049), by
-/// [`display_name`], sorted, once each: the lenses for the camera's mount when the database knows the camera and has
-/// lenses for its mount, else every lens.
+/// [`display_name`], sorted, once each: the lenses that fit the camera's mount (its own, and the ones lensfun lists as
+/// compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and has
+/// lenses for them, else every lens.
 pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
-    let mount = camera_of(db, make, camera).map(|c| c.mount.clone()).filter(|m| !m.is_empty());
-    let fits = |l: &&lightcraft_lensdb::Profile| mount.as_ref().is_none_or(|m| l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(m)));
+    let mounts = mounts_of(db, make, camera);
+    let fits = |l: &&lightcraft_lensdb::Profile| mounts.as_ref().is_none_or(|ms| ms.iter().any(|m| made_for(l, m)));
     let mut names: Vec<String> = db.lenses.iter().filter(fits).filter_map(display_name).collect();
-    if names.is_empty() && mount.is_some() {
+    if names.is_empty() && mounts.is_some() {
         names = db.lenses.iter().filter_map(display_name).collect();
     }
     names.sort_by_key(|n| n.to_lowercase());
@@ -337,12 +349,15 @@ pub struct ChosenFor<'a> {
 pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedLens, String> {
     let ChosenFor { camera: (make, camera), focal, focal_35mm, aperture, size: (w, h), orientation } = *shot;
     let cam = camera_of(db, make, camera);
-    // the profile [`choices`] listed under this name: for the camera's mount when one fits, as the list is made
+    // the profile [`choices`] listed under this name: the one for the camera's own mount, else for a mount that fits
+    // it (in lensfun's order), else any
     let named = |l: &&lightcraft_lensdb::Profile| display_name(l).as_deref() == Some(name);
-    let mount = cam.map(|c| c.mount.as_str()).filter(|m| !m.is_empty());
-    let fits = |l: &&lightcraft_lensdb::Profile| mount.is_none_or(|m| l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(m)));
-    let lens =
-        db.lenses.iter().filter(named).find(fits).or_else(|| db.lenses.iter().find(named)).ok_or_else(|| format!("no lens profile named {name}"))?;
+    let mounts = mounts_of(db, make, camera).unwrap_or_default();
+    let lens = mounts
+        .iter()
+        .find_map(|m| db.lenses.iter().filter(named).find(|l| made_for(l, m)))
+        .or_else(|| db.lenses.iter().find(named))
+        .ok_or_else(|| format!("no lens profile named {name}"))?;
     let focal = match focal.filter(|f| f.is_finite() && *f > 0.0) {
         Some(f) => f,
         None => {

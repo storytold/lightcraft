@@ -71,6 +71,43 @@ fn a_chosen_profile_is_read_for_the_photos_focal_length() {
     assert!(chosen(&db, "Testcam 85mm", &shot(cam, Some(85.0), None)).unwrap_err().contains("no lens profile named"));
 }
 
+/// lensfun says which other mounts' lenses fit a body (`<mount><compat>`): an EF-S body is offered EF lenses and
+/// adapted M42 ones too, and a name both mounts have picks the body's own mount's calibration first.
+#[test]
+fn the_choice_includes_the_lenses_of_mounts_that_fit() {
+    let db = lightcraft_lensdb::LensDb::parse(
+        r#"<lensdatabase>
+  <mount><name>Canon EF-S</name><compat>Canon EF</compat><compat>M42</compat></mount>
+  <camera><maker>Canon</maker><model>Canon EOS 7D</model><mount>Canon EF-S</mount><cropfactor>1.6</cropfactor></camera>
+  <lens><maker>Canon</maker><model>Canon EF-S 18-55mm f/3.5-5.6</model><mount>Canon EF-S</mount><cropfactor>1.6</cropfactor>
+    <calibration><distortion model="poly3" focal="18" k1="-0.02" /></calibration></lens>
+  <lens><maker>Canon</maker><model>Canon EF 50mm f/1.8</model><mount>Canon EF</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="0.03" /></calibration></lens>
+  <lens><maker>Canon</maker><model>Canon EF 50mm f/1.8</model><mount>Canon EF-S</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+  <lens><maker>Canon</maker><model>Canon EF 135mm f/2L USM</model><mount>Canon EF</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="135" k1="0.01" /></calibration></lens>
+  <lens><maker>Zeiss</maker><model>Zeiss Tessar 50mm f/2.8</model><mount>M42</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+  <lens><maker>Sony</maker><model>Sony FE 50mm f/1.8</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        choices(&db, "Canon", "Canon EOS 7D"),
+        ["Canon EF 135mm f/2L USM", "Canon EF 50mm f/1.8", "Canon EF-S 18-55mm f/3.5-5.6", "Zeiss Tessar 50mm f/2.8"],
+        "its own mount's lenses, EF and adapted M42 lenses; not another system's"
+    );
+    let cam = ("Canon", "Canon EOS 7D");
+    for lens in ["Canon EF 135mm f/2L USM", "Zeiss Tessar 50mm f/2.8"] {
+        assert_eq!(chosen(&db, lens, &shot(cam, None, None)).unwrap().source, LensSource::Chosen, "{lens}");
+    }
+    // the EF-S calibration of the name (listed after the EF one) is the one an EF-S body gets
+    let own = lightcraft_lensdb::LensDb { lenses: db.lenses.iter().filter(|l| l.mounts == ["Canon EF-S"]).cloned().collect(), ..db.clone() };
+    let pick = |db: &lightcraft_lensdb::LensDb| chosen(db, "Canon EF 50mm f/1.8", &shot(cam, Some(50.0), None)).unwrap();
+    assert_eq!(pick(&db), pick(&own), "the body's own mount first");
+}
+
 /// The photo gets the chosen correction, its Lens field names it and the correction is switched on, for its virtual
 /// copies too, as one undo step.
 #[test]
