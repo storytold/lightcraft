@@ -425,7 +425,11 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
     // the windowing layer turns ⌘C / ⌘X / ⌘V (with any other modifiers held) and the keyboard's
     // Copy / Cut / Paste keys into these on Windows and Linux (macOS's menu bar takes them first);
     // without ⌘/Ctrl held they came from a key that is the plain command (Windows' ⇧Insert pastes)
-    let clipboard = if i.modifiers.command { i.modifiers } else { Modifiers::COMMAND };
+    // On macOS and iPadOS, egui may report the physical Command key in `mac_cmd`
+    // rather than the cross-platform `command` field. Treat either as the app's Cmd
+    // modifier; otherwise labels show Cmd+… but the corresponding shortcut never fires.
+    let has_command = i.modifiers.command || i.modifiers.mac_cmd;
+    let clipboard = if has_command { i.modifiers } else { Modifiers::COMMAND };
     i.events.iter().chain(extra).any(|e| {
         let (key, physical_key, modifiers) = match e {
             egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => (key, physical_key, modifiers),
@@ -436,8 +440,9 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
         };
         // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
         // "Delete" (⌫ = Backspace) also matches forward-delete
-        let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || modifiers.command };
-        let cmd_ok = m.ctrl || modifiers.command == m.command;
+        let has_command = modifiers.command || modifiers.mac_cmd;
+        let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || has_command };
+        let cmd_ok = m.ctrl || has_command == m.command;
         // winit can report shifted digits as punctuation (Shift+1 = `!`). Recognize the
         // physical number key for culling, without changing layout-aware letter shortcuts.
         let shifted_digit = m.shift
