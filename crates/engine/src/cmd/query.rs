@@ -80,10 +80,16 @@ fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma, color_at, hue_degrees};
     const CMD: &str = "photo.vectorscope";
+    if !p.is_object() {
+        return Err(bad(CMD, "parameters must be an object"));
+    }
     let id = photo_arg(s, p, CMD)?;
     let size = match p.get("size").filter(|v| !v.is_null()) {
         None => 512,
-        Some(v) => v.as_u64().filter(|n| (64..=2048).contains(n)).ok_or_else(|| bad(CMD, "`size` must be a whole number from 64 to 2048"))? as usize,
+        Some(_) => super::index_req(p, "size", CMD)
+            .ok()
+            .filter(|n| (64..=2048).contains(n))
+            .ok_or_else(|| bad(CMD, "`size` must be a whole number from 64 to 2048"))?,
     };
     let at = match p.get("at").filter(|v| !v.is_null()) {
         None => None,
@@ -99,7 +105,10 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(CMD, "`cells` must be true or false"))?,
     };
-    let rendered = s.render_now(id, size, size).map_err(|e| bad(CMD, e))?;
+    // (run here, not through `render_now`, which also records what the decode learned in the
+    // catalog: a read changes nothing)
+    let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(CMD, "no such photo"))?;
+    let rendered = job.run().rendered.map_err(|e| bad(CMD, e))?;
     let scope = Vectorscope::of_srgb8(&rendered.image);
     let mut out = json!({
         "total": scope.total,
@@ -222,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Vectorscope",
             [],
             None,
-            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's edits but no soft proofing, which the panel follows while it is on. `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
+            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
             always,
             vectorscope
         ),

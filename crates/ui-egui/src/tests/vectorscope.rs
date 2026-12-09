@@ -138,6 +138,12 @@ fn the_pixel_readout_reads_the_point_under_the_pointer() {
     h.settle(SETTLE);
     let id = h.app.session.active().expect("a photo");
     assert!(crate::panels::scopes::hovered_color(&h.app, &h.view.ctx, id).is_some(), "a color under the pointer");
+    // the readout reads the frame's pixels only: with the vectorscope hidden, nothing measures it
+    assert!(h.app.renderer.scope_measurement.is_none() && !h.app.renderer.measuring_scopes(), "not measured while the scope is hidden");
+    h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": true}}), T);
+    h.settle(SETTLE);
+    assert!(h.app.renderer.scope_measurement.is_some(), "measured once the scope is shown");
+    h.request("engine.execute", json!({"command": "view.vectorscope", "params": {"show": false}}), T);
     let r = h.request("engine.execute", json!({"command": "view.pixelValues", "params": {"format": "lab"}}), T);
     assert_eq!(r["result"]["format"], "lab", "{r}");
     assert!(h.app.ui.pixel_values, "choosing a format keeps the strip shown");

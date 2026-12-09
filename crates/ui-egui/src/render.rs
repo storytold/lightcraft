@@ -414,6 +414,9 @@ pub struct Renderer {
     scope_measuring: Option<(u64, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
     /// The frame whose measurement failed (not tried again).
     scope_measure_failed: Option<u64>,
+    /// Whether the vectorscope is shown, so its frames are worth measuring (the pixel readout
+    /// alone reads only the frame's pixels); set every frame.
+    pub measure_vectorscope: bool,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -584,6 +587,7 @@ impl Renderer {
             scope_measurement: None,
             scope_measuring: None,
             scope_measure_failed: None,
+            measure_vectorscope: false,
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -1567,8 +1571,8 @@ impl Renderer {
         self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed == Some(f.key))
     }
 
-    /// Take a finished scope measurement, and start measuring the newest scope frame when it has
-    /// none yet and nothing else is being measured: one worker at a time, which skips the frames
+    /// Take a finished scope measurement, and start measuring the newest scope frame when the
+    /// vectorscope is shown, the frame has no measurement yet and nothing else is being measured: one worker at a time, which skips the frames
     /// that came while it worked. Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
@@ -1592,7 +1596,7 @@ impl Renderer {
                 }
             }
         }
-        let Some(frame) = &self.scope_frame else { return arrived };
+        let Some(frame) = self.scope_frame.as_ref().filter(|_| self.measure_vectorscope) else { return arrived };
         let measured = self.scope_measurement.as_ref().is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
         if measured || self.scope_measure_failed == Some(frame.key) {
             return arrived;

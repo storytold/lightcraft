@@ -20,12 +20,14 @@ pub fn chroma(rgb: [u8; 3]) -> [f32; 2] {
 pub const NEUTRAL: f32 = 0.02;
 
 /// The angle of a chroma point in degrees, 0..360, counter-clockwise from +Cb. `None` for grey
-/// (no hue to speak of) and for values that aren't numbers.
+/// (chroma up to [`NEUTRAL`], as the scope counts it) and for values that aren't numbers.
 pub fn hue_degrees([cb, cr]: [f32; 2]) -> Option<f32> {
-    if !(cb.is_finite() && cr.is_finite()) || cb.hypot(cr) < 1e-4 {
+    if !(cb.is_finite() && cr.is_finite()) || cb.hypot(cr) <= NEUTRAL {
         return None;
     }
-    Some(cr.atan2(cb).to_degrees().rem_euclid(360.0))
+    let h = cr.atan2(cb).to_degrees().rem_euclid(360.0);
+    // (a hair below 0° can round up to 360°)
+    Some(if h >= 360.0 { 0.0 } else { h })
 }
 
 /// The range of hues human skin falls in on the plot, for every complexion: the hue band around
@@ -111,9 +113,11 @@ impl Vectorscope {
             reach,
             extents: vec![0.0; Self::EXTENT_BINS],
         };
-        let step = ((img.len() as f64 / 1_000_000.0).sqrt().ceil() as usize).max(1);
-        for y in (0..img.height).step_by(step) {
-            for x in (0..img.width).step_by(step) {
+        let step = Self::sample_step(img.width, img.height);
+        for (row, y) in (0..img.height).step_by(step).enumerate() {
+            // each row starts one pixel further on, so a pattern repeating every `step` pixels
+            // is not seen in one phase only
+            for x in (row % step..img.width).step_by(step) {
                 let p = img.get(x, y);
                 if p[3] == 0 {
                     continue;
@@ -141,6 +145,19 @@ impl Vectorscope {
         v
     }
 
+    /// The stride between sampled pixels, across and down: every pixel up to about a million,
+    /// beyond that only as many as keep the samples to about a million (also for a thin image,
+    /// whose short side doesn't thin out).
+    fn sample_step(width: usize, height: usize) -> usize {
+        const BUDGET: usize = 1_000_000;
+        let samples = |s: usize| width.div_ceil(s).saturating_mul(height.div_ceil(s));
+        let mut step = ((width as f64 * height as f64 / BUDGET as f64).sqrt().ceil() as usize).max(1);
+        while samples(step) > BUDGET {
+            step += 1;
+        }
+        step
+    }
+
     /// The position of a chroma point on the plot, normalized: (0, 0) top left, (1, 1) bottom
     /// right, the centre (0.5, 0.5) grey. Points past [`Self::REACH`] are pulled in to the edge
     /// circle, so a saturated pixel still shows, at the rim.
@@ -150,11 +167,12 @@ impl Vectorscope {
 
     /// [`Self::plot_position`] on a plot whose edge is at chroma `reach`.
     pub fn plot_position_within(c: [f32; 2], reach: f32) -> [f32; 2] {
-        let [cb, cr] = if c[0].is_finite() && c[1].is_finite() { c } else { [0.0, 0.0] };
-        let reach = if reach.is_finite() && reach > 0.0 { reach } else { Self::REACH };
+        let [cb, cr] = if c[0].is_finite() && c[1].is_finite() { c.map(f64::from) } else { [0.0, 0.0] };
+        let reach = f64::from(if reach.is_finite() && reach > 0.0 { reach } else { Self::REACH });
+        // (in f64: a huge chroma's length or a tiny reach would overflow or vanish in f32)
         let r = cb.hypot(cr);
         let k = if r > reach { reach / r } else { 1.0 };
-        [0.5 + 0.5 * cb * k / reach, 0.5 - 0.5 * cr * k / reach]
+        [(0.5 + 0.5 * cb * k / reach) as f32, (0.5 - 0.5 * cr * k / reach) as f32]
     }
 
     /// The cell a chroma point falls in (index into `counts`) on a plot reaching `reach`.
@@ -226,6 +244,9 @@ mod tests {
             let [u, v] = Vectorscope::plot_position(c);
             assert!((u - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
         }
+        // a near-grey the scope counts as grey has no hue either; a hair below 0° reads 0°, not 360°
+        assert_eq!(hue_degrees(chroma([129, 128, 128])), None);
+        assert!(hue_degrees([0.5, -1e-8]).is_some_and(|h| (0.0..360.0).contains(&h)));
         let img = Rgba8::from_fn(8, 8, |x, _| [(x * 30) as u8, (x * 30) as u8, (x * 30) as u8, 255]);
         let v = Vectorscope::of_srgb8(&img);
         assert_eq!(v.total, 64);
@@ -266,7 +287,8 @@ mod tests {
         let v = Vectorscope::of_srgb8(&img);
         let cells: Vec<usize> = (0..v.counts.len()).filter(|&i| v.counts[i] > 0).collect();
         let colors: Vec<[u8; 3]> = cells.iter().filter_map(|&i| v.mean_color(i)).collect();
-        assert!(!colors.is_empty() && colors.iter().all(|c| c[0] > c[1] + 100 && c[1] == c[2]), "{colors:?}");
+        // both shades in one cell, which keeps their mean
+        assert_eq!(colors, [[201, 61, 61]]);
         let empty = (0..v.counts.len()).find(|&i| v.counts[i] == 0).unwrap_or(0);
         assert_eq!(v.mean_color(empty), None);
         assert_eq!(v.mean_color(usize::MAX), None);
@@ -329,9 +351,27 @@ mod tests {
                 assert!(Vectorscope::cell(c, reach) < Vectorscope::SIZE * Vectorscope::SIZE, "{c:?} at {reach}");
             }
         }
+        // a huge chroma still lands on the rim, not in the centre
+        let [u, v] = Vectorscope::plot_position([3e38, 3e38]);
+        assert!(((u - 0.5).hypot(v - 0.5) - 0.5).abs() < 1e-3, "{u} {v}");
         let img = Rgba8::from_fn(4, 4, |x, _| [255, 0, 0, if x < 2 { 0 } else { 255 }]);
         assert_eq!(Vectorscope::of_srgb8(&img).total, 8);
         assert_eq!(Vectorscope::of_srgb8(&Rgba8::from_fn(0, 0, |_, _| [0; 4])).peak(), 0);
+    }
+
+    /// A big image is sampled, not read whole: about a million pixels whatever its shape, and a
+    /// pattern repeating at the sampling stride is seen in every phase.
+    #[test]
+    fn sampling_stays_in_budget_and_sees_every_phase() {
+        for (w, h) in [(1, 100_000_000), (100_000_000, 1), (6000, 4000), (2048, 1024)] {
+            let s = Vectorscope::sample_step(w, h);
+            assert!(w.div_ceil(s) * h.div_ceil(s) <= 1_000_000, "{w}×{h} at {s}");
+        }
+        assert_eq!(Vectorscope::sample_step(1000, 1000), 1, "a small image is read whole");
+        let img = Rgba8::from_fn(2048, 1024, |x, _| if x % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+        let v = Vectorscope::of_srgb8(&img);
+        let [red, blue] = [[255, 0, 0], [0, 0, 255]].map(|c| v.counts[Vectorscope::cell(chroma(c), Vectorscope::REACH)]);
+        assert!(red > 0 && blue > 0 && red.abs_diff(blue) <= red.max(blue) / 10, "red {red}, blue {blue}");
     }
 
     /// The point under the pointer reads the pixels there, not elsewhere; points off the image read
