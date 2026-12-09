@@ -23,7 +23,10 @@ pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     }
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
-    flatten(app, ui, &kids, None, 0, &open_to, &mut rows, &mut meta, None);
+    let now = (app.session.clock)();
+    let counts = app.caches.album_counts(cat, app.session.library_generation(), &now, ui.ctx());
+    let target = app.session.target_album.filter(|t| cat.album(*t).is_some()).or_else(|| cat.quick_collection());
+    flatten(app, ui, &kids, &counts, target, None, 0, &open_to, &mut rows, &mut meta, None);
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new("albums", crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
@@ -117,6 +120,8 @@ fn flatten(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
     all: &AlbumKids,
+    counts: &HashMap<AlbumId, usize>,
+    target: Option<AlbumId>,
     parent: Option<AlbumId>,
     depth: usize,
     open_to: &[AlbumId],
@@ -148,16 +153,12 @@ fn flatten(
             rows.push(row);
             meta.insert(id, Meta { album: a.clone(), depth, open_id: has_children.then_some(open_id), open, problems: false });
             if open && has_children {
-                flatten(app, ui, all, Some(a.id), depth + 1, open_to, rows, meta, inside);
+                flatten(app, ui, all, counts, target, Some(a.id), depth + 1, open_to, rows, meta, inside);
             }
         } else {
             let icon = if a.is_smart() { "sparkles" } else { "bookmark" };
             // cached: a smart album's count scans the catalog (in the background: no number until it is known)
-            let now = (app.session.clock)();
-            let n = app.caches.album_counts(&app.session.catalog, app.session.library_generation(), &now, ui.ctx()).get(&a.id).copied();
-            // the album B adds to is marked "+"
-            let target =
-                app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some()).or_else(|| app.session.catalog.quick_collection());
+            let n = counts.get(&a.id).copied();
             let label = if target == Some(a.id) { format!("{} +", a.name) } else { a.name.clone() };
             // a smart album whose rules no longer check (an album they test was deleted) says so
             let problems = app.caches.smart_album_problems(&app.session.catalog).get(&a.id).cloned().unwrap_or_default();

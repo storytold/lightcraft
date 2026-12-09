@@ -159,3 +159,53 @@ fn gradient_handles_and_pins_move_by_keyboard() {
     key(&mut h, "right", true);
     assert!(rx(&h) > rx0, "{rx0} -> {}", rx(&h));
 }
+
+/// Arrow presses that move a gradient's end off the pane keep it the focused control: it is no
+/// longer drawn or grabbable there, but its stand-in stays, under the same name, kept on the pane,
+/// and the arrows bring it back.
+#[test]
+fn a_mask_handle_moved_off_the_pane_keeps_the_focus() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.8]}));
+    h.step();
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    let stand_in = format!("mask:{mid}:0:2");
+    // (the end's pointer grip, registered while it is drawn on the pane)
+    let grip = format!("maskHandle:{mid}:0:1");
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    let end_y = |h: &Headless| match develop(h).masks[0].components[0].shape.clone() {
+        MaskShape::Linear { end, .. } => end.y,
+        other => panic!("{other:?}"),
+    };
+    let focused = |h: &Headless| h.view.ctx.memory(|m| m.focused()) == Some(canvas_keys::id(&stand_in));
+    focus(&mut h, &stand_in);
+    assert!(has(&h, &grip), "the end starts on the pane");
+    let mut presses = 0;
+    while has(&h, &grip) {
+        key(&mut h, "down", true);
+        presses += 1;
+        assert!(presses < 60, "the end leaves the pane: y {}", end_y(&h));
+        assert!(focused(&h), "the end keeps the focus at y {}", end_y(&h));
+    }
+    // a little further, then frames without a key
+    key(&mut h, "down", true);
+    h.step();
+    h.step();
+    assert!(focused(&h), "off the pane, the end keeps the focus");
+    assert!(!has(&h, &grip), "off the pane, the end is not grabbable");
+    let canvas = h.app.canvas_rect.expect("the canvas");
+    let rect = h.app.widgets.iter().find(|(w, _)| w == &format!("canvasHandle:{stand_in}")).map(|(_, r)| *r).expect("the end's stand-in stays");
+    assert!(canvas.expand(1.0).contains(rect.center()), "kept on the pane: {rect:?} in {canvas:?}");
+    let off = end_y(&h);
+    // the arrows still move it, and bring it back onto the pane, still focused
+    key(&mut h, "up", true);
+    assert!(end_y(&h) < off, "{off} -> {}", end_y(&h));
+    assert!(focused(&h), "the end keeps the focus at y {}", end_y(&h));
+    let mut presses = 0;
+    while !has(&h, &grip) {
+        key(&mut h, "up", true);
+        presses += 1;
+        assert!(presses < 60, "the end comes back: y {}", end_y(&h));
+        assert!(focused(&h), "the end keeps the focus at y {}", end_y(&h));
+    }
+}

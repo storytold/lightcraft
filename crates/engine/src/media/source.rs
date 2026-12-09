@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 93: a camera look is fitted and rendered without the file's baseline exposure on top (Fujifilm RAF skies stay neutral).
 /// 92: a conditional-median tone fallback pooled over more than half a stop is refused (#3618).
 /// 91: bundled Nikon D780, D750 and D90 camera profiles (#2093).
 /// 90: use accepted lens geometry when fitting a CR3 camera look against the embedded JPEG (#3138).
@@ -11,7 +12,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 92;
+pub const RENDER_CACHE_VERSION: u64 = 93;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -296,7 +297,7 @@ pub enum SourceRef {
         reduced: Option<ReducedLoader>,
         /// The DNG the photo develops from instead of its file (see [`RawDecode::dng`]).
         /// (shared, not owned: it keeps this variant small)
-        converted: Option<Arc<std::path::Path>>,
+        converted: Option<Arc<std::path::PathBuf>>,
     },
     /// A smart preview standing in for a missing original.
     Smart {
@@ -326,7 +327,7 @@ impl SourceRef {
                 let with = RawDecode {
                     dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
                     outliers: *outliers,
-                    dng: converted.as_deref(),
+                    dng: converted.as_deref().map(std::path::PathBuf::as_path),
                     preview_from: None,
                 };
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
@@ -415,6 +416,9 @@ pub struct ProbeInfo {
     pub content_hash: Option<String>,
     /// Lens corrections embedded in the file (DNG opcodes).
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
+    /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
+    /// local tone mapping on.
+    pub proraw_local_tone: bool,
     /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are

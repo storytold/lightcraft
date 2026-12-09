@@ -299,6 +299,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     captured: None,
                     orientation: None,
                     sidecar: None,
+                    proraw_local_tone: false,
                 })),
             }],
             ..Default::default()
@@ -383,6 +384,52 @@ fn a_content_duplicate_raw_starts_from_its_camera_defaults() {
     assert_eq!(*new.develop, new.camera_defaults(), "{r}");
     assert_eq!((new.develop.wb.temp, new.develop.wb.tint), (5200.0, 4.0), "the file's as-shot white balance");
     assert!(new.develop.optics.lens_profile, "the file's embedded lens corrections are on");
+}
+/// A content duplicate takes whether its raw carries a gain table map from its own file's probe, not
+/// from the photo with the same bytes, which may have been imported before the flag was recorded: its
+/// defaults then turn the camera local tone mapping on.
+#[test]
+fn a_content_duplicate_takes_the_gain_table_map_from_its_own_file() {
+    let mut s = crate::Session::new();
+    let other = library_photo(&mut s, "/elsewhere/a.DNG", |p| {
+        p.format = "DNG".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.as_shot_wb = Some((5200.0, 4.0));
+        // stored before the flag existed
+        p.proraw_local_tone = false;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.photos[0].settings.clear();
+    let files = crate::import::ImportReport {
+        duplicates: vec![crate::import::Duplicate {
+            path: "/missing/test.ARW".into(),
+            existing: Some(other.0),
+            reason: "content",
+            existing_deleted: false,
+            file: Some(Box::new(crate::import::FileFacts { proraw_local_tone: true, ..Default::default() })),
+        }],
+        ..Default::default()
+    };
+    let undo0 = s.undo.len();
+    let r = apply_prepared(
+        &mut s,
+        data,
+        ApplyPrepared {
+            update_existing: false,
+            files,
+            index: &mut ImportIndex::default(),
+            archive_path: None,
+            missing_sources: &HashSet::new(),
+            undo0,
+        },
+    )
+    .unwrap()
+    .report;
+    let new = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(new.proraw_local_tone, "{r}");
+    assert!(new.develop.profile.camera_local_tone, "the new record's defaults: {r}");
+    assert!(!s.catalog.photo(other).unwrap().proraw_local_tone, "the other photo is left as it was");
 }
 /// A content duplicate keeps the metadata its file carries (copyright, rights, creator) and the
 /// capture time its file gives it, as a file import of it would, when the catalog doesn't restate
@@ -2364,4 +2411,31 @@ fn a_zeroed_capture_date_already_in_the_library_is_cleared_on_reimport() {
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)));
     let warned = second["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.contains("library capture time"));
     assert!(warned, "{second}");
+}
+
+/// A new virtual copy of a library master that an earlier release stored with the zeroed date (#5001) is cloned
+/// from that master. The copy must not inherit the unreadable date: `AddPhoto` doesn't check dates, so it would
+/// be stored as is.
+#[test]
+fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
+    const ZERO: &str = "0000-00-00T00:00:00";
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    // the master alone is in the library first
+    let mut masters = sample();
+    masters.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    import_indexed(&mut s, masters, &mut index).unwrap();
+    let id = s.catalog.photos().next().map(|p| p.id).unwrap();
+    let mut legacy = (**s.catalog.photo(id).unwrap()).clone();
+    legacy.captured = Some(ZERO.into());
+    s.commit("legacy record", Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(legacy) }] }).unwrap();
+    // the catalog now also has a virtual copy; neither has a readable capture time
+    let mut data = sample();
+    for photo in &mut data.photos {
+        photo.image.insert("captureTime".into(), json!(ZERO));
+    }
+    let r = import_indexed(&mut s, data, &mut index).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("the virtual copy was imported");
+    assert_eq!(copy.captured, None, "the copy inherited the zeroed date: {r}");
+    assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
 }

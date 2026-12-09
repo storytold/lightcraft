@@ -5,16 +5,21 @@
 //! build can't decode, named as a NEF and marked with the High Efficiency reason as the decoder would. The test
 //! against the real converter and a real HE NEF runs only when both are there (`LIGHTCRAFT_HE_NEF` names the file).
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use lightcraft_catalog::{Op, PhotoId};
 use serde_json::json;
 
 use crate::Session;
 use crate::dng_converter as dc;
 
+#[cfg(unix)]
 const HE: &str = "Nikon High Efficiency NEF (test)";
 
 fn temp_dir(tag: &str) -> PathBuf {

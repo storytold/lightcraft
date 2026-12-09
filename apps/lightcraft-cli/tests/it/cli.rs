@@ -440,11 +440,14 @@ fn render_export_options() {
     assert_eq!(d.space.named, Some(lightcraft_codecs::NamedSpace::DisplayP3));
     // original + sidecar named after the output
     let out = tmp("o-copy.png");
-    let st = Command::new(binary())
+    let result = Command::new(binary())
         .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["path"], json!(out));
+    assert_eq!(report["sidecars"], json!([out.with_extension("xmp")]));
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
@@ -548,7 +551,8 @@ fn snapshot_script_failure_exits_non_zero() {
     std::fs::write(
         &script,
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
+            json!({"id": 47, "command": "catalog.query"}),
             json!({"method": "ui.set", "params": {"view": "grid"}}), // not a view: `photoGrid`, `detail`, …
             json!({"method": "ui.set", "params": {"view": "photoGrid"}}),
         ),
@@ -561,12 +565,15 @@ fn snapshot_script_failure_exits_non_zero() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "a failed scripted request must fail the run\n{stderr}");
-    assert!(stderr.contains("1 scripted request(s) failed"), "{stderr}");
+    assert!(stderr.contains("2 scripted request(s) failed"), "{stderr}");
     let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0]["id"], 47);
+    assert!(replies[0]["error"].as_str().unwrap_or("").contains("engine.execute"));
+    assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[0]["ok"], false, "{replies:?}");
-    assert!(replies[0]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
-    assert_eq!(replies[1]["ok"], true, "{replies:?}");
+    assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
+    assert_eq!(replies[2]["ok"], true, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (320, 200));

@@ -1340,6 +1340,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.as_shot_wb = duplicate.as_shot_wb;
             p.content_hash = duplicate.content_hash.clone();
             p.embedded_lens = duplicate.embedded_lens.clone();
+            // what the file's own probe says when it was read: the other photo may predate the flag
+            p.proraw_local_tone = file.map_or(duplicate.proraw_local_tone, |f| f.proraw_local_tone);
             p.preview_only = duplicate.preview_only.clone();
             p.preview_checked = duplicate.preview_checked.clone();
             let file = file.cloned().unwrap_or_else(|| {
@@ -1450,6 +1452,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let was_local = p.local;
         p.local = false;
         let photo_id = p.id;
+        // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
+        // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
+        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first.
+        if s.catalog.photo(p.id).is_some()
+            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none())
+        {
+            warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
+            p.captured = None;
+        }
         // Only virtual-copy masters need a second owned photo while operations are staged.
         // Keeping every photo here doubled the new-record working set on large catalogs.
         if copy_masters.contains(&src.source_id) {
@@ -1466,12 +1477,6 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if was_local && promoted.insert(p.id) {
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
-            }
-            // a record an earlier release stored with Lightroom's zeroed date keeps it when this
-            // import's value is left out too, and `SetCaptured` would refuse it and the whole batch
-            if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
-                warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
-                p.captured = None;
             }
             ops.extend([
                 Op::SetRating { id: p.id, rating: p.rating },

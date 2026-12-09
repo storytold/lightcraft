@@ -226,7 +226,7 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, sidecar } = file;
+    let FileFacts { meta, captured, orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
     apply_import_defaults(s, p);
@@ -281,6 +281,9 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let mut restored = std::collections::HashSet::new();
+    let mut existing_by_hash = None;
+    let mut held_paths = None;
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -305,23 +308,41 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
                     let h = hash?;
-                    new_hash
-                        .get(&h)
-                        .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    new_hash.get(&h).copied().or_else(|| {
+                        let index = existing_by_hash.get_or_insert_with(|| {
+                            let mut index = HashMap::new();
+                            for photo in s.catalog.photos().filter(|p| !p.local) {
+                                if let Some(hash) = &photo.content_hash {
+                                    index.entry(hash.clone()).or_insert(photo.id);
+                                }
+                            }
+                            index
+                        });
+                        index.get(&h).copied()
+                    })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
-                        if !report.restored.contains(&id.0) {
+                        if restored.insert(id) {
                             ops.push(Op::SetDeleted { id, deleted: false });
                             // matched by content from another path, and the file the record
                             // points at is gone (moved, renamed): the photo follows the file
                             // (not onto a path another record holds, a file only browsed in Local)
                             if reason == "content"
                                 && trashed_file_is_gone(&s.catalog, id)
-                                && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
+                                && !held_paths
+                                    .get_or_insert_with(|| {
+                                        s.catalog
+                                            .photos()
+                                            .filter_map(|p| match &p.source {
+                                                Source::File { path } => Some(path.clone()),
+                                                _ => None,
+                                            })
+                                            .collect::<std::collections::HashSet<_>>()
+                                    })
+                                    .contains(&path)
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
                             }
@@ -356,14 +377,24 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
                 if info.converted_dng {
                     // (a NEF whose converted DNG is cached already develops from it, issue #3921)
                     p.preview_checked = lightcraft_catalog::CONVERTED_DNG_STAMP.to_string();
                 }
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar }, &now)
-                {
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    },
+                    &now,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
