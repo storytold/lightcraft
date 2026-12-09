@@ -42,7 +42,22 @@ użytkownik języka polskiego (@lewandowskit). Profesjonalny tłumacz nie robił
 - Daty: `{month} {year}` i `{weekday}, {day} {month} {year}` mają postać dzień.miesiąc.rok
   zamiast „20 9 2026”.
 
-Katalog ma 2 159 zwykłych komunikatów i 291 szablonów formatów. Komunikaty, których nie ma w
+## Uzupełnienie (2026-12-09)
+
+- Przetłumaczono 631 komunikatów i 40 szablonów formatów, które od poprzedniego uzupełnienia
+  pojawiały się po angielsku: mapa (kafelki i prywatność, klucz ArcGIS, zapisane lokalizacje,
+  ślad GPS, strefa czasowa), serie zdjęć, przygotowanie w tle, pokaz slajdów (szablony,
+  plansze tytułowe, nakładki, eksport), usuwanie obwódek AI, modele twarzy, aktualizacje,
+  import katalogu Lightrooma i wybór biblioteki przy uruchomieniu. Żaden istniejący wpis się
+  nie zmienił.
+- Terminy: Burst = Seria (najlepsze zdjęcie serii), Tracklog = Ślad GPS, Saved Location =
+  Zapisana lokalizacja, Titles = Plansze tytułowe, Identity plate = Tabliczka identyfikacyjna,
+  Pin = Pinezka, Tile = Kafelek, Background preparation = Przygotowanie w tle, Defringe =
+  usuwanie obwódek. Ścieżki menu z `▸` mają w tłumaczeniu `→`.
+- Tłumaczenie powstało z pomocą AI na podstawie znaczenia angielskich tekstów, bez zaglądania
+  do lokalizacji innych produktów. Rodzimy użytkownik języka polskiego jeszcze go nie przejrzał.
+
+Katalog ma 3 073 zwykłe komunikaty i 376 szablonów formatów. Komunikaty, których nie ma w
 katalogu, oraz techniczne błędy niższych warstw wyświetlają się po angielsku.
 
 ## Weryfikacja
