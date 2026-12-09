@@ -395,8 +395,9 @@ fn point_color_select_equal_swatch_preview_delete_target_and_undo_on_one_panel()
     assert!(app.ui.point_color_visualize);
     assert_eq!(app.session.journal.len(), initial_journal.len() + 1);
     assert_eq!(app.session.journal.last(), Some(&("pointColor.delete".into(), json!({"index":1}))));
-    // one History step, under an Import step on a photo's first edit
-    assert_eq!(app.session.catalog.photo(active).unwrap().history.len(), history + if history == 0 { 2 } else { 1 });
+    // the fixture's photo has no History, so this first edit adds its step over an Import step
+    assert_eq!(history, 0);
+    assert_eq!(app.session.catalog.photo(active).unwrap().history.len(), 2);
     assert_eq!(app.session.undo.len(), before.1 + 1);
     app.run("edit.undo", json!({})).unwrap();
     let recovered = settle(&ctx, &mut app);
