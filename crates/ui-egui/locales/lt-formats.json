@@ -337,5 +337,22 @@
   "Where should the Lightroom catalog “{catalog}” go?": "Kur įrašyti „Lightroom“ katalogą „{catalog}“?",
   "Working on {what} for {} photos…": "Apdorojama {what} nuotraukoms: {}…",
   "XMP adjustments were not imported for {path}: {fields}.": "Failui {path} XMP koregavimai neimportuoti: {fields}.",
-  "XMP profile \"{profile}\" was not applied for {path}; colors may differ from Lightroom.": "Failui {path} nepritaikytas XMP profilis „{profile}“; spalvos gali skirtis nuo „Lightroom“."
+  "XMP profile \"{profile}\" was not applied for {path}; colors may differ from Lightroom.": "Failui {path} nepritaikytas XMP profilis „{profile}“; spalvos gali skirtis nuo „Lightroom“.",
+  "Already in the library, in Recently Deleted: {} photo{} selected · right-click → Restore, or Delete Permanently to import afresh": "Jau yra bibliotekoje, skiltyje „Neseniai ištrinta“: pasirinkta {0} nuotrauka{1:.0} · dešiniuoju pelės mygtuku pasirinkite → Atkurti arba „Ištrinti visam laikui“, jei norite importuoti iš naujo",
+  "Imported {profiles} profile{} (Profile browser → their groups)": "Importuota profilių: {profiles}{0:.0} (profilių naršyklė → jų grupės)",
+  "{n} similar photo{} · View → Clear Filters to see all": "Panašių nuotraukų: {n}{0:.0} · norėdami matyti visas, pasirinkite Rodymas → Išvalyti filtrus",
+  "A keyword name can't end with an asterisk: “{name}”": "Raktažodžio pavadinimas negali baigtis žvaigždute: „{name}“",
+  "Removed “{name}” from {n} photos. Edit → Undo puts it back.": "„{name}“ pašalintas iš {n} nuotraukų. Redaguoti → Atšaukti – grąžinti.",
+  "Imported {e} mask effect{} (Masking → Effect)": "Importuota kaukės efektų: {e}{0:.0} (Kaukės → Efektas)",
+  "Move {n} file{} to “{}”": "Perkelti {n} failą{0:.0} į „{1}“",
+  "Move {n} file{} to “{}”?": "Perkelti {n} failą{0:.0} į „{1}“?",
+  "Moved {n} file{} to “{}”. Edit → Undo moves them back.": "Į „{1}“ perkelti {n} failai{0:.0}. Redaguoti → Atšaukti grąžina juos atgal.",
+  "{all:.1} s, image encoder {encoder:.1} s": "{all:.1} s, vaizdo koduotuvas {encoder:.1} s",
+  "It leads back to itself through “{}”: change the rules of one album on the loop (Edit Smart Album…)": "Per „{}“ jis grįžta į save: pakeiskite vieno ciklo albumo taisykles (Redaguoti išmanųjį albumą…)",
+  "Add {n} photo{} to “{}”": "Pridėti {n} nuotrauką{0:.0} į „{1}“",
+  "{n} already there": "{n} jau yra",
+  "Add “{keyword}” to {n} photo{}": "Pridėti „{keyword}“ prie {n} nuotraukos{0:.0}",
+  "Rule {n} of {m}: {what}. Move with the arrow keys": "Taisyklė {n} iš {m}: {what}. Perkelkite rodyklių klavišais",
+  "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupė {n} iš {m}: atitikmuo {mode}, viduje: {count}. Perkelkite rodyklių klavišais",
+  ", rating {} of 5": ", įvertinimas {0} iš 5"
 }
