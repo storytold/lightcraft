@@ -110,39 +110,27 @@ fn vs_linear(@location(0) pos: vec2f, @location(1) uv: vec2f, @location(2) color
 @group(1) @binding(1) var r_tex_sampler: sampler;
 
 
-/// Set in bit 0 of `r_tex_flags` if the sampler uses nearest filtering.
-///
-/// Must match `TEX_FLAG_NEAREST` in `renderer.rs`.
-const TEX_FLAG_NEAREST: u32 = 1u;
+/// Filter (0 linear, 1 nearest), sampling path, horizontal wrap, vertical wrap.
+@group(1) @binding(2) var<uniform> r_tex_flags: vec4<u32>;
 
-/// Wrap modes, stored in bits 1+ of `r_tex_flags`.
-///
-/// Must match the `WRAP_MODE_*` constants in `renderer.rs`.
-const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0u;
+/// Wrap modes must match the constants in renderer.rs.
 const WRAP_MODE_REPEAT: u32 = 1u;
 const WRAP_MODE_MIRRORED_REPEAT: u32 = 2u;
 
-/// The first word describes nearest filtering and wrapping. The second selects uniform, hardware, or mixed minification/magnification filtering.
-///
-/// Bit 0: `TEX_FLAG_NEAREST`.
-/// Bits 1+: one of the `WRAP_MODE_*` constants.
-@group(1) @binding(2) var<uniform> r_tex_flags: vec4<u32>;
-
-/// Map a texel coordinate to a valid texel according to the texture's wrap mode.
-fn wrap_texel_coord(coord: vec2<i32>, texture_size: vec2<i32>) -> vec2<i32> {
-    let wrap_mode = r_tex_flags[0] >> 1u;
-    if wrap_mode == WRAP_MODE_REPEAT {
-        return ((coord % texture_size) + texture_size) % texture_size;
-    } else if wrap_mode == WRAP_MODE_MIRRORED_REPEAT {
-        let period = 2 * texture_size;
+fn wrap_coord(coord: i32, size: i32, mode: u32) -> i32 {
+    if mode == WRAP_MODE_REPEAT {
+        return ((coord % size) + size) % size;
+    } else if mode == WRAP_MODE_MIRRORED_REPEAT {
+        let period = 2 * size;
         let phase = ((coord % period) + period) % period;
-        return min(phase, period - vec2<i32>(1, 1) - phase);
-    } else {
-        // WRAP_MODE_CLAMP_TO_EDGE
-        return clamp(coord, vec2<i32>(0, 0), texture_size - vec2<i32>(1, 1));
+        return min(phase, period - 1 - phase);
     }
+    return clamp(coord, 0, size - 1);
 }
 
+fn wrap_texel_coord(coord: vec2i, size: vec2i) -> vec2i {
+    return vec2i(wrap_coord(coord.x, size.x, r_tex_flags.z), wrap_coord(coord.y, size.y, r_tex_flags.w));
+}
 
 fn sample_texel(coords: vec2i, linear: bool) -> vec4f {
     let texel = textureLoad(r_tex_color, coords, 0);
@@ -161,7 +149,7 @@ fn sample_texture(in: VertexOutput, linear: bool) -> vec4<f32> {
         let texture_size = vec2<i32>(textureDimensions(r_tex_color, 0));
         let texture_size_f = vec2<f32>(texture_size);
 
-        var nearest = (r_tex_flags.x & TEX_FLAG_NEAREST) != 0u;
+        var nearest = r_tex_flags.x != 0u;
         if r_tex_flags.y == 2u && r_locals.predictable_texture_filtering == 0 {
             // Mixed filters use the opposite of the magnification filter when a pixel spans more than one texel.
             let coords = in.tex_coord * texture_size_f;

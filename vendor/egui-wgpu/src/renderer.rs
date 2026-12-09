@@ -249,7 +249,7 @@ pub struct Renderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
 
     /// Shader uniforms for the texture's filter, address mode and sampling path.
-    texture_flag_buffers: [wgpu::Buffer; 3 * NUM_TEXTURE_FLAGS],
+    texture_flag_buffers: HashMap<[u32; 4], wgpu::Buffer>,
 
     /// Map of egui texture IDs to textures and their associated bindgroups (texture view +
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
@@ -374,16 +374,6 @@ impl Renderer {
             })
         };
 
-        let texture_flag_buffers = core::array::from_fn(|index| {
-            let flag = (index % NUM_TEXTURE_FLAGS) as u32;
-            let sampling = (index / NUM_TEXTURE_FLAGS) as u32;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("egui_texture_flags_{flag}")),
-                contents: bytemuck::bytes_of(&[flag, sampling, 0, 0]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
-        });
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("egui_pipeline_layout"),
             bind_group_layouts: &[
@@ -494,7 +484,7 @@ impl Renderer {
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
             uniform_bind_group,
             texture_bind_group_layout,
-            texture_flag_buffers,
+            texture_flag_buffers: HashMap::default(),
             textures: HashMap::default(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
@@ -749,7 +739,8 @@ impl Renderer {
             let nearest =
                 image_delta.options.magnification == epaint::textures::TextureFilter::Nearest;
             let wrap_mode = wrap_mode_flag(image_delta.options.wrap_mode);
-            let sampling = if image_delta.options.magnification == image_delta.options.minification {
+            let sampling = if image_delta.options.magnification == image_delta.options.minification
+            {
                 Sampling::Uniform
             } else {
                 Sampling::Mixed
@@ -774,9 +765,14 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
-                            + sampling as usize * NUM_TEXTURE_FLAGS]
-                            .as_entire_binding(),
+                        resource: texture_flag_buffer(
+                            &mut self.texture_flag_buffers,
+                            device,
+                            nearest,
+                            sampling,
+                            [wrap_mode; 2],
+                        )
+                        .as_entire_binding(),
                     },
                 ],
             })
@@ -881,7 +877,11 @@ impl Renderer {
         profiling::function_scope!();
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
-        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
+        let wrap = [
+            sampler_descriptor.address_mode_u,
+            sampler_descriptor.address_mode_v,
+        ]
+        .map(address_mode_wrap_flag);
         let sampling = native_sampling(texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
@@ -902,9 +902,14 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
-                        + sampling as usize * NUM_TEXTURE_FLAGS]
-                        .as_entire_binding(),
+                    resource: texture_flag_buffer(
+                        &mut self.texture_flag_buffers,
+                        device,
+                        nearest,
+                        sampling,
+                        wrap,
+                    )
+                    .as_entire_binding(),
                 },
             ],
         });
@@ -946,7 +951,11 @@ impl Renderer {
             .expect("Tried to update a texture that has not been allocated yet.");
 
         let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
-        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
+        let wrap = [
+            sampler_descriptor.address_mode_u,
+            sampler_descriptor.address_mode_v,
+        ]
+        .map(address_mode_wrap_flag);
         let sampling = native_sampling(texture, &sampler_descriptor);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
@@ -967,9 +976,14 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)
-                        + sampling as usize * NUM_TEXTURE_FLAGS]
-                        .as_entire_binding(),
+                    resource: texture_flag_buffer(
+                        &mut self.texture_flag_buffers,
+                        device,
+                        nearest,
+                        sampling,
+                        wrap,
+                    )
+                    .as_entire_binding(),
                 },
             ],
         });
@@ -1150,20 +1164,10 @@ impl Renderer {
     }
 }
 
-/// Set in bit 0 of the texture flags if the sampler uses nearest filtering.
-///
-/// Must match `TEX_FLAG_NEAREST` in `egui.wgsl`.
-const TEX_FLAG_NEAREST: u32 = 1;
-
-/// Wrap modes, stored in bits 1+ of the texture flags.
-///
 /// Must match the `WRAP_MODE_*` constants in `egui.wgsl`.
 const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0;
 const WRAP_MODE_REPEAT: u32 = 1;
 const WRAP_MODE_MIRRORED_REPEAT: u32 = 2;
-
-/// Number of distinct values [`texture_flags`] can return.
-const NUM_TEXTURE_FLAGS: usize = 6;
 
 fn has_draw_data(job: &epaint::ClippedPrimitive) -> bool {
     match &job.primitive {
@@ -1190,8 +1194,8 @@ enum Sampling {
 fn native_sampling(texture: &wgpu::TextureView, sampler: &wgpu::SamplerDescriptor<'_>) -> Sampling {
     // The sampler clamps the mip level to the range of the bound view.
     if texture.texture().mip_level_count() > 1
-        || sampler.address_mode_u != sampler.address_mode_v
-        || sampler.address_mode_u == wgpu::AddressMode::ClampToBorder
+        || [sampler.address_mode_u, sampler.address_mode_v]
+            .contains(&wgpu::AddressMode::ClampToBorder)
         || sampler.anisotropy_clamp > 1
     {
         Sampling::Hardware
@@ -1212,14 +1216,22 @@ fn address_mode_wrap_flag(address_mode: wgpu::AddressMode) -> u32 {
     }
 }
 
-/// Index into [`Renderer::texture_flag_buffers`]: the texture flags
-/// read by the shader when `predictable_texture_filtering` is on.
-///
-/// Bit 0: [`TEX_FLAG_NEAREST`].
-/// Bits 1+: one of the `WRAP_MODE_*` constants.
-fn texture_flags(nearest: bool, wrap_mode: u32) -> usize {
-    let nearest = if nearest { TEX_FLAG_NEAREST } else { 0 };
-    (nearest | (wrap_mode << 1)) as usize
+/// Cache only the filter and wrap combinations actually used. The four words match egui.wgsl.
+fn texture_flag_buffer<'a>(
+    cache: &'a mut HashMap<[u32; 4], wgpu::Buffer>,
+    device: &wgpu::Device,
+    nearest: bool,
+    sampling: Sampling,
+    wrap: [u32; 2],
+) -> &'a wgpu::Buffer {
+    let flags = [u32::from(nearest), sampling as u32, wrap[0], wrap[1]];
+    cache.entry(flags).or_insert_with(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("egui_texture_flags"),
+            contents: bytemuck::bytes_of(&flags),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    })
 }
 
 fn create_sampler(

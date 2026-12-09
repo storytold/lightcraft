@@ -627,6 +627,13 @@ mod tests {
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        check_ui_readback(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+            epaint::textures::TextureOptions::LINEAR,
+        );
         for format in [
             wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -651,7 +658,7 @@ mod tests {
         filtering: epaint::textures::TextureOptions,
     ) {
         let size = wgpu::Extent3d {
-            width: 4,
+            width: 7,
             height: 1,
             depth_or_array_layers: 1,
         };
@@ -703,10 +710,63 @@ mod tests {
                 v.color = epaint::Color32::WHITE;
             }
         }
+        // The encoded black/white checker repeats horizontally and clamps vertically.
+        use wgpu::util::DeviceExt as _;
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            Default::default(),
+            &[
+                0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+            ],
+        );
+        let id = renderer.register_native_texture_with_sampler_options(
+            device,
+            &texture.create_view(&Default::default()),
+            wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            },
+        );
+        let mut native = epaint::Mesh::with_texture(id);
+        for (i, uv) in [
+            egui::pos2(0.5, 0.25),
+            egui::pos2(1.25, -0.25),
+            egui::pos2(0.25, 1.25),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            native.add_rect_with_uv(
+                rect(4.0 + i as f32),
+                egui::Rect::from_min_max(uv, uv),
+                epaint::Color32::WHITE,
+            );
+        }
         let jobs = [
             epaint::ClippedPrimitive {
                 clip_rect: egui::Rect::EVERYTHING,
                 primitive: epaint::Primitive::Mesh(edge),
+            },
+            epaint::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: epaint::Primitive::Mesh(native),
             },
             epaint::ClippedPrimitive {
                 clip_rect: egui::Rect::EVERYTHING,
@@ -726,7 +786,7 @@ mod tests {
             },
         ];
         let screen = crate::ScreenDescriptor {
-            size_in_pixels: [4, 1],
+            size_in_pixels: [7, 1],
             pixels_per_point: 1.0,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -765,7 +825,18 @@ mod tests {
         );
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let image = rx.recv().unwrap();
-        assert_eq!(image.size, [4, 1]);
+        assert_eq!(image.size, [7, 1]);
+        let gamma_target = format == wgpu::TextureFormat::Rgba8Unorm;
+        let midpoint = if gamma_target { 128 } else { 188 };
+        for (pixel, expected) in image.pixels[4..].iter().zip([midpoint, 0, 255]) {
+            assert!(
+                pixel.r().abs_diff(expected) <= 1,
+                "native texture on {format:?}: {pixel:?} vs {expected}"
+            );
+        }
+        if gamma_target {
+            return;
+        }
         let tolerance = u8::from(format.is_srgb());
         if transparent {
             assert_eq!(image.pixels[0], epaint::Color32::from_white_alpha(128));
