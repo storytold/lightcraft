@@ -1981,5 +1981,9 @@ mod tests {
 mod mask_component_actions_flow_tests;
 
 #[cfg(test)]
+#[path = "mask_delete_all_flow_tests.rs"]
+mod mask_delete_all_flow_tests;
+
+#[cfg(test)]
 #[path = "mask_local_consumer_flow_tests.rs"]
 mod mask_local_consumer_flow_tests;
