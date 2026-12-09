@@ -703,6 +703,7 @@ fn hiding_pins_while_a_pin_is_moved_drops_the_move() {
     frames(&mut h, 2);
     assert_eq!(gps(&h, ids[0]), Some(PLACES[0]), "the hidden pin's photo kept its position");
     assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+}
 
 /// Lock Markers: Add GPS Coordinates to Selected Photos places only the selected photos that have
 /// no position yet; a photo already on the map keeps its place, and the menu says how many it left.
