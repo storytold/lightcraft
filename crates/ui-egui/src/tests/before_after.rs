@@ -471,8 +471,8 @@ fn an_empty_before_view_says_it_is_rendering() {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     h.app.ui.settings.loupe_messages = true;
     let id = h.app.session.visible_cloned()[2];
-    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
-    h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T);
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+    assert_eq!(h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"], true);
     h.settle(SETTLE);
     // the Before render is held back: nothing of its own to draw, and no stand-in for an edited photo
     let open = Rc::new(Cell::new(false));
@@ -516,8 +516,11 @@ fn a_failed_before_render_says_so_in_its_pane() {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
         let id = h.app.session.visible_cloned()[2];
-        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
-        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T);
+        assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
+        assert_eq!(
+            h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1.5}}), T)["ok"],
+            true
+        );
         h.app.renderer.set_offload(Box::new(BeforeFails(Vec::new())));
         h.app.ui.view = ViewMode::Detail;
         h.app.ui.before_after = mode;
