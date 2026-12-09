@@ -19,7 +19,9 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
             max_width: u32::MAX,
             max_height: u32::MAX,
             max_pixels: opts.max_pixels,
-            max_alloc: opts.max_pixels.saturating_mul(32),
+            // A strip or tile can outsize its pixels (a JPEG header, tile padding), and craft-image-codecs
+            // now checks every allocation against this, so a small pixel budget keeps the 128 MiB floor.
+            max_alloc: opts.max_pixels.saturating_mul(32).max(128 << 20),
         },
         keep_orientation: true,
     };
