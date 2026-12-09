@@ -704,7 +704,7 @@ fn brush_tool(
         && (resp.drag_started() || resp.dragged() || resp.clicked())
     {
         let n = map.norm(q);
-        let force = if app.ui.brush_pressure { ui.input(pen_force) } else { None };
+        let force = if app.ui.brush_pressure { pen_force(ui.ctx()) } else { None };
         match &mut app.gesture {
             // a held, unmoving pointer records nothing: coverage builds by passes, not time (#518)
             Some(Gesture::Brush { points, .. }) if points.last() == Some(&n) => {}
@@ -989,9 +989,18 @@ pub(super) fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
     p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
 }
 
-/// The pen pressure (0..1) reported this frame: the force of the latest touch or pen event that carries one (winit
-/// reports a pen's pressure as a touch force, on the platforms that give it), `None` for a mouse.
-pub(crate) fn pen_force(i: &egui::InputState) -> Option<f32> {
+/// The pen pressure (0..1) reported this frame: the force of the latest touch event that carries one (winit reports a
+/// Windows Ink pen's pressure as a touch force), else the pen force craft-tablet's adapter hands the frame on the
+/// desktop; `None` for a mouse.
+pub(crate) fn pen_force(ctx: &egui::Context) -> Option<f32> {
+    let touch = ctx.input(touch_force);
+    #[cfg(not(target_arch = "wasm32"))]
+    let touch = touch.or_else(|| craft_tablet::egui::pen_force(ctx));
+    touch
+}
+
+/// The force of the frame's latest touch event that carries a usable one.
+fn touch_force(i: &egui::InputState) -> Option<f32> {
     i.events.iter().rev().find_map(|e| match e {
         egui::Event::Touch { force: Some(f), .. } if f.is_finite() => Some(f.clamp(0.0, 1.0)),
         _ => None,
@@ -1026,7 +1035,7 @@ mod pen_tests {
         assert_eq!(p, vec![0.4, 0.4, 0.4, 0.4, 0.9]);
 
         let mut i = egui::InputState::default();
-        assert_eq!(pen_force(&i), None);
+        assert_eq!(touch_force(&i), None);
         let touch = |force| egui::Event::Touch {
             device_id: egui::TouchDeviceId(1),
             id: egui::TouchId(1),
@@ -1035,9 +1044,9 @@ mod pen_tests {
             force,
         };
         i.events = vec![touch(Some(0.3)), touch(Some(f32::NAN)), touch(None)];
-        assert_eq!(pen_force(&i), Some(0.3), "the latest usable force");
+        assert_eq!(touch_force(&i), Some(0.3), "the latest usable force");
         i.events = vec![touch(Some(4.0))];
-        assert_eq!(pen_force(&i), Some(1.0));
+        assert_eq!(touch_force(&i), Some(1.0));
     }
 }
 

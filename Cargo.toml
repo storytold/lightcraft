@@ -32,7 +32,7 @@ craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e94
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "8945bdb09b36245a1d442438ce8876377ef430d0" }
 # Pen pressure on every desktop (`craft_tablet::egui::Tablet`). DRAFT: pinned to storytold/craft-libs#6999 until it,
 # #6783 and #6780 merge.
-craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "22145698bd491aa5a5af75d373e064313cdae030", features = ["egui", "wayland"] }
+craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ee27755c611b25c4ff7087a386780a3e27d31989", features = ["egui", "wayland"] }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39", features = ["frames"] }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39", default-features = false, features = ["decode", "encode"] }
 jixel = "=0.3.4"

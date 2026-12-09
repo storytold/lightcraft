@@ -2970,10 +2970,10 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     h.settle(SETTLE);
 }
 
-/// Pen pressure that arrives as the host's input (craft-tablet's adapter adds it to each frame as the force of a
-/// touch egui never saw start) passes the app's input hook and reaches the brush stroke, harder where pressed harder.
+/// Pen pressure that arrives as craft-tablet's adapter hands it to each frame (the frame's pen force) reaches the
+/// brush stroke, harder where pressed harder.
 #[test]
-fn pen_pressure_from_the_hosts_input_reaches_the_brush_stroke() {
+fn pen_pressure_from_the_tablet_adapter_reaches_the_brush_stroke() {
     let mut h = detail("panel.masking");
     h.settle(SETTLE);
     exec(&mut h, "tool.brush", json!({"new": true}));
@@ -2981,18 +2981,13 @@ fn pen_pressure_from_the_hosts_input_reaches_the_brush_stroke() {
     assert!(h.app.ui.brush_pressure, "pressure is on by default");
     let img = h.app.image_rect.expect("the photo is on screen");
     let at = |x: f32| egui::pos2(img.left() + x * img.width(), img.center().y);
-    let pen = |pos, force| egui::Event::Touch {
-        device_id: egui::TouchDeviceId(0x7065_6e5f_7461_626c),
-        id: egui::TouchId(0),
-        phase: egui::TouchPhase::Move,
-        pos,
-        force: Some(force),
-    };
     let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    h.events.extend([egui::Event::PointerMoved(at(0.2)), press(at(0.2), true), pen(at(0.2), 0.2)]);
+    craft_tablet::egui::set_pen_force(&h.view.ctx, Some(0.2));
+    h.events.extend([egui::Event::PointerMoved(at(0.2)), press(at(0.2), true)]);
     h.step();
     for (x, force) in [(0.3, 0.4), (0.4, 0.6), (0.5, 0.9)] {
-        h.events.extend([egui::Event::PointerMoved(at(x)), pen(at(x), force)]);
+        craft_tablet::egui::set_pen_force(&h.view.ctx, Some(force));
+        h.events.push(egui::Event::PointerMoved(at(x)));
         h.step();
     }
     h.events.push(press(at(0.5), false));
