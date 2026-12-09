@@ -36,11 +36,12 @@ mod swift {
         pub safe fn photolight_attach_drop() -> bool;
         /// `path` must be a NUL-terminated string.
         pub fn photolight_save_to_photos(path: *const c_char) -> i32;
+        pub fn photolight_begin_native_slider_frame();
         pub fn photolight_sync_native_slider(
             id: *const c_char, min: f64, max: f64, value: f64,
-            x: f32, y: f32, width: f32, height: f32, enabled: i32,
+            x: f32, y: f32, width: f32, track_y: f32, enabled: i32,
         );
-        pub fn photolight_hide_native_slider();
+        pub fn photolight_finish_native_slider_frame();
     }
 }
 
@@ -78,27 +79,25 @@ pub fn take_dropped() -> Vec<PathBuf> {
     DROPPED.lock().map(|mut files| std::mem::take(&mut *files)).unwrap_or_default()
 }
 
-/// Synchronize the one-slider iOS proof of concept with the current egui layout.
+/// Synchronize every visible UIKit slider with the current egui layout.
 pub fn sync_sliders(sliders: &[lightcraft_ui_egui::widgets::NativeSlider]) {
     #[cfg(target_os = "ios")]
     {
-        if let Some(slider) = sliders.iter().find(|slider| {
-            slider.id == "light.exposure" && slider.rect.width() > 0.0 && slider.rect.height() > 0.0
-        })
-            && let Ok(id) = std::ffi::CString::new(slider.id.as_str())
-        {
-            // SAFETY: the string remains alive for the call; the Swift function copies it.
-            unsafe {
-                swift::photolight_sync_native_slider(
-                    id.as_ptr(), slider.min, slider.max, slider.value,
-                    slider.rect.min.x, slider.rect.min.y, slider.rect.width(), slider.rect.height(),
-                    if slider.enabled { 1 } else { 0 },
-                );
+        // UIKit hides controls not seen in this frame after all visible sliders are synchronized.
+        unsafe { swift::photolight_begin_native_slider_frame() };
+        for slider in sliders.iter().filter(|slider| slider.rect.width() > 0.0 && slider.rect.height() > 0.0) {
+            if let Ok(id) = std::ffi::CString::new(slider.id.as_str()) {
+                // SAFETY: the string remains alive for the call; Swift copies it.
+                unsafe {
+                    swift::photolight_sync_native_slider(
+                        id.as_ptr(), slider.min, slider.max, slider.value,
+                        slider.rect.min.x, slider.rect.min.y, slider.rect.width(), slider.track_y,
+                        if slider.enabled { 1 } else { 0 },
+                    );
+                }
             }
-            return;
         }
-        // SAFETY: no arguments or retained pointers.
-        unsafe { swift::photolight_hide_native_slider() };
+        unsafe { swift::photolight_finish_native_slider_frame() };
     }
     #[cfg(not(target_os = "ios"))]
     let _ = sliders;
@@ -192,7 +191,7 @@ pub unsafe extern "C" fn photolight_slider_event(id: *const c_char, value: f64, 
     }
     // SAFETY: null was rejected and the Swift caller supplies a NUL-terminated string.
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
-    if id != "light.exposure" || phase > 3 {
+    if phase > 3 {
         return;
     }
     if let Ok(mut events) = SLIDER_EVENTS.lock() {
