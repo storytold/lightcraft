@@ -129,7 +129,20 @@ impl Rating {
             let star = Rect::from_min_size(pos2(row.left() + cell * at, row.top()), vec2(cell, row.height()));
             crate::widgets::register_response(self.widget_id(n), star, &shown.response);
         }
-        shown.events.committed().copied().filter(|_| ui.is_enabled())
+        let committed = shown.events.committed().copied();
+        if committed.is_some() {
+            return committed.filter(|_| ui.is_enabled());
+        }
+        // iPadOS can deliver a completed egui click while the choice widget only reports its
+        // transient hover preview. Resolve that click against the same five star cells.
+        if ui.is_enabled() && shown.response.clicked()
+            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            && row.contains(pointer)
+        {
+            let index = (((pointer.x - row.left()) / cell).floor() as u8).saturating_add(1).min(STARS);
+            return Some(if index == self.rating { 0 } else { index });
+        }
+        None
     }
 }
 
