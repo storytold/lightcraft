@@ -12,7 +12,7 @@ use lightcraft_develop::controls;
 use crate::LightcraftApp;
 
 /// The Left/Right presses taken from the input this batch, for the shortcut pass to read back.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct HeldKeys(Vec<egui::Event>);
 
 /// The photo the waiting nudge was made for.

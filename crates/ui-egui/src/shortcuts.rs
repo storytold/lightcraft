@@ -640,7 +640,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
 /// (see [`finish_deferred`]).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
 
 fn deferred_key() -> egui::Id {
@@ -746,7 +746,7 @@ fn pressed_in(
     // shortcuts the native menu bar handles (it consumes those key presses itself)
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
-    let mut h_press = false;
+    let h_press;
     let keymap = &app.ui.settings.keymap;
     let grid = library_grid(app);
     // The grid navigation keys act on the photos in view, so they wait while the full-screen preview
