@@ -817,9 +817,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     map_ui.center_lon = center.lon;
     map_ui.zoom = zoom;
     app.ui.map = map_ui;
+    end_frame(app, fit_now);
+}
+
+/// After the frame's map state is stored: the toolbar's Fit, a track fit asked for while the map
+/// was hidden, and the location filter.
+fn end_frame(app: &mut LightcraftApp, fit_now: bool) {
     if fit_now {
         fit(app);
         apply_view_area(app);
+    }
+    if std::mem::take(&mut app.map_tracks.fit_pending) {
+        tracks::fit(app);
     }
     sync_location_filter(app);
 }
