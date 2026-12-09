@@ -238,9 +238,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
             progress.folders_listed.fetch_add(1, Relaxed);
             let files = names.iter().filter(|(_, kind)| matches!(kind, crate::walk::EntryKind::File(_))).count();
             progress.files_listed.fetch_add(files, Relaxed);
-            listing.note(dir, names, complete);
-            // ✕ stops the walk too (a cancelled scan's result is not used)
-            !progress.files.cancel.load(Relaxed)
+            listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
         }),
     );
     progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -452,11 +450,21 @@ pub(crate) fn plain_name(name: &str) -> bool {
 
 impl Listing {
     /// Take the listing of `folder` from the walk ([`crate::walk::files_in_noting`]).
-    pub(crate) fn note(&mut self, folder: &Path, entries: Vec<(std::ffi::OsString, crate::walk::EntryKind)>, complete: bool) {
+    /// Return false on cancellation so the walk stops before the next folder.
+    fn note(
+        &mut self,
+        folder: &Path,
+        entries: Vec<(std::ffi::OsString, crate::walk::EntryKind)>,
+        complete: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> bool {
         let mut sure = complete;
         let mut names = HashMap::with_capacity(entries.len());
         let mut lower = std::collections::HashSet::new();
         for (name, kind) in entries {
+            if cancelled() {
+                return false;
+            }
             match name.into_string() {
                 Ok(name) => {
                     sure &= name.is_ascii();
@@ -480,6 +488,7 @@ impl Listing {
             lower.clear();
         }
         self.folders.insert(folder.to_path_buf(), Listed { names, lower, sure });
+        !cancelled()
     }
 
     /// What the listing of `path`'s folder says of it: its kind when it is listed under exactly
