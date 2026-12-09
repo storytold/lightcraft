@@ -315,3 +315,17 @@ fn choosing_on_a_virtual_copy_gives_its_original_and_copies_the_profile() {
     assert_eq!(r["chosen"], serde_json::json!([3]), "{r}");
     assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.lens, "Testcam 18-55mm f/3.5-5.6", "the original keeps its own");
 }
+
+/// A copy the profile can't be read for is reported by its own id, the one the call named, not its original's.
+#[test]
+fn a_skipped_virtual_copy_is_reported_by_the_id_named() {
+    let db = db();
+    let mut s = session_with_files(None);
+    let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+    meta.focal_mm = None;
+    s.catalog.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(3)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([]), "{r}");
+    assert_eq!(r["skipped"][0]["id"], 3, "{r}");
+    assert!(r["skipped"][0]["why"].as_str().unwrap().contains("no focal length"), "{r}");
+}

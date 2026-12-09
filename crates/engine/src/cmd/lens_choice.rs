@@ -116,26 +116,27 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     let probe = s.media.file_probe.clone().ok_or_else(|| bad(C, "this session can't read files"))?;
     s.end_interaction()?;
     // a virtual copy is chosen for through its original, which shares its file: the original and all its copies get
-    // the profile, each once (a copy relinked to a file of its own stands alone)
-    let mut originals: Vec<PhotoId> = Vec::new();
+    // the profile, each once (a copy relinked to a file of its own stands alone); a photo that can't have it is
+    // reported by the id the call named
+    let mut originals: Vec<(PhotoId, PhotoId)> = Vec::new();
     for &id in targets {
         let Some(ph) = s.catalog.photo(id) else { continue };
         let original = match ph.copy_of.and_then(|o| s.catalog.photo(o)) {
             Some(o) if o.source == ph.source => o.id,
             _ => id,
         };
-        if !originals.contains(&original) {
-            originals.push(original);
+        if !originals.iter().any(|(o, _)| *o == original) {
+            originals.push((original, id));
         }
     }
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
     let mut skipped = Vec::new();
-    for id in originals {
+    for (id, named) in originals {
         let path = match s.catalog.photo(id).map(|p| p.library_file()) {
             Some(Some(path)) => path.to_string(),
             Some(None) => {
-                skipped.push(json!({"id": id.0, "why": "its file isn't available"}));
+                skipped.push(json!({"id": named.0, "why": "its file isn't available"}));
                 continue;
             }
             None => continue,
@@ -153,7 +154,7 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
                 }));
                 ops.extend(mine);
             }
-            Err(why) => skipped.push(json!({"id": id.0, "why": why})),
+            Err(why) => skipped.push(json!({"id": named.0, "why": why})),
         }
     }
     if !ops.is_empty() {
