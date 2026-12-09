@@ -403,3 +403,33 @@ fn a_press_in_a_hidden_tick_does_not_step_later() {
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "a press in a visible frame steps");
 }
+
+/// While photos are carried Back / Forward keep the photo, also with no button down (a hidden pass
+/// can take the drag's release before the app ends the drag, in that frame's UI pass after the
+/// shortcuts). Once nothing is carried, Forward steps again (review of #3324).
+#[test]
+fn the_buttons_wait_while_photos_are_carried() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let (first, second) = (ids[2], ids[3]);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0], "active": first.0}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(first));
+    h.app.ui.dragging_photos = Some(vec![first.0]);
+    let at = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+    h.events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Extra2,
+        pressed,
+        modifiers: Default::default(),
+    }));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(first), "Forward while photos are carried keeps the photo");
+    h.app.ui.dragging_photos = None;
+    press(&mut h, egui::PointerButton::Extra2);
+    assert_eq!(h.app.session.active(), Some(second), "with nothing carried Forward steps again");
+}
