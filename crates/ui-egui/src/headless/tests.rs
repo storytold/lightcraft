@@ -2210,19 +2210,7 @@ fn export_dialog_runs_in_the_background() {
 fn a_second_export_waits_for_the_first() {
     let mut h = demo([1200.0, 900.0]);
     let t = Duration::from_secs(10);
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let w = written.clone();
-    // the first export's files wait at this gate, so it is surely still running while the others are asked for
-    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let g = gate.clone();
-    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
-        let t0 = Instant::now();
-        while p.starts_with("/lc-queue-a/") && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        w.lock().unwrap().push(p.to_string());
-        Ok(())
-    }));
+    let (written, gate) = gated_writer(&mut h, "/lc-queue-a/");
     // where Photos is, every export also adds to it: the running one holds the Photos import, and the waiting
     // ones must still be queued, reserving Photos only when they start
     let photos = cfg!(target_os = "macos");
@@ -2266,13 +2254,13 @@ fn a_second_export_waits_for_the_first() {
 
 /// The first export of a queue test held at a gate: its files wait until the test opens it, so it is surely still
 /// running while the others are asked for. Returns the paths written and the gate.
-fn gated_writer(h: &mut Headless, held: &'static str) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+fn gated_writer(h: &mut Headless, held: &str) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
     let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (w, g) = (written.clone(), gate.clone());
+    let (w, g, held) = (written.clone(), gate.clone(), held.to_string());
     h.app.services.write_shared = Some(Arc::new(move |p: &str, _: &[u8]| {
         let t0 = Instant::now();
-        while p.starts_with(held) && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
+        while p.starts_with(&held) && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         w.lock().unwrap().push(p.to_string());
@@ -2286,6 +2274,9 @@ fn gated_writer(h: &mut Headless, held: &'static str) -> (Arc<std::sync::Mutex<V
 /// toast.
 #[test]
 fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused for the platform elsewhere, queue or not
+    }
     let mut h = demo([1200.0, 900.0]);
     let (written, gate) = gated_writer(&mut h, "/lc-refuse-a/");
     h.app.session.apple_photos = None;
@@ -2293,7 +2284,8 @@ fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
     h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-refuse-a", "background": true, "longEdge": 64})).unwrap();
     assert!(h.app.export.is_some(), "the first runs in the background");
     let refused = h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-refuse-b", "background": true, "longEdge": 64, "addToPhotos": true}));
-    assert!(refused.is_err(), "{refused:?}");
+    let why = refused.expect_err("refused when asked for");
+    assert!(why.contains(lightcraft_engine::apple_photos::unavailable()), "{why}");
     assert!(h.app.export_queue.is_empty(), "nothing waits");
     gate.store(true, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
@@ -2335,18 +2327,7 @@ fn a_waiting_export_waits_for_apple_photos() {
     }
     let mut h = demo([1200.0, 900.0]);
     let t = Duration::from_secs(10);
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let w = written.clone();
-    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let g = gate.clone();
-    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
-        let t0 = Instant::now();
-        while p.starts_with("/lc-photos-a/") && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        w.lock().unwrap().push(p.to_string());
-        Ok(())
-    }));
+    let (written, gate) = gated_writer(&mut h, "/lc-photos-a/");
     let runner: lightcraft_engine::apple_photos::Runner =
         Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
     h.app.session.apple_photos = Some(runner.clone());
@@ -2369,7 +2350,7 @@ fn a_waiting_export_waits_for_apple_photos() {
     assert_eq!(h.app.export_queue.len(), 1, "the Photos export still waits, it was not dropped");
     let rows = h.request("ui.inspect", json!({}), t)["result"]["activity"].clone();
     assert!(rows.to_string().contains("waiting for Apple Photos"), "{rows}");
-    // a later export, asked for while nothing runs and the Photos export waits, queues behind it (review of #4191):
+    // a later export, asked for while nothing runs and the Photos export waits, queues behind it:
     // an ordinary one, and another to Photos, which takes no reservation of its own meanwhile
     let later = h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-c", "background": true, "longEdge": 64})).unwrap();
     assert_eq!(later["queued"], 2, "{later}");
@@ -2394,7 +2375,7 @@ fn a_waiting_export_waits_for_apple_photos() {
     assert!(at("/lc-photos-b/") < at("/lc-photos-c/") && at("/lc-photos-c/") < at("/lc-photos-d/"), "in the order asked for: {w:?}");
 }
 
-/// Issue #2965 (review of #4191): another library opened while an export waits doesn't take away the protection of
+/// Issue #2965: another library opened while an export waits doesn't take away the protection of
 /// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
 /// Overwrite, is refused when it starts in the other library, as it would have been in its own.
 #[test]
@@ -2410,18 +2391,7 @@ fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
     session.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
     let id = session.catalog.photos().next().unwrap().id.0;
     let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
-    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let w = written.clone();
-    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let g = gate.clone();
-    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
-        let t0 = Instant::now();
-        while p.starts_with("/lc-switch-a/") && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        w.lock().unwrap().push(p.to_string());
-        Ok(())
-    }));
+    let (written, gate) = gated_writer(&mut h, "/lc-switch-a/");
     h.app.run("app.export", json!({"ids": [id], "dir": "/lc-switch-a", "background": true, "longEdge": 16})).unwrap();
     let queued = h
         .app

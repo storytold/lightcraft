@@ -709,7 +709,7 @@ fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #2965 (review of #4191): a waiting export keeps the protection of the library it was asked for in when
+/// Issue #2965: a waiting export keeps the protection of the library it was asked for in when
 /// another library is open by the time it starts. Its own photo's original stays untouched.
 #[test]
 fn a_waiting_export_keeps_its_library_s_originals_across_a_library_switch() {
