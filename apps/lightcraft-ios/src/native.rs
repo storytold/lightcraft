@@ -17,6 +17,15 @@ static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
 static PICK: Mutex<Option<Sender<Vec<String>>>> = Mutex::new(None);
 /// Files dropped on the app and not yet handed to it.
 static DROPPED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static SLIDER_EVENTS: Mutex<Vec<NativeSliderEvent>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Debug)]
+pub struct NativeSliderEvent {
+    pub id: String,
+    pub value: f64,
+    /// 0 = begin, 1 = update, 2 = commit, 3 = cancel.
+    pub phase: u32,
+}
 
 #[cfg(target_os = "ios")]
 mod swift {
@@ -27,6 +36,11 @@ mod swift {
         pub safe fn photolight_attach_drop() -> bool;
         /// `path` must be a NUL-terminated string.
         pub fn photolight_save_to_photos(path: *const c_char) -> i32;
+        pub fn photolight_sync_native_slider(
+            id: *const c_char, min: f64, max: f64, value: f64,
+            x: f32, y: f32, width: f32, height: f32, enabled: i32,
+        );
+        pub fn photolight_hide_native_slider();
     }
 }
 
@@ -62,6 +76,35 @@ pub fn attach_drop() -> bool {
 
 pub fn take_dropped() -> Vec<PathBuf> {
     DROPPED.lock().map(|mut files| std::mem::take(&mut *files)).unwrap_or_default()
+}
+
+/// Synchronize the one-slider iOS proof of concept with the current egui layout.
+pub fn sync_sliders(sliders: &[lightcraft_ui_egui::widgets::NativeSlider]) {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(slider) = sliders.iter().find(|slider| slider.id == "light.exposure")
+            && let Ok(id) = std::ffi::CString::new(slider.id.as_str())
+        {
+            // SAFETY: the string remains alive for the call; the Swift function copies it.
+            unsafe {
+                swift::photolight_sync_native_slider(
+                    id.as_ptr(), slider.min, slider.max, slider.value,
+                    slider.rect.min.x, slider.rect.min.y, slider.rect.width(), slider.rect.height(),
+                    i32::from(slider.enabled),
+                );
+            }
+            return;
+        }
+        // SAFETY: no arguments or retained pointers.
+        unsafe { swift::photolight_hide_native_slider() };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = sliders;
+}
+
+/// Drain touch events produced by the native UIKit slider.
+pub fn take_slider_events() -> Vec<NativeSliderEvent> {
+    SLIDER_EVENTS.lock().map(|mut events| std::mem::take(&mut *events)).unwrap_or_default()
 }
 
 /// # Safety
@@ -133,4 +176,25 @@ fn add_to_photos(file: &Path) -> Result<(), String> {
 #[cfg(not(target_os = "ios"))]
 fn add_to_photos(_file: &Path) -> Result<(), String> {
     Err("Photos is only available on iOS".into())
+}
+
+
+/// A native UIKit slider's touch/value event.
+///
+/// # Safety
+/// `id` must be null or a NUL-terminated string valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn photolight_slider_event(id: *const c_char, value: f64, phase: u32) {
+    if id.is_null() || !value.is_finite() {
+        return;
+    }
+    // SAFETY: null was rejected and the Swift caller supplies a NUL-terminated string.
+    let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
+    if id != "light.exposure" || phase > 3 {
+        return;
+    }
+    if let Ok(mut events) = SLIDER_EVENTS.lock() {
+        events.push(NativeSliderEvent { id, value, phase });
+    }
+    wake();
 }
