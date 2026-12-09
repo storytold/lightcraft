@@ -652,7 +652,7 @@ fn source_strings_use_paintable_symbols() {
     // What's New as the dialog shows it
     for line in crate::panels::dialogs::WHATS_NEW.lines().map(str::trim) {
         let line = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line);
-        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_line(line)));
+        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_glyphs(crate::i18n::tr(line))));
     }
     let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
     let mut missing: Vec<String> = Vec::new();
