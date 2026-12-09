@@ -500,6 +500,14 @@ pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
+    if crate::panels::map::locations::row_has_focus(ctx) {
+        return ctx.input(|input| {
+            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
+                .iter()
+                .any(|key| input.key_pressed(*key))
+        });
+    }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
     if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the

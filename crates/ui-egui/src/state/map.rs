@@ -130,6 +130,7 @@ impl MapUi {
         self.renaming_folder = None;
         self.confirm_delete_folder = None;
         self.editing_radius = None;
+        self.radius_typed = false;
         self.hover_card = None;
         self.private_shown.clear();
         self.private_view_shown.clear();

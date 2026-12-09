@@ -668,14 +668,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
     follow_view_area(app, ui, &mut map_ui, center, zoom);
 
-    // Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
-    // saved location nobody asked to see: then none are fetched, as for the Info panel's map
-    let private_gate = private_view_gate(app, center, &map_ui);
-    if private_gate.is_some() {
-        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
-    } else {
-        tiles::draw(&mut app.session, &painter, canvas_rect, center, zoom, 1);
-    }
+    let private_gate = draw_tiles(app, &painter, canvas_rect, (center, zoom), &map_ui);
     app.map_drawn.canvas = Some(canvas_rect);
 
     // Photos carried from the filmstrip: a pin with their count follows the pointer over the map;
@@ -790,11 +783,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.drop = drop;
 
     map_notes(app, ui, canvas_rect, &map_ui);
-    if let Some((key, name)) = private_gate
-        && private_view_note(ui, canvas_rect, &name)
-    {
-        map_ui.private_view_shown.push(key);
-    }
+    private_view_note(ui, canvas_rect, private_gate, &mut map_ui.private_view_shown);
 
     // 5. Top Location Filter Bar & Breadcrumb
     if map_ui.show_filter_bar {
@@ -1092,9 +1081,29 @@ fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapU
         .find(|(key, _)| !m.private_view_shown.contains(key))
 }
 
-/// What the Map view says in place of its tiles while it is centred inside a private location, with Show Map.
-/// True when Show Map was clicked.
-fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, name: &str) -> bool {
+/// Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
+/// saved location nobody asked to see ([`private_view_gate`], returned): then none are fetched, as for the
+/// Info panel's map.
+fn draw_tiles(
+    app: &mut LightcraftApp,
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    (center, zoom): (LatLon, f64),
+    m: &crate::state::MapUi,
+) -> Option<((u64, u64, u64), String)> {
+    let gate = private_view_gate(app, center, m);
+    if gate.is_some() {
+        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
+    } else {
+        tiles::draw(&mut app.session, painter, canvas_rect, center, zoom, 1);
+    }
+    gate
+}
+
+/// What the Map view says in place of its tiles while it is centred inside a private location (`gate`), with
+/// Show Map, which adds the location to `shown`.
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, gate: Option<((u64, u64, u64), String)>, shown: &mut Vec<(u64, u64, u64)>) {
+    let Some((key, name)) = gate else { return };
     let t = Tokens::get(ui.ctx());
     let text = crate::i18n::tr_format!("In private location “{name}”", name = name);
     let galley = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
@@ -1109,7 +1118,9 @@ fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, name: &str) -> bool {
     crate::widgets::register(ui, "map:privateNote", card);
     let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
-    child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner
+    if child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner {
+        shown.push(key);
+    }
 }
 
 fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &crate::state::MapUi) {
@@ -1194,7 +1205,8 @@ fn draw_pins(
     map_ui: &crate::state::MapUi,
 ) -> PinInput {
     let pointer = canvas_response.hover_pos();
-    let mut input = PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None, card_step: 0 };
+    let mut input =
+        PinInput { clicked: None, double_clicked_photo: None, zoom_target: None, hovered: None, focused: None, move_from: None, card_step: 0 };
     let t = Tokens::get(ui.ctx());
     let accent = t.accent;
     // while photos are carried over the map, or a pin is moved, pins are not hovered or clicked
@@ -1895,7 +1907,7 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
             true,
             &crate::panels::left::disclosure_name(open, name),
         );
-        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Color32::WHITE)).sense(Sense::click()));
+        let label = ui.add(egui::Label::new(egui::RichText::new(name).strong().color(Tokens::get(ui.ctx()).text)).sense(Sense::click()));
         if toggle.clicked() || label.clicked() {
             map_ui.albums_open = !open;
         }
