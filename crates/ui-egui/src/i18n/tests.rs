@@ -1392,6 +1392,7 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
     labels.extend([rules::bool_label(true), rules::bool_label(false)]);
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
+    labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers
