@@ -56,6 +56,17 @@ fn grid_menu_shortcut_hints_keep_native_toggle_dispatch() {
     assert_eq!(accelerator, Some("Cmd+Shift+1"), "the row's own shortcut is a real accelerator");
 }
 
+/// Delete Permanently shows Delete's key in Recently Deleted. Rebound to a key AppKit hands to
+/// its menu, that stays a hint: the key's own handling decides what it deletes (#4425).
+#[test]
+fn delete_permanently_borrows_a_rebound_delete_key_as_a_hint_only() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    crate::shortcuts::assign(&mut keymap, "photo.delete", Some("Cmd+Delete")).unwrap();
+    let (label, accelerator) = native_item_presentation(&keymap, "photo.deletePermanently", &Value::Null, "Delete Permanently", Some("Cmd+Delete"));
+    assert_eq!(accelerator, None, "egui keeps the key");
+    assert!(label.starts_with("Delete Permanently ("), "{label}");
+}
+
 /// #2500: the control channel runs the real keyboard path exactly once and menu commands
 /// continue to select their named grid after the cycle shortcut is remapped.
 #[test]
