@@ -1175,7 +1175,9 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if id == "library.emptyRecentlyDeleted" {
         let (ids, files) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
         if !ids.is_empty() {
-            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { photos: ids.len(), files });
+            let ids = ids.into_iter().map(|p| p.0).collect();
+            let library = app.session.library_generation();
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files, library });
             return Ok(Value::Null);
         }
     }

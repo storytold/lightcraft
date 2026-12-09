@@ -1120,7 +1120,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. }) => {
+        // (nor is a refusal to empty Recently Deleted dropped in silence)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
             app.toast(ctx, e);
             closed = true;
         }
@@ -2156,11 +2157,11 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
         }
-        Dialog::EmptyRecentlyDeleted { photos, files } => {
-            let what = if *photos == 1 {
+        Dialog::EmptyRecentlyDeleted { ids, files, .. } => {
+            let what = if ids.len() == 1 {
                 crate::i18n::tr("this photo").to_string()
             } else {
-                crate::i18n::tr_format!("these {count} photos", count = photos)
+                crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
             let kept = match *files {
