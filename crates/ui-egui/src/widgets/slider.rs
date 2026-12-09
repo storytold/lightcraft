@@ -258,6 +258,7 @@ fn publish(
         });
         let focus = focused.as_ref().filter(|focused| focused.stop.id == element.id);
         let mut target = rect;
+        let mut track_y = target.center().y;
         match prefix {
             "slider" => {
                 track = Some(element.id);
@@ -267,7 +268,6 @@ fn publish(
                     .hits
                     .iter()
                     .find(|hit| hit.owner == element.id && hit.part.is_some_and(|part| part.key == craft::ui::value_drag::Slider::THUMB));
-                let mut track_y = target.center().y;
                 if let Some(thumb) = thumb {
                     track_y = thumb.bounds.center().y;
                     // The thumb stays wholly inside the track: its values run between the centres of the two end
