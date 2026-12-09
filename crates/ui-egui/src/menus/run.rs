@@ -1463,7 +1463,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "app.print" => {
-            if app.export.is_some() {
+            if crate::export_task::exports_waiting_or_running(app) {
                 return Some(Err("an export is already running".into()));
             }
             let mut params = p.clone();
@@ -1480,7 +1480,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             crate::export_task::start_print(app, &params)
         }
         "app.contactSheet" => {
-            if app.export.is_some() {
+            if crate::export_task::exports_waiting_or_running(app) {
                 return Some(Err("an export is already running".into()));
             }
             let mut params = p.clone();

@@ -2421,6 +2421,31 @@ fn settle_waits_for_an_export_waiting_for_apple_photos() {
     assert!(w.iter().any(|p| p.starts_with("/lc-settle-b/")), "the waiting export wrote its file: {w:?}");
 }
 
+/// Issue #2965: Print to PDF and Contact Sheet don't start ahead of an export waiting for Apple Photos (they are
+/// refused, as while an export runs, and their menu items are off); once it has run they start again.
+#[test]
+fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, _, ids) = an_export_left_waiting_for_apple_photos(&mut h, "pdf");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), Duration::from_secs(10));
+    assert!(h.app.session.active().is_some());
+    for cmd in ["app.print", "app.contactSheet"] {
+        assert!(!crate::menus::ui_enabled(&h.app, cmd), "{cmd} is off while an export waits");
+        let r = h.app.run(cmd, json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"}));
+        assert!(r.is_err(), "{cmd}: {r:?}");
+        assert!(h.app.export.is_none(), "{cmd} did not start");
+    }
+    drop(held);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the waiting export ran");
+    assert!(crate::menus::ui_enabled(&h.app, "app.print"));
+    h.app.run("app.print", json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"})).expect("print starts now");
+    assert!(h.app.export.is_some(), "the print runs");
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+}
+
 /// Issue #2965: another library opened while an export waits doesn't take away the protection of
 /// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
 /// Overwrite, is refused when it starts in the other library, as it would have been in its own.

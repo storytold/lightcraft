@@ -178,7 +178,8 @@ fn start_now(
 
 /// Export a single paginated PDF with the same activity row and cancellation as image exports.
 pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
-    if app.export.is_some() {
+    // also while an image export waits its turn (for Apple Photos): the PDF would jump the queue
+    if exports_waiting_or_running(app) {
         return Err("an export is already running".into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
@@ -227,7 +228,8 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
 /// activity row and cancellation as the other exports.
 pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
     use lightcraft_engine::print::{compose, output};
-    if app.export.is_some() {
+    // also while an image export waits its turn (for Apple Photos): the PDF would jump the queue
+    if exports_waiting_or_running(app) {
         return Err("an export is already running".into());
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
