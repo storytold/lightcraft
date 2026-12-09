@@ -156,7 +156,13 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 });
             } else {
                 items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
@@ -277,7 +283,7 @@ impl ImportJob {
         self
     }
 
-    /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
+    /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
         self.expand_report(paths).files
@@ -551,7 +557,13 @@ impl ImportJob {
                     existing,
                     reason: "content",
                     hash: Some(hash),
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 }));
                 continue;
             }
@@ -677,6 +689,7 @@ impl Session {
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
+            p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
         }
         p.develop = std::sync::Arc::new(p.import_defaults());
@@ -709,6 +722,7 @@ impl Session {
             display_fit: None,
             ai_defringe: None,
             curve_input: None,
+            cache_only: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -725,6 +739,7 @@ impl Session {
             embedded_on_disk: false,
             minimum_embedded_edge,
             small: Some(Box::new(small)),
+            cache_only: None,
         })
     }
 

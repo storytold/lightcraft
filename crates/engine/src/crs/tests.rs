@@ -329,6 +329,88 @@ fn channel_curves_need_the_master_and_all_channel_curves() {
     assert!(["/curve/master", "/curve/red", "/curve/green", "/curve/blue"].iter().all(|p| all.pointer(p).is_some()), "{all}");
 }
 
+/// An older-process packet (written for this test, as old DNGs, sidecars and catalogs carry it) of
+/// a photo nobody edited: its sliders and raw sharpening at their old defaults and its curve named
+/// as the old default one. `extra`: more attributes.
+fn old_process_packet(curve_name: &str, sharpness: &str, extra: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:Exposure="0.00" crs:HighlightRecovery="0" crs:FillLight="0" crs:Shadows="5" crs:Brightness="+50"
+             crs:Contrast="+25" crs:Sharpness="{sharpness}" crs:ToneCurveName="{curve_name}" {extra}>
+            <crs:ToneCurve><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>70, 58</rdf:li><rdf:li>180, 190</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurve>
+          </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// An untouched raw from an older process version keeps the look it is imported with (so it isn't
+/// taken for an edited one, whose thumbnails need the whole raw decoded); what was changed there
+/// still comes in, and so does a sharpening of 25 where it isn't that version's raw default.
+#[test]
+fn the_older_process_defaults_are_no_edit() {
+    let raw = DevelopSettings::for_raw(5000.0, 0.0);
+    let read = |base: &DevelopSettings, packet: String, target| apply_partial(base, &to_partial(&props(&packet), target), 1.0);
+    let untouched = old_process_packet("Medium Contrast", "25", "");
+    assert_eq!(read(&raw, untouched.clone(), Target::RawAbsolute), raw, "an untouched older-process raw is unchanged");
+    assert_eq!(read(&raw, untouched, Target::RawRelative), raw);
+    for changed in ["Custom", "Strong Contrast"] {
+        assert!(!read(&raw, old_process_packet(changed, "25", ""), Target::RawAbsolute).curve.master.is_empty(), "{changed}: the curve is read");
+    }
+    let sharpening = |packet: String, base: &DevelopSettings, target| read(base, packet, target).detail.sharpen_amount;
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "50", ""), &raw, Target::RawAbsolute), 50.0, "a changed amount is read");
+    let current = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0" crs:Contrast2012="0""#);
+    assert_eq!(sharpening(current, &raw, Target::RawAbsolute), 25.0, "25 under the 2012 process is a choice");
+    let sparse = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0""#);
+    assert_eq!(sharpening(sparse, &raw, Target::RawAbsolute), 25.0, "an explicit 2012 process version decides");
+    let older = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="5.7""#);
+    assert_eq!(sharpening(older, &raw, Target::RawAbsolute), raw.detail.sharpen_amount, "and so does an older one");
+    let rendered = DevelopSettings::default();
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered), 25.0, "a rendered file's old default was 0");
+    // a rendered file's old default curve was Linear, and a preset sets what it names
+    for target in [Target::Rendered, Target::Any] {
+        assert!(
+            !read(&rendered, old_process_packet("Medium Contrast", "25", ""), target).curve.master.is_empty(),
+            "{target:?}: the curve is a choice"
+        );
+    }
+}
+
+/// A packet with both Light slider sets, as newer Lightroom versions store them on every photo.
+fn both_slider_sets(process: &str, older: &str, current: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {process} {older} {current}/>
+          </rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// Lightroom renders a photo with the Light sliders of its process version and ignores the other
+/// set, which newer versions store too: on an older-process photo the `…2012` ones at 0, on a
+/// photo moved to the 2012 process the older ones it had before (#5088). Without a process
+/// version, the `…2012` fields' presence decides.
+#[test]
+fn the_process_version_decides_which_light_sliders_are_read() {
+    let older = r#"crs:Exposure="+0.45" crs:Contrast="+28" crs:HighlightRecovery="58" crs:FillLight="49" crs:Shadows="7" crs:Brightness="+60" crs:Clarity="+20""#;
+    let zeros = r#"crs:Exposure2012="0" crs:Contrast2012="0" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="0" crs:Blacks2012="0" crs:Clarity2012="0""#;
+    let current = r#"crs:Exposure2012="-0.60" crs:Contrast2012="+25" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="-26" crs:Blacks2012="-1" crs:Clarity2012="0""#;
+    let light = |packet: String| {
+        let p = to_partial(&props(&packet), Target::RawAbsolute);
+        let at = |path: &str| p.pointer(path).and_then(serde_json::Value::as_f64);
+        (at("/light/exposure"), at("/light/shadows"), at("/light/whites"), at("/effects/clarity"))
+    };
+    let edited_older = light(both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert_eq!(edited_older.0, Some(0.45), "an older process reads its own sliders, not the 2012 zeros: {edited_older:?}");
+    assert_eq!(edited_older.1, Some(49.0), "Fill Light");
+    assert!(edited_older.2.is_some_and(|w| w > 0.0), "Brightness");
+    assert_eq!(edited_older.3, Some(20.0), "Clarity");
+    let ignored = unmapped(&both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert!(ignored.is_empty(), "the set Lightroom ignores is no gap: {ignored:?}");
+    let moved = light(both_slider_sets(r#"crs:ProcessVersion="15.4""#, older, current));
+    assert_eq!(moved, (Some(-0.6), Some(0.0), Some(-26.0), Some(0.0)), "a 2012 photo ignores the older sliders it kept");
+    assert_eq!(light(both_slider_sets("", older, "")).0, Some(0.45), "no process version and no 2012 fields: older");
+    assert_eq!(light(both_slider_sets("", older, current)).0, Some(-0.6), "no process version, 2012 fields: 2012");
+}
+
 fn unmapped(x: &str) -> Vec<String> {
     to_partial_report(&props(x), None, Target::Any, 1.5).1
 }

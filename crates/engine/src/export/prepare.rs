@@ -131,6 +131,15 @@ fn prepare_guarded(
     } else {
         o
     };
+    // a photo inside a private saved location is exported without its location, as if "Remove
+    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906)
+    let private_opts;
+    let o = if !o.remove_location && session.map.locations.private_at(p.meta.gps).is_some() {
+        private_opts = ExportOptions { remove_location: true, ..o.clone() };
+        &private_opts
+    } else {
+        o
+    };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
         let (w, h) = output_size(p, o);
@@ -165,7 +174,7 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o)),
+            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -295,9 +304,12 @@ impl PreparedExport {
                         lightcraft_raw::DngCompression::LossyJpeg { tile: 256, quality: quality.clamp(1, 100), long_edge: lossy_edge }
                     }
                 };
-                let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
-                    .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes: dng, width: raw.width, height: raw.height, sidecars: Vec::new(), gpu_fallback: None })
+                let (bytes, (width, height)) = lightcraft_raw::write_dng_with_size(
+                    &raw,
+                    &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
             }
         }
     }

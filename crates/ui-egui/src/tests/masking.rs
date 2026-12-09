@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::RightPanel;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 use lightcraft_catalog::Rule;
 
@@ -15,7 +16,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), panel)
+}
+
+fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -107,6 +111,94 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     assert!(mask_coverage(&h, 0, 25, 50) > 0.99, "Add must be composed after Subtract");
     assert_eq!(develop(&h).masks[0].components.len(), 3);
     h.settle(SETTLE);
+}
+
+/// The densities of the brush strokes of mask `mask`, in painting order.
+fn stroke_densities(h: &Headless, mask: usize) -> Vec<f64> {
+    develop(h).masks[mask]
+        .components
+        .iter()
+        .flat_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => strokes.iter().map(|s| s.density).collect(),
+            _ => vec![],
+        })
+        .collect()
+}
+
+/// The Density slider caps what a stroke covers, as in Lightroom: a full-flow stroke at Density
+/// 40 paints 40 %, however many of its dabs overlap, and keeps the density it was painted with
+/// when the slider changes later.
+#[test]
+fn brush_density_caps_the_stroke() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:brush");
+    let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0, "brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // a short drag: dozens of overlapping dabs over the centre
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.4, "y": 0.5}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]),
+    );
+    assert_eq!(stroke_densities(&h, 0), [40.0]);
+    let cover = mask_coverage(&h, 0, 50, 50);
+    assert!((cover - 0.4).abs() < 0.01, "{cover}");
+    // a later stroke at another density leaves the first one as it was
+    let r = h.request("ui.set", json!({"brushDensity": 80.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    brush_at(&mut h, 0.15, 0.15);
+    assert_eq!(stroke_densities(&h, 0), [40.0, 80.0]);
+    let cover = mask_coverage(&h, 0, 50, 50);
+    assert!((cover - 0.4).abs() < 0.01, "{cover}");
+    h.settle(SETTLE);
+}
+
+/// Double-clicking Density resets it to full, its default, not to the slider's minimum; a
+/// density of 0 set over the control channel paints at the slider's minimum instead of nothing.
+#[test]
+fn brush_density_resets_to_full_and_never_paints_at_zero() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.resize", json!({"width": 1200, "height": 1400}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    h.app.ui.brush_density = 30.0;
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "sliderLabel:ui.brushDensity", "count": 2, "fx": 0.1}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.brush_density, 100.0);
+    // the other brush sliders still reset to their minimum
+    (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow) = (0.1, 40.0, 60.0);
+    for id in ["ui.brushSize", "ui.brushFeather", "ui.brushFlow"] {
+        // (half a second apart, so egui counts a new double-click rather than a third click)
+        for _ in 0..40 {
+            h.step();
+        }
+        let r = h.request("ui.clickWidget", json!({"id": format!("sliderLabel:{id}"), "count": 2, "fx": 0.1}), T);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    }
+    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (1.0 / 400.0, 0.0, 1.0));
+    let r = h.request("ui.set", json!({"brushDensity": 0.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    brush_at(&mut h, 0.5, 0.5);
+    let d = develop(&h);
+    let density = d.masks[0].components.iter().find_map(|c| match &c.shape {
+        MaskShape::Brush { strokes } => strokes.first().map(|s| s.density),
+        _ => None,
+    });
+    assert_eq!(density, Some(1.0));
+}
+
+/// A settings file from before Density paints at full density; one out of range is clamped.
+#[test]
+fn restored_brush_density_is_kept_in_range() {
+    let old = serde_json::from_str::<crate::UiState>(r#"{"brushFlow": 30}"#).expect("settings").sanitized();
+    assert_eq!((old.brush_flow, old.brush_density), (30.0, 100.0));
+    for (saved, want) in [(0.0, 1.0), (55.0, 55.0), (1e9, 100.0)] {
+        let s = serde_json::from_value::<crate::UiState>(json!({"brushDensity": saved})).expect("settings").sanitized();
+        assert_eq!(s.brush_density, want);
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(crate::UiState { brush_density: bad, ..Default::default() }.sanitized().brush_density, 100.0, "{bad}");
+    }
 }
 
 #[test]
@@ -1423,11 +1515,11 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
 fn geometry_slider_drag_marks_the_grid() {
     let mut h = detail("panel.crop");
     let spec = lightcraft_develop::controls::find("geometry.vertical").unwrap();
-    let start = crate::widgets::SliderOut { value: None, drag_started: true, drag_stopped: false, reset: false };
+    let start = crate::widgets::SliderOut { drag_started: true, ..Default::default() };
     crate::panels::edit::apply_slider_out(&mut h.app, spec, start, |_, _| Ok(serde_json::Value::Null));
     assert_eq!(h.app.ui.dragging_control.as_deref(), Some("geometry.vertical"));
     h.step();
-    let stop = crate::widgets::SliderOut { value: None, drag_started: false, drag_stopped: true, reset: false };
+    let stop = crate::widgets::SliderOut { drag_stopped: true, ..Default::default() };
     crate::panels::edit::apply_slider_out(&mut h.app, spec, stop, |_, _| Ok(serde_json::Value::Null));
     assert!(h.app.ui.dragging_control.is_none());
     h.settle(SETTLE);
@@ -1797,7 +1889,8 @@ fn grid_info_cycles_caption() {
 
 #[test]
 fn reference_view_pins_a_photo_beside_the_active_one() {
-    let mut h = detail("panel.edit");
+    let library = SyntheticLibrary::with_dimensions("masking-reference-panes", 2, [768, 512]);
+    let mut h = detail_with_app(library.app(), "panel.edit");
     let first = h.app.session.active().unwrap();
     exec(&mut h, "photo.setReference", json!({}));
     let r = h.request("ui.key", json!({"key": "r", "shift": true}), T);
@@ -1889,10 +1982,15 @@ fn ai_masks_without_the_model_offer_the_download() {
     h.app.session.segmenter.mirrors_file = Some(dir.join("none.txt"));
     let t = std::time::Instant::now();
     let r = h.request("ui.clickWidget", json!({"id": "maskNew:object"}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["ok"], Segmenter::AVAILABLE, "{r}");
     assert!(develop(&h).masks.is_empty());
     if !Segmenter::AVAILABLE {
-        // a build without AI masks says so (a toast), no dialog
+        let prompt = h.request("ui.clickWidget", json!({"id": "maskNew:prompt"}), T);
+        assert_eq!(prompt["ok"], false, "{prompt}");
+        for (reply, kind) in [(&r, "object"), (&prompt, "prompt")] {
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(error.contains(&format!("no widget `maskNew:{kind}` on screen")), "{reply}");
+        }
         assert_eq!(h.app.ui.dialog, None);
         return;
     }
@@ -1989,6 +2087,104 @@ fn adding_radial_component_disarms_color_range_picker() {
     assert!(rx > 0.22, "dragging a radial handle resizes the component: {rx}");
 }
 
+/// A gradient subtracted from (or intersected with) a brush mask while the brush is still armed
+/// must be draggable: the brush took every press on the photo, so its handles were dead and each
+/// drag painted a stroke instead.
+#[test]
+fn adding_a_gradient_to_a_brush_mask_disarms_the_brush() {
+    for op in ["subtract", "intersect"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, "tool.brush", json!({"new": true}));
+        assert_eq!(h.app.ui.tool, "brush", "the brush is armed");
+        let strokes = |h: &Headless| match &develop(h).masks[0].components[0].shape {
+            MaskShape::Brush { strokes } => strokes.len(),
+            other => panic!("brush, got {other:?}"),
+        };
+
+        exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": op, "center": [0.5, 0.5], "rx": 0.22, "ry": 0.22}));
+        assert!(h.app.ui.tool.is_empty(), "{op}: adding a radial component disarms the brush");
+
+        let rect = h.app.widgets.iter().find(|(id, _)| id == "maskHandle:1:1:1").unwrap().1;
+        let image = h.app.image_rect.unwrap();
+        let q = rect.center();
+        let (x, y) = ((q.x - image.left()) / image.width(), (q.y - image.top()) / image.height());
+        pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "drag", "x": x + 0.05, "y": y}, {"kind": "up", "x": x + 0.05, "y": y}]));
+        let MaskShape::Radial { rx, .. } = develop(&h).masks[0].components[1].shape else { panic!("radial") };
+        assert!(rx > 0.22, "{op}: dragging a radial handle resizes the component: {rx}");
+        assert_eq!(strokes(&h), 0, "{op}: the drag painted no brush stroke");
+    }
+
+    // a brush component of the brush's own kind keeps it armed
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "brush", "op": "subtract"}));
+    assert_eq!(h.app.ui.tool, "brush", "Subtract > Brush keeps the brush armed");
+
+    // an omitted kind is a brush, as in the engine: the brush stays armed for painting
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    exec(&mut h, "mask.addComponent", json!({"op": "subtract"}));
+    assert_eq!(h.app.ui.tool, "brush", "an omitted kind is a brush component and keeps the brush armed");
+    assert!(matches!(develop(&h).masks[0].components[1].shape, MaskShape::Brush { .. }), "the engine adds a brush component when kind is omitted");
+}
+
+/// Every combination of an armed tool that takes the photo's presses (the colour-range eyedropper,
+/// the brush, the Object tool) and a component kind added to the mask: the tool stays armed only
+/// for a component of its own kind (an omitted kind is a brush, as in the engine); any other kind
+/// disarms it, so that component's handles can be dragged (review of #3475).
+#[test]
+fn adding_a_component_disarms_the_tools_of_other_kinds() {
+    const KINDS: [&str; 10] = ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt"];
+    const AI: [&str; 5] = ["sky", "subject", "background", "object", "prompt"];
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
+    for tool in ["colorRange", "brush", "object"] {
+        for kind in KINDS.iter().map(|k| Some(*k)).chain([None]) {
+            h.app.ui.tool = tool.into();
+            let mut p = json!({"op": "add"});
+            if let Some(k) = kind {
+                p["kind"] = json!(k);
+            }
+            let r = h.request("engine.execute", json!({"command": "mask.addComponent", "params": p}), T);
+            if r["ok"] != true {
+                // the AI kinds need a model this build may not have: a refused add changes nothing
+                assert!(AI.contains(&kind.unwrap_or("brush")), "{tool}, {kind:?}: {r}");
+                assert_eq!(h.app.ui.tool, tool, "{tool}, {kind:?}: a refused add leaves the tool armed");
+                continue;
+            }
+            let keeps = kind.unwrap_or("brush") == tool;
+            assert_eq!(h.app.ui.tool == tool, keeps, "{tool} armed, {kind:?} added: kept armed {}", h.app.ui.tool == tool);
+            if !keeps {
+                assert!(h.app.ui.tool.is_empty(), "{tool}, {kind:?}: disarmed, no other tool armed instead");
+            }
+        }
+    }
+    // a tool that doesn't take the photo's presses is left alone
+    h.app.ui.tool = "lensBlurFocus".into();
+    exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "add"}));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+}
+
+/// The Object tool takes every click on the photo and ignores drags, so a gradient added while it
+/// is armed must disarm it: its handles were drawn but a drag on one did nothing.
+#[test]
+fn adding_a_gradient_while_the_object_tool_is_armed_disarms_it() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
+    h.app.ui.tool = "object".into();
+
+    exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "subtract", "center": [0.5, 0.5], "rx": 0.22, "ry": 0.22}));
+    assert!(h.app.ui.tool.is_empty(), "adding a radial component disarms the object tool");
+
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "maskHandle:1:1:1").unwrap().1;
+    let image = h.app.image_rect.unwrap();
+    let q = rect.center();
+    let (x, y) = ((q.x - image.left()) / image.width(), (q.y - image.top()) / image.height());
+    pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "drag", "x": x + 0.05, "y": y}, {"kind": "up", "x": x + 0.05, "y": y}]));
+    let MaskShape::Radial { rx, .. } = develop(&h).masks[0].components[1].shape else { panic!("radial") };
+    assert!(rx > 0.22, "dragging a radial handle resizes the component: {rx}");
+}
+
 /// Regression: the Colour Range "Pick" button armed the eyedropper, but with the Masking panel
 /// open the loupe's clicks went to the mask overlay, so no sample was ever taken.
 #[test]
@@ -2071,8 +2267,9 @@ fn a_selected_develop_slider_accepts_wheel_nudges() {
     h.request("ui.key", json!({"key": "ArrowUp"}), T);
     assert!(develop(&h).light.exposure > before_leaving, "keyboard adjustment survives leaving the slider");
 
-    // Scroll back to the top, then explicitly select it again to re-enable wheel nudges.
-    h.request("ui.move", json!({"x": panel.right() - 8.0, "y": panel.center().y}), T);
+    // Scroll back to the top, then explicitly select it again to re-enable wheel nudges. (`panel:right_panel` spans the
+    // whole dock column, whose group pads its scrolling body by 8 pt: the wheel goes 16 pt in, over the body's bar.)
+    h.request("ui.move", json!({"x": panel.right() - 16.0, "y": panel.center().y}), T);
     h.request("ui.scroll", json!({"dy": 600.0}), T);
     for _ in 0..40 {
         h.step();
@@ -2174,6 +2371,31 @@ fn a_fast_brush_stroke_shows_without_gaps_before_the_button_is_released() {
     }
 }
 
+/// Density caps the stroke being painted as it caps the committed one (#4005): at Density 40 the
+/// live overlay is 40 % of the full-coverage tint, and the committed stroke matches it.
+#[test]
+fn a_reduced_density_stroke_shows_at_its_density_while_held() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    let r = h.request("ui.set", json!({"brushSize": 0.03, "brushFeather": 50.0, "brushFlow": 100.0, "brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let y = 0.4;
+    let (photo, held) = hold_fast_stroke(&mut h, y);
+    let col = h.app.ui.mask_overlay_color.map(|v| v as f32);
+    let op = h.app.ui.mask_overlay_opacity / 100.0 * 0.4;
+    let off: Vec<_> = photo.iter().zip(&held).filter(|(p, l)| (0..3).any(|k| (l[k] - (p[k] + (col[k] - p[k]) * op)).abs() > 12.0)).collect();
+    assert!(off.is_empty(), "{} of 74 points off the 40 % tint, first {:?}", off.len(), off.first());
+    pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": y}]));
+    // (the committed mask's pin sits on the stroke)
+    h.app.ui.mask_pins = false;
+    h.settle(SETTLE);
+    let done = stroke_centreline(&h, y);
+    for (l, k) in held.iter().zip(&done) {
+        assert!((0..3).all(|i| (l[i] - k[i]).abs() < 24.0), "live {l:?} vs committed {k:?}");
+    }
+}
+
 /// Process V15 (and V16, the same for this Feather 0 brush): a Flow 25 stroke shows while the button
 /// is held as it will once committed, both adding Flow per brush radius travelled (#4045): partly
 /// covered along its centre, not almost fully.
@@ -2239,7 +2461,7 @@ fn tinted(photo: &[[f32; 3]], held: &[[f32; 3]]) -> Vec<([f32; 3], [f32; 3])> {
 
 /// Issue #2549: with the mask overlay hidden (a mask slider hid it, or O) or a colour overlay at
 /// opacity 0, the stroke being painted doesn't tint the photo either, so dodging and burning is
-/// judged on the photo; the effect shows once the stroke is committed. The all-masks overlay still
+/// judged on the live effect. The all-masks overlay still
 /// shows it, as it will the committed stroke.
 #[test]
 fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
@@ -2251,10 +2473,10 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     // dodging: brighten the new, still empty mask first (which hides the overlay), then paint
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     assert!(!h.app.ui.mask_overlay, "a mask slider hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.3);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the hidden overlay tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
-    assert!(h.app.brush_live.is_none(), "nothing is drawn over the photo while painting");
+    // An untinted stroke can still change the pixels: it develops the photo live.
+    let (photo, _) = hold_fast_stroke(&mut h, 0.3);
+    assert!(h.app.brush_live.is_none(), "when O is off the live brush draws no tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.3}]));
     let d = develop(&h);
     let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
@@ -2272,9 +2494,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.app.ui.mask_overlay, "O shows the overlay");
     exec(&mut h, "view.maskOverlayColor", json!({"opacity": 0}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.45);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "an overlay at opacity 0 tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.45);
+    assert!(h.app.brush_live.is_none(), "an overlay at opacity zero draws no live tint");
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::Mask { opacity: 0, .. }));
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.45}]));
 
     // O hides it again, at its usual opacity
@@ -2282,9 +2504,9 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     let r = h.request("ui.key", json!({"key": "o"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(!h.app.ui.mask_overlay, "O hides the overlay");
-    let (photo, held) = hold_fast_stroke(&mut h, 0.6);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the overlay hidden with O tints the stroke being painted: {} of 74 points, first {:?}", t.len(), t.first());
+    let _ = hold_fast_stroke(&mut h, 0.6);
+    assert!(h.app.brush_live.is_none(), "hiding the overlay with O draws no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &develop(&h)), lightcraft_pipeline::Overlay::None);
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.6}]));
 
     // the all-masks overlay shows every mask's region, so the stroke being painted is tinted as it
@@ -2301,13 +2523,33 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
     pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.75}]));
     assert_eq!(develop(&h).masks.len(), 1, "every stroke went into the one mask");
 
-    // a hidden mask isn't in the all-masks overlay: nor is the stroke being painted into it
-    let id = develop(&h).masks[0].id;
-    exec(&mut h, "mask.visible", json!({"id": id, "visible": false}));
-    let (photo, held) = hold_fast_stroke(&mut h, 0.9);
-    let t = tinted(&photo, &held);
-    assert!(t.is_empty(), "the all-masks overlay tints a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
-    pointer(&mut h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
+    assert_hidden_brush_stays_untinted_in_all_masks(&mut h);
+}
+
+// A hidden mask and the stroke being painted into it stay absent from the all-masks overlay.
+fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
+    let id = develop(h).masks[0].id;
+    exec(h, "mask.visible", json!({"id": id, "visible": false}));
+    let _ = hold_fast_stroke(h, 0.9);
+    // Compare the same settled, held stroke. A before-stroke image can use a different render.
+    h.settle(SETTLE);
+    let settings = develop(h);
+    assert_eq!(h.app.session.active_mask, Some(id));
+    assert!(!settings.masks.iter().find(|m| m.id == id).expect("painted mask").visible);
+    assert!(h.app.brush_live.is_none(), "the hidden mask paints no live tint");
+    assert_eq!(crate::panels::detail::view_overlay(&h.app, &settings), lightcraft_pipeline::Overlay::None);
+    let with_all = stroke_centreline(h, 0.9);
+    let image_rect = h.app.image_rect;
+    exec(h, "view.maskOverlayAll", json!({}));
+    assert!(!h.app.ui.mask_overlay_all);
+    h.settle(SETTLE);
+    assert_eq!(h.app.image_rect, image_rect);
+    assert_eq!(develop(h), settings, "the comparison didn't change the stroke");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "both samples are still painting");
+    let without_all = stroke_centreline(h, 0.9);
+    let t = tinted(&without_all, &with_all);
+    assert!(t.is_empty(), "All Masks changes a stroke into a hidden mask: {} of 74 points, first {:?}", t.len(), t.first());
+    pointer(h, json!([{"kind": "up", "x": 0.85, "y": 0.9}]));
 }
 
 #[test]
@@ -2465,6 +2707,32 @@ fn painting_a_mask_with_settings_shows_its_effect_not_red() {
     assert!(h.app.brush_live.is_some(), "O: the overlay colour while painting");
     pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.3}]));
     h.settle(SETTLE);
+}
+
+/// On a mask with settings the stroke goes to the photo while painted: at the Density set, so the
+/// effect doesn't show at full strength and drop to the set density on release.
+#[test]
+fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    brush_at(&mut h, 0.2, 0.5);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    let r = h.request("ui.set", json!({"brushDensity": 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let last = |h: &Headless| {
+        develop(h).masks.last().and_then(|m| {
+            m.components.iter().rev().find_map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.last().cloned() } else { None })
+        })
+    };
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}, {"kind": "drag", "x": 0.3, "y": 0.7}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "a live stroke");
+    let held = last(&h).expect("the stroke is on the photo while painted");
+    assert!(held.density < 100.0, "while painted: density {}", held.density);
+    pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.7}]));
+    h.settle(SETTLE);
+    assert_eq!(last(&h).map(|s| s.density), Some(held.density), "the release keeps the density shown while painting");
 }
 
 /// A live stroke the photo refused (here: more pressure values than points) is not live: the release

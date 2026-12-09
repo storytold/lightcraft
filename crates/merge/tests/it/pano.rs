@@ -330,3 +330,32 @@ fn the_lens_focal_length_sets_the_native_scale() {
     let mp = (res.image.width * res.image.height) as f64 / 1e6;
     assert!((mp / res.native_megapixels - 1.0).abs() < 0.02, "canvas {mp} MP for {} MP native", res.native_megapixels);
 }
+
+/// Beyond seven frames only the likeliest overlapping pairs are matched in full; a two-row grid shot
+/// in serpentine order (so neighbours in shooting order are not always neighbours in the scene) must
+/// still register every frame with the right geometry.
+#[test]
+fn a_ten_frame_grid_registers_from_the_shortlisted_pairs() {
+    use lightcraft_merge::pano::camera::PairStatus;
+    let yaws = [-56.0, -28.0, 0.0, 28.0, 56.0];
+    let top = yaws.iter().enumerate().map(|(k, &yaw)| Shot { yaw, pitch: 10.0, roll: 0.4 * k as f64 - 0.8, gain: 1.0 });
+    let bottom = yaws.iter().enumerate().rev().map(|(k, &yaw)| Shot { yaw, pitch: -10.0, roll: 0.5 - 0.3 * k as f64, gain: 1.0 });
+    let shots: Vec<Shot> = top.chain(bottom).collect();
+    let f = 700.0;
+    let opts = PanoOptions { projection: Projection::Spherical, max_megapixels: 0.5, ..Default::default() };
+    let (res, rs, _) = run(&shots, f, &opts);
+    assert_eq!(res.cameras.len(), shots.len());
+    let cams: Vec<_> = res.cameras.iter().map(|c| c.expect("every frame registers")).collect();
+    for i in 0..cams.len() {
+        for j in i + 1..cams.len() {
+            let truth = linalg::mul3(&rs[i], &linalg::transpose3(&rs[j]));
+            let got = linalg::mul3(&cams[i].r, &linalg::transpose3(&cams[j].r));
+            let err = angle_between(&truth, &got);
+            assert!(err < 2.0, "relative rotation {i}-{j} off by {err:.3}°");
+        }
+    }
+    let skipped = res.pairs.iter().filter(|p| p.status == PairStatus::NotShortlisted).count();
+    assert_eq!(res.pairs.len(), shots.len() * (shots.len() - 1) / 2, "every input pair has a record");
+    assert!(skipped > 0, "some pairs were left out of the full comparison");
+    assert!(res.pairs.iter().any(|p| p.status == PairStatus::Accepted));
+}
