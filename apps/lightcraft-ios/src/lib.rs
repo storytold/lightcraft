@@ -45,6 +45,25 @@ fn services() -> Services {
 
 impl eframe::App for PhotoLightHost {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for event in native::take_slider_events() {
+            let Some(spec) = lightcraft_develop::controls::find(&event.id) else { continue };
+            match event.phase {
+                0 => {
+                    let _ = self.app.run("develop.beginInteraction", serde_json::json!({"label": spec.label}));
+                }
+                1 => {
+                    let _ = self.app.run("develop.set", serde_json::json!({"control": event.id, "value": event.value}));
+                }
+                2 => {
+                    let _ = self.app.run("develop.set", serde_json::json!({"control": event.id, "value": event.value}));
+                    let _ = self.app.run("develop.endInteraction", serde_json::json!({}));
+                }
+                3 => {
+                    let _ = self.app.run("develop.cancelInteraction", serde_json::json!({}));
+                }
+                _ => {}
+            }
+        }
         self.app.logic(ctx);
     }
 
@@ -58,8 +77,11 @@ impl eframe::App for PhotoLightHost {
         // other system areas, and fill what is left around it.
         ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
         let safe_area = ui.ctx().content_rect();
+        lightcraft_ui_egui::widgets::begin_native_slider_frame(ui.ctx());
         let mut safe_ui = ui.new_child(egui::UiBuilder::new().max_rect(safe_area));
         self.app.ui(&mut safe_ui);
+        let native_sliders = lightcraft_ui_egui::widgets::take_native_sliders(ui.ctx());
+        native::sync_sliders(&native_sliders);
         if !self.accepts_drops {
             self.accepts_drops = native::attach_drop();
         }
