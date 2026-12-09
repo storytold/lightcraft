@@ -97,6 +97,67 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
+/// A v15 library (before photos kept their file's own orientation), written out by hand as v15
+/// wrote it: no `file_orientation` in the snapshot's photos nor in a logged `setContent`. It opens
+/// with no orientation on any photo, so a Lightroom catalog import treats them as before, and is
+/// rewritten in the current format, where a photo given one keeps it across a reload.
+#[test]
+fn v15_photo_loads_without_a_file_orientation_and_is_upgraded() {
+    let photo = |id: u64, name: &str, w: u32, h: u32| {
+        format!(
+            r#"{{"id":{id},"source":{{"type":"file","path":"/p/{name}"}},"file_name":"{name}","format":"JPEG","width":{w},"height":{h},"file_size":10,"imported":"2026-01-01","develop":{{}},"content_hash":"h{id}"}}"#
+        )
+    };
+    let catalog = format!(
+        r#"{{"photos":{{"1":{},"2":{}}},"albums":{{}},"next_photo":3,"next_album":1}}"#,
+        photo(1, "a.jpg", 160, 120),
+        photo(2, "b.jpg", 160, 120)
+    );
+    // the file of photo 2 was turned on disk and reloaded under v15: new size, no orientation field
+    let body = r#"{"op":"setContent","id":2,"width":120,"height":160,"file_size":11,"content_hash":"h2b"}"#;
+    let m = MemStore::new();
+    m.set(
+        SNAPSHOT,
+        format!(
+            "{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":1,\"catalog\":{catalog}}}
+"
+        )
+        .into_bytes(),
+    );
+    m.set(
+        LOG,
+        format!(
+            "{{\"seq\":2,\"crc\":{},\"op\":{body}}}
+",
+            crc32fast::hash(body.as_bytes())
+        )
+        .into_bytes(),
+    );
+    let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (1, Some(15)));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    let (a, b) = (loaded.photo(PhotoId(1)).unwrap(), loaded.photo(PhotoId(2)).unwrap());
+    assert_eq!((a.file_orientation, b.file_orientation), (None, None));
+    assert_eq!((b.width, b.height, b.file_size, b.content_hash.as_deref()), (120, 160, 11, Some("h2b")), "the logged reload applied");
+    // in the current format an orientation is written and read back
+    let op = Op::SetContent {
+        id: PhotoId(2),
+        width: 120,
+        height: 160,
+        file_size: 11,
+        content_hash: Some("h2b".into()),
+        preview_only: None,
+        preview_checked: String::new(),
+        file_orientation: Some(lightcraft_geom::Orientation::Rotate90),
+    };
+    j.append(std::slice::from_ref(&op)).unwrap();
+    drop(j);
+    let (_, reopened, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert_eq!(reopened.photo(PhotoId(2)).unwrap().file_orientation, Some(lightcraft_geom::Orientation::Rotate90));
+    assert_eq!(reopened.photo(PhotoId(1)).unwrap().file_orientation, None);
+}
+
 #[test]
 fn versionless_log_only_library_is_upgraded() {
     let mut c = Catalog::new();
@@ -511,6 +572,23 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
     assert_eq!(m.get(SNAPSHOT), snapshot);
 }
 
+/// A v15 library already chose its denoisers photo by photo: an upgrade from it must not ask for the former global
+/// model, nor assign one to settings v15 left without.
+#[test]
+fn v15_upgrade_does_not_pin_denoisers_again() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 160, 120, "2026-01-01");
+    Arc::make_mut(&mut p.develop).enhance.denoise = 25.0;
+    assert!(p.develop.enhance.needs_denoise_model());
+    base.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":1,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    let (_, loaded, report) = Journal::open_with_legacy_denoise(Box::new(m), || panic!("v15 has no global denoiser")).unwrap();
+    assert_eq!(report.upgraded_from, Some(15));
+    assert_eq!(loaded.photo(id).unwrap().develop.enhance.denoise_model, None);
+}
+
 #[test]
 fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -617,9 +695,10 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
         }
     }
-    /// v15: `Enhance.denoise_model` (v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`;
-    /// v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 15;
+    /// v16: `Photo.file_orientation` and `Op::SetContent.file_orientation` (v15: `Enhance.denoise_model`; v14: `Analysis.rank`;
+    /// v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`;
+    /// v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
+    const NEWEST_FIELDS: u32 = 16;
     let newest = since(&Op::SetHistoryCursor { id: PhotoId(1), cursor: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
