@@ -56,6 +56,17 @@ fn grid_menu_shortcut_hints_keep_native_toggle_dispatch() {
     assert_eq!(accelerator, Some("Cmd+Shift+1"), "the row's own shortcut is a real accelerator");
 }
 
+/// Delete Permanently shows Delete's key in Recently Deleted. Rebound to a key AppKit hands to
+/// its menu, that stays a hint: the key's own handling decides what it deletes (#4425).
+#[test]
+fn delete_permanently_borrows_a_rebound_delete_key_as_a_hint_only() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    crate::shortcuts::assign(&mut keymap, "photo.delete", Some("Cmd+Delete")).unwrap();
+    let (label, accelerator) = native_item_presentation(&keymap, "photo.deletePermanently", &Value::Null, "Delete Permanently", Some("Cmd+Delete"));
+    assert_eq!(accelerator, None, "egui keeps the key");
+    assert!(label.starts_with("Delete Permanently ("), "{label}");
+}
+
 /// #2500: the control channel runs the real keyboard path exactly once and menu commands
 /// continue to select their named grid after the cycle shortcut is remapped.
 #[test]
@@ -196,6 +207,22 @@ fn file_menu_starts_with_the_import_entry_points() {
     let all: Vec<MenuNode> = bar.iter().flat_map(|(_, v)| v.clone()).collect();
     let text = serde_json::to_string(&all).unwrap();
     assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "no add-folder wording left in the menus");
+}
+
+#[test]
+fn library_picker_items_follow_the_host() {
+    let mut app = app();
+    let items = |app: &LightcraftApp| -> Vec<MenuNode> { menu_bar(app).into_iter().flat_map(|(_, nodes)| nodes).collect() };
+    let menu = items(&app);
+    for id in ["app.newLibrary", "app.openLibrary", "file.importLightroom"] {
+        assert!(find(&menu, id).is_none(), "{id}");
+    }
+    app.services.pick_folder = Some(Box::new(|| None));
+    let menu = items(&app);
+    assert!(find(&menu, "app.newLibrary").is_some() && find(&menu, "app.openLibrary").is_some());
+    assert!(find(&menu, "file.importLightroom").is_none());
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert!(find(&items(&app), "file.importLightroom").is_some());
 }
 
 /// Back Up / Restore Library are the browser build's (its library lives in browser storage):

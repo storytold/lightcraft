@@ -795,7 +795,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 Some(other) => return Some(Err(format!("view.allPanels: `hide` must be true or false, not {other}"))),
             };
             let u = &app.ui;
-            let hide = forced.unwrap_or(!u.all_panels_hidden() && !(u.no_panel_shown() && u.hidden_panels.is_none()));
+            let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 if !app.ui.no_panel_shown() {
                     let u = &mut app.ui;
@@ -1509,7 +1509,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
             let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
             // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
-            let opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(&prev));
+            let mut opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(&prev));
+            // the dialog has no rights field: a rights override of the previous export (set through
+            // automation) would be hidden here and silently written into unrelated exports. A preset
+            // chosen in the dialog still brings its own, and Export with Previous repeats it.
+            opts.rights = None;
             // no previous export: 2048 px long edge; a previous full-size export: full size
             let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(&prev);
             let resize = opts.resize.unwrap_or_default();
@@ -1762,7 +1766,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
-        "app.export" => crate::control::export_active(app, p),
+        "app.export" => export_and_warn(app, ctx, p),
         "app.showInFinder" => show_in_finder(app),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
@@ -1771,12 +1775,24 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => crate::control::export_active(app, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
+            Some(prev) => export_and_warn(app, ctx, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
     };
     Some(r)
+}
+
+/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
+/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+    let r = crate::control::export_active(app, p)?;
+    if r.get("background").is_none()
+        && let Some(w) = r.get("warning").and_then(Value::as_str)
+    {
+        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    }
+    Ok(r)
 }
 
 /// The `view.back` command.
@@ -2219,13 +2235,18 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let profiles = v["imported"].as_array().map_or(0, Vec::len);
+            let all = v["imported"].as_array().map_or(0, Vec::len);
+            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
+            let profiles = all - already;
             if profiles > 0 {
                 news.parts.push(crate::i18n::tr_format!(
                     "Imported {profiles} profile{} (Profile browser → their groups)",
                     crate::i18n::plural_s(profiles),
                     profiles = profiles
                 ));
+            }
+            if already > 0 {
+                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
             }
             news.problems.extend(failed_files(&v));
             v
