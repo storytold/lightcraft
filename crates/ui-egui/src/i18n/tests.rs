@@ -998,6 +998,7 @@ fn german_ukrainian_italian_and_finnish_buttons_fit_the_bottom_bar_and_export_di
                 bounds.push((shape.galley.job.text.clone(), egui::Rect::from_min_size(shape.pos, shape.galley.size())))
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, bounds)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, bounds)),
             _ => {}
         }
     }
@@ -1064,6 +1065,7 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
                 text.push('\n');
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, text)),
             _ => {}
         }
     }
