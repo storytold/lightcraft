@@ -15,6 +15,13 @@
   a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
   found in the background still leave it current.
 
+### Setting for how face regions in files are drawn
+- Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
+  the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
+  size, so the faces landed beside the people on rotated photos. Choose "The photo as stored, before it is turned"
+  to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
+  imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
+
 ### Export warns when {album} has no album
 - A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
   nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
