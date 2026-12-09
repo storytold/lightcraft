@@ -570,7 +570,7 @@ fn exif_orientation(bytes: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::O
 /// The orientation of a JPEG, TIFF or PSD whose `head` has no Exif stating it, found by the file's structure without
 /// reading its image data (a JPEG's Exif can follow other long segments, many TIFF writers put the first IFD after the
 /// strips, and a PSD's image resources can outgrow `head`). As the import does, a JPEG takes its first Exif segment,
-/// else its first XMP segment.
+/// else, with `xmp_counts`, its first XMP segment; without it only the Exif (a TIFF IFD's own orientation tag) counts.
 fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     file.rewind().ok()?;
@@ -598,10 +598,11 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool
     }
 }
 
-/// A WebP's orientation as the import takes it: from its last `EXIF` chunk, else its last `XMP ` chunk, in whichever
-/// order they come. The chunk headers are walked from the start of `file` (at most [`WEBP_CHUNK_STEPS`], ending at a
-/// chunk that runs past the end of the file); then only the first IFD of the EXIF chunk is read, whatever its size
-/// ([`tiff_orientation`]), and the XMP chunk if it is at most [`ORIENTATION_SPAN`].
+/// A WebP's orientation as the import takes it: from its last `EXIF` chunk, else, with `xmp_counts`, its last `XMP `
+/// chunk, in whichever order they come; without it only the Exif (its IFD's own orientation tag) counts. The chunk
+/// headers are walked from the start of `file` (at most [`WEBP_CHUNK_STEPS`], ending at a chunk that runs past the end
+/// of the file); then only the first IFD of the EXIF chunk is read, whatever its size ([`tiff_orientation`]), and the
+/// XMP chunk if it is at most [`ORIENTATION_SPAN`].
 fn webp_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let (mut exif, mut xmp) = (None, None);
@@ -641,11 +642,12 @@ fn exif_chunk_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, x
     tiff_orientation(file, if prefixed { start + 6 } else { start }, end, xmp_counts)
 }
 
-/// A PNG's orientation as the import takes it: from its last `eXIf` chunk, else its last uncompressed XMP `iTXt` chunk,
-/// wherever they come (a writer may put them after the image data). The chunk headers are walked from the start of
-/// `file` to `IEND` (at most [`png_chunk_steps`], ending at a chunk that runs past the end of the file); then only the
-/// first IFD of the `eXIf` chunk is read, whatever its size ([`tiff_orientation`]), and the `iTXt` chunk if it is at
-/// most [`ORIENTATION_SPAN`].
+/// A PNG's orientation as the import takes it: from its last `eXIf` chunk, else, with `xmp_counts`, its last
+/// uncompressed XMP `iTXt` chunk, wherever they come (a writer may put them after the image data); without it only the
+/// Exif (its IFD's own orientation tag) counts. The chunk headers are walked from the start of `file` to `IEND` (at
+/// most [`png_chunk_steps`], ending at a chunk that runs past the end of the file); then only the first IFD of the
+/// `eXIf` chunk is read, whatever its size ([`tiff_orientation`]), and the `iTXt` chunk if it is at most
+/// [`ORIENTATION_SPAN`].
 fn png_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let (mut exif, mut xmp) = (None, None);
@@ -687,7 +689,8 @@ fn png_chunk_steps(len: u64) -> u64 {
 
 /// A PSD's or PSB's orientation as the import takes it, from its image resources: the file's start up to their end is
 /// read if it is at most [`PSD_RESOURCES_SPAN`]. They come before the layers and the image data, after the 26-byte
-/// header and the colour-mode data; each of those two sections starts with its length.
+/// header and the colour-mode data; each of those two sections starts with its length. The XMP there counts, when the
+/// Exif states no orientation, only with `xmp_counts`; without it only the Exif does.
 fn psd_orientation(file: &mut (impl Read + Seek), xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     let mut length = [0; 4];
     file.seek(SeekFrom::Start(26)).ok()?;
@@ -710,8 +713,9 @@ const PSD_RESOURCES_SPAN: u64 = 16 * 1024 * 1024;
 
 /// The orientation the TIFF stream from `start` to `end` in `file` states in its first IFD (a TIFF file, or the Exif
 /// block of a WebP's EXIF chunk; its offsets count from `start`, and nothing past `end` is read). Only the IFD's 12-byte
-/// entries are read (at most 65535 of them, under 1 MiB): its orientation tag, else (as [`lightcraft_meta::read_exif`]
-/// does) the XMP packet its tag 700 holds, read if it is at most [`ORIENTATION_SPAN`].
+/// entries are read (at most 65535 of them, under 1 MiB): its orientation tag, else, with `xmp_counts` (as
+/// [`lightcraft_meta::read_exif`] does), the XMP packet its tag 700 holds, read if it is at most [`ORIENTATION_SPAN`].
+/// Without it only the IFD's own orientation tag counts.
 fn tiff_orientation(file: &mut (impl Read + Seek), start: u64, end: u64, xmp_counts: bool) -> Option<lightcraft_meta::Orientation> {
     // where the `len` bytes at `offset` in the stream are in the file, when all of them are in the stream
     let within = |offset: u32, len: u64| {

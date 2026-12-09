@@ -1252,7 +1252,8 @@ fn stage_collections(
 struct XmpShape {
     orientation: Orientation,
     stored_aspect: f64,
-    /// the record has no file to probe: its size is the catalog's, as stored
+    /// the record's size is the file's as stored, not the upright one: an offline record, or one kept from an earlier
+    /// offline import
     offline: bool,
 }
 

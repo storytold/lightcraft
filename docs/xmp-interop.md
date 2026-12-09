@@ -158,10 +158,11 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   `mwg-rs:AppliedToDimensions`), except that a quarter-turn photo whose `mwg-rs:AppliedToDimensions` has the upright
   shape is still read as upright. That orientation is the file's own Exif orientation tag (a raw's decoder), never one
   that only an XMP packet states (the sidecar's, the file's, or the one in the Exif's tag 700); on a Lightroom catalog
-  import it is the catalog's orientation, not the packet's `tiff:Orientation`. A box with a `mwg-rs:Rotation` is read
-  the same under both. It applies when a photo is imported (a Lightroom catalog import too) or its metadata is read
-  from the file (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these
-  takes the same orientation; photos already in the library are not changed until then, and nothing is ever written.
+  import it is the catalog's orientation, not the packet's `tiff:Orientation`. When any box in a packet has a
+  `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
+  when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
+  (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
+  orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
   regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
