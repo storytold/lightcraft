@@ -4521,6 +4521,54 @@ fn a_file_arriving_beside_its_raws_stem_reads_its_own_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Issue #1905 across batches: a background import prepares its files a few at a time. The raw
+/// that arrived in an earlier batch, or one already in the library, still owns the stem sidecar
+/// when the JPEG or TIFF beside it arrives in a later batch.
+#[test]
+fn a_file_arriving_in_a_later_batch_beside_its_raw_reads_its_own_sidecar() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    let read = |s: &Session, name: &str| -> u8 { s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default() };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+    // one import: the raw in the first batch, the TIFF beside it in the second
+    let src = temp_dir("stem-batches");
+    write_raw(&src.join("IMG_1.NEF"));
+    write_tiff(&src.join("IMG_1.TIF"), 7);
+    std::fs::write(src.join("IMG_1.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["IMG_1.NEF", "IMG_1.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_1.NEF"), 5, "the raw reads the stem sidecar");
+    assert_eq!(read(&s, "IMG_1.TIF"), 0, "the TIFF of a later batch never reads the raw's packet");
+    let _ = std::fs::remove_dir_all(&src);
+
+    // the raw already in the library; the TIFF beside it arrives in the second batch
+    let src = temp_dir("stem-library-batches");
+    write_raw(&src.join("IMG_2.NEF"));
+    write_tiff(&src.join("IMG_2.TIF"), 8);
+    write_tiff(&src.join("other.TIF"), 9);
+    std::fs::write(src.join("IMG_2.xmp"), sidecar).unwrap();
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: path(src.join("IMG_2.NEF")) }, "IMG_2.NEF", "NEF", 48, 32, "2026-01-14T05:58:48");
+    raw.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    for batch in ["other.TIF", "IMG_2.TIF"] {
+        let prepared = job.prepare(&[path(src.join(batch))], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    }
+    assert_eq!(read(&s, "IMG_2.TIF"), 0, "the catalogued raw owns IMG_2.xmp in every batch");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn heic_exif_reaches_the_catalog_and_all_metadata() {
     use craft_heif::testdata::{Spec, build};
