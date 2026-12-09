@@ -14,6 +14,27 @@
   Click it to go back to that state; the later steps stay listed until the next edit, as with any History step. Photos
   that already have History keep their list as it is (issue #4203).
 
+### Setting for how face regions in files are drawn
+- Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
+  the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
+  size, so the faces landed beside the people on rotated photos. Choose "The photo as stored, before it is turned"
+  to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
+  imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
+
+### Export warns when {album} has no album
+- A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
+  nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
+  Same folder as original photo, into each original's folder); with other parts (`deliveries/{album}`) the rest of the
+  subfolder still applies. The Export dialog now says so under the field, Export with Previous and Export with Preset
+  say so when the export ends, and `app.export` returns a `warning` (issue #5182).
+
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
