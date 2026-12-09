@@ -145,6 +145,16 @@ pub enum Gesture {
     },
 }
 
+/// Only the whole-photo preview uses HDR. Explicit zoom past 100% needs pixel-grid sampling
+/// even when a small original still fits the canvas.
+fn fits_hdr_preview(zoom: Zoom, photo: Rect, canvas: Rect) -> bool {
+    match zoom {
+        Zoom::Fit => true,
+        Zoom::Percent(percent) if percent > 100.0 => false,
+        _ => photo.width() <= canvas.width() && photo.height() <= canvas.height(),
+    }
+}
+
 /// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"
@@ -230,15 +240,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         draft,
         windows: overlay_supports_window(overlay),
     };
-    // A fitted photo can fill a high-DPI screen. At higher zoom the normal regional render
-    // keeps the visible pixels sharp without a second full-resolution render of the original.
-    let fits = match app.ui.zoom {
-        Zoom::Fit => true,
-        // A small original can fit even at 200%. Use the sharp photo texture for its pixel grid.
-        Zoom::Percent(percent) if percent > 100.0 => false,
-        _ => target_rect.width() <= main_area.width() && target_rect.height() <= main_area.height(),
-    };
-    let hdr_after = fits && crate::hdr_view::loupe_requests_hdr(app, &d, overlay);
+    let hdr_after = fits_hdr_preview(app.ui.zoom, target_rect, main_area) && crate::hdr_view::loupe_requests_hdr(app, &d, overlay);
     let plan = loupe_plan(app, id, look, crate::region::ViewSizes { windows: sizes.windows && !hdr_after, ..sizes });
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload
