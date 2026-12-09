@@ -617,7 +617,7 @@ impl ImportJob {
                         }
                     }
                     let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own) }
+                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {
                         if mode == ImportMode::Move {
                             let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
