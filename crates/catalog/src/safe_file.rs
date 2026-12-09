@@ -648,21 +648,23 @@ mod tests {
             return;
         }
         fs::create_dir_all(d.join("folder.log")).unwrap();
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut refused_names = vec![d.join("link.log"), d.join("folder.log")];
+        // the FIFO and the device are Unix-only
         #[cfg(unix)]
-        {
+        let unix_only = {
             let fifo = d.join("fifo.log");
             assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-            refused_names.extend([fifo, PathBuf::from("/dev/null")]);
-        }
-        for refused in refused_names {
+            [fifo, PathBuf::from("/dev/null")]
+        };
+        #[cfg(not(unix))]
+        let unix_only: [PathBuf; 0] = [];
+        for refused in [d.join("link.log"), d.join("folder.log")].into_iter().chain(unix_only) {
             let e = open_regular(&refused, OpenOptions::new().read(true)).unwrap_err();
             assert!(e.to_string().contains("is a link or not a regular file"), "{}: {e}", refused.display());
             assert!(open_or_create_regular(&refused, OpenOptions::new().append(true)).is_err(), "{}", refused.display());
         }
         let _ = fs::remove_dir_all(&d);
     }
+
     #[test]
     fn strict_comparison_reports_a_path_it_cannot_query() {
         let d = temp("strict-query");
