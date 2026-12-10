@@ -163,7 +163,11 @@ fn clipped_note(scope: &Waveform) -> Option<String> {
     if scope.total == 0 || (scope.clipped_white == 0 && scope.clipped_black == 0) {
         return None;
     }
-    let percent = |n: u32| format!("{:.1}", f64::from(n) * 100.0 / f64::from(scope.total));
+    // (a few clipped pixels are not "0.0 %": the marks show them)
+    let percent = |n: u32| {
+        let share = f64::from(n) * 100.0 / f64::from(scope.total);
+        if n > 0 && share < 0.05 { "<0.1".to_string() } else { format!("{share:.1}") }
+    };
     Some(crate::i18n::tr_format!(
         "Clipped: {white} % white, {black} % black",
         white = percent(scope.clipped_white),
@@ -308,5 +312,9 @@ mod tests {
         let blown = Waveform::of_srgb8(&Rgba8::from_fn(4, 1, |x, _| if x < 1 { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
         let note = clipped_note(&blown).unwrap_or_default();
         assert!(note.contains("25.0") && note.contains("0.0"), "{note}");
+        // one clipped pixel in thousands still reads as some, not as none
+        let speck = Waveform::of_srgb8(&Rgba8::from_fn(100, 30, |x, y| if (x, y) == (0, 0) { [255, 255, 255, 255] } else { [100, 100, 100, 255] }));
+        let note = clipped_note(&speck).unwrap_or_default();
+        assert!(note.contains("<0.1"), "{note}");
     }
 }
