@@ -260,7 +260,7 @@ lightcraft --control 7980 ~/Pictures/trip
   range, default and current value.
 - **MCP server.** `lightcraft-cli mcp` exposes the command registry to Claude (or any MCP client), alongside
   helpers for import, query, develop, render (returned as an image) and export. Masks have no helper of their own:
-  create and edit them through `run_command` (e.g. `mask.add`). It runs headless, or attached
+  create and edit them through `command_run` (e.g. `mask.add`). It runs headless, or attached
   to the running app with screenshots, clicks and gestures. See [docs/mcp.md](docs/mcp.md).
 
   ```sh
@@ -270,7 +270,8 @@ lightcraft --control 7980 ~/Pictures/trip
   ```
 - **Scriptable CLI:** `lightcraft-cli run --import in.dng develop.set control=light.exposure value=0.7 app.export
   path=out.jpg longEdge=2048` runs any chain of commands (headless, on a saved library, or against the running app)
-  and prints one JSON result per command; `lightcraft-cli render in.dng -o out.jpg --set light.exposure=0.7 --preset …`.
+  and prints one JSON result per command; `lightcraft-cli render in.dng -o out.jpg --set light.exposure=0.7 --preset …`
+  prints a JSON result with the output path, pixel dimensions, sidecar paths and elapsed milliseconds.
 - **Undo for everything**, including agent actions: a slider drag (or a scripted burst of updates) is one undo step.
 - **Contact sheets (native app / CLI):** select photos, then **File → Contact Sheet PDF…**. Choose A4 or Letter, landscape,
   rows/columns and filename captions; save a paginated PDF and print it from your PDF viewer. Exports use the
@@ -625,6 +626,21 @@ fail. Error 1603 has other causes too; if this doesn't help, open an issue with 
 | Debian/Ubuntu | `lightcraft-<ver>-linux-x86_64.deb` | `lightcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `lightcraft-<ver>-linux-x86_64.rpm` | `lightcraft-<ver>-linux-aarch64.rpm` | |
 | Tarball | `lightcraft-<ver>-linux-x86_64.tar.gz` | `lightcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
+
+For a headless installation on x86_64 or aarch64, extract just the CLI from the release tarball.
+The tarball relies on system libraries. On a minimal Debian or Ubuntu system with glibc 2.35 or later,
+install the runtime dependencies with `apt-get update` followed by `apt-get install libc6 libgcc-s1`
+as root. From a regular account with sudo access, prefix each command with `sudo`.
+
+Set `package` to the archive name without `.tar.gz` (replace the version and architecture below):
+
+```sh
+package=lightcraft-0.22.0-linux-x86_64
+tar -xzf "$package.tar.gz" "$package/bin/lightcraft-cli"
+"$package/bin/lightcraft-cli" commands
+```
+
+The binary links directly to glibc (2.35 or later) and libgcc_s. Windowing and GPU libraries are loaded at runtime when used.
 
 RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc 2.39 or newer, e.g. Ubuntu 24.04+).
 
