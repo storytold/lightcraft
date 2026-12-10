@@ -711,13 +711,9 @@ fn pressed_commands(
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
-        // the mouse's Back / Forward buttons: Previous / Next Photo, ← / →'s default commands, whatever keys
-        // those have now (issue #3303)
-        // (`raw_input_hook` keeps their presses out of egui, so no widget under the pointer sees them);
-        // one step per press, in the order pressed, however many arrived in one frame; presses are
-        // ignored when made while another button was held (`take_side_buttons` leaves those out) or
-        // while one is (a slider, handle or pan drag would go on with the next photo), and while a menu
-        // is open or something is carried (`side_buttons_ignored`)
+        // the mouse's Back / Forward buttons always run Previous / Next Photo, one step per press in the
+        // order pressed (issue #3303); not while a button is down (a slider, handle or pan drag would go
+        // on with the next photo) or `side_buttons_ignored`
         if !side_buttons_ignored && !i.pointer.any_down() {
             for button in &app.side_button_presses {
                 fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
