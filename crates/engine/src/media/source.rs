@@ -305,6 +305,16 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    /// A smart preview stands in for the original here already (the original is known to be offline), rather
+    /// than only if the original fails to load ([`DecodedSource::from_proxy`] tells that case after the load).
+    pub fn is_smart_preview(&self) -> bool {
+        match self {
+            SourceRef::Smart { .. } => true,
+            SourceRef::Loaded(d) | SourceRef::Fit { from: d, .. } => d.from_proxy,
+            SourceRef::Demo { .. } | SourceRef::File { .. } => false,
+        }
+    }
+
     pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
         self.load_source().map(|s| s.image)
     }

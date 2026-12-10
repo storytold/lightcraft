@@ -272,6 +272,9 @@ impl<'a> Placer<'a> {
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
                 }
+                if e.smart_preview {
+                    entry["fromSmartPreview"] = json!(true);
+                }
                 self.out.push(entry);
             }
             Err(err) if self.stop_on_error => return Err(err),

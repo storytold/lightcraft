@@ -1905,6 +1905,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         height: 1,
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
+        smart_preview: false,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -1932,7 +1933,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
 #[test]
 fn the_conflict_policy_still_applies_to_files_already_on_disk() {
     let guard = crate::originals::OriginalGuard::default();
-    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None, smart_preview: false };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
         let to = Destination { dir: "out".into(), exact: None };
