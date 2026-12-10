@@ -512,66 +512,25 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 }
 
 #[test]
-fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static FULL: AtomicBool = AtomicBool::new(true);
-    // (only a new library is left behind here: a library of a format before compact records that
-    // can't be upgraded is not opened at all, and no format between compact records and this
-    // build's exists yet for one to be left behind in)
-    for old_library in [false] {
-        FULL.store(true, Ordering::SeqCst);
-        let files = MemStore::new();
-        let (base, old_log, _) = legacy_parts();
-        let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
-        if old_library {
-            files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
-            files.set(LOG, old_log.as_bytes().to_vec());
-        }
-        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && FULL.load(Ordering::SeqCst) };
-        let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
-        assert_eq!(report.upgraded_from, None);
-        let seq = journal.seq();
-        let add = photo(&mut catalog);
-        catalog.apply(add.clone()).unwrap();
-        let id = catalog.photos().next().unwrap().id;
-        let rating = Op::SetRating { id, rating: 1 };
-        let mut develop = DevelopSettings::default();
-        develop.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: Some("a".repeat(64)) });
-        let develop = Arc::new(develop);
-        let pinned = Op::Batch { ops: vec![Op::SetDevelop { id, settings: develop.clone(), label: "Model".into(), edited: None }] };
-        catalog.apply(rating.clone()).unwrap();
-        catalog.apply(pinned.clone()).unwrap();
-        journal.append(&[add, rating.clone(), pinned.clone()]).unwrap();
-        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
-        let mut tail = log.lines().rev();
-        let protected = tail.next().unwrap();
-        assert_eq!(tail.next().unwrap(), encode_record(seq + 2, &rating), "an ordinary edit stays readable");
-        assert_eq!(journal::decode_record(protected), Some((seq + 3, pinned.clone())));
-        // The v14 reader verifies the CRC, then deserializes the body directly as Op.
-        // A valid CRC with an unknown op is Newer, which refuses the library untouched.
-        let record: serde_json::Value = serde_json::from_str(protected).unwrap();
-        let body = protected.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
-        assert_eq!(record["crc"].as_u64(), Some(u64::from(crc32fast::hash(body.as_bytes()))));
-        assert!(serde_json::from_str::<Op>(body).is_err());
-
-        // Reopening after a crash replays the tagged change from the log.
-        let crashed = MemStore::new();
-        if old_library {
-            crashed.set(SNAPSHOT, old_snap.as_bytes().to_vec());
-        }
-        crashed.set(LOG, log.into_bytes());
-        let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
-        assert_eq!(reopened.photo(id).unwrap().develop, develop);
-
-        FULL.store(false, Ordering::SeqCst);
-        journal.snapshot(&catalog).unwrap();
-        if old_library {
-            assert_eq!(files.get("catalog.snap.v17-3"), Some(old_snap.into_bytes()));
-            assert_eq!(files.get("catalog.log.v17-3"), Some(old_log.into_bytes()));
-        }
-        journal.append(std::slice::from_ref(&pinned)).unwrap();
-        assert_eq!(String::from_utf8(files.get(LOG).unwrap()).unwrap(), encode_record(seq + 4, &pinned) + "\n");
-    }
+fn pinned_ops_are_read_back_through_their_tag() {
+    // (The end-to-end form of this test — a library left behind at open, its pinned edits
+    // tagged in the log until its snapshot lands — has no case in this build: a new library
+    // whose first snapshot can't be written and a pre-compact library that can't be upgraded
+    // are both refused at open, and no format between compact records and this build's exists
+    // for a library to be left behind in. It comes back with the next format; until then the
+    // tag's reading is held here: a tagged record decodes to its op, and the same body is not
+    // a plain `Op` — a build that doesn't know the tag refuses it as newer, not silently
+    // dropping the pin.)
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut develop = DevelopSettings::default();
+    develop.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: Some("a".repeat(64)) });
+    let pinned = Op::Batch { ops: vec![Op::SetDevelop { id, settings: Arc::new(develop), label: "Model".into(), edited: None }] };
+    let body = serde_json::json!({ "op": "pinnedDenoise", "change": serde_json::to_value(&pinned).unwrap() }).to_string();
+    let crc = crc32fast::hash(body.as_bytes());
+    let line = format!("{{\"seq\":7,\"crc\":{crc},\"op\":{body}}}");
+    assert_eq!(journal::decode_record(&line), Some((7, pinned.clone())));
+    assert!(serde_json::from_str::<Op>(&body).is_err(), "a reader without the tag sees an unknown op, not a silent drop");
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
