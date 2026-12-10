@@ -1122,6 +1122,9 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
 /// last among files of its kind and name: see [`ImportStems`]).
 type Rank = (bool, String, u64);
 
+/// Per stem key: the best of the library's files, and the best arriving file with its path.
+type StemBest<'a> = HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)>;
+
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
     // folded as the stem key is, so a file ranks the same whichever way its path is spelled
@@ -1214,6 +1217,31 @@ impl StemOwners {
     }
 }
 
+/// The files the files an import adds are ranked against for the stem sidecars, batch after batch
+/// ([`ImportStems::against`]): by stem key, each file's rank and its path as [`identity_of`].
+#[derive(Default)]
+pub(crate) struct StemRivals(HashMap<String, Vec<(Rank, String)>>);
+
+impl StemRivals {
+    /// The files of library `cat`, passed over once.
+    pub(crate) fn of_library(cat: &lightcraft_catalog::Catalog) -> StemRivals {
+        let mut rivals = StemRivals::default();
+        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
+            if let Some(path) = file_path(p) {
+                rivals.0.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
+            }
+        }
+        rivals
+    }
+
+    /// Add the files a batch brought in (in the order they arrived): they rank after the library's.
+    pub(crate) fn add<'a>(&mut self, arrived: impl Iterator<Item = (&'a str, MediaKind)>) {
+        for (path, kind) in arrived {
+            self.0.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+        }
+    }
+}
+
 /// Which of the files an import is adding may read the shared stem sidecar (`IMG_0001.xmp`) of
 /// their stem, and which read their own `<file>.xmp` (`IMG_0001.TIF.xmp`) instead (issue #1905:
 /// before, a JPEG or a TIFF imported beside its raw read the raw's packet and took its rating,
@@ -1232,6 +1260,7 @@ impl ImportStems {
     /// library already looked over (a job prepared twice): there is nothing to rank against, so
     /// every arriving file reads as it did before. The library is passed over once, and only the
     /// stems the arriving files map to are looked at closer.
+    #[cfg(test)]
     pub(crate) fn for_import<'a>(cat: Option<&lightcraft_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         ImportStems::for_moves(cat, incoming, &HashSet::new())
     }
@@ -1243,18 +1272,7 @@ impl ImportStems {
         incoming: impl Iterator<Item = (&'a str, MediaKind)>,
         leaving: &HashSet<&str>,
     ) -> ImportStems {
-        // per stem: the best of the library's files, and the best arriving file with its path
-        let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        // (the arriving paths as [`identity_of`]: a file's own record may spell them otherwise)
-        let mut arriving_paths: HashSet<String> = HashSet::new();
-        for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(identity_of(path));
-            let e = best.entry(stem_key(path)).or_default();
-            let rank = rank_of(path, kind, arriving as u64);
-            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
-                e.1 = Some((rank, path));
-            }
-        }
+        let (mut best, arriving_paths) = Self::arriving(incoming);
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
@@ -1273,6 +1291,41 @@ impl ImportStems {
                 }
             }
         }
+        Self::owners(best)
+    }
+
+    /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
+    /// time: ranked against `rivals`, the library as the import found it and the files its earlier
+    /// batches brought in. A JPEG arriving in a later batch than its raw, or beside a raw the
+    /// library has, never takes the raw's packet.
+    pub(crate) fn against<'a>(rivals: &StemRivals, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
+        let (mut best, arriving_paths) = Self::arriving(incoming);
+        for (key, e) in &mut best {
+            // (the arriving file's own record, a trashed photo imported again, is not a rival)
+            let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
+            e.0 = others.map(|(rank, _)| rank).min().cloned();
+        }
+        Self::owners(best)
+    }
+
+    /// Per stem the best arriving file with its path (the library's best left for the caller), and
+    /// the arriving paths as [`identity_of`] (a file's own record may spell them otherwise).
+    fn arriving<'a>(incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> (StemBest<'a>, HashSet<String>) {
+        let mut best = StemBest::new();
+        let mut arriving_paths: HashSet<String> = HashSet::new();
+        for (arriving, (path, kind)) in incoming.enumerate() {
+            arriving_paths.insert(identity_of(path));
+            let e = best.entry(stem_key(path)).or_default();
+            let rank = rank_of(path, kind, arriving as u64);
+            if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
+                e.1 = Some((rank, path));
+            }
+        }
+        (best, arriving_paths)
+    }
+
+    /// The arriving files that beat the library's best at their stem.
+    fn owners(best: StemBest<'_>) -> ImportStems {
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
