@@ -34,11 +34,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     })?;
     let (w, h) = (img.width(), img.height());
     check_size(F, w as u64, h as u64, opts)?;
+    // the file's bit depth, before HDR samples are made float below
+    let file_bits = if img.sample_type() == craft_image_codecs::SampleType::U8 { 8 } else { 16 };
     // PQ or HLG (an HDR PNG, LightCraft's own HDR export among them): decoded to linear light as
     // the shared decoders do for AVIF (1.0 = BT.2408's 203 cd/m² white, highlights above it), its
-    // `cICP` then naming linear light on its primaries
+    // `cICP` then naming linear light on its primaries. An `iCCP` beside it described the encoded
+    // samples, not linear light: it is dropped (PNG's own rule: `cICP` wins over `iCCP`).
     if let Some(c) = img.cicp.filter(|c| c.is_hdr()) {
         img = craft_image_codecs::cicp::linearize(img, c).map_err(err)?;
+        img.icc = None;
     }
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
     let alpha = img.layout().has_alpha();
@@ -50,12 +54,15 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let (buf, bit_depth) = match img.sample_type() {
         craft_image_codecs::SampleType::U8 => (Buf::U8(img.into_data()), 8),
         craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
-        // (only HDR samples made linear above: the file held 16 bits)
-        craft_image_codecs::SampleType::F32 => (Buf::F32(img.to_f32_samples().ok_or_else(|| err("expected float samples"))?), 16),
+        // (only HDR samples made linear above)
+        craft_image_codecs::SampleType::F32 => (Buf::F32(img.to_f32_samples().ok_or_else(|| err("expected float samples"))?), file_bits),
         _ => return Err(err("expected 8-bit samples")),
     };
     let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth };
-    finish(F, raw, meta, (w, h), opts)
+    let mut decoded = finish(F, raw, meta, (w, h), opts)?;
+    // PNG samples are integer, also when HDR decoding made them float
+    decoded.float = false;
+    Ok(decoded)
 }
 
 /// Stored dimensions and EXIF orientation without inflating pixels.
@@ -175,6 +182,36 @@ mod tests {
         let out = png_with_compressed_xmp(&"<?xpacket?><xmp/>".repeat(100));
         let d = crate::decode(&out, DecodeOptions::default()).unwrap();
         assert!(d.xmp.as_deref().is_some_and(|x| x.contains("xmp/")));
+    }
+
+    /// A PQ PNG whose `iCCP` (an sRGB profile, there for readers without `cICP`) sits beside its
+    /// `cICP`: the profile described the encoded samples, so it is not applied to (or reported
+    /// for) the linear light the decode makes. The file's own bit depth and integer samples are
+    /// reported, not the float buffer's.
+    #[test]
+    fn pq_png_with_an_iccp_profile_decodes_to_linear_rec2020_without_it() {
+        use crate::space::{NamedSpace, Trc};
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, cicp::Cicp};
+        let pq = Cicp { primaries: 9, transfer: Cicp::TRANSFER_PQ, matrix: 0, full_range: true };
+        // PQ's code for BT.2408's 203 cd/m² reference white, decoded as 1.0
+        let white = 0.5807f32;
+        let images = [
+            (Image::from_u16(2, 1, ChannelLayout::Rgb, &[(white * 65535.0).round() as u16; 6]).unwrap(), 16),
+            (Image::from_u8(2, 1, ChannelLayout::Rgb, vec![(white * 255.0).round() as u8; 6]).unwrap(), 8),
+        ];
+        for (mut img, bits) in images {
+            img.cicp = Some(pq);
+            img.icc = Some(crate::icc::write_named(NamedSpace::Srgb));
+            let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+            assert!(png.windows(4).any(|w| w == b"iCCP") && png.windows(4).any(|w| w == b"cICP"), "fixture carries both");
+            let d = crate::decode(&png, DecodeOptions::default()).unwrap();
+            assert_eq!(d.icc, None, "{bits}-bit: the profile of the encoded samples is dropped");
+            assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{bits}-bit: {:?}", d.space);
+            assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{bits}-bit: {:?}", d.space);
+            let px = d.image.row(0)[0];
+            assert!(px.iter().all(|&v| (v - 1.0).abs() < 0.03), "{bits}-bit: {px:?}");
+            assert_eq!((d.bit_depth, d.float), (bits, false), "{bits}-bit: the file's sample format");
+        }
     }
 
     /// A little-endian PNG with one compressed iTXt chunk carrying `payload` as XMP.

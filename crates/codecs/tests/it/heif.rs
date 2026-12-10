@@ -93,6 +93,22 @@ fn hlg_heif_decodes_to_linear_rec2020() {
     // 768 / 1023 is HLG's reference white
     assert!((row[48][1] - 1.0).abs() < 0.05, "{:?}", row[48]);
     assert!(row[63][1] > 1.5, "highlights are kept: {:?}", row[63]);
+    // the file's sample format, not the float buffer's
+    assert_eq!((d.bit_depth, d.float), (10, false));
+}
+
+/// An HLG `nclx` beside an SDR ICC profile: the samples are HLG-encoded (no ICC curve describes
+/// HLG or PQ), so the file opens as linear light, as the shared HEIF and AVIF decoders and PNG's
+/// cICP-over-iCCP rule have it; the profile of the encoded samples is not kept.
+#[test]
+fn hlg_heif_with_an_sdr_profile_still_decodes_to_linear_rec2020() {
+    let props = vec![Prop::Icc(icc::write_named(NamedSpace::Srgb)), Prop::Nclx(9, 18, 9, true)];
+    let bytes = build(&Spec { bit_depth: 10, props, ..Spec::new(64, 8, &|x, _| [(x * 16) as u16, 512, 512]) });
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    assert_eq!(d.icc, None);
+    assert!((d.image.row(0)[48][1] - 1.0).abs() < 0.05, "{:?}", d.image.row(0)[48]);
 }
 
 #[test]

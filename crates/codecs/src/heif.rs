@@ -108,7 +108,10 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         hint: crate::space::SourceSpace::from_cicp(c.primaries, transfer),
         ..Default::default()
     };
-    finish(F, raw, meta, (info.width, info.height), opts)
+    let mut result = finish(F, raw, meta, (info.width, info.height), opts)?;
+    // HEIF samples are integer, also when HDR decoding made them float (`bit_depth` stays the file's)
+    result.float = false;
+    Ok(result)
 }
 
 #[cfg(test)]
