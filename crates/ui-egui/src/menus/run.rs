@@ -213,15 +213,64 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         set.brightness = serde_json::from_value(b.clone()).map_err(|_| format!("{COMMAND}: `brightness` must be low, normal or high"))?;
         changed = true;
     }
-    let on = app.ui.scope == Some(crate::state::Scope::Vectorscope);
-    let show = bool_param(COMMAND, p, "show")?.unwrap_or(if changed { on } else { !on });
+    let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
     app.ui.vectorscope = set;
-    app.ui.scope = show.then_some(crate::state::Scope::Vectorscope);
+    app.ui.scope = scope_after(app.ui.scope, crate::state::Scope::Vectorscope, show);
+    Ok(scope_result(set, show))
+}
+
+/// `view.waveform {show?, color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4}`: shows or hides the waveform
+/// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
+/// leaves it shown or hidden as it is, and a bad value changes nothing. Showing it replaces the vectorscope.
+fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const COMMAND: &str = "view.waveform";
+    let mut set = app.ui.waveform;
+    let mut changed = false;
+    for (key, field) in [("color", &mut set.color), ("graticule", &mut set.graticule), ("clipping", &mut set.clipping)] {
+        if let Some(on) = bool_param(COMMAND, p, key)? {
+            *field = on;
+            changed = true;
+        }
+    }
+    if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {
+        set.gain = g
+            .as_f64()
+            .map(|g| g as f32)
+            .filter(|g| crate::state::WaveformSettings::GAINS.contains(g))
+            .ok_or_else(|| format!("{COMMAND}: `gain` must be 0.25, 0.5, 1, 2 or 4"))?;
+        changed = true;
+    }
+    let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    app.ui.waveform = set;
+    app.ui.scope = scope_after(app.ui.scope, crate::state::Scope::Waveform, show);
+    Ok(scope_result(set, show))
+}
+
+/// Whether the scope `scope` is shown after a `view.*` command of it: `show` when given, else (no params) toggled,
+/// or as it is when a setting was `changed`.
+fn scope_shown_after(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, changed: bool) -> Result<bool, String> {
+    let on = app.ui.scope == Some(scope);
+    Ok(bool_param(command, p, "show")?.unwrap_or(if changed { on } else { !on }))
+}
+
+/// The scope shown once `scope` is shown or hidden: showing it replaces any other, hiding it leaves another as it is.
+fn scope_after(now: Option<crate::state::Scope>, scope: crate::state::Scope, show: bool) -> Option<crate::state::Scope> {
+    if show {
+        Some(scope)
+    } else if now == Some(scope) {
+        None
+    } else {
+        now
+    }
+}
+
+/// A scope command's result: its settings, and whether it is shown.
+fn scope_result(set: impl serde::Serialize, show: bool) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(show));
     }
-    Ok(out)
+    out
 }
 
 /// What Shift+H says it switched to (the pins themselves may be off screen).
@@ -1039,6 +1088,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"show": show, "format": app.ui.pixel_format}))
         }
         "view.vectorscope" => vectorscope_command(app, p),
+        "view.waveform" => waveform_command(app, p),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask

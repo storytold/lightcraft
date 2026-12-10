@@ -814,6 +814,37 @@ fn run_script_params_validate_before_any_commands() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Issue #2570: `curve.importPresets` refuses an oversized file, a device and a FIFO instead of reading
+/// them whole or waiting on them.
+#[test]
+fn run_curve_import_refuses_hostile_files_without_hanging() {
+    let dir = tmp("curve-import-hostile");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(2 << 20).unwrap();
+    let mut paths = vec![big.to_string_lossy().to_string()];
+    // A device exists only on unix; extending with an option keeps `paths` mutated on every platform.
+    paths.extend(cfg!(unix).then(|| "/dev/zero".to_string()));
+    #[cfg(target_os = "linux")]
+    {
+        let fifo = dir.join("pipe.lccurve");
+        if Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            paths.push(fifo.to_string_lossy().to_string());
+        } else {
+            eprintln!("skipped the FIFO: no mkfifo");
+        }
+    }
+    let script = format!("{}\n", json!({"command": "curve.importPresets", "params": {"paths": paths}}));
+    let (ok, lines, err) = run_cli(&["--script", "-"], Some(&script));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "{err}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ok"], true, "{lines:?}");
+    assert!(lines[0]["result"]["imported"].as_array().is_some_and(Vec::is_empty), "{lines:?}");
+    assert_eq!(lines[0]["result"]["failed"].as_array().map(Vec::len), Some(paths.len()), "{lines:?}");
+}
+
 #[test]
 fn run_failed_import_never_edits_existing_selection() {
     let dir = tmp("failed-import");
