@@ -1167,7 +1167,14 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
             (a, b, false)
         }
     };
-    if a.distance(b) < 2.0 || !press_in_clip(clip, Some(a)) {
+    if !press_in_clip(clip, Some(a)) {
+        return;
+    }
+    if a.distance(b) < 2.0 {
+        // let go where it began after a press held too long for a click: a tap all the same, so say it again
+        if stopped {
+            app.toast(ui.ctx(), crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels"));
+        }
         return;
     }
     app.ui.tool.clear();

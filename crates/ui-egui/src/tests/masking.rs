@@ -3600,3 +3600,28 @@ fn a_slow_pointer_pick_still_waits_for_a_drag() {
     assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
 }
+
+/// A press held still on the photo, longer than egui's own click allows, and let go where it began draws no gradient,
+/// keeps the tool and says how to draw one, as a quick click does.
+#[test]
+fn a_slow_tap_on_the_photo_says_how_to_draw_the_gradient() {
+    let mut h = detail("panel.masking");
+    let hint = crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels").to_string();
+    click(&mut h, "maskNew:linear");
+    h.app.ui.toast = None;
+    let img = h.app.image_rect.unwrap();
+    let at = img.min + egui::vec2(0.4 * img.width(), 0.4 * img.height());
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(press(true));
+    // a second and a half
+    for _ in 0..90 {
+        h.step();
+    }
+    h.events.push(press(false));
+    h.step();
+    assert!(develop(&h).masks.is_empty(), "a tap makes no gradient");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the tool stays picked");
+    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.clone()), Some(hint));
+}
