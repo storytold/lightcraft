@@ -136,8 +136,9 @@ fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value>
 /// (`crop.customAspect.save`) and applies it. Says whether it did both, and only then is the saved ratio the one
 /// picked (the button shows its name, not another saved ratio of the same shape). A Save that can't be done says
 /// why and leaves the menu open. `can` is false when this menu may not edit the photo (a measuring pass, disabled,
-/// or the photo is no longer the active one). Save takes any ratio the engine accepts ([`lightcraft_engine::cmd::crop_aspects::valid_ratio`]), pixel sizes
-/// like 1080 × 1350 included, where Apply keeps main's parser and its limit of 1000 a side.
+/// or the photo is no longer the active one). Save takes any ratio the engine accepts
+/// ([`lightcraft_engine::cmd::crop_aspects::valid_ratio`]), pixel sizes like 1080 × 1350 included, while Apply
+/// ([`custom_aspect`]) still ignores a side over 1000.
 fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
     let key = egui::Id::unique(("crop-custom-aspect-name", owner.0));
     let mut name: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();

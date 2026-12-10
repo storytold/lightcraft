@@ -148,7 +148,7 @@ fn position(s: &Session, name: &str) -> Option<usize> {
 }
 
 /// Built-ins first (each with `hidden`), then the saved ones, in menu order. Every command that changes the list
-/// returns this. Nothing is written here: the host keeps the list (the desktop app in its `ui.json`).
+/// returns this. Nothing is written here: the host keeps the list (the desktop and web apps in their `ui.json`).
 fn list(s: &Session) -> Value {
     let mut v: Vec<Value> = BUILTIN_ASPECTS
         .iter()
