@@ -131,6 +131,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         duplicates: changes.duplicates,
         unreadable: changes.unreadable.len(),
         missing: changes.missing.len(),
+        changed: changes.changed.len(),
+        changed_paths: changes.changed.iter().map(|p| p.path.clone()).collect(),
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
@@ -196,10 +198,23 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
             dim(ui, &count("Skipped: files that can't be read", c.unreadable));
         }
     };
+    if c.changed > 0 {
+        dim(ui, &count("Original files changed on disk: use Reload from Disk to update these photos", c.changed));
+        let row = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::both().max_height(4.0 * row).show_rows(ui, row, c.changed_paths.len(), |ui, rows| {
+            for path in &c.changed_paths[rows] {
+                // A literal line break is valid in a Unix filename. Keep the row a single
+                // line and expose the original spelling in the tooltip.
+                ui.add(egui::Label::new(path.replace(['\r', '\n'], "⏎")).extend()).on_hover_text(path);
+            }
+        });
+    }
     if c.up_to_date() {
         // nothing to choose: the answer takes the choices' place, and the one button closes
         // (`only_shows`)
-        ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        if c.changed == 0 {
+            ui.label(crate::i18n::tr("The library is up to date with this folder."));
+        }
         skipped(ui);
         return;
     }
@@ -313,6 +328,28 @@ impl Drop for SyncRun {
     fn drop(&mut self) {
         self.progress.files.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// Tests: a synchronize that stays running while the returned sender lives, so a drop that is
+/// released when another barrier goes meets a running Synchronize Folder deterministically
+/// (without waiting for a real folder's walk). The caller clears `sync_run` when done.
+#[cfg(test)]
+pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any::Any> {
+    let progress = Arc::new(SyncProgress::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
+    guard.detail(name);
+    app.sync_run = Some(SyncRun {
+        name: name.to_string(),
+        progress,
+        crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rx,
+        commit: None,
+        stopping: false,
+        not_saved: Vec::new(),
+        guard,
+    });
+    Box::new(tx)
 }
 
 /// Commit what the worker readied (called every frame); when it is done, one undo step and a

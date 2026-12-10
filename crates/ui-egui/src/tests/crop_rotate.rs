@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -13,12 +14,26 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn crop_tool() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    crop_view(app, false)
+}
+
+/// The crop tool on `app`, asserting the setup settle: a pixel comparison must not run on a view
+/// whose first render never finished.
+fn crop_tool_with(app: LightcraftApp) -> Headless {
+    crop_view(app, true)
+}
+
+fn crop_view(app: LightcraftApp, assert_settle: bool) -> Headless {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     for (method, params) in [("ui.set", json!({"view": "detail"})), ("engine.execute", json!({"command": "panel.crop"}))] {
         let r = h.request(method, params, T);
         assert_eq!(r["ok"], true, "{r}");
     }
-    h.settle(SETTLE);
+    if assert_settle {
+        assert!(h.settle(SETTLE), "the crop view settles before the snapshot");
+    } else {
+        h.settle(SETTLE);
+    }
     h
 }
 
@@ -385,11 +400,13 @@ fn the_angle_field_writes_the_angle_like_the_readout() {
 /// box once rotated: dimmed wedges inside it, doubly dark ones outside, growing with the angle.)
 #[test]
 fn rotating_the_crop_dims_nothing_inside_the_box() {
-    let mut h = crop_tool();
+    // a real file-backed photo: the regression is a screen-space overlay, not native-resolution detail
+    let files = SyntheticLibrary::new("crop-dimming");
+    let mut h = crop_tool_with(files.app());
     let plain = h.paint();
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "crop.angle", "value": -45.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    assert!(h.settle(SETTLE), "the rotated crop view settles before the snapshot");
     assert_eq!(angle(&h), -45.0);
     let rotated = h.paint();
     let img = h.app.image_rect.expect("the photo on screen");
@@ -411,9 +428,26 @@ fn rotating_the_crop_dims_nothing_inside_the_box() {
         }
     }
     assert!(checked >= 12, "{checked} points inside the box compared");
-    let corner_px = img.left_top() + egui::vec2(6.0, 6.0);
+    // Nearest magnification can put the old single probe on the fixture's black first texel:
+    // black cannot get darker. Compare a patch containing neighbouring texels instead, and
+    // verify every sample is outside the rotated box. The inside-box equality checks above
+    // still guard #731's dimmed wedges; averaging is only for the outside-dimming check.
     let lum = |c: egui::Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
-    assert!(lum(pixel(&rotated, corner_px)) < lum(pixel(&plain, corner_px)), "the photo's corner, outside the box, is dimmed");
+    let (u_axis, v_axis) = (c[1] - c[0], c[3] - c[0]);
+    let (mut plain_lum, mut rotated_lum) = (0, 0);
+    for y in 6..22 {
+        for x in 6..22 {
+            let p = img.left_top() + egui::vec2(x as f32, y as f32);
+            assert!(img.contains(p), "the outside-dimming patch stays on the photo");
+            let d = p - c[0];
+            let (u, v) = (d.dot(u_axis) / u_axis.length_sq(), d.dot(v_axis) / v_axis.length_sq());
+            assert!(!(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v), "the patch stays outside the crop box: {p:?}");
+            plain_lum += lum(pixel(&plain, p));
+            rotated_lum += lum(pixel(&rotated, p));
+        }
+    }
+    assert!(plain_lum > 0, "the outside-dimming patch must contain non-black pixels");
+    assert!(rotated_lum < plain_lum, "the photo's corner, outside the box, is dimmed: {rotated_lum} < {plain_lum}");
 }
 
 fn crop_rect(h: &Headless) -> lightcraft_geom::Rect {
@@ -481,4 +515,41 @@ fn auto_straighten_says_when_it_finds_nothing() {
     assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0 == "No horizon or vertical lines to level by"), "{:?}", h.app.ui.toast);
     assert_eq!(angle(&h), 0.0);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The size the crop gives, in pixels, as the export at full size would make it (issue #4106).
+fn size_of(h: &Headless) -> String {
+    let id = h.app.session.active().expect("a photo");
+    let p = h.app.session.catalog.photo(id).expect("the photo");
+    let (w, ht) = lightcraft_pipeline::native_output_size(p.width as usize, p.height as usize, &p.develop);
+    format!("{} × {} px", w.round() as u64, ht.round() as u64)
+}
+
+/// The crop's size in pixels shows in the Crop panel, and next to the pointer while a handle is dragged,
+/// and follows the drag (issue #4106: see the resolution a crop leaves while making it).
+#[test]
+fn the_crop_shows_its_size_in_pixels_as_it_is_dragged() {
+    let mut h = crop_tool();
+    let full = size_of(&h);
+    let shown = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t == text);
+    assert!(has(&h, "cropSize") && shown(&h, &full), "the panel shows the uncropped size {full}: {:?}", h.painted_text());
+    assert!(!has(&h, "cropSizeReadout"), "no readout by the pointer before a drag");
+    // drag the right edge's handle a quarter of the way in, and hold it there
+    let r = h.request(
+        "ui.pointer",
+        json!({"events": [{"kind": "down", "x": 1.0, "y": 0.5}, {"kind": "drag", "x": 0.9, "y": 0.5}, {"kind": "drag", "x": 0.75, "y": 0.5}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cropped = size_of(&h);
+    assert_ne!(cropped, full, "the drag cropped the photo");
+    assert!(has(&h, "cropSizeReadout"), "the size shows by the pointer while resizing");
+    assert!(shown(&h, &cropped), "and reads the crop's new size {cropped}: {:?}", h.painted_text());
+    assert!(!shown(&h, &full), "the old size is gone from the panel too");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.75, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!has(&h, "cropSizeReadout"), "the readout goes once released");
+    assert!(shown(&h, &size_of(&h)), "the panel keeps the size");
 }

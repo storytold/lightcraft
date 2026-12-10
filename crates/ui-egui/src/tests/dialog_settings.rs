@@ -67,6 +67,11 @@ fn controls(h: &Headless) -> Vec<(String, egui::Rect)> {
     h.app.widgets.iter().filter(|(id, _)| named(id)).cloned().collect()
 }
 
+/// Whether egui has a visible tooltip area, independent of unrelated window text.
+fn tooltip_shown(h: &Headless) -> bool {
+    h.view.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|layer| layer.order == egui::Order::Tooltip))
+}
+
 fn same(a: egui::Rect, b: egui::Rect) -> bool {
     (a.min - b.min).abs().max_elem() < 0.5 && (a.max - b.max).abs().max_elem() < 0.5
 }
@@ -120,19 +125,19 @@ fn every_tab_keeps_its_controls_inside_the_window() {
 
 #[test]
 fn a_row_of_many_choices_wraps_under_itself() {
-    // Given an app window too narrow for the languages in one line
-    let mut h = demo([900.0, 560.0]);
-    show(&mut h, "general");
-    let languages: Vec<egui::Rect> = (0..crate::i18n::Locale::ALL.len()).map(|i| rect(&h, &format!("button:settingsLanguage-{i}"))).collect();
+    // Given an app window too narrow for the cache sizes in one line
+    let mut h = demo([420.0, 560.0]);
+    show(&mut h, "performance");
+    let limits: Vec<egui::Rect> = (0..5).map(|i| rect(&h, &format!("button:settingsMemory-{i}"))).collect();
     // Then they take more than one line
-    let first = languages[0];
-    assert!(languages.iter().any(|r| r.top() > first.bottom()), "the languages wrap: {languages:?}");
+    let first = limits[0];
+    assert!(limits.iter().any(|r| r.top() > first.bottom()), "the cache sizes wrap: {limits:?}");
     // And each further line starts under the first choice, not under the row's label
-    for r in languages.iter().filter(|r| r.top() > first.bottom()) {
-        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first language {first:?}");
+    for r in limits.iter().filter(|r| r.top() > first.bottom()) {
+        assert!(r.left() >= first.left() - 0.5, "{r:?} starts left of the first size {first:?}");
     }
     assert!(
-        languages.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
+        limits.iter().filter(|r| r.top() > first.bottom()).any(|r| (r.left() - first.left()).abs() < 0.5),
         "a wrapped line starts at the first choice"
     );
 }
@@ -184,7 +189,10 @@ fn a_long_library_folder_is_cut_short_and_its_tooltip_has_all_of_it() {
     );
     // And resting the pointer on it shows the whole path
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "text:settingsLocation"}), T)["ok"], true);
-    assert!(h.step_until(T, |h| h.painted_text().iter().any(|text| text.contains(&path))), "the tooltip has the whole path");
+    assert!(
+        h.step_until(T, |h| tooltip_shown(h) && h.painted_text().iter().any(|text| text.contains(&path))),
+        "the tooltip layer shows the whole path"
+    );
 
     // And the same holds for the folder Auto Import watches, which stays on one line
     let watched = h.app.run("library.autoImport", json!({"folder": path}));
@@ -256,13 +264,23 @@ fn a_short_path_is_shown_whole_and_has_no_tooltip() {
     // Given the in-memory library, whose Location is a short sentence
     let mut h = demo([1600.0, 1000.0]);
     show(&mut h, "general");
-    assert!(h.painted_text().iter().any(|text| text == "In memory — nothing is saved"), "it is all there");
-    let before = h.painted_text().len();
-    // When the pointer rests on it
+    let location = "In memory — nothing is saved";
+    assert!(h.painted_text().iter().any(|text| text == location), "it is all there");
+    assert!(!tooltip_shown(&h), "no tooltip before hovering the location");
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "text:settingsLocation"}), T)["ok"], true);
-    let _ = h.step_until(Duration::from_secs(2), |h| h.painted_text().len() > before);
-    // Then nothing more is drawn: there is nothing a tooltip could add
-    assert_eq!(h.painted_text().len(), before, "no tooltip for a path that is all there");
+    // Observe every frame for two simulated seconds beyond the configured tooltip delay.
+    // A render completing or a toast disappearing may change other text in the window.
+    let rest_until = h.time() + f64::from(h.view.ctx.global_style().interaction.tooltip_delay) + 2.0;
+    assert!(!tooltip_shown(&h), "no tooltip when hovering the complete location");
+    while h.time() < rest_until {
+        h.step();
+        assert!(!tooltip_shown(&h), "no tooltip for a path that is all there at {}", h.time());
+        assert_eq!(
+            h.painted_text().iter().filter(|text| text.as_str() == location).count(),
+            1,
+            "the full location is drawn once throughout the hover"
+        );
+    }
 }
 
 /// How many pixels of `rect` are not `colour` (one pixel per point here).
@@ -276,12 +294,16 @@ fn other_than(image: &egui::ColorImage, rect: egui::Rect, colour: egui::Color32)
 #[test]
 fn a_page_that_goes_on_below_shows_a_scroll_handle_without_the_pointer_on_it() {
     let mut h = demo([900.0, 560.0]);
-    let chrome = crate::theme::Tokens::get(&h.view.ctx).chrome;
     // (the pointer is nowhere near the window)
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
+    // The strip at the page's right edge against the dialog's own surface, read at the strip's foot: a handle starts
+    // at the top of an unscrolled page and is shorter than it. (The framework dialog's surface is its own colour, not
+    // the app's chrome token.)
     let handle = |h: &Headless| {
         let room = rect(h, "settings:pageRoom");
-        other_than(&h.paint(), egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), chrome)
+        let image = h.paint();
+        let surface = image.pixels[(room.bottom() - 2.0).round() as usize * image.size[0] + (room.right() - 3.0).round() as usize];
+        other_than(&image, egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), surface)
     };
     // Given Import, which is taller than the room a 560 pt tall app window has for it
     show(&mut h, "import");
@@ -357,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
@@ -365,10 +396,32 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
     assert!(same(fresh, mode), "Interface is at its top, as when first opened: {fresh:?} -> {mode:?}");
     // And Import is where it was left
     show(&mut h, "import");
-    assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left");
+    let back = rect(&h, "check:settings.perCamera").top();
+    assert!((back - scrolled).abs() < 0.5, "Import is where it was left: {top} scrolled to {scrolled}, back at {back}");
     // And it is still there when Settings is closed and opened again (documented in What's New)
     assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
     h.settle(T);
     show(&mut h, "import");
     assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left after a reopen");
+}
+
+/// Settings ▸ General ▸ Language is where the interface language is chosen (Edit has no Language
+/// menu): a dropdown, each choice of which switches the app at once.
+#[test]
+fn each_language_choice_in_general_switches_the_interface() {
+    let mut h = demo([1600.0, 1000.0]);
+    show(&mut h, "general");
+    let picker = crate::i18n::Locale::for_picker();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("button:settingsLanguage-")), "no row of language buttons");
+    for (i, language) in picker.iter().enumerate() {
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{}", language.code())] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{language:?} {id}: {r}");
+            h.step();
+            h.step();
+        }
+        assert_eq!(h.app.ui.language, *language, "choice {i}");
+        assert_eq!(crate::i18n::language(), *language, "choice {i} is applied at once");
+    }
+    crate::i18n::set_language(crate::i18n::Locale::En);
 }

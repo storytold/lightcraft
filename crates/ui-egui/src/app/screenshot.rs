@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ControlResponse, LightcraftApp, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, PendingShot, SCREENSHOT_FALLBACK_MS,
+    SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, ShotGeometry, headless,
+};
 use crate::control;
 
 impl LightcraftApp {
@@ -131,6 +134,25 @@ impl LightcraftApp {
         Ok(())
     }
 
+    /// Finish a rendered headless capture, growing its reservation before writing if needed.
+    /// Every path replies once and releases the request's reserved bytes.
+    pub(crate) fn finish_headless_shot(&mut self, shot: &mut PendingShot, img: &egui::ColorImage) {
+        let bytes = img.size[0].checked_mul(img.size[1]).and_then(|p| p.checked_mul(std::mem::size_of::<egui::Color32>()));
+        let result = match bytes {
+            Some(bytes) if bytes > shot.reserved => self.grow_shot_reservation(shot.reserved, bytes).map(|()| {
+                shot.reserved = bytes;
+            }),
+            Some(_) => Ok(()),
+            None => Err("ui.screenshot: the rendered image has invalid dimensions".to_owned()),
+        };
+        let reply = match result {
+            Ok(()) => control::save_screenshot(self, img, shot.target.as_ref()),
+            Err(error) => serde_json::json!({"ok": false, "error": error}),
+        };
+        let _ = shot.reply.send(reply);
+        self.release_shot_bytes(shot.reserved);
+    }
+
     /// Advance pending screenshots: wait (≥ 3 completed UI frames, ≥ 120 ms) until no renders are
     /// in flight — or until the forced-capture instant, so sustained rendering cannot turn a
     /// request into a timeout — then capture through the compositor's one-shot callback, or
@@ -183,31 +205,7 @@ impl LightcraftApp {
                 let img = if shadow_ticked { None } else { self.headless_screenshot(ctx, true) };
                 shadow_ticked = true;
                 if let Some(img) = img {
-                    let bytes = img.size[0].checked_mul(img.size[1]).and_then(|p| p.checked_mul(std::mem::size_of::<egui::Color32>()));
-                    match bytes {
-                        Some(bytes) if bytes > shot.reserved => {
-                            // A stale/undersized reservation is not a user error: grow it to the
-                            // actual image and encode it when the per-image and aggregate caps allow.
-                            if let Err(error) = self.grow_shot_reservation(shot.reserved, bytes) {
-                                let _ = shot.reply.send(serde_json::json!({"ok": false, "error": error}));
-                                self.release_shot_bytes(shot.reserved);
-                                continue;
-                            }
-                            shot.reserved = bytes;
-                        }
-                        Some(_) => {}
-                        None => {
-                            let reply = serde_json::json!({
-                                "ok": false,
-                                "error": "ui.screenshot: the rendered image has invalid dimensions",
-                            });
-                            let _ = shot.reply.send(reply);
-                            self.release_shot_bytes(shot.reserved);
-                            continue;
-                        }
-                    }
-                    let _ = shot.reply.send(control::save_screenshot(self, &img, shot.target.as_ref()));
-                    self.release_shot_bytes(shot.reserved);
+                    self.finish_headless_shot(&mut shot, &img);
                     continue;
                 }
                 keep.push(shot);
@@ -233,10 +231,10 @@ impl LightcraftApp {
                 }
                 shot.reserved = bytes;
             }
-            // One slot and one callback per issue; the callback only holds a weak slot and wakes
-            // the viewport. File writes and replies happen in `collect_screenshots`.
-            let (slot, callback) = craft_ui::capture::CaptureSlot::new(ctx, egui::ViewportId::ROOT, MAX_SHOT_BYTES);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+            // One slot per issue: the framework sends the viewport's screenshot command and asks for a
+            // pass even while the window is hidden. Its callback only holds a weak slot and wakes the
+            // viewport. File writes and replies happen in `collect_screenshots`.
+            let slot = craft::ui::runtime::windows::WindowHost::of(ctx).screenshot(egui::ViewportId::ROOT, MAX_SHOT_BYTES);
             log::debug!("ui.screenshot {}: issued at {:?}, {} bytes reserved", shot.token, geometry.viewport, shot.reserved);
             shot.slot = Some(slot);
             shot.sent_at_ms = Some(now);
@@ -267,9 +265,36 @@ impl LightcraftApp {
             view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |_| {});
         }
         // same scroll offsets, open sections, style… as the window
-        let memory = main.memory(|m| m.clone());
-        view.ctx.memory_mut(|m| *m = memory);
+        // (by value: the shadow keeps a runtime of its own, its pass state, focus and overlays, while it draws the
+        // window's scroll offsets and open sections; a plain Memory copy would share the window's runtime state)
+        if craft::ui::runtime::memory::fork_into(main, &view.ctx).is_err() {
+            self.shadow = Some(view);
+            return None;
+        }
+        // The copied memory carries the framework's record of the main window's current pass (the ids it has
+        // claimed). An empty pass first moves the shadow context on to a pass of its own, so drawing the window here
+        // claims its ids afresh instead of twice in what the runtime takes for the main window's pass.
+        // The framework's records are stamped with the pass number of the context that wrote them, and reset only
+        // when the pass number changes. The shadow context counts its own passes, so a pass of it numbered like one
+        // of the window's last passes would take the copied claims for its own: pass on to a number past them (an
+        // empty pass costs next to nothing).
+        let window_pass = main.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        loop {
+            view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |_| {});
+            let draw = view.ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT) + 1;
+            if draw + 2 < window_pass || draw > window_pass {
+                break;
+            }
+        }
+        // The framework's frame input is not part of the forked memory: the window sets it before each pass
+        // (`shell::prepare`), so without it the shadow draws the framework's fallback root — light, the default sizes,
+        // no host, so the framework's own English words — over a window that is dark, sized and translated. Give the
+        // shadow the window's own input for its pass. It goes after the pass numbers agree, because the fork also
+        // brought the window's pass count and `set_input` expects the hooks to have run for this context's last pass.
+        super::shell::prepare(self, &view.ctx);
+        self.drawing_offscreen = true;
         view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |ui| self.draw_window(ui));
+        self.drawing_offscreen = false;
         let img = capture.then(|| {
             let mut tex = self.renderer.cpu_textures();
             if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels) {
@@ -293,7 +318,7 @@ impl LightcraftApp {
         let mut shots = std::mem::take(&mut self.pending_screenshots);
         let mut keep = Vec::with_capacity(shots.len());
         for mut shot in shots.drain(..) {
-            let completed = shot.slot.as_ref().and_then(craft_ui::capture::CaptureSlot::take);
+            let completed = shot.slot.as_ref().and_then(craft::ui::runtime::windows::ScreenshotSlot::take);
             match completed {
                 Some(Ok(image)) => {
                     let stale =

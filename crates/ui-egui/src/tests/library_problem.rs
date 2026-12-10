@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::panels::library_problem::LibraryProblem;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -163,10 +164,10 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
 /// own buttons are covered: the click then reports a no-op success and the state never changes.
 #[test]
 fn a_backdrop_press_keeps_the_library_window_above_its_dim() {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1000.0, 760.0], 1.0);
+    let files = SyntheticLibrary::new("library-backdrop-press");
+    let mut h = Headless::new(files.app(), [1000.0, 760.0], 1.0);
     h.app.library_problem = Some(LibraryProblem::new("/no/such/library", "a test error"));
-    assert!(h.settle(Duration::from_secs(20)), "the library window settles");
+    assert!(h.settle(Duration::from_secs(20)), "the library window settles (pending slots: {:?})", h.app.renderer.pending_slots());
     assert!(has(&h, "button:libraryTemporary"), "the window is laid out");
     // Outside the centred window: on the full-screen dim, which egui raises when pressed.
     let at = egui::pos2(10.0, 10.0);
@@ -189,17 +190,14 @@ fn a_backdrop_press_keeps_the_library_window_above_its_dim() {
 /// handlers must stay still while it is on screen, then the dialog keeps its ordinary behaviour.
 #[test]
 fn the_library_window_blocks_settings_escape_and_the_backdrop() {
-    let mut h = Headless::new(
-        LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() }),
-        [1200.0, 900.0],
-        1.0,
-    );
+    let files = SyntheticLibrary::new("library-blocks-settings");
+    let mut h = Headless::new(files.app(), [1200.0, 900.0], 1.0);
     h.step();
     assert!(h.app.run("app.settings", json!({})).is_ok(), "Settings opens");
-    assert!(h.settle(Duration::from_secs(20)), "Settings settles");
+    assert!(h.settle(Duration::from_secs(20)), "Settings settles (pending slots: {:?})", h.app.renderer.pending_slots());
     h.app.ui.settings.close_dialogs_outside = true;
     h.app.library_problem = Some(LibraryProblem::new("/no/such/library", "a test error"));
-    assert!(h.settle(Duration::from_secs(20)), "the library window settles");
+    assert!(h.settle(Duration::from_secs(20)), "the library window settles (pending slots: {:?})", h.app.renderer.pending_slots());
     assert!(has(&h, "button:libraryRetry"), "the library window is laid out");
     // Escape belongs to the window, not to Settings behind it (the window has no Escape action
     // for this error; the launch list handles its own keys separately).
@@ -386,14 +384,11 @@ fn alt_launch_creation_after_raw_input_cancels_an_injected_gesture() {
 /// become a background click.
 #[test]
 fn a_held_background_press_is_released_when_a_library_window_appears_after_raw_input() {
-    let mut h = Headless::new(
-        LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() }),
-        [1200.0, 900.0],
-        1.0,
-    );
+    let files = SyntheticLibrary::new("library-after-raw-press");
+    let mut h = Headless::new(files.app(), [1200.0, 900.0], 1.0);
     h.step();
     assert!(h.app.run("app.settings", json!({})).is_ok(), "Settings opens");
-    assert!(h.settle(T), "Settings settles");
+    assert!(h.settle(T), "Settings settles (pending slots: {:?})", h.app.renderer.pending_slots());
     let id = "check:settings.confirmDelete";
     let at = h.app.widgets.iter().rev().find(|(widget, _)| widget == id).map(|(_, rect)| rect.center()).expect("the checkbox is on screen");
     let before = h.app.ui.settings.confirm_delete;
@@ -514,7 +509,12 @@ fn assert_shielded_return(h: &mut Headless, what: &str) {
         "{what}: the return frame must shield (and discard) the window's first pass, then draw the background"
     );
     h.step();
-    assert_eq!(pass_log(h), vec![LibraryPass::Background], "{what}: once settled, later frames draw normally without re-shielding");
+    // (a frame may run a second background pass: the framework discards a pass whose layout it is still settling)
+    let later = pass_log(h);
+    assert!(
+        !later.is_empty() && later.iter().all(|pass| *pass == LibraryPass::Background),
+        "{what}: once settled, later frames draw normally without re-shielding: {later:?}"
+    );
 }
 
 /// A notice dismissed after the error window was already settled must shield the first frame that
@@ -634,6 +634,8 @@ fn closing_the_new_library_dialog_shields_the_launch_lists_first_return_frame() 
     let press = |pressed| egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.events.extend([egui::Event::PointerMoved(cancel), press(true), press(false)]);
     h.step();
+    // (the framework holds what follows a press in one batch for the next frame: the release lands then)
+    h.step();
     assert!(h.app.ui.dialog.is_none(), "Cancel closed the New Library name dialog");
     // The dialog-closing frame drew the list but must not settle it.
     let _ = pass_log(&mut h);
@@ -677,6 +679,8 @@ fn the_banner_reopen_shields_the_first_input_frame() {
         .expect("the banner button is on screen");
     let press = |pressed| egui::Event::PointerButton { pos: reopen, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.events.extend([egui::Event::PointerMoved(reopen), press(true), press(false)]);
+    h.step();
+    // (the framework holds what follows a press in one batch for the next frame: the release lands then)
     h.step();
     assert!(h.app.library_problem.as_ref().is_some_and(|p| !p.dismissed), "the banner reopened the window");
     assert!(has(&h, "button:libraryRetry"));
@@ -738,11 +742,8 @@ fn clipboard_pastes_into_the_launch_lists_own_text_prompt() {
 /// same field must accept typing again once the window is gone.
 #[test]
 fn a_settled_library_window_keeps_a_background_dialogs_text_draft_unchanged() {
-    let mut h = Headless::new(
-        LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() }),
-        [1200.0, 760.0],
-        1.0,
-    );
+    let files = SyntheticLibrary::new("library-text-draft");
+    let mut h = Headless::new(files.app(), [1200.0, 760.0], 1.0);
     h.settle(T);
     h.app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: false });
     for _ in 0..4 {
@@ -750,7 +751,7 @@ fn a_settled_library_window_keeps_a_background_dialogs_text_draft_unchanged() {
     }
     assert!(h.view.ctx.text_edit_focused(), "the dialog's field takes the focus while it is the top modal");
     h.app.library_problem = Some(LibraryProblem::new("/no/such/library", "a test error"));
-    assert!(h.settle(T), "the library window settles over the dialog");
+    assert!(h.settle(T), "the library window settles over the dialog (pending slots: {:?})", h.app.renderer.pending_slots());
     assert!(has(&h, "button:libraryRetry"), "the library window is laid out");
     assert!(crate::panels::library_problem::blocks_dialog_input(&h.app), "the library window owns input");
     assert!(!h.view.ctx.text_edit_focused(), "the background dialog's field must not regain the focus behind the library window");
@@ -766,7 +767,7 @@ fn a_settled_library_window_keeps_a_background_dialogs_text_draft_unchanged() {
     assert!(!h.view.ctx.text_edit_focused(), "several settled barrier frames still leave the field unfocused");
     // Positive control: with the library window gone, the same field takes focus and typing again.
     h.app.library_problem = None;
-    assert!(h.settle(T), "the dialog settles once the library window is gone");
+    assert!(h.settle(T), "the dialog settles once the library window is gone (pending slots: {:?})", h.app.renderer.pending_slots());
     assert!(!crate::panels::library_problem::blocks_dialog_input(&h.app), "there is no barrier now");
     assert!(h.view.ctx.text_edit_focused(), "the dialog's field is usable again");
     h.events.push(egui::Event::Text("Holiday".into()));
@@ -811,4 +812,211 @@ fn typing_reaches_the_launch_lists_own_new_library_prompt() {
     };
     assert_eq!(command, "app.newLibrary");
     assert_eq!(value, "Fresh", "typing reaches the launch list's own text prompt");
+}
+
+/// Issue #2779: files waiting for a library (the command line, drops on the launch list) that
+/// find another import running when a library opens are kept, with a toast saying why, and
+/// imported once that import ends instead of being dropped.
+#[test]
+fn waiting_files_wait_for_a_running_import_instead_of_being_dropped() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-waiting-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = |v: u8| {
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[v, 3, 9, 255]; 64] };
+        lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap()
+    };
+    // enough photos that the first import is still running two frames later
+    let busy = dir.join("busy");
+    std::fs::create_dir_all(&busy).unwrap();
+    for i in 0..100u8 {
+        std::fs::write(busy.join(format!("{i}.png")), png(i)).unwrap();
+    }
+    let waiting = dir.join("waiting.png");
+    std::fs::write(&waiting, png(200)).unwrap();
+
+    let app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let lib = dir.join("lib");
+    h.app.library_problem = Some(LibraryProblem {
+        pending_import: vec![waiting.to_string_lossy().to_string()],
+        ..LibraryProblem::new(lib.to_string_lossy(), "a test error")
+    });
+    h.step();
+    // a library opens another way (File ▸ Open Library…) while an import is running
+    h.app.session.open_library(&lib, false).unwrap();
+    crate::import::start_paths(&mut h.app, vec![busy.to_string_lossy().to_string()]).unwrap();
+    // the UI pass takes the files; the next background tick tries to import them
+    h.step();
+    h.step();
+    assert!(h.app.library_problem.is_none(), "the problem is over");
+    assert_eq!(h.app.waiting_import.files, vec![waiting.to_string_lossy().to_string()], "the waiting file is kept");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("An import is running") && toast.contains("once it ends"), "{toast}");
+    // the files belong to this library: no switch while they wait, also when what they wait for
+    // is a Synchronize Folder, which doesn't hold switching back by itself (the import set aside)
+    let running = h.app.import.take();
+    let r = h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()}));
+    h.app.import = running;
+    assert!(r.as_ref().is_err_and(|e| e.contains("waiting")), "{r:?}");
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(lib.clone()));
+
+    // quitting while the file waits asks first
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.app.quit_prompt = None;
+
+    // the window is hidden from here on: only the background logic runs. The tick that hands the
+    // file to a new import (once the first one ends) leaves that import unlisted until its own
+    // first tick, and quitting right then still asks
+    let t0 = std::time::Instant::now();
+    while !h.app.waiting_import.files.is_empty() && t0.elapsed() < T {
+        let ctx = h.view.ctx.clone();
+        h.app.logic(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(h.app.waiting_import.files.is_empty(), "the file was handed to a new import");
+    assert!(h.app.import.as_ref().is_some_and(|t| !t.listed()), "not listed before its first tick");
+    assert!(!crate::panels::notices::may_close(&mut h.app), "quitting asks about the import just handed over");
+    h.app.quit_prompt = None;
+    while !(h.app.import.is_none() && h.app.session.catalog.len() == 101) && t0.elapsed() < T {
+        let ctx = h.view.ctx.clone();
+        h.app.logic(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(h.app.session.catalog.len(), 101, "both imports went in while hidden");
+    assert!(h.app.waiting_import.files.is_empty());
+    let _ = h.app.session.close_library();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Recovery-action port wave 155: no on-disk library, native chooser or real host is involved.
+fn recovery_actions_155_fixture(path: &str, can_retry: bool, pick_folder: bool) -> Headless {
+    let mut app = LightcraftApp::new(
+        lightcraft_engine::Session::new(),
+        Services { pick_folder: pick_folder.then(|| Box::new(|| None) as crate::services::PickFolder), ..Default::default() },
+    );
+    app.library_problem = Some(LibraryProblem { can_retry, ..LibraryProblem::new(path, "Recovery action fixture") });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.step();
+    h.step();
+    h.step();
+    h
+}
+
+fn recovery_actions_155_click(h: &mut Headless, id: &str) {
+    let reply = h.request("ui.clickWidget", json!({"id": id}), T);
+    assert_eq!(reply["ok"], true, "{id}: {reply}");
+    h.step();
+    h.step();
+}
+
+#[test]
+fn library_recovery_actions_155_disabled_retry_and_unavailable_chooser_are_no_ops() {
+    for (path, can_retry) in [("", true), ("never-open-this-fixture", false)] {
+        let mut h = recovery_actions_155_fixture(path, can_retry, false);
+        let problem = h.app.library_problem.clone();
+        for id in ["button:libraryRetry", "button:libraryChoose"] {
+            recovery_actions_155_click(&mut h, id);
+            assert_eq!(h.app.library_problem, problem, "{id} must not dispatch while disabled");
+            assert!(h.app.session.library.is_none());
+            assert!(!h.quit_requested());
+        }
+    }
+}
+
+#[test]
+fn library_recovery_actions_155_retry_reaches_existing_switch_guard_without_disk_io() {
+    let mut h = recovery_actions_155_fixture("never-open-this-fixture", true, false);
+    // A fake outstanding Move Folder picker makes can_switch_library reject Retry before
+    // any path inspection, library lock or filesystem open. Keep the sender alive, unanswered.
+    let (keep_pending, rx) = std::sync::mpsc::channel();
+    let mut rx = Some(rx);
+    h.app.services.picker = Some(Box::new(move |_| Ok(rx.take().expect("one fake pending picker"))));
+    let picked = crate::pick::ask(&mut h.app, "folder.move", &json!({}), "path", crate::pick::PickRequest::folder("Fake pending move"), |_| None);
+    assert!(matches!(picked, crate::pick::Picked::Later));
+    recovery_actions_155_click(&mut h, "button:libraryRetry");
+    let problem = h.app.library_problem.as_ref().expect("Retry keeps the error window");
+    assert_eq!(problem.error, "wait for Move Folder To… to finish before switching libraries");
+    assert!(!problem.dismissed);
+    assert!(h.app.session.library.is_none());
+    assert!(!h.quit_requested());
+    drop(keep_pending);
+}
+
+#[test]
+fn library_recovery_actions_155_choose_uses_only_a_cancelled_fake_picker() {
+    let mut h = recovery_actions_155_fixture("never-open-this-fixture", true, true);
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed = calls.clone();
+    h.app.services.picker = Some(Box::new(move |request| {
+        assert_eq!(request.kind, crate::pick::PickKind::Folder);
+        observed.set(observed.get() + 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Vec::new()).expect("cancel fake chooser");
+        Ok(rx)
+    }));
+    let problem = h.app.library_problem.clone();
+    recovery_actions_155_click(&mut h, "button:libraryChoose");
+    assert_eq!(calls.get(), 1, "the real Choose button requested exactly one fake folder picker");
+    assert!(h.app.pending_picks.is_empty(), "the fake cancellation was consumed");
+    assert_eq!(h.app.library_problem, problem, "cancellation preserves the recovery window and error");
+    assert!(h.app.session.library.is_none());
+    assert!(!h.quit_requested());
+}
+
+#[test]
+fn library_recovery_actions_155_continue_is_in_memory_and_survives_a_dim_press() {
+    let mut h = recovery_actions_155_fixture("", false, false);
+    let at = egui::pos2(10.0, 10.0);
+    h.events.extend([
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    h.step();
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| !p.dismissed));
+    recovery_actions_155_click(&mut h, "button:libraryTemporary");
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.dismissed && p.saves_nothing()));
+    assert!(has(&h, "indicator:temporarySession"));
+    assert!(!has(&h, "button:libraryRetry"));
+    assert!(h.app.session.library.is_none());
+    assert!(!h.quit_requested());
+}
+
+#[test]
+fn library_recovery_actions_155_quit_requests_only_the_headless_host() {
+    let mut h = recovery_actions_155_fixture("", false, false);
+    recovery_actions_155_click(&mut h, "button:libraryQuit");
+    assert!(h.quit_requested(), "the unchanged Choice::Quit dispatch requested the fake host only");
+    assert!(h.app.session.library.is_none());
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| !p.dismissed));
+}
+
+// Candidate-only identity check: the native baseline publishes hover probes, not real buttons.
+#[test]
+fn library_recovery_sdk_155_four_unique_real_foreground_responses_preserve_height_and_labels() {
+    let h = recovery_actions_155_fixture("never-open-this-fixture", true, true);
+    // The error window is a framework dialog: its buttons are on the dialog's own modal layer.
+    let foreground = crate::panels::library_problem::window_layer(true);
+    let mut ids = std::collections::HashSet::new();
+    let text = h.painted_text().join("\n");
+    for (id, label) in [
+        ("button:libraryRetry", "Try Again"),
+        ("button:libraryChoose", "Choose Another Library…"),
+        ("button:libraryTemporary", "Continue Without Saving"),
+        ("button:libraryQuit", "Quit"),
+    ] {
+        assert_eq!(h.app.widgets.iter().filter(|(name, _)| name == id).count(), 1, "one locator for {id}");
+        assert_eq!(h.app.widget_hits.iter().filter(|(name, _)| name == id).count(), 1, "one hit owner for {id}");
+        let hit = crate::control::widget_hit(&h.app, id).expect("recovery action target");
+        let response = h.view.ctx.read_response(hit.id).expect("actual SDK button response");
+        assert!(ids.insert(response.id), "separate input owner for {id}");
+        assert!(response.sense.senses_click(), "{id} is the button, not a hover-only probe");
+        assert_eq!(hit.layer_id, foreground);
+        assert_eq!(response.layer_id, foreground);
+        assert_eq!(hit.interact_rect, response.interact_rect);
+        assert!(response.rect.height() >= 26.0, "minimum recovery action height for {id}");
+        assert!(text.contains(label), "unchanged visible label {label}: {text}");
+    }
 }

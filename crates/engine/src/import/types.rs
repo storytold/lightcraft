@@ -1,4 +1,4 @@
-use super::*;
+use super::{Deserialize, MediaKind, Photo, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImportMode {
@@ -67,6 +67,25 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
+    /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
+    /// folder of its own), and verified as the main copy is. A file the import adds where it is
+    /// gets none, and is reported ([`ImportReport::backup_failed`]). `None` (the default): no backup.
+    pub backup: Option<String>,
+    /// A duplicate by content is read as a new file is, its XMP sidecar included: the Lightroom
+    /// import makes a record of its own from it ([`Duplicate::file`], #2589). Any other import
+    /// skips it without looking up its sidecar (a round trip per name on a network share, #2954).
+    pub read_duplicates: bool,
+    /// A batch-edit recipe: develop control id / value pairs (e.g. `light.exposure` → 0.5),
+    /// applied to every imported photo *after* its XMP sidecar, camera default and import preset,
+    /// as one more History step (`Import adjustments`). Only the named controls change; the recipe
+    /// is a snapshot taken when the import starts, so editing a preset afterwards cannot change it.
+    /// It names plain adjustments only (no white balance, geometry or crop: `cmd::check_recipe`),
+    /// and [`ImportJob::new`] refuses anything else.
+    /// Empty (the default) = no recipe. A photo the library already has keeps its own settings:
+    /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
+    /// folder (Local) is never touched, as the preset and keywords never are.
+    pub recipe: Vec<(String, f64)>,
 }
 
 /// How copies are filed in the destination. The date is the capture time, else the time of the
@@ -127,8 +146,19 @@ pub struct ImportCandidate {
     /// `"path"` (already in the library), `"content"` (same bytes in the library or earlier in this
     /// list): skipped by the import.
     pub duplicate: Option<String>,
-    /// The photo that already has it.
+    /// The photo that already has it. On a browsed candidate (`local`): its record.
     pub existing: Option<u64>,
+    /// The file was only browsed in Local: the library has a record of it (`existing`) that is not in
+    /// the library, so it is not a duplicate and importing it promotes that record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// On the first `"content"` duplicate that is a file of its own, when no library photo has its
+    /// bytes but a browsed candidate (`local`) earlier in this list does: the path of that browsed
+    /// candidate. Adding in place the browsed photo is the one brought in, and this is a copy in the
+    /// source; copying and moving leave the browsed photo out (the engine would add it where it is),
+    /// and this file is what they bring in instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browsed_twin: Option<String>,
     /// Not readable.
     pub error: Option<String>,
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
@@ -146,6 +176,40 @@ pub struct Duplicate {
     /// That photo is in Recently Deleted (see [`OnDeleted`]).
     #[serde(rename = "existingDeleted", skip_serializing_if = "std::ops::Not::not")]
     pub existing_deleted: bool,
+    /// What the file itself says, as a file import reads it; `None` when the file wasn't read (a
+    /// path match). A Lightroom import makes a record of its own for a duplicate by content and
+    /// starts it from these, not from the other photo's record, which may have been edited (#2589).
+    #[serde(skip)]
+    pub file: Option<Box<FileFacts>>,
+}
+
+/// What a file import reads from a file itself, before anything in the library is edited.
+#[derive(Clone, Debug, Default)]
+pub struct FileFacts {
+    /// The metadata the file carries (EXIF, IPTC, embedded XMP).
+    pub meta: lightcraft_catalog::Meta,
+    /// The capture time a file import gives it: the file's, else its XMP sidecar's, else the
+    /// file's modification time.
+    pub captured: Option<String>,
+    /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
+    /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
+    pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The part of `orientation` the photo is shown by ([`crate::media::ProbeInfo::stated_orientation`]): regions read
+    /// as drawn on the photo as stored turn by this alone.
+    pub stated_orientation: Option<lightcraft_geom::Orientation>,
+    /// Its XMP sidecar (or a raw's embedded XMP), which a file import merges into the record.
+    pub sidecar: Option<crate::sidecar::SidecarData>,
+    /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
+    pub proraw_local_tone: bool,
+}
+
+/// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    /// Folders whose contents couldn't be listed.
+    pub unreadable: usize,
+    /// Files in the folders walked that are not a supported photo type (XMP sidecars not counted).
+    pub unsupported: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -164,10 +228,19 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
+    /// [`ImportOptions::backup`]: the backup copies made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<BackupCopy>,
+    /// [`ImportOptions::backup`]: imported photos with no backup copy, and why. A Move keeps such a
+    /// photo's original at the source ([`ImportReport::kept`]).
+    #[serde(rename = "backupFailed", skip_serializing_if = "Vec::is_empty")]
+    pub backup_failed: Vec<Kept>,
     /// Files found after expanding folders.
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).
     pub sidecars: usize,
+    /// What the folder walk left out ([`super::Expansion`]), as `library.importPreview` reports it.
+    pub skipped: Skipped,
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
@@ -220,6 +293,15 @@ pub struct Moved {
     /// Its sidecars' new paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<String>,
+}
+
+/// A backup copy an import made ([`ImportOptions::backup`]).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BackupCopy {
+    /// The imported file: the copy in the destination, which the library uses.
+    pub path: String,
+    /// Its backup.
+    pub to: String,
 }
 
 /// A source a Move left where it was.

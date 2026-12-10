@@ -1,4 +1,4 @@
-use super::*;
+use super::{Session, Value, pick};
 
 pub type PickFiles = Box<dyn FnMut() -> Vec<String>>;
 
@@ -15,8 +15,26 @@ pub type PngEncode = Box<dyn Fn(&lightcraft_raster::Rgba8) -> Vec<u8>>;
 /// A folder chooser (`None` = cancelled).
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 
-/// Reveal a file in the system file manager (Finder / Explorer / the folder on Linux).
+/// Reveal one path in the system file manager, on the calling thread: Finder (`open -R`) and
+/// Explorer select a file or folder in its parent; on Linux a file is selected through the
+/// file manager's `FileManager1` service, or its folder opens, and a folder opens itself.
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+
+/// What a [`RevealManyFn`] could show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revealed {
+    /// Every path is shown: selected in the file manager, or in the one folder that opened.
+    All,
+    /// The file manager could not select the files, so only `folder` opened: `missed` of the
+    /// paths are in other folders and are not shown.
+    OneFolder { folder: String, missed: usize },
+}
+
+/// Reveal several paths at once (Linux `FileManager1.ShowItems` selects them in one window).
+/// Runs on a worker thread (the D-Bus call and a fallback opener can each take seconds), so it
+/// is thread-safe; the UI shows its error, or the paths it could not show, as a toast. None
+/// where the host only reveals one path via [`Services::reveal`].
+pub type RevealManyFn = std::sync::Arc<dyn Fn(&[String]) -> Result<Revealed, String> + Send + Sync>;
 
 /// Open a URL in the user's browser.
 pub type OpenUrlFn = Box<dyn FnMut(&str) -> Result<(), String>>;
@@ -35,6 +53,9 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
 
+/// Whether the system asks for reduced motion (`None`: not known).
+pub type SystemReduceMotionFn = Box<dyn FnMut() -> Option<bool>>;
+
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).
 pub type CheckEditorFn = Box<dyn Fn(&str) -> Result<(), String>>;
@@ -51,6 +72,8 @@ pub type SystemThemeFn = Box<dyn Fn(&egui::Context) -> Option<egui::Theme>>;
 /// Platform services injected by the host app (desktop or web).
 #[derive(Default)]
 pub struct Services {
+    /// Local's built-in places as (label, path). None uses the host's home folder.
+    pub local_places: Option<Vec<(String, String)>>,
     /// Native file dialogs for commands, shown off the UI thread and answered later
     /// (`pick`; #191). With it, the synchronous pickers below serve only the buttons inside
     /// dialogs; without it (the web, tests) they answer the commands too.
@@ -63,13 +86,18 @@ pub struct Services {
     pub pick_model_file: Option<PickFiles>,
     /// Open dialog for preset files (`.lcpreset`, `.xmp`, `.lrtemplate`, `.zip`, `.dng`, Luminar `.lmp` / `.mplumpack`).
     pub pick_preset_files: Option<PickFiles>,
-    /// Open dialog for a GPS track log (`.gpx`; Photo ▸ Auto-Tag from Tracklog…).
+    /// Open dialog for a GPS track log (`.gpx`; Photo ▸ Metadata ▸ Auto-Tag from Tracklog…).
     pub pick_tracklog: Option<PickFiles>,
     /// Open dialog for a monitor ICC profile (`.icc` / `.icm`; Settings ▸ Display; desktop only).
     pub pick_display_profile: Option<PickFiles>,
     /// The profile of the screen showing the window, used while none is chosen in Settings ▸
-    /// Display (macOS, whose windows aren't colour-managed: issue #787).
+    /// Display: macOS's screen profile (its windows aren't colour-managed: issue #787), colord's on
+    /// Linux, and on Windows the monitor's (none while Windows colour-manages the desktop itself).
     pub screen_profile: Option<ScreenProfileFn>,
+    /// The system's Reduce Motion setting (macOS), followed while Settings ▸ Interface ▸ Reduce motion
+    /// has not been changed by the user; read at most once a second, on frames the app draws (an idle
+    /// window notices on its next input), as people switch it while the app runs.
+    pub system_reduce_motion: Option<SystemReduceMotionFn>,
     /// Save dialog for an exported `.lcpreset` file.
     pub save_preset_file: Option<SaveFile>,
     /// Open dialog for a keyword list file (`.txt`, Photo Supreme's `.utf8`; File ▸ Import Keywords…).
@@ -99,6 +127,9 @@ pub struct Services {
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).
     pub reveal: Option<RevealFn>,
+    /// Show several paths at once, on a worker thread (desktop only, Linux). Where it is set,
+    /// Show in File Manager, Open Log Folder and the sidebar's folder reveal use it, not `reveal`.
+    pub reveal_many: Option<RevealManyFn>,
     /// The host's current log file (`<settings>/logs/lightcraft.log`), which Help ▸ Open Log
     /// Folder reveals (#260). None where no log is kept: the web, `--memory`, `LIGHTCRAFT_NO_PREFS`.
     pub log_file: Option<String>,
