@@ -37,6 +37,9 @@ const SATURATION_BYTES: f64 = 8.0;
 /// Deghosting holds each frame at most this long edge, in RGB with a weight (16 bytes) and a map (4).
 const DEGHOST_EDGE: f64 = 2048.0;
 const DEGHOST_BYTES: f64 = 20.0;
+/// A deghosted merge's overlay, per pixel of its result: a full-size float map
+/// (`lightcraft_merge::HdrResult::ghost`), made while the merge still holds its frames.
+const GHOST_BYTES: f64 = 4.0;
 
 /// The smallest long edge [`plan_memory`] decodes a panorama's photos to (a preview's frames, whose
 /// features are still found); a merge that doesn't fit with them is refused.
@@ -138,11 +141,16 @@ fn decode_peak(sizes: &[PhotoSize], edge: Option<usize>) -> f64 {
 }
 
 /// What an HDR merge of frames of `px` pixels holds beyond the frames themselves, at the larger of
-/// its two peaks: measuring saturation (every frame at once), and merging.
+/// its two peaks: measuring saturation (every frame at once), and merging (deghosted, its maps
+/// and, at the end, its full-size overlay).
 fn hdr_extra(px: &[f64], deghost: bool) -> f64 {
     let frames: f64 = px.iter().sum();
     let largest = px.iter().copied().fold(0.0, f64::max);
-    let ghost = if deghost { px.iter().map(|&p| p.min(DEGHOST_EDGE * DEGHOST_EDGE)).sum::<f64>() * DEGHOST_BYTES } else { 0.0 };
+    let ghost = if deghost {
+        px.iter().map(|&p| p.min(DEGHOST_EDGE * DEGHOST_EDGE)).sum::<f64>() * DEGHOST_BYTES + largest * GHOST_BYTES
+    } else {
+        0.0
+    };
     let merging = frames * (HDR_FRAME_BYTES - FRAME_BYTES) + largest * FRAME_BYTES + ghost;
     merging.max(frames * SATURATION_BYTES)
 }

@@ -568,8 +568,8 @@ fn a_panorama_is_decoded_smaller_only_while_it_reaches_its_floor() {
 
 /// An HDR is planned before its photos are decoded too, and keeps their resolution. Three 24 MP
 /// photos peak in the merge (three frames, 5 more bytes a pixel of each, a frame of radiance:
-/// ~1.51 GB): they run with 1.6 GB. Deghosting adds its 2048 px maps (~0.25 GB): refused with
-/// 1.6 GB, runs with 1.8 GB.
+/// ~1.51 GB): they run with 1.6 GB. Deghosting adds its 2048 px maps (~0.25 GB) and its full-size
+/// overlay (4 bytes a pixel, ~0.1 GB): refused with 1.8 GB, runs with 1.9 GB.
 #[test]
 fn an_hdr_is_planned_before_its_photos_are_decoded_and_never_made_smaller() {
     use crate::merge::plan_memory;
@@ -580,8 +580,8 @@ fn an_hdr_is_planned_before_its_photos_are_decoded_and_never_made_smaller() {
     assert!(e.contains("needs about 1442 MB") && e.contains("budget is 1335 MB"), "{e}");
     let deghost =
         crate::merge::MergeKind::Hdr { hdr: lightcraft_merge::HdrOptions { deghost: lightcraft_merge::Deghost::High, ..Default::default() } };
-    assert!(plan_memory(&deghost, &photos, 1.6e9).is_err());
-    assert_eq!(plan_memory(&deghost, &photos, 1.8e9), Ok(None));
+    assert!(plan_memory(&deghost, &photos, 1.8e9).is_err());
+    assert_eq!(plan_memory(&deghost, &photos, 1.9e9), Ok(None));
 }
 
 /// An HDR panorama holds every bracket's photos before it merges them: twelve 24 MP photos peak at
