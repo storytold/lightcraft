@@ -327,7 +327,10 @@ mod tests {
         }));
         let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
         h.settle(SETTLE);
-        assert!(matches!(ask(&mut h.app, "photo.moveToFolder", &json!({"ids": [id]}), "folder", PickRequest::folder("Move"), |_| None), Picked::Later));
+        assert!(matches!(
+            ask(&mut h.app, "photo.moveToFolder", &json!({"ids": [id]}), "folder", PickRequest::folder("Move"), |_| None),
+            Picked::Later
+        ));
         // while the dialog is up, another library opens, with a photo of the same id
         h.app.session.open_library(dir.join("lib-b"), false).unwrap();
         let second = photo_in(&dir.join("b"));

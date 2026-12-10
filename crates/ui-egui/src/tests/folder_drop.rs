@@ -187,7 +187,10 @@ fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
     let visible = h.app.session.visible_cloned();
     assert!(visible.contains(&dunes) && !visible.contains(&lightcraft_catalog::PhotoId(beach)), "{visible:?}");
     let sel = &h.app.session.selection;
-    assert!(!sel.contains(lightcraft_catalog::PhotoId(beach)) && sel.active != Some(lightcraft_catalog::PhotoId(beach)), "the moved photo left the view and the selection: {sel:?}");
+    assert!(
+        !sel.contains(lightcraft_catalog::PhotoId(beach)) && sel.active != Some(lightcraft_catalog::PhotoId(beach)),
+        "the moved photo left the view and the selection: {sel:?}"
+    );
     assert!(toast(&h).starts_with("Moved 1 file to “home”."), "{}", toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
