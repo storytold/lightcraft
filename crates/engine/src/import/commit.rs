@@ -174,7 +174,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     }
     let backup =
         backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, moved: None }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -212,8 +212,6 @@ fn back_up(
     Ok(copy.to_string_lossy().to_string())
 }
 
-/// A trashed photo's file is not where the library had it (never on the web, where paths are
-/// storage keys, not files).
 /// The import's undo step: "Add 3 Photos", or what it did when it added none.
 fn step_name(report: &ImportReport) -> String {
     let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
@@ -226,30 +224,34 @@ fn step_name(report: &ImportReport) -> String {
     format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" })
 }
 
-/// A browsed file at `stored` that is a photo's file moved there: that photo's records are relinked to it (the
-/// relinks go into `ops` and `report`). Returns whether they were.
+/// A browsed file at `stored` that another app moved there from `moved`'s place ([`moved_from`]): the records that had
+/// it there are relinked to it (the relinks go into `ops` and `report`), unless one of them changed since it was looked at
+/// (gone, trashed, relinked) or already followed another file. Returns whether they were.
 fn follow_moved(
     cat: &lightcraft_catalog::Catalog,
-    by_content: &mut Option<HashMap<String, Vec<(PhotoId, String)>>>,
     followed: &mut std::collections::HashSet<PhotoId>,
-    info: &ProbeInfo,
+    moved: Option<(String, Vec<PhotoId>)>,
     stored: &str,
     ops: &mut Vec<Op>,
     report: &mut ImportReport,
 ) -> bool {
-    let Some(h) = &info.content_hash else { return false };
-    let index = by_content.get_or_insert_with(|| records_by_content(cat));
-    let ids = moved_from(index, h, stored, followed);
+    let Some((old, ids)) = moved else { return false };
+    let as_seen = |id: &PhotoId| {
+        !followed.contains(id) && cat.photo(*id).is_some_and(|p| !p.deleted && matches!(&p.source, Source::File { path } if *path == old))
+    };
+    if ids.is_empty() || !ids.iter().all(as_seen) {
+        return false;
+    }
     for id in &ids {
         ops.push(crate::cmd::missing::relink_op(*id, stored));
         followed.insert(*id);
         report.relinked.push(id.0);
     }
-    !ids.is_empty()
+    true
 }
 
 /// The records of files, by their content (photos in Recently Deleted left out).
-fn records_by_content(cat: &lightcraft_catalog::Catalog) -> HashMap<String, Vec<(PhotoId, String)>> {
+pub(super) fn records_by_content(cat: &lightcraft_catalog::Catalog) -> HashMap<String, Vec<(PhotoId, String)>> {
     let mut index: HashMap<String, Vec<(PhotoId, String)>> = HashMap::new();
     for p in cat.photos().filter(|p| !p.deleted) {
         if let (Some(h), Source::File { path }) = (&p.content_hash, &p.source) {
@@ -259,30 +261,38 @@ fn records_by_content(cat: &lightcraft_catalog::Catalog) -> HashMap<String, Vec<
     index
 }
 
-/// The records a file with content `hash`, found at `path`, was moved from: those of the one file with that content
-/// that is gone from disk (an original and its virtual copies share it). None when no such file is gone, or when
-/// several are (which one moved here can't be told), or when the records already followed another file.
-fn moved_from(
+/// Where a file with content `hash`, found at `path`, was moved from, and the records that had it there: the one file
+/// with that content that is gone from disk (an original and its virtual copies share it), on a disk that is connected
+/// (`mounts`: [`crate::devices::disk_is_there`]), so a photo on an unplugged disk never follows a copy of its file.
+/// None when no such file is gone, or when several are (which one moved here can't be told), or when the records
+/// already followed another file. Asks the disk: not for the session's thread.
+pub(super) fn moved_from(
     index: &HashMap<String, Vec<(PhotoId, String)>>,
     hash: &str,
     path: &str,
     followed: &std::collections::HashSet<PhotoId>,
-) -> Vec<PhotoId> {
+    mounts: &[PathBuf],
+) -> Option<(String, Vec<PhotoId>)> {
     if cfg!(target_arch = "wasm32") {
-        return Vec::new();
+        return None;
     }
-    let Some(records) = index.get(hash) else { return Vec::new() };
+    let records = index.get(hash)?;
     let mut gone: Vec<&str> = records.iter().map(|(_, p)| p.as_str()).filter(|p| *p != path && !Path::new(p).exists()).collect();
     gone.sort_unstable();
     gone.dedup();
-    let [old] = gone[..] else { return Vec::new() };
+    let [old] = gone[..] else { return None };
+    if !crate::devices::disk_is_there(Path::new(old), mounts) {
+        return None;
+    }
     let ids: Vec<PhotoId> = records.iter().filter(|(_, p)| p == old).map(|(id, _)| *id).collect();
     if ids.iter().any(|id| followed.contains(id)) {
-        return Vec::new();
+        return None;
     }
-    ids
+    Some((old.to_string(), ids))
 }
 
+/// A trashed photo's file is not where the library had it (never on the web, where paths are
+/// storage keys, not files).
 fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool {
     !cfg!(target_arch = "wasm32")
         && match cat.photo(id).map(|p| &p.source) {
@@ -350,8 +360,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
-    // Browsing: the records by content, made when a browsed file first needs them, to find the one a moved file had
-    let mut by_content: Option<HashMap<String, Vec<(PhotoId, String)>>> = None;
+    // Browsing: the records that followed a moved file
     let mut followed: std::collections::HashSet<PhotoId> = Default::default();
     for it in prepared.items {
         match it {
@@ -408,10 +417,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, moved } = *r;
                 // a browsed file moved here by another app: the photo that had it follows it, with its faces, edits and
                 // ratings, instead of a second record of the same picture
-                if opts.local && follow_moved(&s.catalog, &mut by_content, &mut followed, &info, &stored, &mut ops, &mut report) {
+                if opts.local && follow_moved(&s.catalog, &mut followed, moved, &stored, &mut ops, &mut report) {
                     continue;
                 }
                 let backed_up = note_backup(&mut report, &path, &stored, backup);

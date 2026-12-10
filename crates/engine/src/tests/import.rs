@@ -4842,3 +4842,43 @@ fn browsing_a_folder_photos_were_moved_to_relinks_them_there() {
     assert!(new_b.len() == 1 && new_b[0].1 && new_b[0].0 != b, "a copy is browsed as a file of its own: {new_b:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review of #5131: a photo on a disk that isn't connected is not a moved file. Browsing a copy of it elsewhere makes a
+/// record of its own, and the photo keeps its place; with the disk back, a folder renamed on it is followed.
+#[test]
+fn a_photo_on_an_unplugged_disk_does_not_follow_a_copy_of_its_file() {
+    let dir = temp_dir("browse-unplugged");
+    let (volumes, desktop) = (dir.join("Volumes"), dir.join("Desktop"));
+    let shot = volumes.join("Photos/2026");
+    std::fs::create_dir_all(&shot).unwrap();
+    std::fs::create_dir_all(&desktop).unwrap();
+    write_png(&shot.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.media.mount_parents = Some(vec![volumes.clone()]);
+    s.execute("library.import", &json!({"paths": [shot.to_string_lossy()]})).unwrap();
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").map(|p| p.id).unwrap();
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 5})).unwrap();
+    std::fs::copy(shot.join("a.png"), desktop.join("a.png")).unwrap();
+    let bytes = std::fs::read(shot.join("a.png")).unwrap();
+    // the disk is ejected
+    std::fs::remove_dir_all(volumes.join("Photos")).unwrap();
+    s.execute("library.browse", &json!({"path": desktop.to_string_lossy()})).unwrap();
+    let source = |s: &Session| match &s.catalog.photo(a).unwrap().source {
+        lightcraft_catalog::Source::File { path } => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(Path::new(&source(&s)).starts_with(volumes.join("Photos")), "the photo stays on its disk: {}", source(&s));
+    let copy = desktop.join("a.png").to_string_lossy().to_string();
+    assert!(
+        s.catalog.photos().any(|p| p.local && matches!(&p.source, lightcraft_catalog::Source::File { path } if *path == copy)),
+        "the copy is browsed as a file of its own"
+    );
+    // the disk is back, with the folder renamed on it
+    let renamed = volumes.join("Photos/2026 trip");
+    std::fs::create_dir_all(&renamed).unwrap();
+    std::fs::write(renamed.join("a.png"), bytes).unwrap();
+    s.execute("library.browse", &json!({"path": renamed.to_string_lossy()})).unwrap();
+    assert_eq!(Path::new(&source(&s)), renamed.join("a.png"), "the photo follows its file");
+    assert_eq!(s.catalog.photo(a).map(|p| p.rating), Some(5));
+    let _ = std::fs::remove_dir_all(&dir);
+}

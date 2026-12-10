@@ -39,6 +39,10 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
+    /// Browsing: the library's records by content as the job started, to find the one a moved file had.
+    by_content: Option<HashMap<String, Vec<(PhotoId, String)>>>,
+    /// Folders whose children are mounted disks ([`crate::devices::mount_parents`]).
+    mounts: Vec<PathBuf>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
@@ -101,6 +105,9 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
+    /// Browsing: the file another app moved here from that path, and the records that had it there
+    /// ([`super::commit::moved_from`]). Looked at while preparing, off the session's thread.
+    pub(super) moved: Option<(String, Vec<PhotoId>)>,
 }
 
 impl Prepared {
@@ -144,7 +151,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, moved } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -159,7 +166,7 @@ impl Prepared {
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, moved })));
             }
         }
         self.items = items;
@@ -243,6 +250,8 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
+            by_content: None,
+            mounts: s.media.mount_parents.clone().unwrap_or_else(crate::devices::mount_parents),
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
@@ -396,6 +405,11 @@ impl ImportJob {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
         let library = self.look_up_library();
+        if self.opts.local
+            && let Some(cat) = &library
+        {
+            self.by_content = Some(super::commit::records_by_content(cat));
+        }
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
@@ -629,10 +643,24 @@ impl ImportJob {
                 .backup_root
                 .as_ref()
                 .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, backup }))));
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, backup, moved: None }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        self.note_moves(&mut out);
         out
+    }
+
+    /// Browsing: which of the batch's files another app moved there from a library record's place. Whether a file is
+    /// gone asks its disk, which a stalled network share can keep waiting: done here, not while committing.
+    fn note_moves(&self, out: &mut Prepared) {
+        let Some(index) = &self.by_content else { return };
+        let mut followed = std::collections::HashSet::new();
+        for item in &mut out.items {
+            let PreparedItem::Ready(r) = item else { continue };
+            let Some(h) = &r.info.content_hash else { continue };
+            r.moved = super::commit::moved_from(index, h, &r.stored, &followed, &self.mounts);
+            followed.extend(r.moved.iter().flat_map(|(_, ids)| ids.iter().copied()));
+        }
     }
 
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in

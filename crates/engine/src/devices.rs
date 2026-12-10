@@ -28,7 +28,7 @@ pub const MAX_AGE: Duration = Duration::from_secs(2);
 
 /// Folders whose children are mounted volumes on this platform. `LIGHTCRAFT_DEVICE_ROOTS`
 /// (paths joined like `PATH`) replaces them (tests, unusual mounts).
-fn mount_parents() -> Vec<std::path::PathBuf> {
+pub(crate) fn mount_parents() -> Vec<std::path::PathBuf> {
     if let Some(v) = std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS") {
         return std::env::split_paths(&v).collect();
     }
@@ -46,6 +46,25 @@ fn mount_parents() -> Vec<std::path::PathBuf> {
         out.push("/mnt".into());
     }
     out
+}
+
+/// Whether the disk `path` is on is connected: for a path inside a mounted volume (a child of one of `parents`, as
+/// [`mount_parents`] gives them), that volume; for a path on a drive or share (Windows), its root. A path on the
+/// startup disk always is. Says nothing about the file itself.
+pub(crate) fn disk_is_there(path: &std::path::Path, parents: &[std::path::PathBuf]) -> bool {
+    use std::path::Component;
+    for parent in parents {
+        if let Ok(rest) = path.strip_prefix(parent)
+            && let Some(Component::Normal(volume)) = rest.components().next()
+            && !parent.join(volume).exists()
+        {
+            return false;
+        }
+    }
+    if let Some(Component::Prefix(_)) = path.components().next() {
+        return path.components().take(2).collect::<std::path::PathBuf>().exists();
+    }
+    true
 }
 
 type Scanner = dyn Fn() -> Vec<Device> + Send + Sync;

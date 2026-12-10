@@ -64,6 +64,7 @@ impl Default for MediaCache {
             file_loader: None,
             reduced_loader: None,
             file_probe: None,
+            mount_parents: None,
             preview_loader: None,
             file_bytes: None,
             smart_dir: None,
