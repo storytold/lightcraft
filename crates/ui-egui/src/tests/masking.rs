@@ -3625,3 +3625,16 @@ fn a_slow_tap_on_the_photo_says_how_to_draw_the_gradient() {
     assert_eq!(h.app.ui.tool, "draw:linear", "the tool stays picked");
     assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.clone()), Some(hint));
 }
+
+/// A gradient placed at once with L / R (`tool.linear` / `tool.radial`) leaves no tool on, as one placed from the
+/// keyboard on its tile does: the next Esc goes back from the photo instead of putting down a tool that does nothing.
+#[test]
+fn esc_after_a_placed_gradient_goes_back_at_once() {
+    for kind in ["linear", "radial"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, &format!("tool.{kind}"), json!({}));
+        assert_eq!(develop(&h).masks.len(), 1, "{kind}: placed at once");
+        exec(&mut h, "view.back", json!({}));
+        assert_ne!(h.app.ui.view, crate::state::ViewMode::Detail, "{kind}: one Esc goes back");
+    }
+}

@@ -1410,11 +1410,12 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "brush".into();
                 }
-                // a gradient placed at once, as ever: the result is `mask.add`'s (`activeMask`)
+                // a gradient placed at once, as ever: the result is `mask.add`'s (`activeMask`). No tool is left
+                // on (one picked for drawing is put down), so the next Esc isn't spent putting down nothing
                 "linear" | "radial" if !draw => {
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
-                    app.ui.tool = tool.into();
+                    app.ui.tool.clear();
                     return Some(app.session.execute("mask.add", &json!({"kind": tool})).map_err(|e| e.to_string()));
                 }
                 "linear" | "radial" => {

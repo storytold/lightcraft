@@ -159,8 +159,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                             let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
                         }
                         "linear" | "radial" => {
-                            app.ui.tool.clear();
-                            let _ = app.run("mask.add", json!({"kind": kind}));
+                            let _ = app.run(&format!("tool.{kind}"), json!({}));
                         }
                         k => {
                             let _ = app.run("mask.add", json!({"kind": k}));
