@@ -37,8 +37,9 @@ pub(super) struct Transfer {
 pub(super) enum How {
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
-    /// Move: placed (linked or copied) without touching the source.
-    Place { name: String },
+    /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
+    /// when the file owns it ([`crate::import_move::place`]).
+    Place { name: String, owns_stem: bool },
 }
 
 /// The names a file called `name` could end up with, as one key: the transfers number a taken name
@@ -145,7 +146,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
-        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
+        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);

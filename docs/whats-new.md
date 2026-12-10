@@ -9,6 +9,11 @@
 
 ## Unreleased
 
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
 ### Alt-drag on a Color Mixer slider shows which colours it affects
 - Hold **Alt** (Option on a Mac) while dragging a Color Mixer **Hue**, **Saturation** or **Luminance** slider, and the
   photo shows the colours that band covers, with everything else in grey, as in Lightroom. The colours are
