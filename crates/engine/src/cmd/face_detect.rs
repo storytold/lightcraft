@@ -236,6 +236,13 @@ pub(crate) fn is_detected(r: &Region) -> bool {
     r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
 }
 
+/// A region the face detector made, in background detection or a manual Detect Faces, and nobody has named: what a
+/// saved folder scan ignores (see [`crate::sync::FolderChanges`]) and what [`Session::detector_region_edits`] counts the
+/// undo steps of (a user's resize or removal, a manual Detect Faces, an undo or a redo).
+pub(crate) fn detector_made(r: &Region) -> bool {
+    r.name.is_none() && is_detected(r)
+}
+
 /// The photo as the faces see it: upright, uncropped, default settings, as 8-bit RGB with its size, its long edge at
 /// most `edge`.
 pub(crate) fn render_rgb(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: usize) -> std::result::Result<(Vec<u8>, usize, usize), String> {
@@ -302,7 +309,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "faces.detect",
             "Detect Faces",
-            ["Photo"],
+            ["Photo", "Metadata"],
             None,
             "{ids?, apply?: bool (default true), score?: 0.6, nmsIou?: 0.3, maxFaces?} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the YuNet detector (download it first: `faces.models.download {id: \"yunet-2023mar\"}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
             has_selection,
@@ -313,7 +320,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Face Models on the GPU",
             [],
             None,
-            "{cpuOnly?: bool} → {cpuOnly, detection, recognition}: where the face models run, each as {checking, device, why} (null until it is loaded). The GPU is used only after a background check shows it gives the CPU's results faster; `cpuOnly: true` keeps every face model on the CPU (Settings ▸ Faces), `false` checks the GPU again",
+            "{cpuOnly?: bool} → {cpuOnly, detection, recognition}: where the face models run, each as {checking, device, why} (null until it is loaded). The GPU is used only after a background check shows it gives the CPU's results faster; `cpuOnly: true` keeps every face model on the CPU (Settings → Faces), `false` checks the GPU again",
             always,
             gpu
         ),

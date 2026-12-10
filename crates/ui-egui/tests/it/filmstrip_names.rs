@@ -64,8 +64,8 @@ fn a_filmstrip_thumbnail_is_named_with_its_rating_flag_and_label() {
     let (h, files) = harness(ViewMode::Detail);
     let cells = cells(&h);
     let [one, three, picked, rejected] = [0, 1, 2, 3].map(|i| cell_for(&cells, &files[i]));
-    assert!(one.ends_with(", 1 star"), "{one:?} says its one star, in the singular");
-    assert!(three.ends_with(", 3 stars"), "{three:?} says its three stars");
+    assert!(one.ends_with(", rating 1 of 5"), "{one:?} says its one-star rating");
+    assert!(three.ends_with(", rating 3 of 5"), "{three:?} says its three stars");
     assert!(picked.contains(", picked"), "{picked:?} says it is picked");
     assert!(picked.ends_with(" label"), "{picked:?} names its color label");
     assert!(rejected.ends_with(", rejected"), "{rejected:?} says it is rejected");
