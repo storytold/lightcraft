@@ -139,12 +139,12 @@ impl WireJob {
         }
     }
 
-    /// Identifies the decoded source this job needs.
     /// The photo's profile chosen by hand, which its raw is decoded with ([`lightcraft_engine::media::RawDecode::lens`]).
     fn chosen_lens(&self) -> Option<EmbeddedLens> {
         self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
     }
 
+    /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
             Source::File { path } => {

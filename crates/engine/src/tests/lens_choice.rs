@@ -193,8 +193,7 @@ fn a_render_uses_the_chosen_profile() {
 }
 
 /// The raw is decoded with the profile chosen for it, so its camera look is fitted with the correction the render
-/// applies (the CodeRabbit thread on #4215: the fit used to see only what the decode looked up itself). A source decoded
-/// before the choice, or with another one, doesn't stand in once it changes, by Undo too.
+/// applies. A source decoded before the choice, or with another one, doesn't stand in once it changes, by Undo too.
 #[test]
 fn the_raw_is_decoded_with_the_chosen_profile() {
     use crate::media::{RawDecode, SourceRef};

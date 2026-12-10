@@ -33,8 +33,8 @@ fn profiles(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The ops that give photo `id` (and its virtual copies) the profile `name` from `db`, for its file as `info` (a fresh
-/// probe) reads it and `focal_35mm` its 35 mm equivalent focal length: the chosen correction, the Lens field naming it, and Enable Lens Corrections on. `Err` says why
-/// the photo can't have it.
+/// probe, which also gives the 35 mm equivalent focal length) reads it: the chosen correction, the Lens field naming
+/// it, and Enable Lens Corrections on. `Err` says why the photo can't have it.
 pub(crate) fn ops_for(
     s: &Session,
     id: PhotoId,
