@@ -9,6 +9,13 @@
 
 ## Unreleased
 
+### Untouched raws keep their camera's preview
+- A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
+  preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
+  (issue #4259).
+- A raw whose as-shot white balance LightCraft hasn't read from its file yet no longer counts as edited, and Reset
+  Edits gives it a raw's sharpening, colour noise reduction and Remove Hot Pixels.
+
 ### The tool strip's buttons no longer overlap in a short window
 - In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
   and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
