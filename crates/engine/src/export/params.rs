@@ -683,9 +683,14 @@ impl ExportOptions {
             q
         });
         let name = crate::rename::expand_tokens(base, overridden.as_ref().unwrap_or(p), n, 3);
-        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
-        let clean = |s: &str| -> String { s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect() };
-        let mut name = clean(&name);
+        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators.
+        // Windows refuses `* ? " < > |` and control characters in a name, and so do exFAT and SMB volumes elsewhere
+        let clean = |s: &str| -> String {
+            s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect()
+        };
+        // a name that starts with a dot is a hidden file (a title `...and then`): the dots are dropped, as Rename
+        // Photos and import naming drop them
+        let mut name = clean(&name).trim_start_matches('.').to_string();
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         let ext = clean(ext);
         let ext = ext.as_str();
