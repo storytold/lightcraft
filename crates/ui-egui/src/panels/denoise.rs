@@ -98,6 +98,13 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     }
 }
 
+/// How long until the next pump is due, kept within the pump's own paces (one that is due now is
+/// looked at again at the busy pace, not at once).
+pub(crate) fn next_pump_in(app: &LightcraftApp, now: f64) -> std::time::Duration {
+    let idle = std::time::Duration::from_secs(1);
+    std::time::Duration::try_from_secs_f64((app.caches.denoise.next_pump - now).clamp(0.1, 1.0)).unwrap_or(idle)
+}
+
 /// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
 fn models(app: &mut LightcraftApp, _ctx: &egui::Context) -> Value {
     let now = app.tick_now();
