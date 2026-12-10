@@ -811,6 +811,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | LR-VIEW-FILMSTRIP: the top edge drags the strip taller, with bigger thumbnails and marks, a double-click or Home gives the usual height, and the focused edge is a splitter that Up / Down step (#4110); status unchanged |
 | 2026-12-09 | minor | LR-LIB-PEOPLE: a regionFrame setting reads face boxes without mwg-rs:Rotation as drawn on the stored photo (#4935); status unchanged |
 | 2026-12-08 | patch | KEY-DELETE, LR-LIB-DELETE: in Recently Deleted the Delete key deletes the selected photos permanently (`photo.deletePermanently`) and a toast says how many; the menus show the key on Delete Permanently there when every selected photo is in it and no tool takes the key; status unchanged |
 | 2026-12-08 | minor | LR-VIEW-SCOPES (new row, ✅): Window ▸ Pixel Values and Window ▸ Vectorscope under the histogram, with the skin tone range and the colour under the pointer; `photo.vectorscope` for scripts |
