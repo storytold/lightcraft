@@ -164,6 +164,8 @@ impl HeadlessView {
                 }
             }
         }
+        // [`Headless::step`] has already moved `owed` into its input, before the app's hook; this
+        // is for a plain HeadlessView run
         raw.events.splice(0..0, std::mem::take(&mut self.owed));
         let mut out = self.ctx.run_ui(raw, run_ui);
         self.frames += 1;
