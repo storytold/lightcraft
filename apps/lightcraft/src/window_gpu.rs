@@ -330,15 +330,40 @@ pub fn relaunch_after_failure(files: &Files, before_spawn: impl FnOnce()) -> boo
     // this start failed: the marker now belongs to the next one (relaunched, or started later while
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
-    let tries = std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    log::warn!("window: the renderer failed to start; starting again with the next one");
+    respawn(std::env::args_os().skip(1).collect(), before_spawn)
+}
+
+/// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
+/// renders on the CPU. Counts against the same bound as [`relaunch_after_failure`], so a device
+/// that keeps dying ends in the dialog, not a loop. `false`: not relaunched.
+pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, before_spawn: impl FnOnce()) -> bool {
+    log::warn!("window: the GPU device was lost; starting again");
+    respawn(args, before_spawn)
+}
+
+/// This start was made by one of the relaunches above.
+pub fn relaunched() -> bool {
+    retries() > 0
+}
+
+fn retries() -> u32 {
+    std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
+/// decision is made and before the new process exists, so a resource the new process must own (the
+/// Nightly session lease) is released first.
+fn respawn(args: Vec<std::ffi::OsString>, before_spawn: impl FnOnce()) -> bool {
+    let tries = retries();
     if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
     before_spawn();
-    log::warn!("window: the renderer failed to start; starting again with the next one");
     std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
+        .args(args)
         .env(RETRY_VAR, (tries + 1).to_string())
         .spawn()
         .map_err(|e| log::error!("window: could not start again: {e}"))

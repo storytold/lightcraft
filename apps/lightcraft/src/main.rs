@@ -70,7 +70,7 @@ use gpu_crash::{
     restart_after_gpu_lost, window_files,
 };
 #[cfg(test)]
-use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, gpu_lost_restart_notice, may_restart_after_gpu_lost, restart_args, window_wgpu_options};
+use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, restart_args, window_wgpu_options};
 #[cfg(test)]
 use launch::launch_imports_in;
 use launch::{
@@ -566,6 +566,8 @@ fn main() -> eframe::Result {
     // used; --library and LIGHTCRAFT_LIBRARY still win
     let env_library: Option<std::path::PathBuf> = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()).map(Into::into);
     let (library_dir, opened_by_argument) = launch_library_choice(library_dir, env_library.as_ref(), launch_library);
+    // the library a GPU-loss restart opens again (the environment's passes on by itself)
+    let restart_library = library_dir.clone();
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = &prefs {
@@ -582,9 +584,11 @@ fn main() -> eframe::Result {
     );
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
-    let gpu_crash = gpu_crash_check(in_memory).or_else(|| gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory));
+    let gpu_crash = gpu_crash_check(in_memory);
+    let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
     // started again after the window's GPU device was lost
-    let restart_notice = gpu_lost_restart_check();
+    let restart_notice = gpu_lost_restart_check(gpu_lost.is_some());
+    let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
@@ -794,7 +798,10 @@ fn main() -> eframe::Result {
                 record_gpu_lost(gpu_lost_marker_path().as_deref(), reason);
             }
             // the window is gone but the library is saved: start again rather than stop
-            if window_lost.is_some() && !in_memory && restart_after_gpu_lost() {
+            // (the Nightly record is finished first, so the new process owns its own session
+            // instead of joining this one's doomed record as a secondary)
+            let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
+            if window_lost.is_some() && !in_memory && restart_after_gpu_lost(restart_library.as_deref(), finish) {
                 return Ok(());
             }
             // (not "app creation error: …": the app had been created)
