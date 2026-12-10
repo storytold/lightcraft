@@ -119,14 +119,15 @@ When the file names no lens, or names it in a way the database doesn't recognise
 profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Profile** lists the database's lenses for the
 camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
 every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens
-(issue #1049). `lens.profiles` lists the same names and `photo.chooseLensProfile {ids?, lens}` applies
-one to the selected raws.
+(issue #1049). Esc closes the list without a choice. `lens.profiles` lists the same names and
+`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
 
 The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
 prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),
 the Lens column and the Lens filter say which lens it is. A chosen profile is kept when the file is read again (Reload
 from Disk) or the database is looked up again, and it is used even over the file's own correction. Choosing is one undo
-step. It isn't written to XMP yet. A virtual copy shares its original's choice: choosing on either gives it to both.
+step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
+of them gives it to all.
 
 Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
 correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
