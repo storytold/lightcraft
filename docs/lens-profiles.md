@@ -129,6 +129,11 @@ from Disk) or the database is looked up again, and it is used even over the file
 step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
 of them gives it to all.
 
+The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
+database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
+is what the camera's JPEG shows. Photo Merge still lines its frames up for its colour fit with the profile found
+automatically.
+
 Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
 correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
 Choosing another profile replaces the first.

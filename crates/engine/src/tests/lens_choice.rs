@@ -192,6 +192,49 @@ fn a_render_uses_the_chosen_profile() {
     assert!(none != one && one != other, "{none:?} {one:?} {other:?}");
 }
 
+/// The raw is decoded with the profile chosen for it, so its camera look is fitted with the correction the render
+/// applies (the CodeRabbit thread on #4215: the fit used to see only what the decode looked up itself). A source decoded
+/// before the choice, or with another one, doesn't stand in once it changes, by Undo too.
+#[test]
+fn the_raw_is_decoded_with_the_chosen_profile() {
+    use crate::media::{RawDecode, SourceRef};
+    use std::sync::Mutex;
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, "")) }).unwrap();
+    let id = PhotoId(1);
+    let seen: Arc<Mutex<Vec<Option<EmbeddedLens>>>> = Arc::default();
+    let log = seen.clone();
+    s.media.file_loader = Some(Arc::new(move |_: &str, _: usize, with: RawDecode<'_>| {
+        log.lock().unwrap().push(with.lens.copied());
+        Ok((lightcraft_raster::Rgb32f::new(4, 4), lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+    }));
+    // decode and keep the source, as a render does
+    let decode = |s: &mut Session| {
+        let done = s.render_job(id, 48, 48, false, true).unwrap().run();
+        let loaded = done.loaded.clone().expect("decoded from the file");
+        s.media.insert_source(id, done.level, loaded);
+    };
+    let cached = |s: &mut Session| matches!(s.render_job(id, 48, 48, false, true).unwrap().source, SourceRef::Loaded(_));
+    decode(&mut s);
+    assert!(cached(&mut s), "kept while nothing changed");
+    // choosing a profile decodes the raw again, with it
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(chosen_lens())) }).unwrap();
+    assert!(!cached(&mut s), "a decode made before the choice doesn't stand in");
+    decode(&mut s);
+    assert_eq!(seen.lock().unwrap().as_slice(), [None, Some(chosen_lens())]);
+    assert!(cached(&mut s), "the decode made with it is kept");
+    // another choice, or none again, decodes it again
+    let other = EmbeddedLens { warp: None, ..chosen_lens() };
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(other)) }).unwrap();
+    assert!(!cached(&mut s), "nor one made with another choice");
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: None }).unwrap();
+    assert!(!cached(&mut s), "nor one made with a choice that was taken back");
+    // a profile the database or the file gave the photo is the decode's own business, as before
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Database, ..chosen_lens() })) }).unwrap();
+    decode(&mut s);
+    assert_eq!(seen.lock().unwrap().last(), Some(&None), "only a chosen profile is handed to the decode");
+}
+
 /// Two profiles of the same name for different mounts: the one for the photo's camera's mount is the one chosen, as
 /// the list was made for it.
 #[test]
