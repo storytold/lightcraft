@@ -7,6 +7,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::SetPosition;
+use craft::ui::runtime::focus::focused_rec;
 use craft::ui::text::TextField;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::keywords::{KeywordInfo, KeywordNode, same};
@@ -26,6 +27,48 @@ const ROW_H: f32 = 24.0;
 const INDENT: f32 = 14.0;
 
 /// The Keyword List section: a filter box, then the rows.
+/// Where the filter's text is kept, from one frame to the next.
+const FILTER: &str = "keyword-list-filter";
+
+/// The widget names of a Keyword List row's controls, each followed by the keyword's path.
+const ROW_PARTS: [&str; 4] = ["keywordRow:", "keywordRowToggle:", "keywordCheck:", "keywordShow:"];
+
+/// `ui.revealWidget` on a Keyword List row (`keywordRow:<path>` or one of its controls): the levels
+/// above the keyword open, and the list scrolls to its row next frame. Only the rows near the view
+/// are built, so a script reveals a far row before it clicks or hovers it. Refused, saying why, when
+/// the list isn't shown, there is no such keyword, or the filter leaves it out.
+pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let Some(path) = ROW_PARTS.iter().find_map(|part| id.strip_prefix(part)) else {
+        return Err(format!(
+            "ui.revealWidget: `{id}` is not a Keyword List row ({}<keyword>): only those are revealed",
+            ROW_PARTS.join("<keyword>, ")
+        ));
+    };
+    if app.ui.right != crate::state::RightPanel::Keywords || app.ui.section_folded("keywordList") {
+        return Err("ui.revealWidget: the Keyword List isn't shown (ui.set {\"right\": \"keywords\"}, and its title unfolded)".into());
+    }
+    let flat = app.caches.keyword_flat(&app.session.catalog);
+    let Some(place) = flat.place(path) else { return Err(format!("ui.revealWidget: there is no keyword `{path}`")) };
+    let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique(FILTER))).unwrap_or_default();
+    if filter.trim().is_empty() {
+        // the levels above it open, as a person would open them to get to it
+        let levels: Vec<&str> = flat.path(place).split('|').collect();
+        for n in 1..levels.len() {
+            let above = levels.get(..n).map(|l| l.join("|").to_lowercase()).unwrap_or_default();
+            if !app.ui.keyword_list_open.iter().any(|o| same(o, &above)) {
+                app.ui.keyword_list_open.push(above);
+            }
+        }
+    } else {
+        let (_, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
+        if rows.binary_search_by_key(&place, |s| s.at as usize).is_err() {
+            return Err(format!("ui.revealWidget: `{path}` is not in the Keyword List: its filter `{}` leaves it out", filter.trim()));
+        }
+    }
+    app.ui.keyword_list_reveal = Some(path.to_string());
+    Ok(())
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     crate::widgets::divider(ui);
@@ -58,7 +101,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !open {
         return;
     }
-    let fid = egui::Id::unique("keyword-list-filter");
+    let fid = egui::Id::unique(FILTER);
     let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -93,7 +136,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // their room, so the panel scrolls as far as before. A library's vocabulary can run to
     // 200 000 keywords, and building every row each frame took seconds (issue #4353).
     let pitch = ROW_H + ui.spacing().item_spacing.y;
-    let (first, end) = crate::widgets::rows_in_view(ui.cursor().top(), pitch, rows.len(), ui.clip_rect().expand2(vec2(0.0, pitch)));
+    let top = ui.cursor().top();
+    let (first, end) = crate::widgets::visible_rows(top, pitch, rows.len(), ui.clip_rect().expand2(vec2(0.0, pitch)));
     // A row out of view is built still while it has keyboard focus (with the rows either side, where
     // Tab and Shift+Tab go next) or its menu open: a control that isn't built loses its focus, and
     // its menu closes.
@@ -105,16 +149,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         built.extend([i.saturating_sub(1), i, i + 1].into_iter().filter(|&i| i < rows.len()));
     }
     built.extend(held.menu.as_deref().and_then(at));
+    // A row a script asked to see (`ui.revealWidget`): scrolled to at once and drawn again, so the
+    // next request finds it built and in view.
+    let reveal = if measuring(ui) { None } else { app.ui.keyword_list_reveal.take() };
+    if let Some(i) = reveal.as_deref().and_then(at) {
+        let rect = Rect::from_min_size(pos2(ui.max_rect().left(), top + i as f32 * pitch), vec2(ui.available_width(), ROW_H));
+        ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+        ui.ctx().request_discard("a script revealed a Keyword List row");
+        built.push(i);
+    }
     built.sort_unstable();
     built.dedup();
-    let mut next = Held { focus: None, menu: None, focused: craft::ui::runtime::focus::focused_rec(ui.ctx()).map(|rec| rec.stop.id) };
+    let mut next = Held { focus: None, menu: None, focused: focused_rec(ui.ctx()).map(|rec| rec.stop.id) };
     let mut after = 0;
     for i in built {
         let Some(r) = rows.get(i).and_then(|&s| flat.row(s)) else { continue };
         if i > after {
             ui.add_space((i - after) as f32 * pitch);
         }
-        let place = craft::ui::runtime::access::SetPosition::new(i).of(rows.len());
+        let place = SetPosition::new(i).of(rows.len());
         let list = List { selection: &selection, ticks: &ticks, can_fold: filter.trim().is_empty(), last: &held };
         row(app, ui, &r, place, &list, &mut next);
         after = i + 1;
@@ -223,7 +276,7 @@ fn live_filter(ui: &mut egui::Ui, filter: &mut String, width: f32) {
     }
     // SDK Enter commits but stays focused; the caller's single-line field ends editing.
     if (shown.submitted || shown.escaped)
-        && let Some(focused) = craft::ui::runtime::focus::focused_rec(ui.ctx()).filter(|rec| rec.stop.id == field)
+        && let Some(focused) = focused_rec(ui.ctx()).filter(|rec| rec.stop.id == field)
     {
         ui.memory_mut(|memory| memory.surrender_focus(focused.stop.root));
     }
@@ -370,12 +423,14 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     if measuring(ui) {
         return;
     }
-    // a control of the row with keyboard focus keeps the row built; newly focused, it is scrolled
-    // into view, so Tab builds the row after it
+    // a control of the row with keyboard focus keeps the row built; newly focused by the keyboard,
+    // it is scrolled into view, so Tab builds the row after it (a click focuses a control already
+    // under the pointer: scrolling then would move the list under it before a second click)
     let mut note = |response: &egui::Response| {
         if next.focused == Some(response.id) {
             next.focus = Some((response.id, r.path.to_string()));
-            if last.focused != Some(response.id) {
+            let walked = super::scroll_focus::walked(&response.ctx) && !response.ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_down());
+            if last.focused != Some(response.id) && walked {
                 response.scroll_to_me(None);
             }
         }
@@ -731,7 +786,7 @@ pub(crate) struct Shown {
     open: bool,
 }
 
-/// One keyword of [`Flat`].
+/// One keyword of [`Layout`].
 #[derive(Debug)]
 struct Node {
     path: String,
@@ -739,51 +794,85 @@ struct Node {
     /// Its name in lower case, which the filter looks in.
     lower: String,
     depth: usize,
-    count: usize,
     /// The place after it and every keyword inside it.
     end: usize,
 }
 
-/// The keyword tree laid out in the order the list shows it, every level, worked out once per tree
-/// (`Caches::keyword_flat`). A vocabulary can run to 200 000 keywords: with it, the rows for a
-/// filter and the open levels take one pass with no lower-casing, and each frame takes no pass at all
-/// (issue #4353).
+/// Every keyword of the tree in the order the list shows it, every level, and where each is.
 #[derive(Debug, Default)]
-pub(crate) struct Flat {
+struct Layout {
     nodes: Vec<Node>,
     /// The place of each keyword, by its path in lower case.
     at: std::collections::HashMap<String, usize>,
 }
 
+/// The keyword tree laid out in the order the list shows it, with each keyword's photo count. A
+/// vocabulary can run to 200 000 keywords: with this, the rows for a filter and the open levels take
+/// one pass with no lower-casing, and a frame that changes neither takes none (issue #4353).
+///
+/// The layout is made again only when the keywords change. Rating or flagging a photo makes a new
+/// keyword tree too (its counts can change): then the layout is kept and only the counts are read
+/// ([`Flat::after`]).
+#[derive(Debug, Default)]
+pub(crate) struct Flat {
+    layout: std::sync::Arc<Layout>,
+    /// Photos with each keyword or one inside it, by place.
+    counts: Vec<usize>,
+}
+
 impl Flat {
+    #[cfg(test)]
     pub(crate) fn of(tree: &[KeywordNode]) -> Flat {
-        fn add(nodes: &[KeywordNode], depth: usize, flat: &mut Flat) {
+        Flat::after(None, tree)
+    }
+
+    /// `tree` laid out, keeping `last`'s layout when the tree has the same keywords in the same order.
+    pub(crate) fn after(last: Option<&Flat>, tree: &[KeywordNode]) -> Flat {
+        // (the same keywords: each one's path matches, place by place, and none is left over)
+        fn read(nodes: &[KeywordNode], layout: &Layout, counts: &mut Vec<usize>) -> bool {
+            nodes.iter().all(|n| {
+                let same = layout.nodes.get(counts.len()).is_some_and(|m| m.path == n.path);
+                counts.push(n.count);
+                same && read(&n.children, layout, counts)
+            })
+        }
+        if let Some(last) = last {
+            let mut counts = Vec::with_capacity(last.counts.len());
+            if read(tree, &last.layout, &mut counts) && counts.len() == last.layout.nodes.len() {
+                return Flat { layout: last.layout.clone(), counts };
+            }
+        }
+        fn add(nodes: &[KeywordNode], depth: usize, layout: &mut Layout, counts: &mut Vec<usize>) {
             for n in nodes {
-                let at = flat.nodes.len();
-                flat.at.insert(n.path.to_lowercase(), at);
-                flat.nodes.push(Node {
-                    path: n.path.clone(),
-                    name: n.name.clone(),
-                    lower: n.name.to_lowercase(),
-                    depth,
-                    count: n.count,
-                    end: at + 1,
-                });
-                add(&n.children, depth + 1, flat);
-                let end = flat.nodes.len();
-                if let Some(node) = flat.nodes.get_mut(at) {
+                let at = layout.nodes.len();
+                layout.at.insert(n.path.to_lowercase(), at);
+                layout.nodes.push(Node { path: n.path.clone(), name: n.name.clone(), lower: n.name.to_lowercase(), depth, end: at + 1 });
+                counts.push(n.count);
+                add(&n.children, depth + 1, layout, counts);
+                let end = layout.nodes.len();
+                if let Some(node) = layout.nodes.get_mut(at) {
                     node.end = end;
                 }
             }
         }
-        let mut flat = Flat::default();
-        add(tree, 0, &mut flat);
-        flat
+        let (mut layout, mut counts) = (Layout::default(), Vec::new());
+        add(tree, 0, &mut layout, &mut counts);
+        Flat { layout: std::sync::Arc::new(layout), counts }
+    }
+
+    /// Whether `other` has the same keywords in the same order, so the same rows (their counts aside).
+    pub(crate) fn same_layout(&self, other: &Flat) -> bool {
+        std::sync::Arc::ptr_eq(&self.layout, &other.layout)
     }
 
     /// The place of the keyword `path` (any case), when the library has it.
     fn place(&self, path: &str) -> Option<usize> {
-        self.at.get(&path.to_lowercase()).copied()
+        self.layout.at.get(&path.to_lowercase()).copied()
+    }
+
+    /// The path of the keyword at `place`, as the library spells it.
+    fn path(&self, place: usize) -> &str {
+        self.layout.nodes.get(place).map_or("", |n| n.path.as_str())
     }
 
     /// The library has the keyword `path` (any case).
@@ -796,21 +885,23 @@ impl Flat {
     /// opened so that they show.
     pub(crate) fn rows(&self, filter: &str, open: &[String]) -> Vec<Shown> {
         let filter = filter.trim().to_lowercase();
-        let open: std::collections::HashSet<usize> = open.iter().filter_map(|o| self.place(o)).collect();
+        // (a filter opens the levels itself: then `open` is not read)
+        let open: std::collections::HashSet<usize> =
+            if filter.is_empty() { open.iter().filter_map(|o| self.place(o)).collect() } else { Default::default() };
         // with a filter: how many keywords before each place match, so a keyword holds a match below
         // it when the count goes up between its first child and its end
         let mut matched = Vec::new();
         if !filter.is_empty() {
-            matched.reserve(self.nodes.len() + 1);
+            matched.reserve(self.layout.nodes.len() + 1);
             matched.push(0usize);
-            for n in &self.nodes {
+            for n in &self.layout.nodes {
                 matched.push(matched.last().copied().unwrap_or(0) + usize::from(n.lower.contains(&filter)));
             }
         }
         let below = |at: usize, end: usize| matched.get(end).zip(matched.get(at + 1)).is_some_and(|(e, s)| e > s);
         let mut out = Vec::new();
         let mut at = 0;
-        while let Some(n) = self.nodes.get(at) {
+        while let Some(n) = self.layout.nodes.get(at) {
             let is_open = if filter.is_empty() {
                 open.contains(&at)
             } else {
@@ -831,8 +922,15 @@ impl Flat {
     /// The row `s` as drawn.
     pub(crate) fn row(&self, s: Shown) -> Option<Row<'_>> {
         let at = s.at as usize;
-        let n = self.nodes.get(at)?;
-        Some(Row { path: &n.path, name: &n.name, depth: n.depth, count: n.count, has_children: n.end > at + 1, open: s.open })
+        let n = self.layout.nodes.get(at)?;
+        Some(Row {
+            path: &n.path,
+            name: &n.name,
+            depth: n.depth,
+            count: self.counts.get(at).copied().unwrap_or(0),
+            has_children: n.end > at + 1,
+            open: s.open,
+        })
     }
 }
 
@@ -1030,6 +1128,29 @@ mod tests {
         assert!(found.iter().filter(|r| r.has_children).all(|r| r.open));
         assert_eq!(rows(&tree, "italy", &[]).iter().map(|r| r.path).collect::<Vec<_>>(), ["travel", "travel|Italy"]);
         assert!(rows(&tree, "lisbon", &[]).is_empty());
+    }
+
+    /// A new keyword tree with the same keywords (a photo's keywords or rating changed) keeps the
+    /// layout and shows the new counts; one with another keyword is laid out again and shows it.
+    #[test]
+    fn a_new_tree_keeps_the_layout_while_the_keywords_stay_the_same() {
+        let (mut c, _) = library(&[&["travel|Italy", "beach"]]);
+        let first = Flat::of(&c.keyword_tree());
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "b.jpg", "JPEG", 3, 2, "2026-01-01");
+        p.meta.keywords = vec!["travel|Italy".into()];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let second = Flat::after(Some(&first), &c.keyword_tree());
+        assert!(second.same_layout(&first));
+        let travel = |f: &Flat| rows(f, "", &["travel"]).iter().find(|r| r.path == "travel|Italy").map(|r| r.count);
+        assert!(travel(&second) > travel(&first), "the counts are the new tree's: {:?} then {:?}", travel(&first), travel(&second));
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "c.jpg", "JPEG", 3, 2, "2026-01-01");
+        p.meta.keywords = vec!["travel|Spain".into()];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let third = Flat::after(Some(&second), &c.keyword_tree());
+        assert!(!third.same_layout(&second));
+        assert!(rows(&third, "", &["travel"]).iter().any(|r| r.path == "travel|Spain"));
     }
 
     /// The tick box: ticked when every selected photo has the keyword itself, a dash when some do,

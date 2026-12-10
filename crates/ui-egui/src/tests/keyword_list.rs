@@ -806,3 +806,40 @@ fn each_row_tells_screen_readers_its_place_in_the_whole_list() {
     let (a, b) = (first.and_then(|p| p.0), second.and_then(|p| p.0));
     assert!(a.zip(b).is_some_and(|(a, b)| b == a + 1), "rows in order: {a:?} then {b:?}");
 }
+
+/// Given 3,000 keywords, when a script reveals a row far below the view, then the row is built and
+/// in view, and a click on it picks the keyword: only the rows near the view are built, so a far
+/// row is revealed before it is clicked.
+#[test]
+fn a_script_reveals_a_far_row_then_clicks_it() {
+    let mut h = many_keywords(3000);
+    assert!(!has(&h, "keywordRow:Keyword 02500"), "the row starts out of view, not built");
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordRow:Keyword 02500"}));
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordRow:Keyword 02500"}));
+    assert_eq!(h.app.ui.keyword_list_selected.as_deref(), Some("Keyword 02500"));
+}
+
+/// Revealing a keyword inside a closed level opens the levels above it. A widget that is not a
+/// Keyword List row, a keyword the library doesn't have, one the filter leaves out, and any row
+/// while the list isn't shown are refused, saying why.
+#[test]
+fn revealing_a_keyword_opens_its_level_and_refuses_what_it_cannot_show() {
+    let (mut h, _) = keywords_panel();
+    run(&mut h, "keyword.create", json!({"name": "Weddings", "parent": "Events"}));
+    assert!(!listed(&mut h).contains(&"Events|Weddings".to_string()), "inside a closed level");
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordShow:Events|Weddings"}));
+    assert!(has(&h, "keywordShow:Events|Weddings"), "Events is open");
+    let refused = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.revealWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], false, "{id}: {r}");
+        r["error"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(refused(&mut h, "keywordList:create").contains("not a Keyword List row"));
+    assert!(refused(&mut h, "keywordRow:Lisbon").contains("no keyword"));
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordFilter"}));
+    ask(&mut h, "ui.text", json!({"text": "mountain"}));
+    assert!(refused(&mut h, "keywordRow:Events|Weddings").contains("filter"));
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordRow:mountains"}));
+    ask(&mut h, "ui.set", json!({"right": "info"}));
+    assert!(refused(&mut h, "keywordRow:mountains").contains("isn't shown"));
+}

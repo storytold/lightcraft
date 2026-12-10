@@ -269,7 +269,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if !open {
                     continue;
                 }
-                let (first, end) = crate::widgets::rows_in_view(ui.cursor().top(), row_h, grp.items.len(), visible);
+                let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);
                 if first > 0 {
                     ui.allocate_space(vec2(ui.available_width(), first as f32 * row_h));
                 }
