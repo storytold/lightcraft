@@ -21,12 +21,14 @@ pub const INPUT: &str = "input";
 /// Name of the model's output array.
 pub const OUTPUT: &str = "output";
 
-/// The largest value a layer's *output before its activation* may reach after [`rescale`] on the tile the peaks were
-/// measured on. A 16-bit float tops out at 65504, so this leaves a factor 16 for tiles brighter or noisier than the
-/// measured one (the check tile has the whole range, from black to clipped white, so that is little in practice). The
-/// peaks are measured after the activation; before a leaky ReLU a value can be `1 / alpha` times larger than what
-/// follows it, which [`rescale`] allows for.
+/// The largest value a convolution computes *before its activation* may reach after [`rescale`] on the tile the peaks
+/// were measured on. A 16-bit float tops out at [`FP16_MAX`], so this leaves a factor 16 for tiles brighter or noisier
+/// than the measured one (the check tile has the whole range, from black to clipped white, so that is little in
+/// practice). The activation can only shrink what it follows, so the values after it stay within the target too.
 pub const TARGET_PEAK: f32 = 4096.0;
+
+/// The largest finite value of a 16-bit float.
+pub const FP16_MAX: f32 = 65504.0;
 
 /// What [`build`] makes.
 pub struct Built {
@@ -40,7 +42,7 @@ pub struct Built {
 }
 
 /// How a network's weights and biases sit in the range of a 16-bit float: its normal numbers start at 6.1·10⁻⁵ (below
-/// that the precision falls away, below 6·10⁻⁸ a number is rounded to zero).
+/// that the precision falls away, below 6·10⁻⁸ a number is rounded to zero), and above 65504 there is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fp16Report {
     /// Non-zero weights and biases.
@@ -49,6 +51,8 @@ pub struct Fp16Report {
     pub subnormal: usize,
     /// Of those, the ones that round to zero.
     pub lost: usize,
+    /// Of those, the ones beyond the largest finite 16-bit value (they would become infinite).
+    pub overflow: usize,
 }
 
 impl Fp16Report {
@@ -71,7 +75,9 @@ pub fn fp16_report(net: &Net) -> Fp16Report {
         };
         for v in w.iter().chain(b).map(|v| v.abs()).filter(|v| *v > 0.0) {
             r.nonzero += 1;
-            if v < MIN_SUBNORMAL / 2.0 {
+            if v > FP16_MAX {
+                r.overflow += 1;
+            } else if v < MIN_SUBNORMAL / 2.0 {
                 r.lost += 1;
             } else if v < MIN_NORMAL {
                 r.subnormal += 1;
@@ -86,8 +92,9 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, NetError> {
     Err(NetError::Invalid(why.into()))
 }
 
-/// The network, rescaled for 16-bit arithmetic, and the factor its output is then smaller by. `peaks[t]` is the
-/// largest absolute value of tensor `t` (0 is the input) on a representative tile.
+/// The network, rescaled for 16-bit arithmetic, and the factor its output is then smaller by. `peaks[t]` is how far
+/// tensor `t` reaches (0 is the input) on a representative tile, as [`crate::reference::peaks`] measures it: a
+/// convolution's value before its activation.
 pub fn rescale(net: &Net, peaks: &[f32]) -> Result<(Net, f32), NetError> {
     if peaks.len() != net.ops().len() + 1 || peaks.iter().any(|p| !p.is_finite() || *p < 0.0) {
         return invalid("the activation peaks do not match the network");
@@ -95,13 +102,8 @@ pub fn rescale(net: &Net, peaks: &[f32]) -> Result<(Net, f32), NetError> {
     let mut scale = vec![1.0f32];
     let mut ops = Vec::with_capacity(net.ops().len());
     for (i, op) in net.ops().iter().enumerate() {
-        // the peak is measured after the activation: before a leaky ReLU a value can be 1 / alpha times larger
-        let leaky = match op {
-            Op::Conv(c) => c.leaky,
-            Op::ConvT2(c) => c.leaky,
-            _ => None,
-        };
-        let peak = peaks.get(i + 1).copied().unwrap_or(0.0) / leaky.map_or(1.0, |a| a.abs().clamp(1.0 / 64.0, 1.0));
+        // the peak is the value before the activation, so the scale does not depend on the activation's slope
+        let peak = peaks.get(i + 1).copied().unwrap_or(0.0);
         let of = |t: TensorId| scale.get(t).copied().ok_or_else(|| NetError::Invalid("a layer reads a tensor that does not exist yet".into()));
         let (scaled, s) = match op {
             Op::Conv(c) => {
@@ -135,11 +137,15 @@ pub fn rescale(net: &Net, peaks: &[f32]) -> Result<(Net, f32), NetError> {
             }
             // no weights to absorb a factor: the layer keeps its input's
             Op::MaxPool2 { src } | Op::DepthToSpace2 { src } => (op.clone(), of(*src)?),
-            // the two operands must share a scale (nothing absorbs a difference): the sum keeps it
+            // the two operands must share a scale (nothing absorbs a difference): the sum keeps it, if it stays in range
             Op::Add { src, src2 } => {
                 let (a, b) = (of(*src)?, of(*src2)?);
                 if a.to_bits() != b.to_bits() {
                     return Err(NetError::Unsupported("an Add of tensors at different scales".into()));
+                }
+                let sum = peak * a;
+                if sum > FP16_MAX {
+                    return Err(NetError::Unsupported("an Add whose sum leaves the 16-bit range at this scale".into()));
                 }
                 (op.clone(), a)
             }
@@ -162,10 +168,15 @@ fn safe_scale(peak: f32) -> f32 {
 }
 
 /// The Core ML model for `net` on tiles of `tile × tile` cells, rescaled for 16-bit arithmetic with `peaks`
-/// (see [`rescale`]).
+/// (see [`rescale`]). A rescaled weight or bias beyond the 16-bit range is an error: it would be infinite on the Neural
+/// Engine.
 pub fn build(net: &Net, tile: usize, peaks: &[f32]) -> Result<Built, NetError> {
     let (scaled, output_scale) = rescale(net, peaks)?;
-    Ok(Built { mlmodel: spec(&scaled, tile)?, output_scale, before: fp16_report(net), after: fp16_report(&scaled) })
+    let after = fp16_report(&scaled);
+    if after.overflow > 0 {
+        return Err(NetError::Unsupported(format!("{} rescaled weights or biases are beyond the 16-bit range", after.overflow)));
+    }
+    Ok(Built { mlmodel: spec(&scaled, tile)?, output_scale, before: fp16_report(net), after })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -267,7 +278,7 @@ const LAYER_OUTPUT: u32 = 3;
 const LAYER_CONVOLUTION: u32 = 100;
 const LAYER_POOLING: u32 = 120;
 const LAYER_ACTIVATION: u32 = 130;
-const LAYER_ADD: u32 = 250;
+const LAYER_ADD: u32 = 230;
 const LAYER_CONCAT: u32 = 320;
 const LAYER_REORGANIZE: u32 = 345;
 const MODEL_SPECIFICATION_VERSION: u64 = 5;
@@ -656,7 +667,7 @@ mod tests {
         out
     }
 
-    /// The layer's kind: the number of its parameters' field (100 convolution, 120 pooling, 130 activation, 250
+    /// The layer's kind: the number of its parameters' field (100 convolution, 120 pooling, 130 activation, 230
     /// add, 320 concat, 345 reorganize data).
     fn kind(layer: &[(u32, V)]) -> u32 {
         layer.iter().map(|(k, _)| *k).find(|k| *k >= 100).unwrap()
@@ -678,7 +689,7 @@ mod tests {
                     continue;
                 }
                 Op::Add { .. } => {
-                    want.push(250);
+                    want.push(230);
                     continue;
                 }
             };
@@ -808,9 +819,9 @@ mod tests {
         assert_eq!(Fp16Report::default().subnormal_share(), 0.0);
     }
 
-    /// Test: a small leaky slope asks for more headroom because the value before it can be larger.
+    /// Test: the scale comes from the value before the activation, so the slope of the activation does not change it.
     #[test]
-    fn a_small_leaky_slope_asks_for_more_headroom_because_the_value_before_it_can_be_larger() {
+    fn the_scale_comes_from_the_value_before_the_activation() {
         let n = net(32, 4, 1, 3);
         let with_alpha = |alpha: Option<f32>| {
             let ops = n
@@ -834,10 +845,46 @@ mod tests {
             let i = before.bias.iter().position(|b| b.abs() > 1e-6).unwrap();
             after.bias[i] / before.bias[i]
         };
-        let (none, mild, steep) = (first_layer_scale(None), first_layer_scale(Some(0.2)), first_layer_scale(Some(0.01)));
-        assert!(mild <= none && steep < mild, "a steeper activation gets more room: {none} {mild} {steep}");
-        // a slope of zero (a plain ReLU) cannot be bounded: it is treated as 1/64
-        assert_eq!(first_layer_scale(Some(0.0)), first_layer_scale(Some(1.0 / 64.0)));
+        // the peak is the value before the activation: a plain ReLU (slope 0) gets the same scale as any slope
+        let want = safe_scale(20_000.0);
+        assert_eq!(first_layer_scale(None), want);
+        assert_eq!(first_layer_scale(Some(0.2)), want);
+        assert_eq!(first_layer_scale(Some(0.01)), want);
+        assert_eq!(first_layer_scale(Some(0.0)), want);
+    }
+
+    /// Test: a rescaled weight beyond the 16-bit range is counted and refuses the build, not written as infinity.
+    #[test]
+    fn a_rescaled_weight_beyond_the_16_bit_range_refuses_the_build() {
+        // a convolution that reaches 2^24 (scaled by 2^-12), then a transposed one whose weights the rescale grows by 2^12
+        let net = Net::new(
+            1,
+            vec![
+                Op::Conv(Conv { src: 0, src2: None, cin: 1, cout: 1, k: 1, weight: vec![1.0], bias: vec![0.0], leaky: None }),
+                Op::ConvT2(ConvT2 { src: 1, cin: 1, cout: 1, weight: vec![32.0; 4], bias: vec![0.0], leaky: None }),
+            ],
+        )
+        .unwrap();
+        let peaks = [1.0, 2f32.powi(24), 32.0];
+        let (scaled, _) = rescale(&net, &peaks).unwrap();
+        assert_eq!(fp16_report(&scaled).overflow, 4);
+        assert_eq!(fp16_report(&net).overflow, 0);
+        assert!(matches!(build(&net, 4, &peaks), Err(NetError::Unsupported(_))));
+    }
+
+    /// Test: an Add whose sum leaves the 16-bit range at its scale is refused; one that fits is kept.
+    #[test]
+    fn an_add_whose_sum_leaves_the_16_bit_range_is_refused() {
+        let net = Net::new(
+            1,
+            vec![
+                Op::Conv(Conv { src: 0, src2: None, cin: 1, cout: 1, k: 1, weight: vec![1.0], bias: vec![0.0], leaky: None }),
+                Op::Add { src: 1, src2: 1 },
+            ],
+        )
+        .unwrap();
+        assert!(rescale(&net, &[1.0, 4000.0, 60_000.0]).is_ok());
+        assert!(matches!(rescale(&net, &[1.0, 4000.0, 70_000.0]), Err(NetError::Unsupported(_))));
     }
 }
 
@@ -899,6 +946,37 @@ mod core_ml_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Test: an `Add` layer is a sum through Core ML (the field Core ML reads for an add; a bias would be a different layer).
+    #[test]
+    fn an_add_layer_is_a_sum_through_core_ml() {
+        // 4 channels in, a 1×1 convolution to 12 (each takes a quarter of one input channel), a sum of it with itself,
+        // then a depth-to-space to the 3 channels of the RGB contract
+        let weight: Vec<f32> = (0..48).map(|i| if i / 4 == i % 4 { 0.25 } else { 0.0 }).collect();
+        let net = Net::new(
+            4,
+            vec![
+                Op::Conv(Conv { src: 0, src2: None, cin: 4, cout: 12, k: 1, weight, bias: vec![0.0; 12], leaky: None }),
+                Op::Add { src: 1, src2: 1 },
+                Op::DepthToSpace2 { src: 2 },
+            ],
+        )
+        .unwrap();
+        let tile = 64;
+        let runner = NetRunner::new(&net, tile).unwrap();
+        let (input, _) = runtime::test_tile(tile);
+        let peaks = runner.peaks(&runtime::check_tile(tile)).unwrap();
+        let built = build(&net, tile, &peaks).unwrap();
+        let dir = scratch("add");
+        let model = load(&built, &dir, ComputeUnits::CpuOnly);
+        let got = model.predict(&[1, 4, tile, tile], &input).unwrap();
+        let want = runner.run(&input).unwrap();
+        assert_eq!(got.data.len(), want.len());
+        let top = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
+        let worst = got.data.iter().zip(&want).fold(0f32, |m, (g, w)| m.max((g / built.output_scale - w).abs())) / top;
+        assert!(worst < 2e-2, "the sum is off by {worst:e} of the largest value");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Opt-in: `LC_DENOISE_MODEL=<model_bayer.onnx> cargo test -p lightcraft-denoise --features runtime --release
     /// coreml::core_ml_tests::the_real_model -- --nocapture`: the real model's file, on a tile of 512.
     #[test]
@@ -939,7 +1017,7 @@ mod core_ml_tests {
             model.predict(&[1, 4, tile, tile], &input).unwrap();
             best = best.min(t.elapsed().as_secs_f64() * 1e3);
         }
-        println!("Neural Engine: {best:.1} ms per tile, off by {worst:.2e} of the largest value");
+        println!("CpuAndNeuralEngine: {best:.1} ms per tile (where Core ML ran it is not checked), off by {worst:.2e} of the largest value");
         assert!(worst < 2e-2);
         // `LC_COREML_LOOP_SECS=25`: keep the Neural Engine busy that long, to read its power with `powermetrics`
         if let Some(secs) = std::env::var("LC_COREML_LOOP_SECS").ok().and_then(|v| v.parse::<f64>().ok()) {
