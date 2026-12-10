@@ -23,14 +23,14 @@ use crate::theme::Tokens;
 /// Number of stars in a rating.
 const STARS: u8 = 5;
 
-/// How big a rating is drawn. Each size matches one of the renderers it replaced.
+/// How big a star is drawn. Each size matches one of the renderers it replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatingSize {
-    /// Film badges: 8 px stars every 9 px.
+    /// 8 px stars, the filmstrip's at its usual height.
     Small,
-    /// Grid badges and compare captions: 12 px stars every 13 px.
+    /// 12 px stars, the grid's.
     Medium,
-    /// 14 px stars every 17 px.
+    /// 14 px stars.
     Large,
 }
 
@@ -41,15 +41,6 @@ impl RatingSize {
             Self::Small => 8.0,
             Self::Medium => 12.0,
             Self::Large => 14.0,
-        }
-    }
-
-    /// Distance from one painted star to the next in a row of this size.
-    pub fn step(self) -> f32 {
-        match self {
-            Self::Small => 9.0,
-            Self::Medium => 13.0,
-            Self::Large => 17.0,
         }
     }
 }
