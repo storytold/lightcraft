@@ -67,6 +67,7 @@ mod grid_badges;
 mod grid_drag;
 mod guided_guides;
 mod histogram_drag;
+mod histogram_menu;
 mod import_recipe;
 mod import_scan_note;
 mod import_thumbnails;
