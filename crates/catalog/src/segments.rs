@@ -1,4 +1,4 @@
-//! The snapshot's photos in segment files (catalog format 11).
+//! The snapshot's photos in segment files (catalog format 18).
 //!
 //! `catalog.snap` holds everything about the catalog but its photos, and lists the **segments**
 //! that hold those: files `segments/<first id>-<seq>.json` in the library folder, each a run of
@@ -37,10 +37,10 @@
 //! **Stores without segments** ([`Store::segmented`] is false: the browser's) keep the photos in
 //! `catalog.snap` itself, as formats up to 10 did. Either layout is read wherever it is found.
 //!
-//! This module is the writer and reader of the segments, used by [`crate::journal`] for format 11
+//! This module is the writer and reader of the segments, used by [`crate::journal`] for format 18
 //! (the journal that calls it comes in the next change; until then only the tests below do).
 
-#![allow(dead_code, reason = "called by the journal in the change that brings format 11")]
+#![allow(dead_code, reason = "called by the journal in the change that brings format 18")]
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
