@@ -48,9 +48,28 @@ optional; blank lines are skipped). Anything else — text that isn't JSON, a JS
 it on that connection runs. This keeps an HTTP request (for example a web page's cross-origin `fetch` to
 `127.0.0.1:<port>`) from smuggling a command in its body: its request line is rejected first. Junk never reaches the
 UI thread, and at most 16 connections are served at once (further ones get an error line and are closed). Clients
-that hit an error reply should reconnect. The port has no authentication, so only enable it when you need it. The MCP server's connect
+that hit an error reply should reconnect. The `--control` port has no authentication, so only enable it when you need it; the agents' server
+above has. The MCP server's connect
 mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
+
+## Agents in the open window
+
+Besides `--control`, the app serves the same methods to AI agents while it accepts agents in its window
+(Settings › AI Agents shows whether it does). That server is the framework's (`craft_automation::server`, run by
+`craft_automation::agents::AgentLink`; LightCraft's side is `crates/ui-egui/src/agents.rs`), not this one:
+
+- it listens on `127.0.0.1` on Settings › AI Agents › Control Port (0: any free port) and publishes the port, its
+  process id and the token file in `agent-connection.json` in the settings folder;
+- every connection signs in first, with the token in `agent-control.token` (owner-only) or, as `lightcraft-cli mcp`
+  does, with the challenge handshake (`auth.challenge`, then `auth {proof}`), in which the token never crosses
+  the wire; a connection that doesn't sign in gets nothing run;
+- request lines are capped at 1 MiB and reply lines at 8 MiB;
+- it stops, and the file goes, when the app stops accepting agents.
+
+Requests then run through the methods below, the same as on `--control`. With `--control` the app runs no
+agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags`, `error`, `mcpFlag` and
+`allowed` (the window accepts agents now). See [mcp.md](mcp.md#agents-in-the-open-window).
 
 ## Isolated automation profiles
 
@@ -109,7 +128,7 @@ filmstrip is visible.
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
 | `ui.screenshot` | `{path?, headless?}` | `{path, width, height}` once the frame (with finished renders) is captured. A `path` that did not exist when the request was admitted is written with create-new semantics and is never replaced if a file (including a newly imported original) appears there while the capture is queued; an existing ordinary file may be refreshed. `headless: true` draws the UI on the CPU (no compositor needed); a windowed capture that gets no frame within 2 s falls back to headless automatically. While the loupe still waits for a render, `ui.widgets {filter: "loupe:rendering"}` lists its "Rendering…" pill; `loupe:renderFailed` is the pill saying a render failed behind a stand-in; Compare and Reference panes have their own (`compare:rendering:<pane>`, `compare:renderFailed:<pane>`) |
-| `engine.execute {command: "app.export", params}` | export params (see `docs/mcp.md`), plus `preset`, `dir` / `path`, `ids`, `background`; `destinationMode: "sameAsOriginal"` writes each photo into its original's folder (+ `subfolder`) instead of `dir` | Writes the files and returns `{files}` (one `{path, width, height, bytes, sidecars}` per file, plus `gpuFallback` — why that render fell back from the GPU to the CPU — when it did; see `docs/gpu-pipeline.md`); with `background: true` (what the Export dialog and menus use) it returns `{background: true, total}` at once and the batch runs on a worker thread — poll `ui.inspect` → `export` |
+| `engine.execute {command: "app.export", params}` | export params (see `docs/mcp.md`), plus `preset`, `dir` / `path`, `ids`, `background`; `destinationMode: "sameAsOriginal"` writes each photo into its original's folder (+ `subfolder`) instead of `dir` | Writes the files and returns `{files}` (one `{path, width, height, bytes, sidecars}` per file, plus `gpuFallback` — why that render fell back from the GPU to the CPU — when it did; see `docs/gpu-pipeline.md`), and `warning` when the subfolder's `{album}` comes out empty (no album is shown, or the album's name has nothing usable in a folder name; not for one photo to an exact `path`), saying where the files go instead; with `background: true` (what the Export dialog and menus use) it returns `{background: true, total}` (plus that `warning`) at once and the batch runs on a worker thread — poll `ui.inspect` → `export`, whose `last` repeats the `warning` and whose finish toast shows it |
 | `engine.execute {command: "activity.list"}` | — | The long-running tasks in flight (imports, exports, preview builds, downloads, the face scan…), oldest first: `{tasks: [{id, kind, label, done, total, unit, detail, cancellable, cancelling, ageMs, waiting, place, lane}]}`, then the tasks waiting in line for one of their lane (`waiting: true`, `place` 1 = next in its lane, `lane: "previews"`, `done` and `total` 0; `queue: true` on `library.buildPreviews` / `library.smartPreviews` puts a build there instead of refusing it); `total` 0 = not known yet; `unit` is `count`, `bytes` or `percent`; `label` is English (the app shows it translated) |
 | `engine.execute {command: "map.tileSource"}` | `{}`, `{id: "osm"\|"opentopomap"\|"esri-streets"\|"esri-topo"\|"offline"}`, `{offline: true\|false}` or `{urlTemplate, attribution, maxZoom?, id?}` | The map's tile source (OpenStreetMap by default; custom `https://` templates with `{z}/{x}/{y}` only; the Esri styles need an ArcGIS API key (`map.setEsriKey`) and are refused without one, see `docs/map.md`), saved with the library preferences → `{id, label, urlTemplate, attribution, maxZoom, userAgent, offline, custom, saved, notice, esriKeySet}`; `saved`/`notice` name a stored source the map can't use (it shows OpenStreetMap) |
 | `engine.execute {command: "map.setEsriKey"}` | `{key}` (`""` or null removes it) | The ArcGIS Location Platform API key for the Esri map styles, kept in the config folder (`map-keys.json`), never journaled; shape-checked only (no network call) → `{esriKeySet, notice}`. The key itself is never reported, by this or any command |
