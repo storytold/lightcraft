@@ -1,7 +1,8 @@
 //! The crop tool's aspect-ratio list (issue #1854): the built-in ratios, which of them the user
-//! hid, and the ratios the user saved under a name (as many as they like, in their own order),
-//! app-wide: the session holds them for the host to keep (the app in its `ui.json`), and opening a library leaves
-//! them as they are. Picking one is `crop.aspect` with its value.
+//! hid, and the ratios the user saved under a name (as many as they like, in their own order).
+//! The session holds them and opening a library leaves them as they are. The host keeps them: the desktop and web
+//! apps in their `ui.json`, so they are app-wide there; a CLI or MCP session keeps them only while it runs.
+//! Picking one is `crop.aspect` with its value.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,7 +47,8 @@ pub struct CropAspects {
 }
 
 /// A list read entry by entry: one that doesn't read (a hand-edited ui.json, a ratio that isn't two numbers) is
-/// left out instead of failing the whole file, which holds the other presets too. Not a list at all reads as empty.
+/// left out instead of failing the whole list. Not a list at all reads as empty. (The rest of ui.json is guarded by
+/// `lenient` on `AppSettings.crop_aspects`.)
 fn each_that_reads<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -145,8 +147,8 @@ fn position(s: &Session, name: &str) -> Option<usize> {
     s.crop_aspects.custom.iter().position(|a| a.name.eq_ignore_ascii_case(name))
 }
 
-/// Built-ins first (each with `hidden`), then the saved ones, in menu order. What every command that changes the list
-/// answers; nothing is written here, the host keeps the list (the app in its `ui.json`).
+/// Built-ins first (each with `hidden`), then the saved ones, in menu order. Every command that changes the list
+/// returns this. Nothing is written here: the host keeps the list (the desktop app in its `ui.json`).
 fn list(s: &Session) -> Value {
     let mut v: Vec<Value> = BUILTIN_ASPECTS
         .iter()
@@ -225,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Crop Aspect Ratio",
             [],
             None,
-            "{name, aspect: [w, h] | \"WxH\"} — adds a ratio to the aspect menu under a name (any number of them; the same name replaces it in place), kept app-wide",
+            "{name, aspect: [w, h] | \"WxH\"} — adds a ratio to the aspect menu under a name (any number of them; the same name replaces it in place). The session keeps it; the desktop and web apps save it in ui.json, a CLI or MCP session only while it runs",
             always,
             save
         ),
@@ -235,7 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Crop Aspect Ratio",
             [],
             None,
-            "{name, to} — moves a saved ratio to position `to` (0 = first) among the saved ones",
+            "{name, to} — moves a saved ratio to position `to` (0 = first) among the saved ones; a `to` past the end moves it to the end",
             always,
             move_to
         ),
