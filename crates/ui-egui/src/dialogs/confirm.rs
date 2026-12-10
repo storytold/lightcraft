@@ -29,6 +29,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 // The filter command merges a patch; these defaults are omitted by serde.
                 filter["only"] = json!([]);
                 filter["labels"] = json!([]);
+                filter["virtualCopy"] = serde_json::Value::Null;
+                filter["unlabeled"] = json!(false);
                 filter["flags"] = json!([]);
                 filter["ruleSet"] = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
@@ -263,8 +265,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::DeleteEffects { names } => app.run("mask.deleteEffect", json!({"names": names})),
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
-        Dialog::About | Dialog::Shortcuts | Dialog::Settings { .. } | Dialog::ManageEffects { .. } | Dialog::ViewOptions => {
-            Ok(serde_json::Value::Null)
-        }
+        Dialog::About
+        | Dialog::Shortcuts
+        | Dialog::Settings { .. }
+        | Dialog::ManageEffects { .. }
+        | Dialog::ViewOptions
+        | Dialog::MergeResult { .. } => Ok(serde_json::Value::Null),
     }
 }

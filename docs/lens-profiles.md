@@ -36,7 +36,13 @@ background and gets its profile; a photo still as imported gets the correction s
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
 old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
 file named no lens at import. Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
-too. `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
+too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
+have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
+is remembered with that database's content hash, and isn't read again when a library opens until the database
+changes (issue #3767). Those raws are also read again when the database changes, when **Enable Lens Corrections** is
+ticked on one, or when its file changed or was replaced (Reload from Disk, relinking, Find Missing Photos, Locate
+Folder, Convert to DNG).
+`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
@@ -94,8 +100,9 @@ A raw whose look is fitted to its own camera JPEG (Sony, Nikon, Pentax, Olympus 
 matrix, and a DNG whose tone is fitted to its preview, [camera-preview-colour.md](camera-preview-colour.md)) has that fit made on the sensor with only the
 share of a profile's vignetting correction its camera JPEG shows, measured per photo: the profile describes the
 lens, not what the camera did to its JPEG relative to the raw (a Sony JPEG with shading compensation Auto can show
-none of it). When the share can't be measured (too few usable pixels, or a lens-warped sensor proxy) the fit keeps
-the whole correction. The render still applies the profile at the Vignetting amount.
+none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing and warp back to the sensor
+position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
+usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
 
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is

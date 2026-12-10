@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 mod dialog;
+mod map;
 mod settings;
 mod view;
 
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use map::MapUi;
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
     LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
@@ -18,6 +20,115 @@ pub use view::{
     ToolOverlay, ViewMode, Zoom,
 };
 
+/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). One is shown at
+/// a time; a waveform and an RGB parade are meant to join the vectorscope here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Scope {
+    /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
+    Vectorscope,
+}
+
+/// How the vectorscope draws (its settings menu, `view.vectorscope`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VectorscopeSettings {
+    /// The skin tone line and its band.
+    pub skin_tones: bool,
+    /// The dashed rings at fixed saturations (off unless asked for).
+    pub rings: bool,
+    /// The spoke to each colour's dot on the rim, with the box where 75 % of it lands.
+    pub targets: bool,
+    /// How many times the plot is magnified ([`VectorscopeSettings::ZOOMS`]), to spread out the
+    /// colours near grey; more saturated ones sit on the rim.
+    pub zoom: u8,
+    /// The points in the colours of their pixels; off, in one neutral tone.
+    pub color: bool,
+    /// An outline round the furthest each hue reaches.
+    pub extents: bool,
+    /// How strongly the points are drawn.
+    pub brightness: TraceBrightness,
+}
+
+impl VectorscopeSettings {
+    pub const ZOOMS: [u8; 3] = [1, 2, 4];
+
+    /// The magnification, 1 for a value that is none of [`Self::ZOOMS`] (a hand-edited settings file).
+    pub fn zoom_factor(&self) -> f32 {
+        if Self::ZOOMS.contains(&self.zoom) { f32::from(self.zoom) } else { 1.0 }
+    }
+}
+
+impl Default for VectorscopeSettings {
+    fn default() -> Self {
+        VectorscopeSettings {
+            skin_tones: true,
+            rings: false,
+            targets: true,
+            zoom: 1,
+            color: true,
+            extents: false,
+            brightness: TraceBrightness::Normal,
+        }
+    }
+}
+
+/// How strongly the vectorscope draws its points: lower to see where most of the photo is, higher
+/// to see the few pixels of a colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TraceBrightness {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl TraceBrightness {
+    pub const ALL: [TraceBrightness; 3] = [TraceBrightness::Low, TraceBrightness::Normal, TraceBrightness::High];
+
+    /// The name its menu row shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            TraceBrightness::Low => "Dim",
+            TraceBrightness::Normal => "Normal",
+            TraceBrightness::High => "Bright",
+        }
+    }
+}
+
+/// How the pixel readout under the histogram writes a colour ([`crate::panels::pixel_values`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PixelFormat {
+    /// 0..255 per channel.
+    #[default]
+    Rgb,
+    /// 0..100 % per channel.
+    RgbPercent,
+    /// Hue, saturation, lightness.
+    Hsl,
+    /// Hue, saturation, brightness.
+    Hsb,
+    /// CIE L*a*b* (D65).
+    Lab,
+}
+
+impl PixelFormat {
+    pub const ALL: [PixelFormat; 5] = [PixelFormat::Rgb, PixelFormat::RgbPercent, PixelFormat::Hsl, PixelFormat::Hsb, PixelFormat::Lab];
+
+    /// The name the format's menu shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            PixelFormat::Rgb => "RGB",
+            PixelFormat::RgbPercent => "RGB %",
+            PixelFormat::Hsl => "HSL",
+            PixelFormat::Hsb => "HSB",
+            PixelFormat::Lab => "Lab",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -27,7 +138,7 @@ pub struct UiState {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
-    pub docking: Option<crate::docking::Workspace>,
+    pub docking: Option<crate::docking::Docked>,
     /// The arrangement generation `docking` was saved in ([`crate::docking::DOCKING_VERSION`]);
     /// settings files are read through [`crate::docking::drop_outdated`].
     pub docking_version: u32,
@@ -99,8 +210,19 @@ pub struct UiState {
     pub open_flyouts: Vec<String>,
     /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
     pub single_panel: bool,
+    /// Clipping warnings (J, the histogram's corner buttons): clipped pixels painted over the
+    /// photo. For this session only: [`UiState::sanitized`] turns them off when settings load, as
+    /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
+    /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
     pub histogram: bool,
+    /// The scope shown under the histogram in the Edit panel, if any (Window ▸ Vectorscope).
+    pub scope: Option<Scope>,
+    pub vectorscope: VectorscopeSettings,
+    /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
+    /// Pixel Values), and how it writes them.
+    pub pixel_values: bool,
+    pub pixel_format: PixelFormat,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -223,6 +345,10 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
+    /// cancel reaches that interaction and not one another client began in its place.
+    #[serde(skip)]
+    pub dragging_interaction: Option<InteractionOwner>,
     /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
@@ -301,6 +427,8 @@ pub struct UiState {
     pub brush_size: f32,
     pub brush_feather: f32,
     pub brush_flow: f32,
+    /// Brush Density (1..100): the most a stroke covers, however much flow builds up.
+    pub brush_density: f32,
     pub brush_erase: bool,
     /// Brush Auto Mask: dabs stick to areas like the one under the brush centre.
     pub brush_auto_mask: bool,
@@ -351,7 +479,7 @@ pub struct UiState {
     pub keyword_painter_text: String,
     /// What the Keywording box shows (Lightroom Classic's Keyword Tags views).
     pub keywording_view: KeywordingView,
-    /// The Keywording box, grouped: every keyword of this selection (its hash) is shown, however
+    /// The Keywording box: every keyword of this selection (its hash) is shown, however
     /// many lines that takes ("+N more" was clicked). Another selection's list is short again.
     #[serde(skip)]
     pub keyword_chips_all: Option<u64>,
@@ -430,6 +558,9 @@ pub struct UiState {
     /// The Print dialog's page, selection and drag.
     #[serde(skip)]
     pub print: crate::print_view::PrintUi,
+    /// The Map module's state (viewport center, zoom, provider, locked, filters).
+    #[serde(default)]
+    pub map: MapUi,
 }
 
 /// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
@@ -575,6 +706,10 @@ impl Default for UiState {
             single_panel: false,
             show_clipping: false,
             histogram: true,
+            scope: None,
+            vectorscope: VectorscopeSettings::default(),
+            pixel_values: true,
+            pixel_format: PixelFormat::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -612,6 +747,7 @@ impl Default for UiState {
             unnamed_focus: false,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            dragging_interaction: None,
             alt_held: false,
             external_edits: Vec::new(),
             was_focused: true,
@@ -647,6 +783,7 @@ impl Default for UiState {
             brush_size: 0.04,
             brush_feather: 50.0,
             brush_flow: 60.0,
+            brush_density: 100.0,
             brush_erase: false,
             brush_auto_mask: false,
             brush_pressure: true,
@@ -698,6 +835,7 @@ impl Default for UiState {
             status: String::new(),
             dialog: None,
             print: Default::default(),
+            map: MapUi::default(),
         }
     }
 }
@@ -813,9 +951,12 @@ impl UiState {
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        // (a settings file from before Density has none: the default fills it in)
+        self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
         self.dialog = None;
         self.fullscreen = false;
+        self.show_clipping = false;
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
@@ -842,6 +983,36 @@ impl UiState {
 fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
+}
+
+/// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can
+/// begin its own interaction in the middle of a drag (`develop.beginInteraction` ends the drag's); cancelling by
+/// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
+#[derive(Clone, Debug)]
+pub struct InteractionOwner {
+    photo: lightcraft_catalog::PhotoId,
+    label: String,
+    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
+    /// their address from being reused, so two interactions are told apart by where they hold them.
+    original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+}
+
+impl InteractionOwner {
+    /// The owner of `interaction`, for the gesture that began it.
+    pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
+        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
+    }
+
+    /// Whether `interaction` is the one this owner began.
+    pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
+        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+    }
+
+    /// Whether the session's live interaction is this one. `false` once another client replaced it, so the
+    /// gesture that began it has nothing left to cancel.
+    pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
+        session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
 }
 
 /// The navigation/document/modal/panel state a gesture was admitted under. The same automation
@@ -882,5 +1053,46 @@ impl egui::DroppedFile for InjectedDrop {
     #[cfg(target_arch = "wasm32")]
     fn bytes_async(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
         Box::pin(async { Err("the web build has no files to read".to_string()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::UiState;
+
+    /// Issue #3888: a settings file saved with the clipping warnings on (as one from before #3638,
+    /// when J only drew a frame) opens with them off; the other saved view settings still load.
+    #[test]
+    fn clipping_warnings_are_not_restored_from_settings() {
+        // both values: one of them is the default, which would pass without reading the setting
+        for histogram in [true, false] {
+            let saved = json!({"showClipping": true, "histogram": histogram});
+            let ui = serde_json::from_value::<UiState>(saved).expect("deserialize").sanitized();
+            assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
+            assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
+        }
+    }
+
+    /// The control channel goes through the same serde as the settings file: `ui.inspect` shows
+    /// the clipping warnings, `ui.set` turns them on and off, and another `ui.set` keeps them.
+    #[test]
+    fn control_channel_reads_and_sets_clipping_warnings() {
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut h = crate::headless::Headless::new(app, [480.0, 320.0], 1.0);
+        let t = Duration::from_secs(10);
+        let shown = |h: &mut crate::headless::Headless| h.request("ui.inspect", json!({}), t)["result"]["ui"]["showClipping"].clone();
+        assert_eq!(shown(&mut h), json!(false));
+        let r = h.request("ui.set", json!({"showClipping": true}), t);
+        assert_eq!(r["result"]["showClipping"], json!(true), "{r}");
+        assert!(h.app.ui.show_clipping);
+        assert_eq!(shown(&mut h), json!(true));
+        h.request("ui.set", json!({"histogram": true}), t);
+        assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
+        h.request("ui.set", json!({"showClipping": false}), t);
+        assert!(!h.app.ui.show_clipping);
     }
 }

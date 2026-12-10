@@ -294,12 +294,16 @@ fn other_than(image: &egui::ColorImage, rect: egui::Rect, colour: egui::Color32)
 #[test]
 fn a_page_that_goes_on_below_shows_a_scroll_handle_without_the_pointer_on_it() {
     let mut h = demo([900.0, 560.0]);
-    let chrome = crate::theme::Tokens::get(&h.view.ctx).chrome;
     // (the pointer is nowhere near the window)
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
+    // The strip at the page's right edge against the dialog's own surface, read at the strip's foot: a handle starts
+    // at the top of an unscrolled page and is shorter than it. (The framework dialog's surface is its own colour, not
+    // the app's chrome token.)
     let handle = |h: &Headless| {
         let room = rect(h, "settings:pageRoom");
-        other_than(&h.paint(), egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), chrome)
+        let image = h.paint();
+        let surface = image.pixels[(room.bottom() - 2.0).round() as usize * image.size[0] + (room.right() - 3.0).round() as usize];
+        other_than(&image, egui::Rect::from_min_max(egui::pos2(room.right() - 6.0, room.top()), room.max), surface)
     };
     // Given Import, which is taller than the room a 560 pt tall app window has for it
     show(&mut h, "import");
@@ -375,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
@@ -383,7 +396,8 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
     assert!(same(fresh, mode), "Interface is at its top, as when first opened: {fresh:?} -> {mode:?}");
     // And Import is where it was left
     show(&mut h, "import");
-    assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left");
+    let back = rect(&h, "check:settings.perCamera").top();
+    assert!((back - scrolled).abs() < 0.5, "Import is where it was left: {top} scrolled to {scrolled}, back at {back}");
     // And it is still there when Settings is closed and opened again (documented in What's New)
     assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
     h.settle(T);

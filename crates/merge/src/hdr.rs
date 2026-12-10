@@ -480,7 +480,7 @@ fn deghost_maps(
                 m.data[p] = smoothstep(thr * 0.7, thr, d);
             }
             // dilate (max filter, square r) then feather
-            let dil = dilate(&m, r);
+            let dil = lightcraft_raster::morph::max_filter(&m, r);
             let mut g = gaussian(&dil, r as f32);
             for v in g.data.iter_mut() {
                 *v = v.clamp(0.0, 1.0);
@@ -489,25 +489,6 @@ fn deghost_maps(
         })
         .collect();
     (maps, fac)
-}
-
-fn dilate(p: &Plane, r: usize) -> Plane {
-    let (w, h) = (p.width, p.height);
-    let mut tmp = Plane::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let (a, b) = (x.saturating_sub(r), (x + r).min(w - 1));
-            tmp.data[y * w + x] = p.data[y * w + a..=y * w + b].iter().copied().fold(0.0, f32::max);
-        }
-    }
-    let mut out = Plane::new(w, h);
-    for y in 0..h {
-        let (a, b) = (y.saturating_sub(r), (y + r).min(h - 1));
-        for x in 0..w {
-            out.data[y * w + x] = (a..=b).map(|yy| tmp.data[yy * w + x]).fold(0.0, f32::max);
-        }
-    }
-    out
 }
 
 /// A frame's saturation per pixel: the brightest channel within 1 px (3 × 3). A demosaiced pixel next to clipped
