@@ -41,22 +41,39 @@ fn tensor(channels: usize, side: usize, total: &mut usize) -> Result<Vec<f32>, N
 
 /// Run `net` on `input` (`in_channels` planes of `tile × tile`).
 pub fn run(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<f32>, NetError> {
-    run_tensors(net, tile, input)?.pop().map(|t| t.data).ok_or_else(|| NetError::Invalid("no layers".into()))
+    run_tensors(net, tile, input)?.0.pop().map(|t| t.data).ok_or_else(|| NetError::Invalid("no layers".into()))
 }
 
-/// The largest absolute value of every tensor (0 is the input) of a run of `net` on `input`.
+/// How far the values of a run of `net` on `input` reach, for every tensor (0 is the input): the largest absolute
+/// value a convolution computes before its activation (the leaky ReLU can only shrink it, so a plain ReLU's negative
+/// values count), and the largest absolute value of every other tensor. A non-finite input or value is an error.
 pub fn peaks(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<f32>, NetError> {
-    Ok(run_tensors(net, tile, input)?.iter().map(|t| t.data.iter().fold(0f32, |m, v| m.max(v.abs()))).collect())
+    if input.iter().any(|v| !v.is_finite()) {
+        return Err(NetError::Invalid("the tile has non-finite values".into()));
+    }
+    let (tensors, before_activation) = run_tensors(net, tile, input)?;
+    tensors
+        .iter()
+        .zip(before_activation)
+        .map(|(t, pre)| {
+            if t.data.iter().any(|v| !v.is_finite()) {
+                return Err(NetError::Invalid("a layer computed a non-finite value".into()));
+            }
+            Ok(pre.unwrap_or_else(|| t.data.iter().fold(0f32, |m, v| m.max(v.abs()))))
+        })
+        .collect()
 }
 
-/// Every tensor of a run: the input, then what each layer made.
-fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError> {
+/// Every tensor of a run: the input, then what each layer made, and for each convolution the largest absolute value
+/// it computed before its activation (`None` for the others).
+fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<(Vec<T>, Vec<Option<f32>>), NetError> {
     if !net.fits_tile(tile) || input.len() != net.in_channels * tile * tile {
         return Err(NetError::Invalid("the tile does not fit the network".into()));
     }
     let input = input.to_vec();
     let mut total = input.len();
     let mut tensors = vec![T { channels: net.in_channels, side: tile, data: input }];
+    let mut before_activation = vec![None];
     let get = |tensors: &[T], id: TensorId| -> Result<usize, NetError> {
         if id < tensors.len() { Ok(id) } else { Err(NetError::Invalid("a layer reads a tensor that does not exist yet".into())) }
     };
@@ -68,6 +85,7 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                 let side = tensors[a].side;
                 let pad = (c.k - 1) / 2;
                 let mut data = tensor(c.cout, side, &mut total)?;
+                let mut pre = 0f32;
                 // the input channels in order: the first source's, then the second's
                 let planes: Vec<&[f32]> =
                     std::iter::once(&tensors[a]).chain(b.map(|b| &tensors[b])).flat_map(|t| t.data.chunks(side * side)).collect();
@@ -86,17 +104,19 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                                     }
                                 }
                             }
+                            pre = pre.max(sum.abs());
                             data[(co * side + y) * side + x] = leaky(sum, c.leaky);
                         }
                     }
                 }
-                T { channels: c.cout, side, data }
+                (T { channels: c.cout, side, data }, Some(pre))
             }
             Op::ConvT2(c) => {
                 let a = get(&tensors, c.src)?;
                 let side = tensors[a].side;
                 let out_side = 2 * side;
                 let mut data = tensor(c.cout, out_side, &mut total)?;
+                let mut pre = 0f32;
                 for co in 0..c.cout {
                     for y in 0..side {
                         for x in 0..side {
@@ -106,13 +126,14 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                                     for ci in 0..c.cin {
                                         sum += tensors[a].data[(ci * side + y) * side + x] * c.weight[((ci * c.cout + co) * 2 + dy) * 2 + dx];
                                     }
+                                    pre = pre.max(sum.abs());
                                     data[(co * out_side + 2 * y + dy) * out_side + 2 * x + dx] = leaky(sum, c.leaky);
                                 }
                             }
                         }
                     }
                 }
-                T { channels: c.cout, side: out_side, data }
+                (T { channels: c.cout, side: out_side, data }, Some(pre))
             }
             Op::Add { src, src2 } => {
                 let a = get(&tensors, *src)?;
@@ -122,7 +143,7 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                 for (d, (&av, &bv)) in data.iter_mut().zip(tensors[a].data.iter().zip(&tensors[b].data)) {
                     *d = av + bv;
                 }
-                T { channels, side, data }
+                (T { channels, side, data }, None)
             }
             Op::MaxPool2 { src } => {
                 let a = get(&tensors, *src)?;
@@ -136,7 +157,7 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                         }
                     }
                 }
-                T { channels, side, data }
+                (T { channels, side, data }, None)
             }
             Op::DepthToSpace2 { src } => {
                 let a = get(&tensors, *src)?;
@@ -155,12 +176,13 @@ fn run_tensors(net: &Net, tile: usize, input: &[f32]) -> Result<Vec<T>, NetError
                         }
                     }
                 }
-                T { channels, side: out_side, data }
+                (T { channels, side: out_side, data }, None)
             }
         };
-        tensors.push(out);
+        tensors.push(out.0);
+        before_activation.push(out.1);
     }
-    Ok(tensors)
+    Ok((tensors, before_activation))
 }
 
 fn leaky(v: f32, alpha: Option<f32>) -> f32 {
@@ -185,7 +207,32 @@ impl TileRunner for ReferenceRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::ConvT2;
+    use crate::net::{Conv, ConvT2};
+
+    /// Test: a convolution's peak counts the value before its ReLU, and a non-finite value is an error.
+    #[test]
+    fn peaks_count_the_value_before_the_activation_and_refuse_non_finite_values() {
+        // four channels in, one convolution (channel 0 takes minus the input's channel 0), a ReLU (slope 0), then the
+        // depth-to-space that the tile contract needs as the last layer
+        let net = |weight: f32| {
+            let mut w = vec![0.0f32; 16];
+            w[0] = weight;
+            Net::new(
+                4,
+                vec![
+                    Op::Conv(Conv { src: 0, src2: None, cin: 4, cout: 4, k: 1, weight: w, bias: vec![0.0; 4], leaky: Some(0.0) }),
+                    Op::DepthToSpace2 { src: 1 },
+                ],
+            )
+            .unwrap()
+        };
+        let input = [5.0, 0.0, 0.0, 0.0];
+        // the input peaks at 5; the convolution computes -5 before its ReLU and 0 after it; the output is 0
+        assert_eq!(peaks(&net(-1.0), 1, &input).unwrap(), vec![5.0, 5.0, 0.0]);
+        assert!(peaks(&net(1.0), 1, &[f32::NAN, 0.0, 0.0, 0.0]).is_err());
+        // a finite weight whose product overflows to infinity is refused too
+        assert!(peaks(&net(3.0e38), 1, &input).is_err());
+    }
 
     fn convt(src: TensorId, cin: usize, cout: usize) -> Op {
         Op::ConvT2(ConvT2 { src, cin, cout, weight: vec![0.1; cin * cout * 4], bias: vec![0.0; cout], leaky: None })

@@ -183,8 +183,9 @@ impl NetRunner {
             product: zeros(self.plan.product)?,
         })
     }
-    /// The largest absolute value of every tensor (0 is the input) of a run on `input`, to tell how far the
-    /// activations reach (a 16-bit float tops out at 65504).
+    /// How far the values of a run on `input` reach, for every tensor (0 is the input), to tell whether 16-bit floats
+    /// hold them (they top out at 65504): for a convolution the largest absolute value before its activation, for the
+    /// other layers the largest absolute value they produce (see [`crate::reference::peaks`]).
     pub fn peaks(&self, input: &[f32]) -> Result<Vec<f32>> {
         let first = self.plan.tensors.first().ok_or_else(|| bad("no input"))?;
         if input.len() != count(first.channels, first.side)? || input.iter().any(|v| !v.is_finite()) {
@@ -232,17 +233,20 @@ impl NetRunner {
             let (a, shape) = get(src)?;
             let b = src2.map(get).transpose()?.map(|v| v.0);
             let dest = dest.get_mut(..count(out.channels, out.side)?).ok_or_else(|| bad("short output buffer"))?;
+            let mut before_activation = 0f32;
             match op {
-                Op::Conv(c) => conv(c, a, b, shape.side, dest, &mut w.lower, &mut w.product)?,
-                Op::ConvT2(c) => up(
-                    c,
-                    a,
-                    shape.side,
-                    dest,
-                    self.plan.up_weights.get(i).and_then(Option::as_deref).ok_or_else(|| bad("missing up weights"))?,
-                    &mut w.lower,
-                    &mut w.product,
-                )?,
+                Op::Conv(c) => before_activation = conv(c, a, b, shape.side, dest, &mut w.lower, &mut w.product)?,
+                Op::ConvT2(c) => {
+                    before_activation = up(
+                        c,
+                        a,
+                        shape.side,
+                        dest,
+                        self.plan.up_weights.get(i).and_then(Option::as_deref).ok_or_else(|| bad("missing up weights"))?,
+                        &mut w.lower,
+                        &mut w.product,
+                    )?
+                }
                 Op::Add { .. } => add(a, b.ok_or_else(|| bad("Add needs two inputs"))?, shape.side, dest)?,
                 Op::MaxPool2 { .. } => pool(a, shape.side, dest)?,
                 Op::DepthToSpace2 { .. } => shuffle(a, shape.side, dest)?,
@@ -251,7 +255,8 @@ impl NetRunner {
                 return Err(bad("the model produced non-finite values"));
             }
             if let Some(p) = peaks.as_deref_mut() {
-                p.push(dest.iter().fold(0f32, |m, v| m.max(v.abs())));
+                let convolution = matches!(op, Op::Conv(_) | Op::ConvT2(_));
+                p.push(if convolution { before_activation } else { dest.iter().fold(0f32, |m, v| m.max(v.abs())) });
             }
             if profile {
                 eprintln!("[denoise-cpu] layer {i}: {}x{}x{} {:.2} ms", out.channels, out.side, out.side, started.elapsed().as_secs_f64() * 1e3);
@@ -338,9 +343,10 @@ fn lower(a: &[f32], b: Option<&[f32]>, side: usize, k: usize, start: usize, n: u
     }
     Ok(())
 }
-fn conv(c: &crate::net::Conv, a: &[f32], b: Option<&[f32]>, side: usize, dest: &mut [f32], scratch: &mut [f32], product: &mut [f32]) -> Result<()> {
+fn conv(c: &crate::net::Conv, a: &[f32], b: Option<&[f32]>, side: usize, dest: &mut [f32], scratch: &mut [f32], product: &mut [f32]) -> Result<f32> {
     let pixels = side * side;
     let k = c.cin * c.k * c.k;
+    let mut before_activation = 0f32;
     for start in (0..pixels).step_by(BLOCK) {
         let n = BLOCK.min(pixels - start);
         let x = scratch.get_mut(..k * n).ok_or_else(|| bad("short im2col storage"))?;
@@ -350,15 +356,17 @@ fn conv(c: &crate::net::Conv, a: &[f32], b: Option<&[f32]>, side: usize, dest: &
         for ((row, &bias), out) in y.chunks_exact(n).zip(&c.bias).zip(dest.chunks_exact_mut(pixels)) {
             let to = out.get_mut(start..start + n).ok_or_else(|| bad("short convolution output"))?;
             for (d, &v) in to.iter_mut().zip(row) {
+                before_activation = before_activation.max((v + bias).abs());
                 *d = activate(v, bias, c.leaky);
             }
         }
     }
-    Ok(())
+    Ok(before_activation)
 }
-fn up(c: &crate::net::ConvT2, a: &[f32], side: usize, dest: &mut [f32], weights: &[f32], scratch: &mut [f32], product: &mut [f32]) -> Result<()> {
+fn up(c: &crate::net::ConvT2, a: &[f32], side: usize, dest: &mut [f32], weights: &[f32], scratch: &mut [f32], product: &mut [f32]) -> Result<f32> {
     let pixels = side * side;
     let out_side = 2 * side;
+    let mut before_activation = 0f32;
     for start in (0..pixels).step_by(BLOCK) {
         let n = BLOCK.min(pixels - start);
         let x = scratch.get_mut(..c.cin * n).ok_or_else(|| bad("short up input storage"))?;
@@ -373,12 +381,13 @@ fn up(c: &crate::net::ConvT2, a: &[f32], side: usize, dest: &mut [f32], weights:
                 for (j, &v) in row.iter().enumerate() {
                     let p = start + j;
                     let at = (2 * (p / side) + d / 2) * out_side + 2 * (p % side) + d % 2;
+                    before_activation = before_activation.max((v + bias).abs());
                     *out.get_mut(at).ok_or_else(|| bad("short up output"))? = activate(v, bias, c.leaky);
                 }
             }
         }
     }
-    Ok(())
+    Ok(before_activation)
 }
 fn pool(a: &[f32], side: usize, dest: &mut [f32]) -> Result<()> {
     let s = side / 2;

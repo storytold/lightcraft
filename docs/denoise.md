@@ -246,8 +246,9 @@ model is rewritten on this computer (`lightcraft_denoise::coreml`, pure Rust, no
 Setting it up works like the graphics card's (first photo that may use it, own thread, 60 s limit that includes
 the first compile (0.3 s on an A18 Pro; the compiled model is kept, so later set-ups skip it), `ane-setup.marker`
 beside the model while it runs, a check tile compared with the CPU's answer and timed): the answer may differ from the
-CPU's by up to 2 % of its largest value (measured: 3.6×10⁻³ on RawNIND's model), a tile it gets wrong or cannot run goes to
-the CPU, and three wrong tiles stop it. **Automatic** tries the Neural Engine first and uses it where its check tile
+CPU's by up to 2 % of its largest value on the check tile (measured: 3.6×10⁻³ on RawNIND's model). Each photo's tiles
+that fail (an error, or a value that is not finite) go to the CPU, and three failed tiles stop it; a finite tile is
+accepted without a CPU comparison, so an inaccurate one does not count as a failure. **Automatic** tries the Neural Engine first and uses it where its check tile
 is faster than the processor's at the pace the photo runs at, and than the card's when that was measured; **Neural
 Engine** uses it whenever it can (and otherwise behaves as Automatic); choosing where denoise runs again lets a
 failed set-up or a crash be tried again. `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` keep it off too, like the
